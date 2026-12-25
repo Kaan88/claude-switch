@@ -1477,6 +1477,7 @@ impl AppState {
         let session = {
             let mut switch = live.meter.switch.lock().unwrap();
             *switch = None;
+            *live.meter.picked_sign_in.lock().unwrap() = Default::default();
             live.meter.switch_key.lock().unwrap().take();
             live.meter.session()
         };
@@ -4243,12 +4244,21 @@ impl AppState {
     /// one stands in its place ([`Endpoint::fits`]).
     fn bound_endpoint(&self, live: &Live) -> Result<&Endpoint, String> {
         let opened = live.endpoint.as_ref().ok_or(crate::native_chat::ENDPOINT_CHANGED)?;
-        self.config
+        let endpoint = self
+            .config
             .native_agent
             .endpoints
             .iter()
             .find(|e| e.fits(opened))
-            .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
+            .ok_or(crate::native_chat::ENDPOINT_CHANGED)?;
+        if endpoint.chatgpt
+            && let Some(session) = live.meter.session()
+            && session.chatgpt_sign_in_ended()
+            && !crate::chatgpt_login::cached(&endpoint.name)?.is_some_and(|next| session.same_chatgpt_account(&next))
+        {
+            return Err("Choose a model in this tab to use the new ChatGPT sign-in.".into());
+        }
+        Ok(endpoint)
     }
 
     pub(crate) fn native_key_saved(&mut self, name: &str, origin: &str, key: &str) {
@@ -4403,6 +4413,19 @@ impl AppState {
         } else {
             window_config(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
+        // The account can change again while the tab waits for idle or its history checkpoint.
+        // Check the *actual* destination credential before handing over the history writer.
+        if let Some(old) = previous
+            && old.chatgpt_sign_in_ended()
+            && let Some(next) = &config.signed
+            && !old.same_chatgpt_account(next)
+            && !self
+                .live_of(old)
+                .and_then(|live| live.meter.picked_sign_in.lock().unwrap().upgrade())
+                .is_some_and(|picked| Arc::ptr_eq(&picked, next))
+        {
+            return Err("Choose a model in this tab to use the new ChatGPT sign-in.".into());
+        }
         config.context_window = self.effective_window_for(&endpoint, &native.model);
         config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, &native.model);
         config.cwd = folder.to_path_buf();
