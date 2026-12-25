@@ -614,6 +614,23 @@ impl WorkerDetails {
         self.asked = Some(id.to_owned());
     }
 
+    fn unavailable_message(&self) -> Option<&'static str> {
+        if self.selected_job().is_some() {
+            return None;
+        }
+        let text = if self.error.is_some() {
+            "Could not read worker jobs."
+        } else if self.asked_is_gone() {
+            "This job’s output is no longer kept."
+        } else if self.scanned {
+            "Job unavailable."
+        } else {
+            ""
+        };
+        let text = if !self.available() { "Waiting for the worker folder…" } else { text };
+        Some(text)
+    }
+
     /// Whether the job asked for is not among the jobs read (only once they were read).
     fn asked_is_gone(&self) -> bool {
         self.scanned && self.asked.is_some() && self.asked == self.selected && self.selected_job().is_none()
@@ -1140,16 +1157,7 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect, i
     p.fill(area, pal.page);
     st.workers.details_area = area;
     let Some(job) = st.workers.selected_job().cloned() else {
-        let text = if st.workers.error.is_some() {
-            "Could not read worker jobs."
-        } else if st.workers.asked_is_gone() {
-            "This job’s output is no longer kept."
-        } else if st.workers.scanned {
-            "Job unavailable."
-        } else {
-            ""
-        };
-        let text = if !st.workers.available() { "Waiting for the worker folder…" } else { text };
+        let text = st.workers.unavailable_message().unwrap_or_default();
         p.text_center(Face::Ui, 13.0, Rect::new(area.x, area.y + 40.0, area.w, 24.0), text, pal.muted);
         if let Some(o) = &mut st.workers.output {
             o.area = Rect::default();
