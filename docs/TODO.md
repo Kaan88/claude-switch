@@ -8,11 +8,9 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   "Unreleased": above all the native agent tabs (milestones M1 to M5) and the first three permission stages (#187, #188).
 - **Next release:** 0.1.30 is not tagged. "No new release until all work is done", and "all work means all" (owner,
   2026-12-22): everything under "Open" comes first, except what waits for the owner's own trial or decision.
-- **Three kinds of tab:** Claude tabs (the terminal or JSON mode), native tabs (`crates/agent`, `native_chat*`) and OpenCode
-  tabs. OpenCode tabs keep working but are not improved; they go once native tabs have proved themselves (see "Open"). Native
-  and OpenCode tabs share one pane, `view/opencode`, so a fault in it counts for native tabs too.
+- Claude and native agent tabs remain. Native tabs use the pane in `view/opencode`.
 - **Compatibility checks:** the daily `cli-compat` run works again (the owner renewed its token on 2026-12-18). The newest
-  Claude Code version that passed is 2.1.358 (#227). OpenCode's run fails on 2.6.6 and 2.6.7 (issues #181 and #190). By hand:
+  Claude Code version that passed is 2.1.358 (#227). By hand:
   `tools/cli-compat.ps1` and `tools/publish-claude-code-ok.ps1`, both PowerShell 7. A scheduled Claude Code run needs the
   secret `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY` as the fallback.
 - **CI** runs on Windows, Ubuntu and macOS. On main a macOS test about links in the temporary folder failed on 2026-12-24;
@@ -56,9 +54,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - **With many tabs open the rightmost tab hides the toggles** at the right end of the tab strip, in a native tab (owner,
   2026-12-24, with pictures). To see it: open tabs until the strip is full. The strip is drawn in `tabs.rs`; the cause is
   not found yet.
-
-- **OpenCode 2.6.6 and 2.6.7 fail the compatibility check** (issues #181 and #190, since 2026-12-20). Find out whether anything breaks for a user.
-  OpenCode tabs are only kept working until they are removed.
 
 - **ChatGPT's models stay in the picker after signing out** (native tabs; owner, 2026-12-25, with a picture; seen in m7, not for
   the exe being built then). Sign out deletes the sign-in, but the endpoint and its saved models stay in the settings. The picker
@@ -199,10 +194,7 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   `docs/OPENCODE-BORROW.md`: A is done, C was built and taken out again, B, H, E, D, I, G, K, J, F, L and N are left. Look at each
   again first: tool upgrades, goals and long turns have changed the same files since.
 - **For the owner's PC:** the memory comparison (N9 and L8; steps in `docs/NATIVE-AGENT-PLAN.md`, section 7), Browse with Chrome and
-  Firefox on Windows, and the one-off conversion of the old OpenCode history (`crates/agent/examples/convert_opencode`, a dry run
-  unless `--write` is given; tried on sample rows only).
-- **Remove the OpenCode tabs**: approved by the owner (2026-12-23), built in #211 (draft); m7 is merged, so it can go on. No notice and no offer to
-  convert ("no need. forget them and remove code"). Left: one round for its three reviews, with that notice taken out.
+  Firefox on Windows.
 - **Reviews to catch up on** (owner, 2026-12-24: one Opus round and merge, thorough reviews later): #205, #207, #209 and the fixes
   made on `integrate/m7`. They were merged after a full Windows run without waiting for Linux: look at main's own run.
 
@@ -224,6 +216,9 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **Remove OpenCode tabs** (#232). Removed the tab compatibility probe, recorder and converter.
+  Mixed snapshots and missing pictures tested on Linux, including secondary windows. No live Windows trial.
 
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live

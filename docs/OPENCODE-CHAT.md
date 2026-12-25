@@ -7,7 +7,7 @@ description, the plan and the recorded server contract are in git:
 
 ## What stayed
 
-- **OpenCode's own data.** Switch never changes or deletes its sessions, database or settings.
+- **User sessions, database and settings.** Switch only cleans up temporary sessions it creates for its own writer jobs.
 - **The chat pane** (`view/opencode`) and the types it uses (`opencode_chat`, `opencode_chat_tab`).
   Native tabs draw with them. They keep their old names for now, and so do comments that name
   OpenCode as the origin of a rule.
@@ -18,9 +18,7 @@ description, the plan and the recorded server contract are in git:
 
 ## Saved OpenCode tabs
 
-A row of kind `opencode` in `terminal-tabs.json` never joins the offer to reopen
-(`resume_tabs_retired.rs`). At the first start with such rows one notice names each tab with its
-folder, and offers the text that was typed and not sent. The rows stay in the file as they were
-until the notice is answered, so a crash, or going back to an earlier Switch, loses nothing.
-The settings `openCodeChat` and `showOpenCodeSessions` are read and saved as they were, for the
-same reason, and do nothing.
+Switch skips OpenCode rows in `terminal-tabs.json` and secondary window snapshots before
+loading pictures or reserving session IDs. It shows no notice. Unsent OpenCode drafts are
+not recovered and the next save omits those rows. Previously saved settings for OpenCode
+tabs are preserved for other versions.
