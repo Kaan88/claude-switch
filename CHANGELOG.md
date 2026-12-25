@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Crowded tabs stay clear of the view buttons. Very narrow tabs show a status dot.
+- Signing out hides ChatGPT models until you sign back in. Settings reports a failed endpoint removal.
+- A native chat can update its automatic title when the subject changes. Choosing a different model reads long conversations in the background.
+
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
 
 - Native subagent cards show the effort chosen for the task, including after a resume or restart.
