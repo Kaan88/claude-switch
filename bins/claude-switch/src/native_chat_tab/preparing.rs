@@ -66,7 +66,7 @@ impl Preparing {
 
     fn status(&self, link: LinkState) -> Update {
         let slot = self.models.lock().unwrap();
-        let unlisted = !slot.shown.iter().any(|m| m.provider == self.model.provider && m.id == self.model.id);
+        let unlisted = crate::native_chat::keep_unlisted_model(&self.model, &slot.shown, slot.note.as_deref());
         let mut shown = slot.shown.clone();
         if unlisted {
             shown.push(ModelInfo {
