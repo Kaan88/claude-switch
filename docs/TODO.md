@@ -228,13 +228,13 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 
 ## Completed follow-ups
 
-- Housekeeping checks idle Windows worktrees and lists ignored files before removal. A real Windows move
-  and restore are still outstanding. Covered sibling sessions, Git rerere markers, checkout conversions
-  and cancelling file and Git waits. Other systems only list registered worktrees.
-
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live
   provider, real cache expiry or running Windows window check.
+
+- Housekeeping checks idle Windows worktrees and lists ignored files before removal. A real Windows move
+  and restore are still outstanding. Covered sibling sessions, Git rerere markers, checkout conversions
+  and cancelling file and Git waits. Other systems only list registered worktrees.
 
 - **Claude Code 2.1.332 to 2.1.353** (#223). Chat recognizes the auto mode retry prompt and Code Mode calls, checks
   `claude agents` before reporting a possible wait and opens `/changelog` and `/workflows` in the terminal. Further accounts
