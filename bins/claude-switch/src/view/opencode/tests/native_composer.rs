@@ -2738,6 +2738,90 @@ fn gateway_picker_labels_and_aliases() {
     }
 }
 
+fn listed_model(provider: &str, id: &str, backend: Option<&str>, hidden_alias: bool) -> ModelInfo {
+    ModelInfo {
+        provider: provider.into(),
+        id: id.into(),
+        name: backend.map_or_else(|| id.into(), |b| format!("{id} · {b}")),
+        variants: Vec::new(),
+        hidden_alias,
+        default_variant: None,
+        images: None,
+    }
+}
+
+#[test]
+fn model_command_leaves_out_hidden_gateway_aliases() {
+    let run = |selected: &str, with_other: bool, line: &str| {
+        let mut status = native_status();
+        status.model = Some(ModelRef { provider: "gw".into(), id: selected.into(), variant: None });
+        status.models.push(listed_model("gw", "opus", Some("Claude"), true));
+        status.models.push(listed_model("gw", "claude-opus-5-5", Some("Claude"), false));
+        if with_other {
+            status.models.push(listed_model("other", "opus", None, false));
+        }
+        let (mut pane, port) = make_native_pane(status);
+        draw_at(&mut pane, 1100, 640, true);
+        port.take_commands();
+        let now = Instant::now();
+        pane.text(line, now);
+        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+        let picked = port.take_commands().into_iter().find_map(|c| match c {
+            Command::Model(m) => Some(format!("{}/{}", m.provider, m.id)),
+            _ => None,
+        });
+        (picked, pane.composer.limit_notice().unwrap_or_default().to_owned())
+    };
+    let picked = |selected, with_other, line| run(selected, with_other, line).0;
+
+    let named = "claude-sonnet-5-5";
+    assert_eq!(picked(named, false, "/model opus").as_deref(), Some("gw/claude-opus-5-5"));
+    assert_eq!(picked(named, true, "/model opus").as_deref(), Some("other/opus"), "no false ambiguity");
+    // The full name still reaches the alias, and a selected one counts as any other model.
+    assert_eq!(picked(named, true, "/model gw/opus").as_deref(), Some("gw/opus"));
+    let (none, notice) = run("opus", true, "/model opus");
+    assert_eq!(none, None);
+    assert!(notice.contains("gw/opus") && notice.contains("other/opus"), "{notice}");
+}
+
+#[test]
+fn a_refresh_under_a_held_model_shortcut_never_picks_another_model() {
+    for hides in [true, false] {
+        let mut status = native_status();
+        status.model = Some(ModelRef { provider: "gw".into(), id: "model-d".into(), variant: None });
+        status.models =
+            ["opus", "model-a", "model-b", "model-c", "model-d"].map(|id| listed_model("gw", id, None, false)).into();
+        let (mut pane, port) = make_native_pane(status);
+        let now = Instant::now();
+        pane.text("/model", now);
+        draw_at(&mut pane, 1100, 640, true);
+        let chip = pane.composer.slash_arg_rect(0, 0).expect("first model shortcut");
+        port.take_commands();
+        pane.pointer_press(chip.cx(), chip.cy(), Button::Left, 1, Mods::default(), now);
+
+        let mut fresh = pane.status.clone();
+        fresh.models[0].hidden_alias = hides;
+        fresh.models[0].images = Some(true);
+        port.push_status(fresh);
+        pane.drain();
+        draw_at(&mut pane, 1100, 640, true);
+        let under = pane.composer.slash_arg_rect(0, 0).expect("a shortcut in its place");
+        assert!(under.contains(chip.cx(), chip.cy()));
+        pane.pointer_release(chip.cx(), chip.cy(), Button::Left, Mods::default(), now);
+
+        let picked: Vec<_> = port
+            .take_commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                Command::Model(m) => Some(m.id),
+                _ => None,
+            })
+            .collect();
+        let expected: &[&str] = if hides { &[] } else { &["opus"] };
+        assert_eq!(picked, expected, "alias hidden while held: {hides}");
+    }
+}
+
 /// The window reads old model lists again when the model menu opens: the bar's button, the overflow
 /// menu, `/model` and an ambiguous `/model name` all say that it did.
 #[test]

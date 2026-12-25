@@ -13,6 +13,7 @@ use native_bar::OverflowItem;
 pub(super) use native_bar::current_model_variants;
 #[cfg(test)]
 pub(super) use native_bar::native_effort_label;
+pub(super) use native_bar::short_model_name;
 pub(crate) use pictures::ReviewDraft;
 use recall::{HistoryPopup, PromptRecall};
 
@@ -2893,8 +2894,9 @@ fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, ModelArgErr
     }
 
     // 2. Exact unqualified model id or name: must be unique across endpoints; never silently pick the first.
+    // From here on only what the picker offers: a hidden alias takes its full name.
     let exact_unqualified: Vec<_> =
-        status.models.iter().filter(|m| m.id.eq_ignore_ascii_case(q) || m.name.eq_ignore_ascii_case(q)).collect();
+        picker_models(status).filter(|m| m.id.eq_ignore_ascii_case(q) || m.name.eq_ignore_ascii_case(q)).collect();
     match exact_unqualified.as_slice() {
         [only] => return Ok(build(only)),
         many if many.len() > 1 => return Err(ambiguous_msg(many)),
@@ -2902,9 +2904,7 @@ fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, ModelArgErr
     }
 
     // 3. Substring match across model id, display name, or endpoint/model.
-    let matches: Vec<_> = status
-        .models
-        .iter()
+    let matches: Vec<_> = picker_models(status)
         .filter(|m| {
             m.id.to_ascii_lowercase().contains(&lower)
                 || m.name.to_ascii_lowercase().contains(&lower)
