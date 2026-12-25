@@ -488,7 +488,6 @@ impl OpenCodePane {
         self.panel.native = true;
         self.revert.native = true;
         self.panel.enable_diff_comments();
-        self.ui.set_memory_rewind(false);
         self.ui.allow_shift_copy = true;
         self.model.native_children = Some(Default::default());
     }
@@ -1648,7 +1647,7 @@ impl OpenCodePane {
         y += 26.0;
 
         if matches!(self.status.link, LinkState::Ready { .. }) {
-            let hint = "Write a message below. Enter sends, Shift+Enter adds a line.";
+            let hint = "Describe a task, / for commands, @ for files";
             let hint_w = p.measure(Face::Ui, 12.0, hint).min(area.w);
             p.text(Face::Ui, 12.0, area.x + (area.w - hint_w) / 2.0, y + 8.0, hint, pal.faint, hint_w + 1.0);
         }
@@ -2813,7 +2812,22 @@ impl OpenCodePane {
     }
 
     fn fork_from_menu(&self) -> Option<PaneEvent> {
-        let item = self.model.items.get(&self.ui.menu_item()?)?;
+        let id = self.ui.menu_item()?;
+        if self.conv_fork_prompt.as_deref()? != self.model.native_branch(id)? {
+            return None;
+        }
+        self.branch_at(id)
+    }
+
+    fn branch_at(&self, id: claude_switch_core::transcript::ItemId) -> Option<PaneEvent> {
+        let message = self.model.native_branch(id)?;
+        if !self.native || self.painted_ids.get(&id.offset)? != message {
+            return None;
+        }
+        let item = self.model.items.get(&id)?;
+        if matches!(item.kind, claude_switch_core::transcript::ItemKind::Assistant { .. }) {
+            return Some(PaneEvent::Fork { prompt: message.to_owned(), draft: DraftText::default() });
+        }
         let claude_switch_core::transcript::ItemKind::Prompt {
             text,
             uuid: Some(prompt),
@@ -2825,9 +2839,6 @@ impl OpenCodePane {
         else {
             return None;
         };
-        if !self.native || self.conv_fork_prompt.as_ref() != Some(prompt) {
-            return None;
-        }
         let draft = DraftText {
             prompt: PromptText {
                 full: text.clone(),
@@ -3378,14 +3389,12 @@ impl OpenCodePane {
                                 _ => None,
                             }
                         });
-                    if let Some(prompt) = current_prompt
-                        && self.model.agent.is_none()
-                    {
-                        items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Undo to here…").sep());
-                        if self.native {
-                            self.conv_fork_prompt = Some(prompt.clone());
-                            items.push(mdshared_ui::menu::Item::new(MENU_FORK, "Fork from this prompt"));
-                        }
+                    if current_prompt.is_some() && self.model.agent.is_none() {
+                        items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Rewind").sep());
+                    }
+                    if self.native && let Some(message) = self.ui.menu_item().and_then(|id| self.model.native_branch(id)) {
+                        self.conv_fork_prompt = Some(message.to_owned());
+                        items.push(mdshared_ui::menu::Item::new(MENU_FORK, "Branch"));
                     }
                     let mut menu = Menu::new(items, x, y, false);
                     menu.set_high_contrast(self.high_contrast);
@@ -3492,6 +3501,7 @@ impl OpenCodePane {
             return match rel {
                 ui::Release::Copy(text) => Some(PaneEvent::Copy(text)),
                 ui::Release::OpenLink(url) => Some(PaneEvent::OpenLink(url)),
+                ui::Release::Branch(item_id) => self.branch_at(item_id).or(Some(PaneEvent::Redraw)),
                 ui::Release::Rewind(item_id) => {
                     self.open_revert_for_item(item_id, now);
                     Some(PaneEvent::Redraw)
@@ -4474,6 +4484,10 @@ impl ChatPane for OpenCodePane {
         let before = self.composer.durable_draft();
         let event = OpenCodePane::text(self, text, now);
         pane_event_to_outcome(event, self.composer.durable_draft() != before, false)
+    }
+
+    fn copied_to_clipboard(&mut self, text: &str) {
+        self.ui.copied_to_clipboard(text);
     }
 
     fn complete_cut(&mut self, text: &str) -> bool {
