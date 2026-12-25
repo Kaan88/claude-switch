@@ -60,6 +60,16 @@ impl Rules {
             if !needs_check(shell, command) {
                 continue;
             }
+            // Ordinary cleanup in a script stays under the OS sandbox. Keep the
+            // stricter checks for every operand if any removal is forced.
+            if shell == Shell::Bash
+                && analysis.dangerous.is_none()
+                && command.words.first().is_some_and(|w| program_name(w) == "rm")
+                && (index > 0 || command.raw_words.iter().any(|word| word.contains('$')))
+            {
+                deletes += 1;
+                continue;
+            }
             // An earlier program could have replaced even an absolute path with a link.
             // Allow only simple checks, changes of directory and other checked removals.
             if analysis.commands[..index].iter().any(|earlier| {
