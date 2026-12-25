@@ -3266,6 +3266,7 @@ impl AppState {
                 }
             };
             config.context_window = effective_window_from(&native_agent_cfg, &endpoint, &nat.model);
+            config.subagent_limit = native_agent_cfg.new_chat_subagent_limit();
             config.subagent_windows = subagent_windows(&native_agent_cfg, &endpoint, &nat.model);
             config.cwd = resolved.folder.clone();
             let (built_rules, uncertain_rules) =
@@ -4371,6 +4372,7 @@ impl AppState {
             window_config(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
         config.context_window = self.effective_window_for(&endpoint, &native.model);
+        config.subagent_limit = self.config.native_agent.new_chat_subagent_limit();
         config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, &native.model);
         config.cwd = folder.to_path_buf();
         #[cfg(test)]

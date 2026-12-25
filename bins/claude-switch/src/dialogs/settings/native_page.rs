@@ -20,7 +20,8 @@ use std::collections::HashMap;
 use super::{AppState, Dialog, Row, native_instructions, native_providers};
 use crate::native_chat_tab::{NativeMode, RulesFrom};
 use claude_switch_core::config::{
-    COLD_CHOICES, Endpoint, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider, valid_env,
+    COLD_CHOICES, Endpoint, NativeAgent, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider,
+    valid_env,
 };
 use mdshared_app::job::Job;
 
@@ -83,6 +84,7 @@ pub(super) const IMPORT_MCP: u32 = 15093;
 const ALLOWED: u32 = 15100;
 /// The browser switch: Browse in Switch's MCP list, on or off.
 pub(super) const BROWSER: u32 = 15095;
+pub(super) const SUBAGENT_LIMIT: u32 = 15096;
 pub(super) const GOAL_REVIEWER: u32 = 15097;
 pub(super) const AUTO_TAB: u32 = 15098;
 pub(super) const AUTO_NETWORK_TAB: u32 = 15099;
@@ -255,7 +257,7 @@ pub(super) fn owns(id: u32) -> bool {
         || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
-        || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB)
+        || matches!(id, SUBAGENT_LIMIT | GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
         || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
         || native_instructions::owns(id)
@@ -367,6 +369,12 @@ pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<R
         rows.push(end_rows(i));
     }
     rows.extend(native_providers::add_rows(st));
+    let limits: Vec<_> = (1..=NativeAgent::MAX_SUBAGENTS).map(|n| n.to_string()).collect();
+    let labels: Vec<_> = limits.iter().map(String::as_str).collect();
+    rows.push(
+        Row::choice(SUBAGENT_LIMIT, "Subagents at once", &labels, st.config.native_agent.new_chat_subagent_limit() - 1)
+            .help("For new chats. Use /subagents to change it in one chat."),
+    );
     rows.push(Row::choice(GOAL_REVIEWER, "Goal reviewer", &names, selected).help("Use the tab’s endpoint."));
     rows.extend(auto_mode_rows(st, auto_offered));
     rows.extend(native_instructions::rows(st));
@@ -1226,6 +1234,10 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (ADD, None) if native_providers::adding(st) => native_providers::add(st),
         (ADD, None) => add(st),
         (ADD_CHATGPT, None) => add_chatgpt(st),
+        (SUBAGENT_LIMIT, Some(Value::Choice(c))) if c < NativeAgent::MAX_SUBAGENTS => {
+            st.config.native_agent.subagent_limit = Some(c + 1);
+            save(st);
+        }
         (GOAL_REVIEWER, Some(Value::Choice(c))) => {
             st.config.native_agent.goal_reviewer = if c == 0 {
                 None
@@ -2571,6 +2583,18 @@ mod tests {
         apply(&mut st, id(0, REMOVE_KEY), None);
         wait(&mut st);
         assert_eq!(claude_switch_core::secret::read(&roots, "GPT").unwrap(), None);
+    }
+
+    #[test]
+    fn new_chat_subagent_limit_uses_every_choice() {
+        let mut st = demo();
+        assert!(owns(SUBAGENT_LIMIT));
+        for n in 1..=NativeAgent::MAX_SUBAGENTS {
+            apply(&mut st, SUBAGENT_LIMIT, Some(Value::Choice(n - 1)));
+            assert_eq!(st.config.native_agent.new_chat_subagent_limit(), n);
+        }
+        apply(&mut st, SUBAGENT_LIMIT, Some(Value::Choice(usize::MAX)));
+        assert_eq!(st.config.native_agent.new_chat_subagent_limit(), NativeAgent::MAX_SUBAGENTS);
     }
 
     #[test]
