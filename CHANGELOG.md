@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A compaction summary in a chat is one closed line again. Click it to read the whole summary.
 - The native model picker labels gateway models by backend and hides floating Claude aliases unless already selected. Use **Read models** to refresh a saved list.
 
 - An “always allow” rule removed in another Switch window now stops applying in open native tabs. If native Settings is open, this happens when you close it or save a change.

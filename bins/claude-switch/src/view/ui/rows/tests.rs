@@ -393,6 +393,7 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
         tool("Grep", ToolState::Ok, None),
         notice(NoticeKind::StopHook, "Stop hook feedback:\nRun the tests first."),
         notice(NoticeKind::Compaction, claude_switch_core::compact::THIN_SUMMARY),
+        notice(NoticeKind::Compaction, "## Goal\n\n> Finish the export.\n\n## Next\n\nTest it."),
     ]
     .into_iter()
     .enumerate()
@@ -432,6 +433,14 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
     assert_eq!(hook.h, CHAT_TOOL_H);
     assert_eq!(closed[3].style, Style::Card, "a compaction keeps its card");
     assert!(closed[3].title.contains("Thin summary"));
+    let summary = &closed[4];
+    assert_eq!(
+        (summary.style, summary.open, summary.title.as_str(), summary.target.as_str(), summary.body.is_none()),
+        (Style::Tool, false, "Context compacted", "Finish the export.", true),
+        "a written summary starts folded and names its first words, not its heading"
+    );
+    let unfolded = project(BTreeSet::new(), [id(9)].into());
+    assert!(unfolded[4].open && unfolded[4].body.is_some(), "a click shows the whole summary");
     let open = project([id(1)].into(), [id(1), id(7)].into());
     let thought = open.iter().find(|r| r.id == Id::Tool(id(1))).unwrap();
     assert_eq!((thought.title.as_str(), thought.kind, thought.step), ("Thought", Kind::Thought, Some((true, false))));

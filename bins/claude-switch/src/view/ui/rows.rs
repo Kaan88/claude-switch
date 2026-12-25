@@ -1295,6 +1295,14 @@ impl Rows<'_> {
                 self.reply(&mut row, id, markdown, files);
                 row
             }
+            // A written summary can be pages long: folded until it is asked for.
+            ItemKind::Notice { kind: kind @ NoticeKind::Compaction, text }
+                if text != claude_switch_core::compact::THIN_SUMMARY && !text.trim().is_empty() =>
+            {
+                let mut row = self.notice(id, *kind, text, line, files);
+                row.stamp = item.timestamp.as_deref().and_then(crate::local_clock::time_of_day).unwrap_or_default();
+                row
+            }
             ItemKind::Notice { kind: kind @ (NoticeKind::Compaction | NoticeKind::ApiError), text } => {
                 let (title, tone) = if *kind == NoticeKind::Compaction {
                     let title = if text == claude_switch_core::compact::THIN_SUMMARY {
@@ -1436,13 +1444,20 @@ impl Rows<'_> {
         row.kind = if kind == NoticeKind::Thought { Kind::Thought } else { Kind::Other };
         row.title = title.into();
         if kind != NoticeKind::Thought {
-            row.target = one_line(text.lines().find(|l| !l.trim().is_empty()).unwrap_or(""), 320);
+            let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+            let first = if kind == NoticeKind::Compaction {
+                // Its headings are the same in every summary.
+                lines.map(|l| l.trim_start_matches(['>', ' '])).find(|l| !l.is_empty() && !l.starts_with('#'))
+            } else {
+                lines.next()
+            };
+            row.target = one_line(first.unwrap_or(""), 320);
         }
         row.tone = tone;
         row.open = line.open;
         if line.open {
             self.place_detail(&mut row);
-            if kind == NoticeKind::Thought {
+            if matches!(kind, NoticeKind::Thought | NoticeKind::Compaction) {
                 self.reply(&mut row, id, text, files);
             } else {
                 row.body = Some(self.shape(&row.id, text, row.geo.tw, body, files));
