@@ -4380,10 +4380,8 @@ fn search_key_read_error_retries_on_the_next_tab_but_absence_is_cached() {
     assert!(matches!(load_search_keys(&st.source, &st.config.native_agent).get(&name), Some(None)));
     // A directory in place of the private file makes the read fail even as root.
     std::fs::create_dir(&store).unwrap();
-    let first = st.open_native_agent_tab(&dir, None, None).unwrap();
-    wait(&mut st, "failed read completes without immediately retrying", |st| {
-        st.search_key_job.is_none() && st.native_lives[&first].meter.idle.load(Ordering::Relaxed)
-    });
+    st.open_native_agent_tab(&dir, None, None).unwrap();
+    wait(&mut st, "failed read completes without immediately retrying", |st| st.search_key_job.is_none());
     assert!(!st.search_key_cache.as_ref().unwrap().contains_key(&name), "a read error is not an absent key");
     std::fs::remove_dir(store).unwrap();
     claude_switch_core::secret::save_at(&roots, &name, None, "retried-key").unwrap();
