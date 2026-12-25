@@ -357,16 +357,22 @@ impl Mcp {
     /// Claims one failed attempt before starting any work. A second click on the same row is
     /// stale even if the retry also fails before that click reaches us.
     pub(crate) fn retry(self: &Arc<Self>, name: &str, generation: Option<u64>) -> bool {
-        let Some((generation, spec)) = self.claim_retry(name, generation) else { return false };
+        let Some((generation, spec, reconnect)) = self.claim_retry(name, generation) else { return false };
         self.changed();
         let mcp = self.clone();
         crate::runtime::get().spawn(async move {
+            // A call may be starting it already: that start counts when it succeeds.
+            let _restart = reconnect.lock().await;
             let _ = mcp.discover_generation(generation, &spec).await;
         });
         true
     }
 
-    fn claim_retry(&self, name: &str, generation: Option<u64>) -> Option<(u64, ServerSpec)> {
+    fn claim_retry(
+        &self,
+        name: &str,
+        generation: Option<u64>,
+    ) -> Option<(u64, ServerSpec, Arc<tokio::sync::Mutex<()>>)> {
         let mut servers = self.servers.lock().unwrap();
         let s = servers.iter_mut().find(|s| s.spec.name == name)?;
         if !matches!(s.state, ServerState::Failed(_)) || generation.is_some_and(|g| g != s.attempt) {
@@ -376,7 +382,7 @@ impl Mcp {
         s.state = ServerState::Pending;
         // The connection that ended. Background calls still on it keep their own.
         s.client = None;
-        Some((s.generation, s.spec.clone()))
+        Some((s.generation, s.spec.clone(), s.reconnect.clone()))
     }
 
     /// Starts every pending server together; concurrent calls wait and already-started (ready or
@@ -502,7 +508,10 @@ impl Mcp {
                     Ok(connection)
                 }
                 Err(why) => {
-                    s.state = ServerState::Failed(format!("Could not reconnect: {why}"));
+                    // A Retry clicked meanwhile waits to start it: it is not given up yet.
+                    if !matches!(s.state, ServerState::Pending) {
+                        s.state = ServerState::Failed(format!("Could not reconnect: {why}"));
+                    }
                     Err(format!("The MCP server could not reconnect: {why}"))
                 }
             }
@@ -1089,7 +1098,7 @@ mod tests {
         assert!(mcp.claim_retry("unallowed", None).is_none());
         mcp.servers.lock().unwrap()[0].state = ServerState::Failed("not found".into());
         let old = mcp.list()[0].generation;
-        let (bound, retried) = mcp.claim_retry("test", Some(old)).unwrap();
+        let (bound, retried, _) = mcp.claim_retry("test", Some(old)).unwrap();
         assert_eq!(retried, spec);
         assert!(mcp.is_current(bound, &spec), "calls bound to the server stay good");
         let next = mcp.list()[0].generation;

@@ -828,6 +828,21 @@ fn send_and_stop_buttons_follow_running_and_draft_rules() {
 }
 
 #[test]
+fn a_sent_message_brings_back_the_end_a_click_on_a_row_had_left() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    pane.text("next question", now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    pane.ui.fold_paused = true;
+    let send = pane.composer.hit_rect(ToolbarHit::Send).unwrap();
+    click(&mut pane, send, now);
+    assert!(matches!(port.take_commands().as_slice(), [Command::Send { .. }]));
+    assert!(!pane.ui.fold_paused, "`Ui::sent` was told");
+}
+
+#[test]
 fn connection_and_run_states_behave_and_offer_correct_actions() {
     let port = FakePort::new();
     let mut st = ready_status();

@@ -134,17 +134,21 @@ impl Ui {
     pub(super) fn find_frame(&mut self, m: &Model, pal: &Palette, scale: f32, now: Instant) {
         let reveals = |ui: &Self| ui.find.as_ref().is_some_and(|c| c.reveal);
         self.find_refresh(now, reveals(self));
-        if !reveals(self) || self.page != Page::Conversation || self.find_off() {
-            return;
+        // A second time when the match is in a summary that was left and entered again since the
+        // last frame: only the rows without it show that it has to be opened.
+        for _ in 0..2 {
+            if !reveals(self) || self.page != Page::Conversation || self.find_off() {
+                return;
+            }
+            if self.cache.is_none() {
+                self.layout(m, pal, scale);
+                self.find_refresh(now, true);
+            }
+            if let Some(c) = &mut self.find {
+                c.reveal = false;
+            }
+            self.find_reveal();
         }
-        if self.cache.is_none() {
-            self.layout(m, pal, scale);
-            self.find_refresh(now, true);
-        }
-        if let Some(c) = &mut self.find {
-            c.reveal = false;
-        }
-        self.find_reveal();
     }
 
     /// The query or a toggle changed: search again, at the time the size of the conversation

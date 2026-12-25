@@ -195,6 +195,46 @@ fn a_click_that_opens_a_line_leaves_it_where_it_is_and_following_returns_at_the_
 }
 
 #[test]
+fn a_message_sent_after_opening_a_line_at_the_end_shows_and_one_sent_scrolled_back_moves_nothing() {
+    let at_the_end = |v: &View| v.ui.follow.active() && v.ui.offset == v.ui.max;
+    let mut v = View::new("cs-summary-sent", (900.0, 400.0), &[]);
+    v.click(v.line(v.summary()));
+    assert!(v.summary().open && !at_the_end(&v));
+    v.ui.sent();
+    v.draw(&DARK);
+    assert!(at_the_end(&v), "the message and its answer come there");
+    // The reader goes back up by hand: a message sent there leaves the view alone.
+    v.ui.wheel(400.0, 100.0, 300.0);
+    v.draw(&DARK);
+    let there = v.ui.offset;
+    v.ui.sent();
+    v.draw(&DARK);
+    assert!(!v.ui.follow.active() && v.ui.offset == there);
+    // Also when the line was opened before that.
+    let mut v = View::new("cs-summary-sent-up", (900.0, 400.0), &[]);
+    v.click(v.line(v.summary()));
+    v.ui.wheel(400.0, 100.0, 60.0);
+    v.draw(&DARK);
+    let there = v.ui.offset;
+    v.ui.sent();
+    v.draw(&DARK);
+    assert!(!v.ui.follow.active() && v.ui.offset == there);
+}
+
+#[test]
+fn leaving_a_summary_and_coming_back_before_a_frame_shows_the_match_in_that_frame() {
+    let mut v = View::new("cs-summary-fast", (900.0, 600.0), &answer());
+    v.find("zebra crossing");
+    v.step(true);
+    assert_eq!(v.count(), "2 of 3");
+    v.ui.find_step(false, v.now);
+    v.ui.find_step(true, v.now);
+    v.draw(&DARK);
+    assert_eq!((v.count().as_str(), v.current()), ("2 of 3", Some("zebra crossing")));
+    assert!(v.summary().open);
+}
+
+#[test]
 fn the_closed_line_names_the_summarys_own_words_and_its_time_is_no_warning() {
     for (name, pal) in [("dark", &DARK), ("light", &LIGHT)] {
         for width in [900.0, 380.0] {
