@@ -366,14 +366,14 @@ impl Context {
         let (cwd, sandbox) =
             scope.clone().execution_checked(&self.cwd, &Value::Object(input.clone()), current, by_rule)?;
         let seen = approvals.held().git.remove(request_id).unwrap_or_default();
-        let grant = BashExecutionGrant {
+        // Approval inspected the repositories already. Carry the warning through preparation
+        // and scan again only at LaunchGate::check_before_run, immediately before execution.
+        Ok(BashExecutionGrant {
             cwd,
             sandbox,
             scope: Some((scope, by_rule)),
             accepted_incomplete: !by_rule && seen.not_whole.is_some(),
-        };
-        self.recheck_git(&grant, input)?;
-        Ok(grant)
+        })
     }
 
     /// A command in the sandbox can create a repository both while a card waits and while
