@@ -136,9 +136,39 @@ fn command_hides_credential_assignments_without_a_dash() {
 
 #[test]
 fn all_native_rows_have_distinct_ids_with_sandbox_offered() {
+    use claude_switch_agent::sandbox::{Availability, testing::SandboxOverride};
+    use claude_switch_core::config;
+    let _sandbox = SandboxOverride::availability(Availability::Ready);
     let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
     let agent = &mut st.config.native_agent;
-    agent.endpoints.push(Endpoint { name: "Gateway".into(), ..Default::default() });
+    agent.endpoints.push(Endpoint {
+        name: "Gateway".into(),
+        models: vec![config::NativeModel {
+            id: "model".into(),
+            window: Default::default(),
+            efforts: vec![],
+            default_effort: None,
+        }],
+        ..Default::default()
+    });
+    agent.endpoints.push(Endpoint { name: "Plan".into(), chatgpt: true, ..Default::default() });
+    agent.rules.push(config::NativeRule {
+        folder: None,
+        folder_id: None,
+        kind: NativeRuleKind::Path,
+        pattern: "fixture".into(),
+        match_kind: Default::default(),
+        fingerprint: None,
+        disabled: false,
+    });
+    agent.outside_sandbox_rules.push(config::NativeOutsideRule { folder: None, pattern: "fixture".into() });
+    agent.mcp_allowed.push(config::AllowedMcp {
+        folder: "project".into(),
+        folder_id: None,
+        name: "project".into(),
+        fingerprint: "fixture".into(),
+    });
+    agent.mcp.push(config::browse_server(std::path::Path::new("browse")));
     agent.search.push(SearchProvider { name: "Search".into(), kind: SearchKind::Brave, ..Default::default() });
     agent.auto_writable.push("fixture".into());
     agent.mcp.push(NativeMcpServer {
@@ -150,6 +180,8 @@ fn all_native_rows_have_distinct_ids_with_sandbox_offered() {
     });
     sync_endpoint_rows(&mut st);
     let mut inventory = rows_with_auto_offered(&st, true);
+    // Demo has no active native tab. Include both per-tab switches.
+    inventory.extend(auto_mode_rows_for(Availability::Ready, false, Some((true, true))));
     // Include navigation and notes from the list pages alongside the editable controls.
     inventory.extend(model_list(&st).into_iter().filter(|r| r.id() != Some(GOAL_REVIEWER)));
     inventory.extend(permissions(&st).into_iter().filter(|r| r.id() == Some(PERMISSIONS_NOTE)));
