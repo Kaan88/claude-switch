@@ -694,7 +694,8 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   In Sandbox mode it stays in the sandbox, so a command that must leave it, such as `!git commit`, fails:
   switch the tab to Ask first.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
-  `.mcp.json` servers run.
+  `.mcp.json` servers run. If an allowed server fails to start, choose **Retry** in Details → MCP
+  or type `/mcp retry NAME`. This starts it in the background without sending a message to the model.
 - `/compact` writes a summary and goes on from it in the same session (below).
 - An answer streams into the tab as the model writes it. If the turn then fails before the answer is saved (the disk
   full, the gateway gone), the text stays on screen and the notice says it was not saved: copy it if you need it, as it

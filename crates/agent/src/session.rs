@@ -2729,6 +2729,11 @@ impl Session {
         self.inner.config.shared_mcp.as_ref().map(|m| m.list()).unwrap_or_default()
     }
 
+    /// Retry a configured server that failed to start, without waiting for its process.
+    pub fn retry_mcp(&self, name: &str, generation: Option<u64>) -> bool {
+        self.inner.config.shared_mcp.as_ref().is_some_and(|m| m.retry(name, generation))
+    }
+
     /// Updates the session's WebSearch provider from the next request. Returns `false` when the
     /// setting is unchanged so the tool list stays identical (prompt cache).
     pub fn update_search(&self, provider: Option<crate::tools::SearchProvider>) -> bool {

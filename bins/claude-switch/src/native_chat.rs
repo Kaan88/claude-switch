@@ -4079,7 +4079,7 @@ impl Inner {
                 status: match s.state {
                     ServerState::Pending => McpStatus::Pending,
                     ServerState::Ready { .. } => McpStatus::Connected,
-                    ServerState::Failed(why) => McpStatus::Failed(why),
+                    ServerState::Failed(why) => McpStatus::Failed(why, s.generation),
                 },
             })
             .collect();
@@ -4095,7 +4095,7 @@ impl Inner {
         }
     }
 
-    /// `/mcp`: lists the servers; `/mcp allow NAME` lets one of the folder's `.mcp.json` run.
+    /// `/mcp` lists servers; `allow NAME` grants access and `retry NAME` retries a failed start.
     fn mcp_command(&mut self, text: &str) {
         use claude_switch_agent::mcp::ServerState;
         if let Some(name) = text.strip_prefix("allow").filter(|_| text.split_whitespace().next() == Some("allow")) {
@@ -4114,14 +4114,26 @@ impl Inner {
             }
             return;
         }
+        if let Some(name) = text.strip_prefix("retry").filter(|_| text.split_whitespace().next() == Some("retry")) {
+            let name = name.trim();
+            if self.session.retry_mcp(name, None) {
+                self.notice(&format!("Retrying MCP server {name}."));
+            } else {
+                self.notice(&format!("No allowed MCP server named \"{name}\" has failed to start."));
+            }
+            self.mcp_panel();
+            return;
+        }
         let mut lines: Vec<String> = self
             .session
             .mcp()
             .into_iter()
             .map(|s| match s.state {
-                ServerState::Pending => format!("{}: starts with the next message.", s.name),
+                ServerState::Pending => format!("{}: waiting to start.", s.name),
                 ServerState::Ready { tools } => format!("{}: running, {tools} tools.", s.name),
-                ServerState::Failed(why) => format!("{}: did not start. {why}", s.name),
+                ServerState::Failed(why) => {
+                    format!("{}: did not start. {why} Type /{MCP} retry {} to retry.", s.name, s.name)
+                }
             })
             .collect();
         for (name, shown, _) in &self.mcp_waiting {

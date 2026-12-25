@@ -100,8 +100,6 @@ Updated 2026-12-25. Read `DESIGN.md` first.
 - **Interface audit against Claude tabs**, using the original finding numbers:
   - **29, Context:** cost is estimated or marked unknown. The native tally still sends zero for reasoning, and the
     Context rail does not show the parent and child costs separately (`native_chat.rs:3008`, `view/opencode/panel.rs:1566`).
-  - **64, failed MCP server:** a dropped connection can reconnect on a later call. A server that fails to start has its
-    error shown, but the MCP rail has no Retry control (`crates/agent/src/mcp.rs:410,480`, `view/opencode/panel.rs:1624`).
   - **Wording:** the old examples now use native wording, refer to a real OpenCode helper, or are comments/internal
     names. No further user-facing instance is confirmed; do a final sweep before release.
 - **Gateway models in the picker** (left over from #186, closed 2026-12-25), not started. Show each model's provider (Claude, Codex
@@ -161,7 +159,7 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
   and when a compaction or handover summary is being written (39, 40). Undo and Redo rebuild Tasks from the effective transcript
   (59; `native_chat.rs:3982,4438`). Details opens on Tasks first when there are tasks and keeps the
   page the user chose (60); background MCP calls are named MCP tasks in Shells. Loaded rows jump to the call and
-  still have their output and Stop controls (63).
+  still have their output and Stop controls (63). Failed MCP starts can be retried in Details or with `/mcp retry NAME` (64).
 - **Larger native audit items:** run a command with `!` (52), send a queued message without stopping a movable command
   or Task or wait for a step that cannot move (57), and message an open running Task (61), all in #233 and its
   follow-ups in #250. Sessions rows offer topics and suggested names (72), Related links in Details (73), and

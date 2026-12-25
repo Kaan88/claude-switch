@@ -92,6 +92,8 @@ pub enum ServerState {
 pub struct ServerInfo {
     pub name: String,
     pub state: ServerState,
+    /// Identifies the exact failed attempt when retrying from a displayed row.
+    pub generation: u64,
 }
 
 /// Owns an MCP server's [`Tree`] and guarantees non-blocking background reaping on every
@@ -287,7 +289,7 @@ impl Mcp {
             .lock()
             .unwrap()
             .iter()
-            .map(|s| ServerInfo { name: s.spec.name.clone(), state: s.state.clone() })
+            .map(|s| ServerInfo { name: s.spec.name.clone(), state: s.state.clone(), generation: s.generation })
             .collect()
     }
 
@@ -341,6 +343,29 @@ impl Mcp {
         }
     }
 
+    /// Claims one failed attempt before starting any work. A second click on the same row is
+    /// stale even if the retry also fails before that click reaches us.
+    pub(crate) fn retry(self: &Arc<Self>, name: &str, generation: Option<u64>) -> bool {
+        let Some((generation, spec)) = self.claim_retry(name, generation) else { return false };
+        self.changed();
+        let mcp = self.clone();
+        crate::runtime::get().spawn(async move {
+            let _ = mcp.discover_generation(generation, &spec).await;
+        });
+        true
+    }
+
+    fn claim_retry(&self, name: &str, generation: Option<u64>) -> Option<(u64, ServerSpec)> {
+        let mut servers = self.servers.lock().unwrap();
+        let s = servers.iter_mut().find(|s| s.spec.name == name)?;
+        if !matches!(s.state, ServerState::Failed(_)) || generation.is_some_and(|g| g != s.generation) {
+            return None;
+        }
+        s.generation = SERVER_GENERATIONS.fetch_add(1, Ordering::Relaxed);
+        s.state = ServerState::Pending;
+        Some((s.generation, s.spec.clone()))
+    }
+
     /// Starts every pending server together; concurrent calls wait and already-started (ready or
     /// failed) servers stay untouched so the tool list stays stable between turns.
     pub(crate) async fn start(&self) {
@@ -356,25 +381,25 @@ impl Mcp {
             .unwrap()
             .iter()
             .filter(|s| matches!(s.state, ServerState::Pending) && s.client.is_none())
-            .map(|s| s.spec.clone())
+            .map(|s| (s.generation, s.spec.clone()))
             .collect();
         if pending.is_empty() {
             return;
         }
-        let starts = pending.into_iter().map(|spec| async move {
+        let starts = pending.into_iter().map(|(generation, spec)| async move {
             let result =
                 tokio::time::timeout(START_LIMIT, connect(&spec, &self.cwd, &self.session, &self.env_remove)).await;
             let result = match result {
                 Ok(r) => r,
                 Err(_) => Err(format!("did not start in {} seconds", START_LIMIT.as_secs())),
             };
-            (spec, result)
+            (generation, result)
         });
         let results = futures::future::join_all(starts).await;
         {
             let mut servers = self.servers.lock().unwrap();
-            for (spec, result) in results {
-                let Some(s) = servers.iter_mut().find(|s| s.spec == spec) else {
+            for (generation, result) in results {
+                let Some(s) = servers.iter_mut().find(|s| s.generation == generation) else {
                     // Dropping the unused Connection reaps its ReapedTree asynchronously.
                     drop(result);
                     continue;
@@ -1026,6 +1051,25 @@ mod tests {
             assert!(other.expect("held up by the first").is_ok());
         });
         drop(release);
+    }
+
+    #[test]
+    fn mcp_retry_claims_only_the_current_allowed_failed_attempt() {
+        let spec = ServerSpec { name: "test".into(), ..Default::default() };
+        let mcp = Mcp::new("test", PathBuf::new(), vec![spec.clone()], vec![]);
+        assert!(mcp.claim_retry("test", None).is_none(), "not failed");
+        assert!(mcp.claim_retry("unallowed", None).is_none());
+        mcp.servers.lock().unwrap()[0].state = ServerState::Failed("not found".into());
+        let old = mcp.list()[0].generation;
+        let (next, retried) = mcp.claim_retry("test", Some(old)).unwrap();
+        assert_eq!(retried, spec);
+        assert_ne!(old, next);
+        assert_eq!(mcp.list()[0].state, ServerState::Pending);
+        assert!(mcp.claim_retry("test", None).is_none(), "retry under way");
+        mcp.servers.lock().unwrap()[0].state = ServerState::Failed("not found".into());
+        assert!(mcp.claim_retry("test", Some(old)).is_none(), "second click on the old row");
+        mcp.reconfigure(vec![]);
+        assert!(mcp.claim_retry("test", Some(next)).is_none(), "permission withdrawn");
     }
 
     /// Every object's keys come in order of name, at every level; an array keeps its own order.

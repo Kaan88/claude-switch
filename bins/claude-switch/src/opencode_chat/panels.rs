@@ -62,7 +62,7 @@ pub enum McpStatus {
         expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
     )]
     Disabled,
-    Failed(String),
+    Failed(String, u64),
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "only the pane's tests make it; goes when the shared pane is cleaned up")
@@ -77,7 +77,7 @@ impl McpStatus {
             McpStatus::Connected => "connected",
             McpStatus::Pending => "pending",
             McpStatus::Disabled => "disabled",
-            McpStatus::Failed(_) => "failed",
+            McpStatus::Failed(..) => "failed",
             McpStatus::NeedsAuth(_) => "needs auth",
             McpStatus::Other(s) => s.as_str(),
         }
@@ -85,7 +85,7 @@ impl McpStatus {
 
     pub fn error(&self) -> Option<&str> {
         match self {
-            McpStatus::Failed(e) | McpStatus::NeedsAuth(e) if !e.is_empty() => Some(e.as_str()),
+            McpStatus::Failed(e, _) | McpStatus::NeedsAuth(e) if !e.is_empty() => Some(e.as_str()),
             _ => None,
         }
     }
@@ -385,6 +385,7 @@ pub enum PanelRequest {
     Read { id: String, call: String },
     StopShell { id: String, call: String },
     StopChild { id: String, started: i64 },
+    RetryMcp { name: String, generation: u64 },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
