@@ -158,7 +158,7 @@ build. What that needs, to be checked before the move:
 - **Windows sandbox:** the VM suite, the outside review and the owner's approval.
 - **Reviewed mode:** a model that judges calls. Not started.
 - **Parity with Claude tabs:** the message box, the transcript, the panels and the larger parts of the audit.
-- **Models:** refreshing saved model lists, and pictures through the gateway (open as #186).
+- **Models:** refreshing saved model lists, and the provider beside gateway models (`docs/TODO.md`).
 - **Small gaps:** no Stop button for a background shell in the panel, no agent picker for the tab, no cost for gateway
   names such as `sonnet[1m]`.
 - **Memory:** items B, E, F and H to N, and the rest of D and G, in `OPENCODE-BORROW.md`.
