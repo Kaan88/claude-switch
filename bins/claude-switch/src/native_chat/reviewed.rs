@@ -48,7 +48,7 @@ impl Comparison {
 }
 
 fn reserve(meter: &Meter) -> bool {
-    meter.card_reviews.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LIMIT).then_some(n + 1)).is_ok()
+    meter.card_reviews.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LIMIT).then_some(n + 1)).is_ok()
 }
 
 pub(super) fn observe(
