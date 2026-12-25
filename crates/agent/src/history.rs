@@ -1771,6 +1771,11 @@ fn format_record(
             record["nativeEndpointId"] = json!(id);
         }
     }
+    if let Some([block]) = record["message"]["content"].as_array().map(Vec::as_slice)
+        && let Some(patch) = block.get("switchStructuredPatch")
+    {
+        record["toolUseResult"] = json!({"structuredPatch":patch});
+    }
     if crate::news::tells_of_work(message) {
         // As Claude Code marks one: Switch's readers do not take it for the user's words.
         record["origin"] = json!({"kind": "task-notification"});
@@ -1853,7 +1858,9 @@ fn claude_block(content: &MessageContent) -> Option<Value> {
             let result = r.tool_result.as_ref().ok()?;
             // Keep the ordinary tool_result block readable to older versions and to
             // transcript readers. Other metadata still needs the lossless fallback.
+            let patch = result.meta.as_ref().and_then(|meta| meta.0.get("switch/structuredPatch"));
             let exit_code = match &result.meta {
+                Some(meta) if meta.0.len() == 1 && patch.is_some() => None,
                 None => None,
                 Some(meta) if meta.0.len() == 1 => Some(meta.0.get(crate::shown::EXIT_CODE)?.as_i64()?),
                 _ => return None,
@@ -1871,6 +1878,9 @@ fn claude_block(content: &MessageContent) -> Option<Value> {
             }
             let mut block =
                 json!({"type": "tool_result", "tool_use_id": r.id, "content": parts, "is_error": result.is_error});
+            if let Some(patch) = patch {
+                block["switchStructuredPatch"] = patch.clone();
+            }
             if let Some(code) = exit_code {
                 block["switchExitCode"] = code.into();
             }
@@ -1906,6 +1916,9 @@ fn from_claude_block(block: &Value) -> Option<MessageContent> {
                 .collect::<Option<_>>()?;
             let mut result =
                 if block["is_error"] == true { CallToolResult::error(parts) } else { CallToolResult::success(parts) };
+            if let Some(patch) = block.get("switchStructuredPatch") {
+                result.meta.get_or_insert_default().0.insert("switch/structuredPatch".into(), patch.clone());
+            }
             if let Some(code) = block["switchExitCode"].as_i64() {
                 result.meta.get_or_insert_default().0.insert(crate::shown::EXIT_CODE.into(), code.into());
             }
@@ -3171,4 +3184,61 @@ mod admission_tests {
 
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn native_display_metadata_round_trips_without_hiding_the_edit_result() {
+    let dir = std::env::temp_dir().join(format!("cs-history-decoder-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s.jsonl");
+    let (writer, _) = History::open(&path, "s", &dir, "model", Default::default()).unwrap();
+    let patch = json!([{"oldStart":2,"newStart":2,"lines":["-  x","+y"]}]);
+    let mut result = CallToolResult::success(vec![ContentBlock::text("Edited a.txt.")]);
+    result.meta.get_or_insert_default().0.insert("switch/structuredPatch".into(), patch.clone());
+    let mut marker = Message::assistant().with_generated_id_if_missing();
+    marker.metadata.agent_visible = false;
+    marker.metadata.set_operation_note("native", "interrupted", true.into());
+    let mut queued = Message::user().with_text("continue");
+    queued.metadata.set_operation_note("native", "queued", true.into());
+    let call = CallToolRequestParams::new("Edit")
+        .with_arguments(json!({"file_path":"a.txt","old_string":"x","new_string":"y"}).as_object().unwrap().clone());
+    for message in [
+        Message::user().with_text("edit"),
+        Message::assistant().with_tool_request("e", Ok(call)),
+        Message::user().with_tool_response("e", Ok(result)),
+        Message::assistant().with_tool_request("p", Ok(CallToolRequestParams::new("Read"))),
+        Message::user()
+            .with_tool_response("p", Ok(CallToolResult::success(vec![ContentBlock::image("YQ==", "image/png")]))),
+        marker,
+        queued,
+    ] {
+        writer.message(&message.with_generated_id_if_missing(), None).unwrap();
+    }
+    drop(writer);
+    let records = std::fs::read_to_string(&path).unwrap();
+    let edit = records
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|record| record["message"]["content"][0]["tool_use_id"] == "e")
+        .unwrap();
+    assert_eq!(edit["toolUseResult"]["structuredPatch"], patch);
+    // Claude reads the same successful Edit and its applied line numbers.
+    use claude_switch_core::transcript::{ItemKind, Reader, ToolState};
+    let transcript = Reader::open(&path, 1024 * 1024).unwrap();
+    assert!(transcript.items().any(|(_, item)| matches!(&item.kind,
+        ItemKind::Tool {id, state:ToolState::Ok, card:Some(card), ..}
+        if id=="e" && card.hunks().first().is_some_and(|h|h.old_start==2))));
+    drop(transcript);
+    let mut legacy = edit["message"]["content"][0].clone();
+    legacy.as_object_mut().unwrap().remove("switchStructuredPatch");
+    assert_eq!(legacy["content"][0]["text"], "Edited a.txt.");
+    assert!(from_claude_block(&legacy).is_some());
+    let (reader, history) = History::open_existing(&path, "s", &dir, "model", Default::default()).unwrap();
+    let rows = crate::shown::shown(&history);
+    assert!(rows.iter().any(|s| s.trace.interrupted));
+    assert!(rows.iter().any(|s| s.trace.queued));
+    assert!(rows.iter().any(|s| s.trace.patch == patch));
+    assert!(rows.iter().any(|s| s.pictures == [("image/png".to_owned(), "YQ==".to_owned())]));
+    drop(reader);
+    let _ = std::fs::remove_dir_all(dir);
 }
