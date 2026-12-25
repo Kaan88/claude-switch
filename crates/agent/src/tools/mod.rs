@@ -1495,3 +1495,42 @@ mod search_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod git_launch_tests {
+    use super::*;
+
+    fn approved(cwd: &Path, incomplete: bool) -> (Context, BashExecutionGrant, JsonObject) {
+        let mut rules = crate::rules::Rules::default();
+        rules.auto = true;
+        rules.sandbox_mode = true;
+        let mut cx = Context::new(cwd.to_owned()).require_bash_approval();
+        let input = serde_json::json!({"command":"git --version", "outside_sandbox":true});
+        let scope = crate::bash_approval::Scope::new(cwd, &rules, &input).unwrap();
+        cx.bash_rules = Some(rules.shared());
+        {
+            let mut approvals = cx.bash_approvals.as_ref().unwrap().held();
+            approvals.ready.insert("call".into(), crate::bash_approval::Ready::ByAnswer(scope));
+            if incomplete {
+                approvals.git.entry("call".into()).or_default().not_whole = Some("scan incomplete".into());
+            }
+        }
+        let input = input.as_object().unwrap().clone();
+        let grant = cx.bash_execution("call", &input).unwrap();
+        (cx, grant, input)
+    }
+
+    #[test]
+    fn a_repository_planted_during_preparation_stops_git_at_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cx, grant, input) = approved(dir.path(), false);
+        let gate = shells::LaunchGate::new(&cx, cx.shells.stop_epoch(), None, Some((&grant, &input)), None);
+        gate.check().unwrap();
+        std::fs::create_dir_all(dir.path().join("new/.git")).unwrap();
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("--version").current_dir(dir.path());
+        let outcome = shells::spawn(&cx, "call", "git --version", None, cmd, None, &gate);
+        let reason = outcome.err().expect("Git ran with a new repository");
+        assert!(reason.contains("new") && reason.contains("Ask again"), "{reason}");
+    }
+}
