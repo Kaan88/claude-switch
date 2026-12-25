@@ -20,6 +20,9 @@
 - Automatic model checks keep the list if the endpoint is unavailable or returns no models, and skip unverified addresses. Chats and subagents keep known sizes even if only one account lists the model.
 - When repeated summaries free too little space, the chat saves the last answer, skips its tool calls and explains how to continue.
 
+- Opening native sessions makes fewer copies of long conversations. Command previews use a smaller
+  rolling buffer for large bursts, and repeated WebFetch calls can reuse an open connection.
+
 - Restored ChatGPT tabs share one credential lookup. A damaged sign-in can be replaced or removed. Switch shortens long sign-in links and reports a browser launch failure.
 - Waiting reports leave goal and usage-limit controls available. If a turn ends before it can take a message, a goal set before that message starts first.
 - Undo holds queued messages even if it fails. Workers from earlier turns can still edit their files. Background reports can wake the chat again after a failed Undo.

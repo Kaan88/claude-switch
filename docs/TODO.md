@@ -256,6 +256,10 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
   the conversation and its files. Untested in a running Windows window, with live accounts or with
   an overnight stream of background reports.
 
+- Native memory round, B, E and N. Measured saved-session allocations, preview capacity and WebFetch
+  connections in release builds. See `docs/OPENCODE-BORROW.md` for results and the work that depends
+  on the shared transcript changes. No owner-PC comparison against OpenCode or Windows window trial.
+
 - **Housekeeping final checks** (2026-12-24). The worker rechecks build contents, the Git index, former
   worktree markers, handover notes, active sessions and cancellation after the bin check. Linux Trash names
   are claimed without replacement. Tests use temporary projects and a test bin. Nobody tried this revision
