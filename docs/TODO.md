@@ -89,11 +89,8 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
     move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item, shared sessions and settings).
   - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one". Small.
 
-- **Remove Git worktrees in Housekeeping** (cut from `fix/housekeeping` after two reviews, 2026-12-23). They are listed only.
-  Conditions of both reviews: the folder is held and its identity, HEAD, registration, lock, merged and pushed state and any
-  unfinished operation are checked again right before the move; a rest period, since an agent in the repository's root can
-  work in a worktree by path; commits only the worktree's own reflog knows keep it; files Git ignores are counted and named
-  in the question; no repository inside it, below `target` neither; and one real worktree moved by hand on Windows.
+- Before merging Windows worktree removal, move one real idle, merged, pushed checkout to the Recycle Bin,
+  restore it and check its Git registration and ignored files.
 
 - **Brave as a second search service in native tabs** (built on `feat/brave-search`; needs a review and a full run) (owner, 2026-12-22). `crates/agent/src/tools/search.rs` has Brave's web
   search as one of the providers, one used at a time. SearXNG stays first. To add: Brave takes over when SearXNG fails or finds
@@ -224,6 +221,9 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- Housekeeping checks idle Windows worktrees and lists ignored files before removal. A real Windows move
+  and restore are still outstanding. Other systems only list registered worktrees.
 
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live
