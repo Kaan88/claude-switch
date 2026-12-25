@@ -607,16 +607,7 @@ impl NewSession {
         self.draw_folder(d, p, Rect::new(x, top, width, button_h), list_height);
         let (ox, oy) = if wide { (x + width + 24.0, top) } else { (x, top + folder_h + list_height + gap) };
         self.draw_options(d, p, Rect::new(ox, oy, width, button_h), pitch);
-        let label = if self.kind == Kind::Native && self.models.is_empty() {
-            "Set up endpoint…"
-        } else if self.checking.is_some() {
-            "Checking…"
-        } else if self.create.is_some() && !self.folder_unused() {
-            "Create and start"
-        } else {
-            "Start session"
-        };
-        let buttons = [(label, true, OK), ("Cancel", false, CANCEL)];
+        let buttons = [(self.start_label(), true, OK), ("Cancel", false, CANCEL)];
         if self.checking.is_some() {
             d.footer_disabled(p, footer, &buttons, &[OK]);
         } else {
@@ -630,6 +621,24 @@ impl NewSession {
         if let Some((r, _)) = d.hits.iter().rev().find(|(_, target)| *target == Target::Dialog(id)) {
             mdshared_ui::focus::draw_ring(p, &d.pal, *r, 5.0);
         }
+    }
+
+    /// The main button's label.
+    pub(crate) fn start_label(&self) -> &'static str {
+        if self.kind == Kind::Native && self.models.is_empty() {
+            "Set up endpoint…"
+        } else if self.checking.is_some() {
+            "Checking…"
+        } else if self.create.is_some() && !self.folder_unused() {
+            "Create and start"
+        } else {
+            "Start session"
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn kind(&self) -> Kind {
+        self.kind
     }
 
     fn draw_folder(&mut self, d: &mut Draw<'_>, p: &mut Painter, row: Rect, list_height: f32) {
