@@ -5026,3 +5026,44 @@ fn native_plan_editor_keys_and_all_allowed_start_buttons() {
     );
     assert_eq!(pane.draft(), "draft");
 }
+
+#[test]
+fn native_plan_editor_blank_document_has_an_edit_menu() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+    editor_update(&mut pane, &port, 0, "");
+    let field = pane.plan.editor_rect();
+    pane.pointer_press(field.cx(), field.cy(), Button::Right, 1, Mods::default(), Instant::now());
+    assert!(pane.plan.field().menu_open());
+}
+
+#[test]
+fn native_plan_editor_reopens_feedback_only_after_reviewing_the_changed_plan() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    pane.set_native();
+    let now = Instant::now();
+    editor_update(&mut pane, &port, 1, "First");
+    let request = |p: &mut OpenCodePane| {
+        let r = p.plan.button("Request changes", &p.status).unwrap();
+        click(p, r, now);
+    };
+    request(&mut pane);
+    pane.text("Please add tests", now);
+    let press = |p: &mut OpenCodePane, name| p.key(Some(&name), Mods::default(), None, false, now);
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Tab);
+    editor_update(&mut pane, &port, 2, "Revised");
+    assert!(pane.plan.focused);
+    assert_eq!(pane.plan.field().text(), "Revised");
+    assert!(pane.plan.button("Send feedback", &pane.status).is_none());
+    assert!(port.take_commands().is_empty());
+    request(&mut pane);
+    assert_eq!(pane.plan.field().text(), "Please add tests");
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Enter);
+    assert_eq!(port.take_commands(), vec![Command::RejectPlan { revision: 2, reason: "Please add tests".into() }]);
+    assert_eq!(pane.draft(), "draft");
+}
