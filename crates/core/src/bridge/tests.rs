@@ -88,7 +88,6 @@ fn worker_replies_hide_credentials_without_losing_surrounding_lines() {
     for line in [
         "git clone https://user:pass@example.org/repo",
         "https://token@example.org",
-        "Authorization: Basic dXNlcjpwYXNz",
         "Bearer private-token",
         "password=hidden",
         "password = 'with spaces'",
@@ -1463,7 +1462,12 @@ fn worker_credentials_in_split_headers_and_shell_quotes_are_hidden() {
 
 #[test]
 fn worker_masks_indented_authorization_continuations_for_any_scheme() {
-    for header in ["Authorization: Basic", "authorization: Digest abc", "Authorization : Sample"] {
+    for header in [
+        "Authorization: Basic dXNlcjpwYXNz",
+        "Authorization: Basic",
+        "authorization: Digest abc",
+        "Authorization : Sample",
+    ] {
         let reply = format!("public\n{header}\n  made-up\n\tsecond-part\nvisible");
         assert_eq!(
             finished_reply(&reply, &State::Done).unwrap(),

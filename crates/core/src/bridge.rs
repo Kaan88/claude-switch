@@ -365,9 +365,18 @@ fn finished_reply(text: &str, state: &State) -> Option<String> {
 /// A URL can carry a password or access token before its host. An @ in a package
 /// path, query or fragment is ordinary content.
 fn url_credentials(text: &str) -> bool {
-    text.split("://").skip(1).any(|rest| {
-        let authority = rest.split(|c: char| c.is_whitespace() || "/?#".contains(c)).next().unwrap_or("");
-        authority.rsplit_once('@').is_some_and(|(user, _)| !user.is_empty())
+    text.match_indices("://").any(|(at, separator)| {
+        let rest = &text[at + separator.len()..];
+        let word = rest.split(char::is_whitespace).next().unwrap_or("");
+        let authority = word.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((user, _)) = authority.rsplit_once('@') {
+            let scheme = text[..at].rsplit(|c: char| !c.is_ascii_alphanumeric() && !"+-.".contains(c)).next();
+            return !user.is_empty() && (scheme != Some("ssh") || user != "git");
+        }
+        // An unescaped delimiter can split a password before its @. A real host
+        // can only have digits after its port colon. Skip the colons of IPv6.
+        let host = authority.strip_prefix('[').and_then(|s| s.split_once(']')).map_or(authority, |(_, suffix)| suffix);
+        word.contains('@') && host.split_once(':').is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit()))
     })
 }
 
@@ -414,6 +423,10 @@ fn credential_line(line: &str) -> bool {
             return false;
         }
         let Some(value) = rest.split_whitespace().next() else { return false };
+        if value == "token" {
+            let end = line.len() - rest.trim_start().len() + value.len();
+            return value_follows(line, i, end) || line[end..].trim_start().starts_with("eyj");
+        }
         !matches!(value.trim_end_matches(['.', ',']), "authentication" | "scheme" | "token" | "tokens" | "header")
     })
 }
@@ -427,6 +440,7 @@ pub fn redact_worker_text(text: &str) -> Cow<'_, str> {
     let mut copied = 0;
     let mut block = false;
     let mut continuation = false;
+    let mut indented_value = false;
     let mut offset = 0;
     for part in lower.split_inclusive('\n') {
         let line = part.trim_end_matches(['\r', '\n']);
@@ -436,11 +450,19 @@ pub fn redact_worker_text(text: &str) -> Cow<'_, str> {
         let folded_bearer = trimmed.rsplit_once(':').is_some_and(|(name, scheme)| {
             name.trim_end().ends_with("authorization") && scheme.trim_start() == "bearer"
         }) && offset + part.len() < text.len();
+        let header = trimmed
+            .match_indices("authorization")
+            .any(|(i, name)| trimmed[i + name.len()..].trim_start().starts_with(':'));
+        let key = KEY_NAMES.iter().any(|name| trimmed.contains(name));
+        let wrapped = (key || header || trimmed.contains("password")) && trimmed.ends_with(['|', '>', '\\']);
         let next = trimmed.ends_with("authorization:")
             || folded_bearer
+            || wrapped
             || trimmed.strip_suffix('=').is_some_and(|name| name.trim_end().ends_with("password"))
-            || (trimmed.ends_with(['=', ':']) && KEY_NAMES.iter().any(|name| trimmed.contains(name)));
-        if block || begin || continuation || folded_bearer || credential_line(line) {
+            || (key && trimmed.ends_with(['=', ':']));
+        let indented = indented_value && line.starts_with([' ', '\t']);
+        indented_value = header || wrapped || indented || (indented_value && trimmed.is_empty());
+        if block || begin || continuation || indented || folded_bearer || credential_line(line) {
             out.push_str(&text[copied..offset]);
             out.push_str(GONE);
             copied = offset + line.len();
