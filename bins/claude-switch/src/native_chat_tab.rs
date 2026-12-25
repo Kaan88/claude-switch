@@ -5179,7 +5179,7 @@ impl AppState {
         {
             // The port holds the session once the messages have gone: a goal they wait for starts first.
             s.handing_over(!sends_wait);
-            let has_children = s.has_active_children();
+            let (has_children, paused) = (s.has_active_children(), s.has_paused_workflow());
             let Some(live) = self.native_lives.get_mut(&id) else {
                 return;
             };
@@ -5187,6 +5187,8 @@ impl AppState {
             live.meter.handover_waiting.store(true, Ordering::Release);
             let msg = if sends_wait {
                 crate::native_chat::HANDOVER_WAITS_FOR_SENDS
+            } else if paused {
+                crate::native_chat::HANDOVER_WAITS_FOR_PAUSED_WORKFLOW
             } else if has_children {
                 crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN
             } else {

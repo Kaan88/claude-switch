@@ -2,6 +2,10 @@
 //! wire formats, oi-kit's step machine, and a blocking front for the window. No tokio, oi-kit or
 //! rmcp type crosses this crate's public face except through `Session::conversation`.
 
+// Checking that the tools can be shared between threads goes deeper than the default through
+// workflows and their subagents; the compiler will make passing the limit an error.
+#![recursion_limit = "256"]
+
 pub mod agents;
 mod approval;
 mod bash_approval;

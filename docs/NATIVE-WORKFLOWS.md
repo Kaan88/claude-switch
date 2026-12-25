@@ -115,7 +115,10 @@ Plain JSON, checked whole before anything runs (`workflows/plan.rs`).
 - **Steps without a model:** `glob`, `grep` and `read` (through the tools' own code and checks),
   `list`, `text`, and `lines` (filter by pattern, drop doubles, sort, cut). They cost nothing.
   Paths come out relative to the chat's folder, which is shorter in every prompt and names an
-  agent's row by its file; `read` takes paths or the hits of a `grep`, each file once.
+  agent's row by its file; `read` takes paths or the hits of a `grep`, each file once. What a
+  search left out (more hits than its limit, more files than Glob lists, a search that ran out of
+  time) is a note of the run's result, so that part of the material is not taken for the whole.
+  A step that has not ended after 135 seconds fails, and Stop ends the wait for it at once.
 - **Steps with a model:** `agent` (one) and `agents` (one for each item of a list, at most `max`).
   Each takes `prompt`, and optionally `model`, `effort`, `tools` and `max_calls`.
 - **Order and dependence:** steps run in order; a list of steps inside `steps` runs at the same
@@ -151,6 +154,18 @@ what each agent step would start and cost), and `{"id": ..., "action": ...}` wit
   decided under one lock: never both, never neither.
 - **Results.** The chat gets one line of what the run used, what failed, and the result step's
   output up to 8,000 characters; a reply is kept up to 24,000.
+- **What a run is expected to take.** When a run starts, its plan runs once more beside it as a
+  dry run does: the steps without a model find and read the same files, no agent starts, and each
+  agent step is sized. The card shows the sum next to the limits as the least the run will take
+  when it runs through ("expects 4 to 6 agents, 40.0k tokens or more": the agents found, the most
+  the plan can start, the tokens). It is a lower bound because only what the agents are sure to
+  send is counted: their messages, and their instructions and tools once for a step, since all
+  but the first may read those from a cache. A reply and the rounds of a tool call are not
+  counted (a limit and a dry run allow for them, and an agent may stay under that), a loop is
+  counted for one round, a step that reads agents' replies is sized without them (with those an
+  earlier run left, when the run goes on), a step whose items are replies counts no agents, and
+  a step whose `if` or `unless` waits for a reply is not counted at all. It reads the files
+  twice, asks no model, and neither the run nor Stop waits for it.
 
 ## Limits
 
@@ -161,21 +176,39 @@ Enforced in code, per workflow:
 | Agents started (`budget.agents`) | 6 | 24 |
 | Tokens: input not read from a cache, plus output (`budget.tokens`) | 150,000 | 2,000,000 |
 | Agents of one workflow at once (`budget.parallel`) | 4 | 16, and never more than the tab's subagent limit |
-| Model calls of one agent (`max_calls`) | 8 | 40 |
+| Model calls of one agent (`max_calls`) | 8 | 300 |
 
 A plan has at most 40 steps, a loop 5 rounds and a list 200 items; a `read` keeps 60,000 characters
 of a file unless the step says otherwise.
 
 - A plan that could start more agents than its limit is refused before it starts.
 - Before an agent step starts, its cost is estimated from the size of what it sends; a step that
-  does not fit what is left of the token limit is not started.
+  does not fit what is left of the token limit is not started. Steps that run side by side share
+  what is left: what one was sized at and has not used yet is not there for the next.
+- A step sized above the whole limit ends the run too, and no resume helps there, since the limits
+  start over and the step is still larger. The result says so and tells the model to send the plan
+  again with a higher `budget.tokens`; the card has no **Resume**.
 - Every model call of an agent is admitted before it is sent. When a call takes the run over its
   limit, no further agent starts and no agent makes another call; the calls under way end and
   their replies count, since they are paid for either way. The run then ends as **limit reached**
-  with what it has. The most a run can overshoot is the calls in flight at that moment.
+  with what it has. The most a run can overshoot is the calls in flight at that moment, and one
+  more by an agent whose next call was admitted before its last counts were read.
+- A model call that gives no token counts is taken for the size of the request it sent (the
+  agent's instructions and tools and its whole conversation so far, which grows with every tool
+  result, at three characters a token) and 700 tokens for a reply, before the agent's next call
+  is admitted and when the agent ends. Counts that come later as one sum for several calls take
+  the place of those estimates. So the limit also acts on an endpoint that counts nothing, or
+  counts only with the last answer; the result says how much of the limit was counted this way.
+  There the overshoot above holds for these sizes and not for what the provider counts: a size
+  takes all of a request as not read from a cache, and knows nothing of a reply longer than its
+  700 tokens.
 - The model's own `resume` goes on within what the limits have left, and is refused once the run
   ended at one. **Resume** on the card is the user's word and gives the run its limits again, so a
   run that was stopped or cut off with all its agents started goes on at the first click.
+- A run the user stopped or paused on its card is the user's to let go on: the model's `resume`
+  is refused, also after it stopped the paused run itself, and the result does not offer it.
+  The same holds for the runs that end when the user stops the tab's subagents: the turn goes on
+  there, so the model reads of their end at once.
 
 What the tool adds to every request of every native chat: its name, description and schema, 624
 characters with workflows off and 742 with them on. The endpoint counted about 310 tokens for the
@@ -193,18 +226,22 @@ again.
 | What happens | Outcome |
 | :- | :- |
 | **Stop** (the user's) | Every run and its agents stop. Nothing is told to the model, and nothing starts until the user's next message. |
-| Stop or pause on the card, or by the tool | That run stops, or starts no new agent; it can go on. |
-| The tab or the app closes, or crashes | The run is **interrupted**. Its state file has every finished reply, and in the reopened chat nothing runs by itself. **Resume** on the card goes on and tells the chat the result when it ends; otherwise the model hears with the next message that the run was cut off and can go on. Usage of agents cut off by a crash is not counted. |
+| Stop or pause on the card, or by the tool | That run stops, or starts no new agent; it can go on. A pause also holds the agents that were handed over and wait for one of the tab's subagent places: they show as waiting and start when the run goes on. After the card's Stop or Pause only **Resume** on the card goes on. A Stop that comes while the run ends at its limit ends it as stopped, and the chat is not woken. |
+| The user stops the tab's subagents (where a model change or a handover waits for them) | Every run stops with them, each as by Stop on its card: the turn is not stopped, and only **Resume** on the card goes on. |
+| The tab or the app closes, or crashes | The run is **interrupted**. Its state file has every finished reply, and in the reopened chat nothing runs by itself. **Resume** on the card goes on and tells the chat the result when it ends; otherwise the model hears with the next message that the run was cut off, and that it can go on if the user asks for that. Usage of agents cut off by a crash is not counted. |
 | **Undo** of the turn that started it | The run ends and is taken out with its agents; Redo brings it back, stopped. When the undo becomes final its state file is deleted. |
+| **Undo** of a later turn in which the run went on | That run ends as stopped and nobody is told. The run itself stays: its call is of the earlier turn. Its agents of the undone turn end with what they started in the background, also one that had finished and where the run itself was over. |
+| Another window had the chat and went on with the run | The window that takes the chat over reads the run from its file again, so it does not go on from an older copy and repeat finished agents. |
 | A summary (`/compact`) while it runs | The run goes on, and its result is told after the summary. An automatic summary waits for it. |
-| A model or effort change | Waits for the run, as for subagents. The new session reads the run from its file. |
+| A model or effort change, a handover | Waits for the run, as for subagents; where the run is paused the notice says so, since a paused run does not finish by itself. The new session reads the run from its file. |
 | An agent's request is refused or rate limited, or it ends without a reply | That agent gives nothing and is named in the result; the others count. If no agent of a step answers, the run fails and can go on later. |
 | An agent wants more model calls than `max_calls` | The next call is not sent. The agent counts as failed, with what it had. |
 
 ## Files
 
-- `<session>.agents/flow_<id>.json`: the plan, the state, what the limits counted, and every
-  finished agent's reply. Written at the start, when an agent starts or answers, and at the end.
+- `<session>.agents/flow_<id>.json`: the plan, the state, what the limits counted, whether the
+  user stopped or paused it, and every finished agent's reply. Written at the start, when an
+  agent starts or answers, and at the end.
 - `<session>.agents/workflows-mode.json`: whether the user turned workflows on for the chat.
 - The session file gets no new kind of record. The call and its result are an ordinary tool
   exchange, each agent a `native-child` record, and a background run an entry of the work ledger
@@ -218,8 +255,9 @@ background work that was lost.
 
 A plan is no way around the rules. A step without a model can only find, search and read, through
 the same checks as the agent's own Read, Grep and Glob, and it never asks: a file that would need
-the user's leave (a `.env`, a path outside the folder in a mode that asks) is refused with the
-reason. A plan has no step that runs a command or changes a file. Agents get tools only by name,
+the user's leave (a `.env` file, a private location such as a folder of keys) is refused with the
+reason. A path outside the chat's folder is read as the agent's own Read reads it: that asks in no
+mode. A plan has no step that runs a command or changes a file. Agents get tools only by name,
 and every call they make goes through the tab's permission mode, rules, sandbox and cards exactly
 as a Task child's does; an agent never has more rights than the chat. Their Write and Edit calls
 are undone with the turn.
@@ -234,8 +272,10 @@ are undone with the turn.
 - The Agents tab lists a workflow as a card of the kind Claude tabs show for Claude Code's
   workflows (`view/agent_card.rs`, `view/chat/side/workflows.rs`: the same card, phase headings,
   agent rows and buttons, drawn by shared code). The card has the state, tokens against the limit,
-  agents against the limit and the id; opened, it shows every step with where it stands, each
-  agent (a click opens its conversation), why the run ended, and **Pause**, **Resume** and **Stop**.
+  agents against the limit, and under them what the run is expected to take while it runs, else
+  its id; opened, it shows the same expectation as two rows, every step with where it stands,
+  each agent (a click opens its conversation), why the run ended, and **Pause**, **Resume** and
+  **Stop**.
 
 ## Choices that were rejected
 
