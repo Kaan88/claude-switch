@@ -4964,14 +4964,15 @@ What it lists, in groups:
   including repositories whose sessions are all in linked worktrees). The page runs `git version`
   once per scan with repositories and reports “not checked” if Git is unavailable, older than
   2.45.1, or its version is unrecognizable. On supported versions, `git worktree list --porcelain -z`
-  reads linked worktree registrations and their branch, HEAD, and lock state. `git merge-base
-  --is-ancestor` walks commit ancestry to tell whether the main branch contains the checkout's
-  commit. A detached main checkout leaves merge status unknown. `git rev-list --count <oid>
-  --not --remotes --` counts commits absent from remote-tracking
-  refs. These commands use a scrubbed Git environment, with lazy fetch, tracing and optional locks
-  disabled. They inspect registrations, refs and commits. The scan never runs `git status`,
-  `git diff`, `git ls-files`, or any command that reads the index or compares checkout content.
-  A confirmed build folder removal uses `git ls-files`. Registered worktrees stay in place.
+  reads linked worktree registrations and their branch, HEAD, and lock state. A commit counts as
+  merged when the main checkout's branch holds it, or the remote-tracking branch that branch follows
+  (`origin/main`), as last fetched: the local one can be far behind. The scan and the check before a
+  move use the same rule (`merge_refs`), and the row names the branch that holds the commit. After a squash or
+  rebase merge the tip is in neither, and the row says that Git cannot tell. A detached main checkout
+  leaves merge status unknown. `git rev-list --count <oid> --not --remotes --` counts commits absent
+  from remote-tracking refs. These commands use a scrubbed Git environment, with lazy fetch, tracing
+  and optional locks disabled. The scan never runs `git status` or `git diff`. On Windows it reads
+  the files and the index of a worktree that is idle, on a branch, merged and pushed, to say whether it can go.
   Rows show activity, size and whether uncommitted work was checked. Existing checkouts offer a copyable `git -C <path> status`
   command. Missing checkouts offer a `git worktree prune` dry-run command for reviewing registrations.
 - **Folders that once were worktrees**: a folder whose `.git` file names a `.git/worktrees/<name>`
@@ -5038,11 +5039,20 @@ move or the sentence that says why the row is only reported.
   keep the checkout. The worker checks cancellation between file chunks and while waiting for Git.
   The worker checks a full day of rest throughout the tree, reads tracked bytes
   against Git blobs, and names every ignored file in the question. It keeps links, nested repositories,
-  oversized lists, unknown layouts and files that require checkout transformations. Remote-tracking
-  branches are the local evidence of a push. No fetch runs. A private reflog commit needs another ref.
+  oversized lists, unknown layouts and files that require checkout transformations (with
+  `core.autocrlf=true` all text files). Remote-tracking branches are the local evidence of a push. No fetch runs.
+  A commit that only the worktree's own reflog or `ORIG_HEAD` names keeps it, unless the reflog of a
+  branch that still exists (`logs/refs/heads` in the common Git directory) names the same commit, as
+  after an amend or a rebase: that log stays. The log of a deleted branch, or one that cannot be read, does
+  not count. An empty worktree reflog, as Git leaves it when all entries expired, names nothing; a
+  missing or damaged one keeps the worktree, and so do more than 1024 commits. A date in the future
+  keeps it too. Each reason names the file, folder or commit it is about.
   The preview binds the folder identity, branch, HEAD, registration and ignored paths. The move repeats
-  those checks with a held directory, including inside the bin callback. Git keeps its registration
-  until it prunes missing folders. Restore promptly. The shell move by path is not an atomic Git operation.
+  those checks with a held directory, including inside the bin callback. The question says which commit
+  and branch the folder equals and which branch holds it, which ignored files are in no commit, and that the
+  branch stays. Git keeps the registration until `git worktree prune`; restoring the folder before that makes the
+  worktree work again. Git's own cleanup prunes one unused for three months.
+  The shell move by path is not an atomic Git operation.
 - **Folders that once were worktrees** go when Git still does not list them and they hold nothing but the
   `.git` file, which still names the same repository.
 - **Handover notes** go when they have no unopened marker, are older than 24 hours, and neither

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use super::{Busy, Marker, Places, check_path, former_contents, git, holds_home, is_target, key, listed_worktrees};
-use super::{canonical, outputs, own_marker, within};
+use super::{canonical, outputs, own_marker, shown_path, within};
 use crate::delete::{Bin, Held};
 use crate::marks::Marks;
 use crate::{Config, Roots};
@@ -27,6 +27,10 @@ pub enum Removal {
         path: PathBuf,
         identity: String,
         registration: String,
+        /// What the folder equals, and the branch that holds that commit (`origin/main`).
+        branch: String,
+        commit: String,
+        merged_into: String,
         ignored: Vec<PathBuf>,
     },
     /// A folder with nothing but the `.git` file of a worktree Git no longer knows.
@@ -210,6 +214,20 @@ fn rested(newest: Option<SystemTime>) -> bool {
     newest.and_then(|at| at.elapsed().ok()).is_some_and(|age| age >= REST)
 }
 
+/// Whether a file's date lies ahead by more than a clock may be off.
+fn in_future(at: SystemTime) -> bool {
+    at.duration_since(SystemTime::now()).is_ok_and(|ahead| ahead > Duration::from_secs(60))
+}
+
+/// A name found in a folder, in quotes and as this system writes it.
+fn quoted(name: &Path) -> String {
+    match name.to_str().filter(|text| contents::readable(text)) {
+        Some("") => "the folder itself".into(),
+        Some(_) => format!("\u{201c}{}\u{201d}", shown_path(name)),
+        None => "a name that cannot be shown safely".into(),
+    }
+}
+
 /// Moves `item` to the Recycle Bin, or says in one sentence why it stays. `in_use` tells what is
 /// in use at the moment it is called; it is asked again after the long checks. Once `cancelled`
 /// says so, nothing moves any more.
@@ -240,14 +258,14 @@ pub fn remove(
                     repo,
                     path,
                     || {
-                        contents::unchanged(path, &before, cancelled).map_err(io::Error::other)?;
-                        let current = in_use().map_err(io::Error::other)?;
-                        idle(repo, path, &current, cancelled).map_err(io::Error::other)
+                        contents::unchanged(path, &before, cancelled).map_err(registration::reason)?;
+                        let current = in_use().map_err(registration::reason)?;
+                        idle(repo, path, &current, cancelled).map_err(registration::reason)
                     },
                     cancelled,
                 )
-                .map_err(|e| format!("The worktree could not be verified ({e})."))?;
-                if &latest != registration {
+                .map_err(registration::said)?;
+                if &latest.key != registration {
                     return Err("The Git registration changed.".into());
                 }
                 go_on()
@@ -318,7 +336,10 @@ fn idle(repo: &Path, path: &Path, places: &Places, cancelled: &dyn Fn() -> bool)
             }
         }
         if !other {
-            return Err("A session or tab works in the main repository.".into());
+            return Err(format!(
+                "A session or tab is open in the main checkout, at {}. That blocks all worktrees of this repository.",
+                shown_path(busy)
+            ));
         }
     }
     Ok(())
@@ -336,12 +357,14 @@ fn preview_checked(repo: &Path, path: &Path, places: &Places, cancelled: &dyn Fn
     idle(repo, path, places, cancelled)?;
     let held = folder(path)?;
     let identity = held.identity();
-    let registration = registration::verify(repo, path, cancelled)?;
+    let checked = registration::verify(repo, path, cancelled)?;
     let ignored = contents::inspect(path, cancelled)?;
-    if folder(path)?.identity() != identity || registration::verify(repo, path, cancelled)? != registration {
-        return Err("The worktree changed during the check.".into());
+    if folder(path)?.identity() != identity || registration::verify(repo, path, cancelled)? != checked {
+        return Err(contents::CHANGED.into());
     }
-    Ok(Removal::Worktree { repo: repo.to_owned(), path: path.to_owned(), identity, registration, ignored })
+    let registration::Checked { key: registration, branch, commit, merged_into } = checked;
+    let (repo, path) = (repo.to_owned(), path.to_owned());
+    Ok(Removal::Worktree { repo, path, identity, registration, branch, commit, merged_into, ignored })
 }
 
 fn check_cancelled(cancelled: &dyn Fn() -> bool) -> Result<(), String> {
@@ -480,6 +503,9 @@ pub(super) fn stands_alone(root: &Path, cancelled: &dyn Fn() -> bool) -> Result<
                 folders.push(path);
             }
         }
+    }
+    if in_future(newest) {
+        return Err("Something in it has a date in the future, so Switch cannot tell when it changed.".into());
     }
     if rested(Some(newest)) { Ok(()) } else { Err("Something in it changed in the last 24 hours.".into()) }
 }

@@ -138,8 +138,7 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
 ## Completed follow-ups
 
 - **Remove Git worktrees in Housekeeping** (#237; owner, 2026-12-25: merge without his trial). A finished worktree whose work is
-  all merged can go to the Recycle Bin. Checked by tests with temporary repositories. Not tried by a person: a real worktree in
-  the Windows Recycle Bin and back.
+  all merged can go to the Recycle Bin. Checked by tests with temporary repositories, and once with the real Recycle Bin.
 - **Agents boxes in native chats** (owner, 2026-12-25; `feat/agent-box-parity`). Subagents, worker jobs and workflows open in
   place like the boxes in Claude chats, with Stop… and its question inside the box. A subagent has a page like a worker job's.
   A running worker job can be messaged through its bridge (`bridge::message`). The Other jobs button is gone from the side
@@ -236,9 +235,9 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live
   provider, real cache expiry or running Windows window check.
 
-- Housekeeping checks idle Windows worktrees and lists ignored files before removal. A real Windows move
-  and restore are still outstanding. Covered sibling sessions, Git rerere markers, checkout conversions
-  and cancelling file and Git waits. Other systems only list registered worktrees.
+- Housekeeping checks idle Windows worktrees and lists ignored files before removal. Covered sibling
+  sessions, Git rerere markers, checkout conversions and cancelling file and Git waits. Other systems
+  only list registered worktrees.
 
 - **Claude Code 2.1.332 to 2.1.353** (#223). Chat recognizes the auto mode retry prompt and Code Mode calls, checks
   `claude agents` before reporting a possible wait and opens `/changelog` and `/workflows` in the terminal. Further accounts

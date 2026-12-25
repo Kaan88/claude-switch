@@ -488,6 +488,28 @@ fn a_cargo_include_only_marks_folders_with_that_config_in_their_chain() {
     assert!(found.problems.is_empty());
 }
 
+/// The local base can be far behind: what its upstream holds is merged too. Nothing is fetched.
+#[test]
+fn the_scan_counts_what_the_upstream_of_the_base_holds_as_merged() {
+    let t = TempDir::new("hk-scan-upstream");
+    let Some(main) = repo(&t.0) else { return };
+    run(&main, &["config", "remote.origin.url", "nowhere"]);
+    run(&main, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    run(&main, &["config", "branch.main.remote", "origin"]);
+    run(&main, &["config", "branch.main.merge", "refs/heads/main"]);
+    for name in ["there", "nowhere"] {
+        let tree = t.0.join(name);
+        run(&main, &["worktree", "add", "-qb", name, tree.to_str().unwrap()]);
+        run(&tree, &["commit", "-q", "--allow-empty", "-m", name]);
+        run(&main, &["update-ref", &format!("refs/remotes/origin/{name}"), name]);
+    }
+    run(&main, &["update-ref", "refs/remotes/origin/main", "there"]);
+    let roots = t.roots();
+    let found = scan(&places(&t.0, &[&main]), &roots, &config_with(&roots, &[]), &HashSet::new());
+    let state = |name: &str| (by_name(&found, name).merged, by_name(&found, name).unpushed);
+    assert_eq!((state("there"), state("nowhere")), ((Some(true), 0), (Some(false), 0)));
+}
+
 #[test]
 fn a_detached_main_checkout_leaves_merge_status_unknown() {
     let t = TempDir::new("hk-detached-main");
@@ -1208,7 +1230,8 @@ mod removal {
         let item = preview(&main, &path, &place.in_use).unwrap();
         assert!(matches!(&item, Removal::Worktree {ignored, ..} if ignored == &[PathBuf::from("target/my draft")]));
         place.in_use.busy.push(main.clone());
-        assert!(preview(&main, &path, &place.in_use).is_err());
+        let why = preview(&main, &path, &place.in_use).unwrap_err();
+        assert!(why.contains("main checkout") && why.contains(&main.display().to_string()), "{why}");
         place.in_use.busy.clear();
         put(&path.join("target/later"), "also mine");
         rest(&path);
@@ -1673,8 +1696,23 @@ fn the_real_recycle_bin_takes_whole_what_may_go_and_nothing_else() {
     std::fs::remove_dir_all(main.join(".git/worktrees/was")).unwrap();
     std::fs::remove_file(was.join(".gitignore")).unwrap();
     let as_git_prints = PathBuf::from(was.to_str().unwrap().replace('\\', "/"));
-    assert_eq!(go(&Removal::Former { repo: main, path: as_git_prints }), Ok(()));
+    assert_eq!(go(&Removal::Former { repo: main.clone(), path: as_git_prints }), Ok(()));
     assert!(!was.exists());
+
+    // A clean worktree with one ignored file. `Ok` means it was found in the bin.
+    run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    run(&main, &["worktree", "add", "-q", "-b", "finished", "../finished"]);
+    let finished = base.join("finished");
+    put(&finished.join("target/ignored.txt"), "in no commit");
+    rest(&finished);
+    let idle = Places { home: Some(base.clone()), ..places(&base, &[]) };
+    let item = super::remove::preview(&main, &finished, &idle).unwrap();
+    assert!(matches!(&item, Removal::Worktree { ignored, .. } if ignored == &[PathBuf::from("target/ignored.txt")]));
+    let result = remove(&item, &roots, &|| Ok(idle.clone()), &crate::delete::RecycleBin, &|| false);
+    println!("{}: {result:?}", finished.display());
+    assert_eq!(result, Ok(()));
+    assert!(!finished.exists() && main.join(".git/worktrees/finished/HEAD").is_file());
+    assert!(run(&main, &["branch", "--list", "finished"]).contains("finished"));
 
     let note = crate::compact::save(&roots, "aaaaaaaa-0000-4000-8000-000000000001", "a note").unwrap();
     rest(&note);
