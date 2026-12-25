@@ -4845,3 +4845,29 @@ fn a_new_file_card_shows_the_proposed_lines_and_masks_new_keys() {
     pane.until("done", |p| p.status.run == RunState::Idle);
     assert!(!path.exists());
 }
+
+#[test]
+fn mcp_notifications_get_the_first_masked_resource_and_keep_other_arguments_for_review() {
+    let dir = tempfile_dir("mcp-notification");
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let pane = open(&model, &dir);
+    let mut inner = pane.port.inner.lock().unwrap();
+    let sid = inner.session.id().to_owned();
+    inner.session.protect_key(&Secret::new("fixture-notification-secret"));
+    for key in ["command", "file_path", "path", "url", "query"] {
+        let mut input = json!({"extra": true});
+        input[key] = json!("inspect fixture-notification-secret");
+        inner.add_ask(&sid, key.into(), "mcp__server__run".into(), input, None);
+        let Some(Ask::Permission(card)) = inner.status.asks.last() else { panic!() };
+        assert_eq!(card.resources.len(), 1, "{key}");
+        assert!(card.resources[0].starts_with("inspect "));
+        assert!(!card.resources[0].contains("fixture-notification-secret"));
+        assert_eq!(card.preview.as_slice(), [r#""extra": true"#]);
+    }
+    // A non-string cannot displace the first usable resource.
+    let input = json!({"command": 2, "path": "/work", "url": "https://example.org"});
+    let (resources, preview) = cards::details("mcp__server__run", &input);
+    assert_eq!(resources, ["/work"]);
+    assert_eq!(preview.len(), 2);
+    assert!(preview.iter().any(|arg| arg.contains("https://example.org")));
+}
