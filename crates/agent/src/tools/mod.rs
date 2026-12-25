@@ -886,17 +886,24 @@ impl Tools {
             return false;
         }
         let plan = search::plan(&provider, more);
+        let generation = Arc::new(());
         let mut handlers: Vec<Arc<dyn Handler>> = Vec::new();
         if self.search_allowed(search::NAME) {
-            handlers.push(Arc::new(WebSearch::new(provider.clone()).with_fallback(plan.web_fallback)));
+            let mut web = WebSearch::new(provider.clone()).with_fallback(plan.web_fallback);
+            if provider.kind != SearchKind::SearXng || provider.key.is_some() || web.fallback.is_some() {
+                web.generation = Some(Arc::downgrade(&generation));
+            }
+            handlers.push(Arc::new(web));
         }
         if let Some((brave, fallback)) = plan.research.filter(|_| self.search_allowed(research::NAME)) {
-            handlers.push(Arc::new(WebResearch::new(brave).with_fallback(fallback)));
+            let mut research = WebResearch::new(brave).with_fallback(fallback);
+            research.generation = Some(Arc::downgrade(&generation));
+            handlers.push(Arc::new(research));
         }
         if handlers.is_empty() {
             return slot.take().is_some();
         }
-        *slot = Some(ActiveSearch { provider, more: more.to_vec(), generation: Arc::new(()), handlers });
+        *slot = Some(ActiveSearch { provider, more: more.to_vec(), generation, handlers });
         true
     }
 
@@ -1573,6 +1580,7 @@ mod search_tests {
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 };
+                stream.set_nonblocking(false).unwrap();
                 stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
                 for line in BufReader::new(&stream).lines() {
                     if line.unwrap().is_empty() {

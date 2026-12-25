@@ -43,11 +43,12 @@ pub struct WebResearch {
     /// The ordinary search that answers when Brave does not.
     pub fallback: Option<SearchProvider>,
     pub timeout: Duration,
+    pub(super) generation: Option<std::sync::Weak<()>>,
 }
 
 impl WebResearch {
     pub fn new(brave: SearchProvider) -> Self {
-        WebResearch { brave, fallback: None, timeout: search::LIMIT }
+        WebResearch { brave, fallback: None, generation: None, timeout: search::LIMIT }
     }
 
     pub fn with_fallback(mut self, fallback: Option<SearchProvider>) -> Self {
@@ -102,9 +103,10 @@ impl Handler for WebResearch {
             return Err("query is empty.".into());
         }
         let (brave, fallback, timeout) = (self.brave.clone(), self.fallback.clone(), self.timeout);
+        let generation = self.generation.clone();
         // The calls run on the runtime's blocking threads, where blocking on it again is refused.
         std::thread::spawn(move || {
-            let out = research(&brave, fallback.as_ref(), &query, timeout);
+            let out = research(&brave, fallback.as_ref(), &query, timeout, generation.as_ref());
             let hide = |text: String| search::hide_keys(text, [Some(&brave), fallback.as_ref()].into_iter().flatten());
             out.map(hide).map_err(hide).map(search::bounded).map_err(search::bounded)
         })
@@ -119,8 +121,14 @@ fn tidy(query: &str) -> String {
     words.join(" ").chars().take(MAX_QUERY_CHARS).collect::<String>().trim().to_owned()
 }
 
-fn research(brave: &SearchProvider, fallback: Option<&SearchProvider>, query: &str, timeout: Duration) -> Output {
-    let (why, failed) = match context(brave, query, timeout) {
+fn research(
+    brave: &SearchProvider,
+    fallback: Option<&SearchProvider>,
+    query: &str,
+    timeout: Duration,
+    generation: Option<&std::sync::Weak<()>>,
+) -> Output {
+    let (why, failed) = match context(brave, query, timeout, generation) {
         Ok(sources) if !sources.is_empty() => return Ok(search::marked(&brave.name, &render(&sources))),
         Ok(_) => (format!("{} found nothing for this query.", brave.name), false),
         Err(why) => (why, true),
@@ -128,7 +136,7 @@ fn research(brave: &SearchProvider, fallback: Option<&SearchProvider>, query: &s
     let Some(fallback) = fallback.filter(|f| f.usable() && f.kind != SearchKind::Brave) else {
         return if failed { Err(why) } else { Ok(search::marked(&brave.name, "No results.")) };
     };
-    match search::ordinary(fallback, query, timeout) {
+    match search::ordinary(fallback, query, timeout, generation) {
         Ok(hits) if !hits.is_empty() => Ok(search::marked(
             &fallback.name,
             &format!(
@@ -157,7 +165,12 @@ fn context_url(base: &str, set: bool) -> String {
     }
 }
 
-fn context(provider: &SearchProvider, query: &str, timeout: Duration) -> Result<Vec<Source>, String> {
+fn context(
+    provider: &SearchProvider,
+    query: &str,
+    timeout: Duration,
+    generation: Option<&std::sync::Weak<()>>,
+) -> Result<Vec<Source>, String> {
     crate::runtime::install_crypto();
     if provider.kind != SearchKind::Brave {
         return Err(format!("{} is not a Brave provider.", provider.name));
@@ -168,7 +181,7 @@ fn context(provider: &SearchProvider, query: &str, timeout: Duration) -> Result<
         .get(search::with_query(&url, &[("q", query), ("maximum_number_of_tokens", &TOKENS.to_string())])?)
         .header("Accept", "application/json")
         .header("X-Subscription-Token", search::brave_token(key.unwrap_or_default())?);
-    let body = crate::runtime::get().block_on(search::answer(request, provider, timeout))?;
+    let body = crate::runtime::get().block_on(search::answer(request, provider, timeout, generation))?;
     Ok(sources(&body))
 }
 
