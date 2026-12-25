@@ -53,7 +53,7 @@ impl AppState {
 
 /// Native rows can point at an exact folder. A row that only knows an ID
 /// cannot open either job when two folders use it, so keep both accessible.
-fn other_jobs<'a>(jobs: &'a [Job], chat: Option<&Tab>) -> Vec<&'a Job> {
+fn other_jobs<'a>(jobs: &'a [Job], chat: Option<&Tab>, _reachable: impl Fn(&Path) -> bool) -> Vec<&'a Job> {
     let mut rows: HashMap<&str, (Option<&Path>, usize)> = HashMap::new();
     if let Some(tab) = chat {
         if let Some(native) = &tab.opencode_chat {
@@ -89,7 +89,7 @@ pub(super) fn link(p: &mut Painter, pal: &Palette, r: Rect, hot: bool) {
 pub(crate) fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     let pal = *st.pal();
     let chat = st.tabs.active.and_then(|id| st.tabs.get(id));
-    let jobs = other_jobs(st.workers.inventory(), chat);
+    let jobs = other_jobs(st.workers.inventory(), chat, |_| true);
     let back = if chat.is_some() { "‹ Back" } else { "‹ Sessions" };
     let Some(page) = &mut st.tabs.other_jobs else { return };
     let clip = p.clip(area);
@@ -187,11 +187,13 @@ mod tests {
             Job::parse(id, serde_json::json!({"id": id}).to_string().as_bytes(), Path::new(dir), 1).unwrap()
         };
         let jobs = [make("job_4", "a"), make("job_5", "a"), make("job_4", "b")];
-        let unique = other_jobs(&jobs[..2], app.tabs.shown());
+        let unique = other_jobs(&jobs[..2], app.tabs.shown(), |_| true);
+        let elsewhere = other_jobs(&jobs[..2], app.tabs.shown(), |dir| dir != Path::new("a"));
+        assert_eq!(elsewhere.len(), 2, "a row cannot open the job in another session’s private folder");
         assert_eq!(unique.len(), 1);
         assert_eq!(unique[0].id, "job_5");
-        assert_eq!(other_jobs(&jobs, app.tabs.shown()).len(), 3, "ambiguous rows cannot open either job");
-        assert_eq!(other_jobs(&jobs, None).len(), 3);
+        assert_eq!(other_jobs(&jobs, app.tabs.shown(), |_| true).len(), 3, "ambiguous rows cannot open either job");
+        assert_eq!(other_jobs(&jobs, None, |_| true).len(), 3);
     }
 
     #[test]
