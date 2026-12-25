@@ -166,13 +166,20 @@ fn history(admin: &Path, head: &str) -> Result<BTreeSet<String>> {
         let mut fields = line.splitn(3, ' ');
         let old = fields.next().ok_or_else(invalid)?;
         let new = fields.next().ok_or_else(invalid)?;
-        if fields.next().is_none_or(str::is_empty) || !object(old, head.len()) {
+        if fields.next().is_none_or(str::is_empty) || !object(old, head.len()) || !object(new, head.len()) {
             return Err(invalid());
         }
-        if !old.bytes().all(|b| b == b'0') {
-            ids.insert(old.to_owned());
+        // A branch rename may log deletion followed by creation. The all-zero id on
+        // either side denotes an absent ref. Every actual commit still needs checking.
+        let absent = |id: &str| id.bytes().all(|b| b == b'0');
+        if absent(old) && absent(new) {
+            return Err(invalid());
         }
-        ids.insert(new.to_owned());
+        for id in [old, new] {
+            if !absent(id) {
+                ids.insert(id.to_owned());
+            }
+        }
     }
     if ids.iter().any(|id| !object(id, head.len())) || ids.len() > 1024 {
         return Err(invalid());
