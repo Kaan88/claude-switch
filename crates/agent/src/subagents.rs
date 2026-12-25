@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::agents::AgentFile;
-use crate::config::{Config, Effort};
+use crate::config::{Config, Effort, Parts};
 use crate::event::{End, Event};
 use crate::panics::{self, Held as _, Mutex};
 use crate::session::{Answer, Session};
@@ -240,38 +240,95 @@ struct LeanPart {
 struct LeanCalls {
     max: u32,
     goes_on: GoesOn,
-    /// The calls it was let make, each by the size in tokens of the request it sent, and why it
-    /// was let make no more.
-    made: Mutex<(Vec<u64>, Option<String>)>,
+    made: Mutex<Made>,
 }
 
-impl LeanCalls {
-    /// `counted`: how many of its calls have given token counts. Every call it was let make has
-    /// ended when it asks for the next, so the others gave none. `size`: what the request of the
-    /// call it asks for takes.
-    fn admit(&self, counted: u32, size: u64) -> Result<(), String> {
+/// The model calls a workflow's agent has made.
+#[derive(Default)]
+struct Made {
+    /// The calls it was let make, each by what its request held that the one before it had not,
+    /// in tokens ([`fresh`]): what such a call is taken for if it gives no counts.
+    calls: Vec<u64>,
+    /// The request of the newest of them, part by part.
+    last: Parts,
+    /// The request before that one: the newest again if the newest is refused.
+    before: Parts,
+    /// The requests of its summary writer that gave no counts, each by its size in tokens.
+    aside: Vec<u64>,
+    /// Why it was let make no more.
+    barred: Option<String>,
+}
+
+impl Made {
+    /// What it sent without token counts, when `counted` of its calls gave them: the summary
+    /// requests, then the newest of the calls, since counts that come late are one sum for the
+    /// calls before them.
+    fn uncounted(&self, counted: u32) -> Vec<u64> {
+        let calls = &self.calls[self.calls.len().min(counted as usize)..];
+        self.aside.iter().chain(calls).copied().collect()
+    }
+}
+
+const ENDED: &str = "Its workflow ended before it was done.";
+
+/// `counted`: how many of its calls have given token counts. Every call it was let make has ended
+/// when it asks for the next, so the others gave none.
+impl crate::config::Gate for LeanCalls {
+    fn call(&self, counted: u32, parts: &dyn Fn() -> Parts) -> Result<(), String> {
         let mut made = self.made.lock().unwrap();
-        let why = if !(self.goes_on)(uncounted(&made.0, counted)) {
-            "Its workflow ended before it was done.".to_owned()
-        } else if made.0.len() >= self.max as usize {
+        let why = if !(self.goes_on)(&made.uncounted(counted)) {
+            ENDED.to_owned()
+        } else if made.calls.len() >= self.max as usize {
             format!("It was ended after {} model calls, its step's limit.", self.max)
         } else {
-            made.0.push(size);
+            let parts = parts();
+            let new = fresh(&made.last, &parts);
+            made.calls.push(new);
+            made.before = std::mem::replace(&mut made.last, parts);
             return Ok(());
         };
-        made.1 = Some(why.clone());
+        made.barred = Some(why.clone());
         Err(why)
     }
 
-    fn barred(&self) -> Option<String> {
-        self.made.lock().unwrap().1.clone()
+    fn refused(&self) {
+        let mut made = self.made.lock().unwrap();
+        // The endpoint has nothing of that request in its cache either: the next one is measured
+        // against the one before it.
+        if made.calls.pop().is_some() {
+            made.last = std::mem::take(&mut made.before);
+        }
+    }
+
+    fn aside(&self, counted: u32) -> Result<(), String> {
+        let mut made = self.made.lock().unwrap();
+        if (self.goes_on)(&made.uncounted(counted)) {
+            return Ok(());
+        }
+        made.barred = Some(ENDED.to_owned());
+        Err(ENDED.to_owned())
+    }
+
+    fn aside_uncounted(&self, sent: u64) {
+        self.made.lock().unwrap().aside.push(sent);
     }
 }
 
-/// Of the calls `made`, those that gave no token counts when `counted` of them did: the newest,
-/// since counts that come late are one sum for the calls before them.
-fn uncounted(made: &[u64], counted: u32) -> &[u64] {
-    &made[made.len().min(counted as usize)..]
+impl LeanCalls {
+    fn barred(&self) -> Option<String> {
+        self.made.lock().unwrap().barred.clone()
+    }
+}
+
+/// What the request `now` holds that the agent's request before it, `last`, did not, in tokens:
+/// all that follows the start the two share, which the endpoint is taken to read from its cache
+/// as it reads it for the calls it counts. The whole request where they share nothing of the
+/// conversation: the first call, and one after a summary or whatever else changed the start.
+fn fresh(last: &[(u64, u64)], now: &[(u64, u64)]) -> u64 {
+    let size = |parts: &[(u64, u64)]| parts.iter().map(|(_, tokens)| tokens).sum::<u64>();
+    let shared = last.iter().zip(now).take_while(|(before, after)| before == after).count();
+    // The first part is the instructions and tools: a start is shared from the first message on.
+    if shared < 2 { size(now) } else { size(&now[shared..]) }
 }
 
 type UsageSink = Arc<dyn Fn(crate::Usage) + Send + Sync>;
@@ -301,10 +358,11 @@ pub(crate) struct Lean {
     pub max_calls: u32,
     /// Told the counts of each model call as it ends.
     pub usage: UsageSink,
-    /// Asked before each of its model calls, with its calls so far that gave no token counts:
-    /// for each the size in tokens of the request it sent, which grows with the agent's
-    /// conversation. `false` once its workflow lets no agent call the model again (it reached a
-    /// limit): the call under way ends and counts, the next is not made.
+    /// Asked before each of its model calls, a summary's too, with what it sent so far without
+    /// token counts: for each call what its request held that the one before had not, in tokens
+    /// (its whole request for the first, and after a summary), and each summary request whole.
+    /// `false` once its workflow lets no agent call the model again (it reached a limit): the
+    /// call under way ends and counts, the next is not made.
     pub goes_on: GoesOn,
     /// Asked while it waits for a place. `false` while its workflow is paused: it takes no place
     /// then, and [`Subagents::places_changed`] has it ask again.
@@ -350,12 +408,11 @@ impl LeanRun {
         self.0.stop.load(Ordering::SeqCst)
     }
 
-    /// The model calls it made that gave no token counts, each by the size in tokens of the
-    /// request it sent. For one that has ended.
+    /// What it sent without token counts, as [`Lean::goes_on`] is told it. For one that has ended.
     pub(crate) fn uncounted_calls(&self) -> Vec<u64> {
         let Some(lean) = &self.0.lean else { return Vec::new() };
         let counted = self.0.session.get().map_or(0, |s| s.counted_calls());
-        uncounted(&lean.calls.made.lock().unwrap().0, counted).to_vec()
+        lean.calls.made.lock().unwrap().uncounted(counted)
     }
 }
 
@@ -646,10 +703,11 @@ impl Subagents {
     }
 
     /// The workflow agents that ran in the turns of `prompts`, which are undone: each ends as by
-    /// [`Self::discard_lean`], also one that has finished, and the background work it started
-    /// ends with it. A run that went on in such a turn stays with its earlier turn, so
-    /// [`Self::discard_from`] does not reach its agents, and what one of them left in the
-    /// background is not found by its launch ([`Shells::kill_undone_child_shells`]).
+    /// [`Self::discard_lean`], also one that has finished. A run that went on in such a turn
+    /// stays with its earlier turn, so [`Self::discard_from`] does not reach its agents. What
+    /// they started in the background is the ledger's to end, by the turn it was started in
+    /// ([`Shells::kill_undone_turns`]): a child's own closing leaves it in the parent's list, and
+    /// after a model change no child is here to ask.
     pub(crate) fn discard_lean_of(&self, prompts: &[String]) {
         let of_them: Vec<Arc<Child>> = {
             let children = self.children.lock().unwrap();
@@ -667,10 +725,6 @@ impl Subagents {
                 s.discard_child();
             }
         }
-        // Their turns are stopped, so nothing new starts. A child's own closing leaves what it
-        // started in the parent's list, where it is named by the child that owns it.
-        let owners: Vec<String> = of_them.iter().map(|child| child.id.clone()).collect();
-        self.shells.kill_undone_owners(&owners);
         self.place.notify_waiters();
     }
 
@@ -1304,9 +1358,7 @@ impl Subagents {
             if let Some(lean) = &child.lean {
                 config.system_prompt.clone_from(&lean.system);
                 config.tools_only = Some(lean.tools.clone());
-                let calls = lean.calls.clone();
-                let admit = move |counted, size| calls.admit(counted, size);
-                config.call_gate = Some(crate::config::CallGate(Arc::new(admit)));
+                config.call_gate = Some(crate::config::CallGate(lean.calls.clone()));
             }
             if let Some(agent) = &child.agent {
                 config
@@ -1568,5 +1620,69 @@ mod tests {
         }
         parent.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_call_without_counts_is_taken_for_what_its_request_has_that_the_one_before_had_not() {
+        use crate::config::Gate as _;
+        // The instructions, the prompt, then what each call adds.
+        let first = vec![(1, 900), (2, 12_000)];
+        let second = [first.clone(), vec![(3, 40), (4, 300)]].concat();
+        let third = [second.clone(), vec![(5, 40), (6, 2_000)]].concat();
+        assert_eq!(fresh(&[], &first), 12_900, "the first call counts whole");
+        assert_eq!(fresh(&first, &second), 340);
+        assert_eq!(fresh(&second, &third), 2_040);
+        assert_eq!(fresh(&third, &third), 0, "the same request again sends nothing new");
+        // A summary took the place of the conversation: nothing of it was sent before.
+        let summed = vec![(1, 900), (7, 1_500), (6, 2_000)];
+        assert_eq!(fresh(&third, &summed), 4_400);
+        // Other instructions or tools: the start itself changed.
+        assert_eq!(fresh(&first, &[(8, 900), (2, 12_000)]), 12_900);
+        // A message in the middle was replaced: what follows it is sent anew.
+        let cut = vec![(1, 900), (2, 12_000), (3, 40), (9, 50), (5, 40), (6, 2_000)];
+        assert_eq!(fresh(&third, &cut), 2_090);
+
+        // The run is told each call by that, and each summary request that gave no counts whole.
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let calls = LeanCalls {
+            max: 3,
+            goes_on: {
+                let told = told.clone();
+                Arc::new(move |uncounted: &[u64]| {
+                    *told.lock().unwrap() = uncounted.to_vec();
+                    true
+                })
+            },
+            made: Mutex::default(),
+        };
+        calls.call(0, &|| first.clone()).unwrap();
+        calls.call(0, &|| second.clone()).unwrap();
+        assert_eq!(*told.lock().unwrap(), [12_900]);
+        calls.aside(0).unwrap();
+        assert_eq!(*told.lock().unwrap(), [12_900, 340], "a summary asks the run too");
+        calls.aside_uncounted(13_500);
+        calls.call(0, &|| summed.clone()).unwrap();
+        assert_eq!(*told.lock().unwrap(), [13_500, 12_900, 340]);
+        // Counts that came for the first two calls leave the summary and the newest call.
+        let why = calls.call(2, &|| summed.clone()).unwrap_err();
+        assert_eq!(*told.lock().unwrap(), [13_500, 4_400]);
+        assert!(why.contains("3 model calls") && calls.barred().is_some(), "{why}");
+
+        // A call whose request was refused is none of them, and what it would have sent is new
+        // again for the call after it.
+        let calls = LeanCalls { max: 5, goes_on: Arc::new(|_: &[u64]| true), made: Mutex::default() };
+        calls.call(0, &|| first.clone()).unwrap();
+        calls.call(0, &|| second.clone()).unwrap();
+        calls.refused();
+        assert_eq!(calls.made.lock().unwrap().uncounted(0), [12_900]);
+        calls.call(0, &|| third.clone()).unwrap();
+        assert_eq!(calls.made.lock().unwrap().uncounted(0), [12_900, 2_380]);
+        // The first of all, refused: nothing was sent that counts.
+        let calls = LeanCalls { max: 5, goes_on: Arc::new(|_: &[u64]| true), made: Mutex::default() };
+        calls.call(0, &|| first.clone()).unwrap();
+        calls.refused();
+        assert!(calls.made.lock().unwrap().uncounted(0).is_empty());
+        calls.call(0, &|| first.clone()).unwrap();
+        assert_eq!(calls.made.lock().unwrap().uncounted(0), [12_900]);
     }
 }

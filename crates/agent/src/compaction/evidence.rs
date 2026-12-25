@@ -323,7 +323,10 @@ Focus for this summary: {focus}"
                             complete.await?
                         };
                         if let Some(budget) = &writer.summary_budget {
-                            budget.usage(&usage);
+                            budget.usage(&usage, || {
+                                super::running::fixed_tokens(&system, &tools)
+                                    + messages.iter().map(message_tokens).sum::<u64>()
+                            });
                         }
                         Ok(reply)
                     });
