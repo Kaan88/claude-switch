@@ -4043,6 +4043,45 @@ fn a_command_too_long_to_save_is_offered_for_the_session() {
 }
 
 #[test]
+fn allowing_a_build_cache_on_the_card_keeps_the_command_in_the_sandbox() {
+    let dir = tempfile_dir("outside-cache");
+    let cache = tempfile_dir("outside-cache-folder");
+    let cache = claude_switch_agent::sandbox::validate_extra_writable_folder(&cache).unwrap();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("b1", "Bash", json!({"command": "echo built > built.txt", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.port.inner.lock().unwrap().session.rules().write().unwrap().auto = true;
+    pane.send(1, "m1", "Build it");
+    pane.until("b1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(card) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(card.covers.cache, None, "nothing was refused in the sandbox");
+    {
+        // As after a refusal: which caches a computer has is not for a test to say.
+        let mut inner = pane.port.inner.lock().unwrap();
+        let Ask::Permission(card) = &mut inner.status.asks[0] else { panic!() };
+        card.covers.cache = Some(cache.to_string_lossy().into_owned());
+    }
+    assert!(pane.port.send(Command::Permission { key: card.key, decision: Decision::AlwaysWide, message: None }));
+    pane.until("idle after the answer", |p| p.status.run == RunState::Idle && p.status.asks.is_empty());
+    let inner = pane.port.inner.lock().unwrap();
+    let allowed = claude_switch_agent::sandbox::validate_extra_writable_folder(&cache).unwrap();
+    let allowed = [allowed];
+    assert_eq!(*inner.meter.allow_folders.lock().unwrap(), allowed);
+    assert_eq!(inner.session.rules().read().unwrap().auto_writable, allowed);
+    assert!(inner.meter.always_outside.lock().unwrap().is_empty() && inner.meter.always.lock().unwrap().is_empty());
+    assert!(!dir.join("built.txt").exists(), "it did not run outside the sandbox");
+    drop(inner);
+    let told = model.model_requests().iter().any(|r| r.json().to_string().contains("again in the sandbox"));
+    assert!(told, "the agent is told the way on");
+}
+
+#[test]
 fn outside_sandbox_auto_prompt_offers_session_prefix_and_always_outside_and_refuses_shells() {
     let dir = tempfile_dir("outside-auto-prefix");
     let model = FakeModel::start(vec![

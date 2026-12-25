@@ -275,12 +275,12 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   tab in the tab's `⋯` menu or switched on in Settings › Native agent for the tab shown. Linux needs kernel 6.2 or later. On Linux and macOS, commands can read almost all your files, including browser profiles,
   SSH files and Switch's own settings and sessions, and can write in the project and shared
   temporary folders (such as `/tmp`), plus any extra build-cache folders you explicitly allow in
-  Settings › Native agent. If you allow network access, commands can send what they read and accept
-  incoming connections; turning auto mode off resets network access to off. On these two systems
-  commands can also change `.git` and the project's settings, and reach the sockets of services such
-  as Docker's. A command asks first when it looks dangerous, starts a program that reaches past the
-  sandbox (`docker`, `systemctl`, `kill`, `osascript`), names Switch's settings folder, or is to run
-  outside the sandbox. An ordinary saved command rule answers that question, but the command still runs in the sandbox. Refusals report a
+  Settings › Native agent. With full network access off, macOS commands may still reach
+  [known package and Git sites](NATIVE-WINDOWS-SANDBOX.md#the-site-list) and exact hosts you add.
+  Linux blocks the network. Windows Sandbox mode stays locked pending VM validation.
+  Full network access allows sending data anywhere and accepting connections. Turning auto mode off
+  resets network access. Commands that need outside services or touch private settings ask first.
+  A saved command rule does not by itself move a command outside the sandbox. Refusals report a
   structured platform-accurate explanation across foreground, background, timeout hand-over, and
   preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
   refusal card can save a separate "always run outside the sandbox" rule for each non-shell command
@@ -291,6 +291,57 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   lets through a script whose every command starts with an allowed prefix. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
   unavailable pending disposable-VM verification and owner approval; its availability check runs
   off the window thread only when a user first switches it on.
+- **What Sandbox mode asks about.** With network access on, WebFetch and WebSearch run unasked; MCP tools
+  always ask, as they run outside. A forced delete runs unasked where every path it names is written out
+  and lies inside the writable folders. It asks for the project folder itself, a protected file, a folder
+  with a repository in it, a path the script does not show, and a relative path after a change of folder,
+  unless `&&` alone joins the commands and the folder is there. It also asks where the script uses `xargs`. Programs that reach past the sandbox
+  (`docker`, `systemctl`, `osascript`) ask where they are run, not where a text has their name.
+- **What commands cannot change in Sandbox mode**, in the project and in the extra folders:
+  - `.git`, the hooks folder that `core.hooksPath` names (in the repository's, an included or your own
+    config) and included config files; and `.claude`, `.codex`, `.agents`, `.opencode`, `opencode.json`,
+    `.mcp.json`, `.vscode`, `.idea`, `.cargo`, `.husky`, `.githooks` and `.envrc`, as for the Write tool.
+    At the top these are protected before they exist. Deeper, what exists is; not the settings of installed
+    packages (`node_modules`), and a new one can be made there (on macOS no new `.git`). A folder with
+    more than a million files, or 512 of these, is refused: the command then has to run outside.
+  - So `git add` and `git commit` ask to run outside. Inside they are not safe: with the index writable, a
+    command can enter a folder of its own as a submodule, and the next `git status` outside runs the
+    `core.fsmonitor` program of that folder's config.
+  - **Linux** can protect a place only by closing the folders above it: the project folder, and each
+    folder that holds something protected. What a command does to ordinary files directly in these,
+    Switch does for it (make, change, rename, remove), so `sed -i` and lock files work. It refuses the
+    protected names, and those that make a folder a repository without a `.git` (`HEAD`, `objects`,
+    `refs`), for as long as any process of the command runs.
+  - Folders and links directly there a command cannot make, rename or remove (`mkdir dist`, `cargo clean`),
+    since Linux gives no rights to a new folder once a command runs. `target` and `node_modules` are made
+    before a command that runs Cargo or a Node package manager. The same goes for files when a process has
+    detached itself on a system that forbids looking into it.
+  - On Linux, Landlock blocks writes to protected file contents but does not block `chmod` inside
+    `.git`. A command can change permission bits, including whether a hook is executable. The Git
+    check includes hook permissions.
+  - On Linux no command can run in a project inside `/tmp`.
+  - Build caches you allowed, and the temporary folders, are not protected.
+- **Git outside, in Sandbox mode.** A command can still make a new repository in a subfolder, or put the
+  files of one there, and Git would run the programs its config names. The Git check runs only in Sandbox mode.
+  Before a Git command runs outside, Switch looks through the project and the extra folders. The card
+  names each repository that is new or changed since you approved it. Saved and session approvals
+  wait for that answer. Switch scans once for the decision and again just before launch. In a Linux
+  debug build a 66,970-entry project took 90–175 ms per scan across nine runs. Past a million entries
+  or ten seconds Switch explains the limit and asks each time. It covers Git, `gh` and scripts that mention Git. It cannot cover
+  Git in your own terminal or editor, nor programs that run Git by themselves, such as a build.
+- **Local services in Sandbox mode.** Linux blocks creating Unix sockets even for a program’s own
+  use. This can break Python 3.14 multiprocessing, `psql` over a local socket and Nix. The
+  `socketpair` call still works. The network switch does not change this. The Linux filter sees the socket
+  family, not the destination. A general socket grant would also expose Docker, D-Bus and SSH agents.
+  Commands that explicitly name a protected service such as Docker already ask for access and can
+  reach services inside the sandbox once approved. That approval permits other Unix sockets too.
+  On macOS project sockets work, but external services, the keychain and signals to other programs
+  are restricted. Before Linux 6.12 a command can end your other programs.
+- **Build caches.** Settings › Native agent offers the caches it finds (Cargo's build, `registry` and `git`
+  folders, npm, pip, Go, Gradle), each with one click. The card for a command that could not write to one
+  offers it too, and the agent then runs the command in the sandbox again. It holds for every tab. Code that
+  a command puts into a cache can later run outside the sandbox, when you or another project build with it.
+  `.cargo` as a whole cannot be added, and pnpm and uv are not offered, as programs run from their folders.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through

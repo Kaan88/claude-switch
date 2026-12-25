@@ -2507,6 +2507,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         covers: Covers {
             session: Some(SessionCommand::OutsidePrefixes(vec!["windows-ci".into()])),
             exact: vec![false],
+            cache: None,
         },
         message: Some("Runs outside the sandbox with network access.".into()),
         incomplete: false,
@@ -2528,6 +2529,26 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         "For this project. Also scripts whose every command starts with an allowed prefix."
     );
 
+    // A build cache it could not write to can be allowed instead, named whole; the choice is
+    // reached by the keyboard and sends its own decision.
+    let mut cached = outside_shell.clone();
+    let folder = "D:\\cargo-build";
+    cached.covers.cache = Some(folder.into());
+    let choices = layout::permission_choice_rows(&cached, 440.0, 1.0);
+    let row = &choices.rows[1];
+    assert!(
+        choices.scope_complete && row.hit == Hit::AlwaysWide && row.desc.contains("D:"),
+        "{} {}",
+        row.label,
+        row.desc
+    );
+    assert!(
+        row.label.contains("stay in the sandbox") && row.desc.contains("outside the sandbox"),
+        "{} {}",
+        row.label,
+        row.desc
+    );
+
     // A long prefix keeps "starting with" and is shown whole under both choices.
     let prefix = "some-very-long-tool-name-here subcommand".to_owned();
     let mut long = outside_shell.clone();
@@ -2547,7 +2568,8 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     several.subagent = Some("worker".into());
     several.native_scope = Some(NativeScope::OutsideShell { prefixes: both.clone() });
     several.save = both.clone();
-    several.covers = Covers { session: Some(SessionCommand::OutsidePrefixes(both)), exact: vec![false, false] };
+    several.covers =
+        Covers { session: Some(SessionCommand::OutsidePrefixes(both)), exact: vec![false, false], cache: None };
     let choices = layout::permission_choice_rows(&several, 260.0, 1.0);
     assert!(choices.scope_complete);
     for row in &choices.rows[1..3] {
@@ -2568,7 +2590,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         let mut exact = outside_shell.clone();
         exact.native_scope = Some(NativeScope::Shell);
         exact.save = vec!["git push origin feat".into()];
-        exact.covers = Covers { session: Some(SessionCommand::Exact { outside }), exact: vec![true] };
+        exact.covers = Covers { session: Some(SessionCommand::Exact { outside }), exact: vec![true], cache: None };
         let choices = layout::permission_choice_rows(&exact, 440.0, 1.0);
         assert_eq!(choices.rows[1].label, label);
         assert_eq!(choices.rows[2].label, "Always allow this exact command");
@@ -2576,7 +2598,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     let mut mixed = outside_shell.clone();
     mixed.native_scope = Some(NativeScope::Shell);
     mixed.save = vec!["git status".into(), "git push origin feat".into()];
-    mixed.covers = Covers { session: None, exact: vec![false, true] };
+    mixed.covers = Covers { session: None, exact: vec![false, true], cache: None };
     let choices = layout::permission_choice_rows(&mixed, 440.0, 1.0);
     let always = choices.rows.iter().find(|r| r.hit == Hit::AlwaysAllow).unwrap();
     assert_eq!(always.label, "Always allow commands starting with");

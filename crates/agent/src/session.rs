@@ -3267,7 +3267,7 @@ impl Session {
             let servers = self.inner.tools.servers_for(&call.id);
             let allows = |rules: &crate::rules::Rules| {
                 let servers = servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str()));
-                rules.allows_call(&config.cwd, &call.name, &call.input, servers)
+                crate::sandbox::scan::without_looks(|| rules.allows_call(&config.cwd, &call.name, &call.input, servers))
             };
             if state.recovered.contains(&call.id) && allows(&now) && !allows(before) {
                 state.recovered.remove(&call.id);
@@ -3283,6 +3283,10 @@ impl Session {
         }
         let Some(at) = state.asking.iter().position(|a| a == id) else { return false };
         if by_rule && state.recovered.contains(id) {
+            return false;
+        }
+        let git = self.inner.bash_approvals().held().git.get(id).cloned().unwrap_or_default();
+        if by_rule && !git.is_empty() {
             return false;
         }
         // The user may have come back to the card, or answered it, a moment before.
@@ -3308,12 +3312,11 @@ impl Session {
                     return false;
                 }
                 let server_fps = self.inner.tools.servers_for(id);
-                if !rules.allows_call(
-                    &config.cwd,
-                    &call.name,
-                    &call.input,
-                    server_fps.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
-                ) {
+                let servers = server_fps.iter().map(|(s, fp)| (s.as_str(), fp.as_str()));
+                let allowed = crate::sandbox::scan::without_looks(|| {
+                    rules.allows_call(&config.cwd, &call.name, &call.input, servers)
+                });
+                if !allowed {
                     // The user allowed it for the session on another card, the chat's or a
                     // subagent's: that is their answer to this one too.
                     let (scope, session) = {
@@ -3428,6 +3431,10 @@ impl Session {
         if matches!(effective_answer, Answer::Once | Answer::ForSession)
             && let Some((scope, prefixes)) = scope
         {
+            if by == By::User {
+                let file = self.inner.config.rules.read().unwrap().approved_repositories.clone();
+                crate::sandbox::trust::approve(&git.repositories, file.as_deref());
+            }
             let mut approvals = self.inner.bash_approvals().held();
             if effective_answer == Answer::ForSession {
                 approvals.session.held().add(scope.clone(), prefixes);
@@ -3464,24 +3471,55 @@ impl Session {
         self.inner.bash_approvals().held().waiting.get(id).map(crate::bash_approval::Scope::label)
     }
 
+    /// The folder that the command of the waiting call `id` could not write to when it ran in the
+    /// sandbox this turn. Its output named it, so it proves nothing.
+    pub fn refused_folder(&self, id: &str) -> Option<std::path::PathBuf> {
+        let approvals = self.inner.bash_approvals();
+        let approvals = approvals.held();
+        let scope = approvals.waiting.get(id).filter(|scope| scope.is_outside_in_auto())?;
+        approvals.refused_folders.get(&scope.key()).cloned()
+    }
+
     /// Cached one-line reason why the waiting call `id` asked, produced when the approval check ran.
     pub fn ask_reason(&self, id: &str) -> Option<String> {
         self.inner.ask_reasons.lock().unwrap().get(id).cloned()
     }
 
     /// Recomputes cached ask reasons for calls still waiting after rules changed.
+    /// On the window's thread, so no folder is looked through: a card that depends on that keeps
+    /// asking, for the reason it had.
     pub fn refresh_ask_reasons(&self) {
+        self.refresh_ask_reasons_after(|| {});
+    }
+
+    /// `looked` runs between the look at the waiting calls and the change of their reasons.
+    fn refresh_ask_reasons_after(&self, looked: impl FnOnce()) {
         let pending = self.inner.store.read(crate::approval::pending);
-        let rules = self.inner.config.rules.read().unwrap();
-        let mut map = self.inner.ask_reasons.lock().unwrap();
-        map.clear();
-        for ask in pending {
-            if let Some(reason) =
-                rules.card_reason(&self.inner.config.cwd, crate::command_safety::Shell::here(), &ask.name, &ask.input)
-            {
-                map.insert(ask.id, reason);
+        // Which repositories are new does not follow from the rules. Taken before the reasons: the
+        // approval step locks these two in that order.
+        let git: std::collections::HashSet<String> = {
+            let approvals = self.inner.bash_approvals().held();
+            approvals.git.iter().filter(|(_, git)| !git.is_empty()).map(|(id, _)| id.clone()).collect()
+        };
+        let rules = self.inner.config.rules.read().unwrap().clone();
+        let shell = crate::command_safety::Shell::here();
+        let mut fresh = HashMap::new();
+        for ask in pending.iter().filter(|ask| !git.contains(&ask.id)) {
+            let why = crate::sandbox::scan::without_looks(|| {
+                rules.card_reason(&self.inner.config.cwd, shell, &ask.name, &ask.input)
+            });
+            if let Some(why) = why {
+                fresh.insert(ask.id.clone(), why);
             }
         }
+        looked();
+        // A turn goes on meanwhile: a call that came since keeps its reason, and so does one that
+        // depends on a repository since.
+        let approvals = self.inner.bash_approvals().held();
+        let by_git = |id: &str| approvals.git.get(id).is_some_and(|git| !git.is_empty());
+        let mut map = self.inner.ask_reasons.lock().unwrap();
+        map.retain(|id, _| by_git(id) || !pending.iter().any(|ask| ask.id == *id));
+        map.extend(fresh.into_iter().filter(|(id, _)| !by_git(id)));
     }
 
     fn approved_read_target_for_call(
@@ -5475,6 +5513,20 @@ mod tests {
         let fork = s.fork_preview("fork".into(), &prompt.unwrap(), wake).unwrap();
         let shared = |s: &Session| s.inner.config.session_approvals.clone().unwrap();
         assert!(!Arc::ptr_eq(&shared(&s), &shared(&fork)));
+    }
+
+    #[test]
+    fn a_card_that_comes_while_the_reasons_are_renewed_keeps_its_repository_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(Vec::new());
+        let s = Session::open("s", config_in(dir.path(), &model), Conversation::empty(), Arc::new(|| ())).unwrap();
+        s.refresh_ask_reasons_after(|| {
+            // As the approval step does it for a Git call.
+            let unknown = crate::sandbox::trust::Unknown { not_whole: Some("too deep".into()), ..Default::default() };
+            s.inner.bash_approvals().held().git.insert("new".into(), unknown);
+            s.inner.ask_reasons.lock().unwrap().insert("new".into(), "repositories".into());
+        });
+        assert_eq!(s.ask_reason("new").as_deref(), Some("repositories"));
     }
 
     #[test]

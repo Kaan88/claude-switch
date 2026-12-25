@@ -9,6 +9,9 @@
 - OpenCode tabs have been removed. Save any unsent OpenCode drafts before updating. Switch skips those tabs silently and keeps previously converted native chats. OpenCode can still write summaries and search answers and run workers.
 - Native tabs let you review and discard unfinished answers from the tab menu before restarting for an update.
 
+- Native Sandbox mode protects Git metadata, worktrees and project settings. It asks before Git runs outside against new repositories and before deletes whose scope is uncertain. You can grant a build cache separately.
+- On macOS, sandboxed commands with full network access off can reach known package and Git sites and up to 64 exact hosts you add. Linux keeps the network off in that mode. Windows Sandbox mode stays locked.
+
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
 
 - Native subagent cards show the effort chosen for the task, including after a resume or restart.

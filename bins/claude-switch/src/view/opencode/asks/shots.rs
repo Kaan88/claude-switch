@@ -362,7 +362,7 @@ fn command_scope_asks() -> Vec<(&'static str, Ask)> {
             resources: vec![command.into()],
             save: save.iter().map(|s| (*s).to_owned()).collect(),
             for_session: true,
-            covers: Covers { session: Some(session), exact: exact.to_vec() },
+            covers: Covers { session: Some(session), exact: exact.to_vec(), cache: None },
             message: Some("Auto mode needs your approval to run this command.".into()),
             incomplete: false,
         })
@@ -386,7 +386,25 @@ fn command_scope_asks() -> Vec<(&'static str, Ask)> {
         message: Some("Writes outside the working folder.".into()),
         incomplete: false,
     });
+    let cached = |ask: Ask| match ask {
+        Ask::Permission(mut card) => {
+            card.covers.cache = Some("D:\\cargo-build".into());
+            Ask::Permission(card)
+        }
+        form => form,
+    };
     vec![
+        (
+            "Outside: a build cache it could not write to",
+            cached(ask(
+                "f",
+                "cargo test -p core",
+                Some(NativeScope::OutsideShell { prefixes: vec!["cargo test".into()] }),
+                &["cargo test"],
+                SessionCommand::OutsidePrefixes(vec!["cargo test".into()]),
+                &[false],
+            )),
+        ),
         (
             "Outside: prefix",
             ask(

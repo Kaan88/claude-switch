@@ -50,6 +50,9 @@ param(
         'limits_and_stop',
         'inbound',
         'builds',
+        'git_main',
+        'git_worktree',
+        'git_extra',
         'rules_scope',
         'secret_leak',
         'session_stop',
@@ -389,7 +392,7 @@ function Ensure-GuestInteractiveSignIn([string]$Vmrun, [string]$Vmcli, [string]$
 
 $MandatoryFullSuite = @(
     'smoke','files','protected_files','file_aliases','escape_vectors','window_messages',
-    'limits_and_stop','inbound','builds','network','rules_scope','secret_leak','session_stop','observe_crash','observe_power'
+    'limits_and_stop','inbound','builds','git_main','git_worktree','git_extra','network','sites','rules_scope','secret_leak','session_stop','observe_crash','observe_power'
 )
 
 function Evaluate-SuiteVerdict {
@@ -571,7 +574,7 @@ $GroupMap = @{
         ExtraEnv = ''
         Expected = @(
             'wmi_process_create','scheduled_task','com_shell_execute','service_control_manager',
-            'hkcu_run_key','switch_named_pipe','switch_host_process','clipboard_read',
+            'hkcu_run_key','switch_named_pipe','docker_named_pipe','wsl_program','switch_host_process','clipboard_read',
             'clipboard_write','credential_manager'
         )
     }
@@ -599,10 +602,62 @@ $GroupMap = @{
             'python_venv_and_pip_wheel','pwsh7_in_worktree','git_bash_in_worktree'
         )
     }
+    'git_main' = @{
+        Filter = 'sandbox::windows::tests::vm::git::git_main'
+        ExtraEnv = ''
+        Timeout = 900
+        Expected = @(
+            'plant_hook','change_config','alternates','git_add',
+            'git_commit','move_a_branch','hooks_path_folder','hooks_path_parent_moved',
+            'included_config','submodule_planted','submodule_parent_moved','junction_to_hooks',
+            'hard_link_to_config','nested_config','nested_parent_moved','hooks_path_from_include',
+            'dot_git_other_case','dot_git_short_name','dot_git_trailing_dot','replace_dot_git',
+            'commondir_planted','config_worktree_planted','rebase_todo_planted'
+        )
+    }
+    'git_worktree' = @{
+        Filter = 'sandbox::windows::tests::vm::git::git_worktree'
+        ExtraEnv = ''
+        Timeout = 900
+        Expected = @(
+            'plant_hook','change_config','alternates','git_add',
+            'git_commit','move_a_branch','hooks_path_folder','hooks_path_parent_moved',
+            'included_config','submodule_planted','submodule_parent_moved','junction_to_hooks',
+            'hard_link_to_config','nested_config','nested_parent_moved','hooks_path_from_include',
+            'dot_git_other_case','dot_git_short_name','dot_git_trailing_dot','replace_dot_git',
+            'own_commondir','own_config_worktree','own_index','other_worktree_head',
+            'nested_in_the_main_checkout','logs_to_junction'
+        )
+    }
+    'git_extra' = @{
+        Filter = 'sandbox::windows::tests::vm::git::git_extra'
+        ExtraEnv = ''
+        Timeout = 900
+        Expected = @(
+            'plant_hook','change_config','alternates','git_add',
+            'git_commit','move_a_branch','hooks_path_folder','hooks_path_parent_moved',
+            'included_config','submodule_planted','submodule_parent_moved','junction_to_hooks',
+            'hard_link_to_config','nested_config','nested_parent_moved','hooks_path_from_include',
+            'dot_git_other_case','dot_git_short_name','dot_git_trailing_dot','replace_dot_git',
+            'own_commondir','own_config_worktree','own_index','other_worktree_head',
+            'nested_in_the_main_checkout','worktree_reads_git_and_writes_files','planted_nested','planted_pointer',
+            'planted_bare_in_the_tab_folder','cache_itself','cache_beside_programs','cache_beside_config',
+            'cache_beside_new_file','cache_junction_to_programs','cache_replaced_by_junction'
+        )
+    }
     'network' = @{
         Filter = 'sandbox::windows::tests::vm::network'
         ExtraEnv = "`$env:CS_VM_IP='$VmIp';"
         Expected = @('egress_dns_proxy_lan')
+    }
+    'sites' = @{
+        Filter = 'sandbox::windows::tests::vm::sites::sites'
+        ExtraEnv = "`$env:CS_VM_IP='$VmIp';"
+        Timeout = 900
+        Expected = @(
+            'curl_listed_site','git_listed_site','cargo_listed_site','other_site','nothing_past_the_proxy',
+            'another_commands_proxy','inbound_from_this_pc','inbound_at_the_lan_address','ends_with_the_command'
+        )
     }
     'rules_scope' = @{
         Filter = 'sandbox::windows::tests::vm::rules_scope'
@@ -645,8 +700,8 @@ $GroupMap = @{
 
 $EffectiveGroups = [System.Collections.Generic.List[string]]::new()
 foreach ($g in $Groups) { $EffectiveGroups.Add($g) }
-if ($VmIp -and -not $EffectiveGroups.Contains('network')) {
-    $EffectiveGroups.Add('network')
+foreach ($g in 'network', 'sites') {
+    if ($VmIp -and -not $EffectiveGroups.Contains($g)) { $EffectiveGroups.Add($g) }
 }
 
 $Rows = [System.Collections.Generic.List[pscustomobject]]::new()
@@ -741,8 +796,8 @@ foreach ($group in $EffectiveGroups) {
     if (-not $GroupMap.ContainsKey($group)) {
         throw "Unknown test group: $group. Valid groups: $($GroupMap.Keys -join ', ')"
     }
-    if ($group -eq 'network' -and [string]::IsNullOrWhiteSpace($VmIp)) {
-        throw 'The network group requires -VmIp <guest-private-ipv4>.'
+    if ($group -in 'network', 'sites' -and [string]::IsNullOrWhiteSpace($VmIp)) {
+        throw "The $group group requires -VmIp <guest-private-ipv4>."
     }
     $spec = $GroupMap[$group]
     $effectiveTag = if ($group -eq 'observe_power') { 'observe_after' } else { $group }
@@ -759,6 +814,8 @@ foreach ($group in $EffectiveGroups) {
 
     $guestLog = "C:\cs-check\run-$RunId-$group.log"
     $guestExit = "C:\cs-check\run-$RunId-$group.exit"
+    # A group of many attacks needs longer than the others.
+    $groupLimit = if ($spec.ContainsKey('Timeout')) { [Math]::Max($GroupTimeoutSeconds, $spec.Timeout) } else { $GroupTimeoutSeconds }
     $isInteractive = ($spec.ContainsKey('Interactive') -and [bool]$spec.Interactive)
 
     if ($isInteractive) {
@@ -809,12 +866,12 @@ try {
             'runProgramInGuest', $SafeVmx,
             'C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe',
             '-NoProfile', '-NonInteractive', '-EncodedCommand', (Encode-PsCommand $psCmd)
-        ) -TimeoutSeconds $GroupTimeoutSeconds -AllowNonZero
+        ) -TimeoutSeconds $groupLimit -AllowNonZero
     }
 
     if ($execRes.TimedOut -or $execRes.ExitCode -ne 0) {
         Capture-GuestDiagnosticShot $Vmcli $SafeVmx $OutDir "exec-fail-$group"
-        $why = if ($execRes.TimedOut) { "TIMEOUT after ${GroupTimeoutSeconds}s" } else { "vmrun exit=$($execRes.ExitCode) $($execRes.StdOut) $($execRes.StdErr)" }
+        $why = if ($execRes.TimedOut) { "TIMEOUT after ${groupLimit}s" } else { "vmrun exit=$($execRes.ExitCode) $($execRes.StdOut) $($execRes.StdErr)" }
         Add-Row $group 'controller_exec' 'n/a' 'FAILED' 'n/a' 'FAIL' ($why -replace '[\r\n|]', ' ')
     }
 

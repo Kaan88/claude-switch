@@ -376,6 +376,17 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
     };
     push(&mut rows, Hit::AllowOnce, FocusTarget::AllowOnce, "Allow once".into(), String::new());
     let mut scope_complete = true;
+    if let Some(folder) = &perm.covers.cache {
+        let (scope, complete) = scope_text("Folder:", std::slice::from_ref(folder), &[], text_w, scale);
+        scope_complete = complete;
+        push(
+            &mut rows,
+            Hit::AlwaysWide,
+            FocusTarget::AlwaysWide,
+            "Always allow writing to this build cache and stay in the sandbox".into(),
+            format!("{scope}\n{}", claude_switch_agent::sandbox::caches::SHARED),
+        );
+    }
     if perm.for_session {
         use crate::opencode_chat::types::{NativeScope, SessionCommand};
         let mut desc = String::new();
@@ -385,7 +396,7 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                 if display.starts_with("worktree ") || display.starts_with("repository ") {
                     let (scope, complete) =
                         scope_text("Everything in:", std::slice::from_ref(folder), &[], text_w, scale);
-                    scope_complete = complete;
+                    scope_complete &= complete;
                     desc = scope;
                 }
                 format!("Allow edits in {} for this session", escape_visible(display))
@@ -396,7 +407,7 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
             }
             (Some(NativeScope::WebFetch { domain }), _) => {
                 let (scope, complete) = scope_text("Domain:", std::slice::from_ref(domain), &[], text_w, scale);
-                scope_complete = complete;
+                scope_complete &= complete;
                 desc = scope;
                 "Allow this domain for this session".into()
             }
@@ -413,7 +424,7 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                 }
                 _ => {
                     let (scope, complete) = scope_text("Starting with:", prefixes, &[], text_w, scale);
-                    scope_complete = complete;
+                    scope_complete &= complete;
                     desc = scope;
                     let these = if prefixes.len() == 1 { "this" } else { "these" };
                     format!("Allow commands starting with {these}, outside the sandbox, for this session")
