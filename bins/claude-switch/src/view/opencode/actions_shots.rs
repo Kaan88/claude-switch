@@ -85,6 +85,7 @@ fn base_status() -> Status {
             id: "claude-sonnet-4".into(),
             name: "Claude Sonnet 4".into(),
             variants: vec!["low".into(), "high".into()],
+            hidden_alias: false,
             default_variant: None,
         }],
         commands: vec![

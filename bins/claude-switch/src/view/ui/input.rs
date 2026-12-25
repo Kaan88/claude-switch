@@ -71,6 +71,15 @@ impl Ui {
         }
     }
 
+    /// `row` was opened or closed. What is on screen stays where it is, also at the end, which
+    /// the view follows again once the reader is there (`layout`).
+    pub(super) fn folded(&mut self, row: Id) {
+        self.cache = None;
+        self.motion.cancel_follow();
+        self.follow.pause();
+        self.refollow = Some(row);
+    }
+
     fn scroll_press(&mut self, x: f32, y: f32) -> bool {
         let Some(surface) = self.scroll_surface(x, y) else { return false };
         let offset = match surface {
@@ -386,13 +395,14 @@ impl Ui {
                 if !self.expanded.remove(&id) {
                     self.expanded.insert(id);
                 }
-                self.cache = None;
+                self.folded(Id::Group(id));
             }
             Action::Tool(id) => {
                 if !self.tool_expanded.remove(&id) {
                     self.tool_expanded.insert(id);
                 }
-                self.cache = None;
+                self.find_leaves_open(id);
+                self.folded(Id::Tool(id));
             }
             Action::Agent(id) if m.native_children.is_some() => return Release::ViewChild(Some(id)),
             Action::Back if m.native_children.is_some() => return Release::ViewChild(None),

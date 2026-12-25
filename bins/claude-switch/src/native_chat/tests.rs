@@ -81,6 +81,7 @@ fn a_native_tab_receives_picture_support_from_its_model_lookup() {
             id: "claude-sonnet-4-5".into(),
             name: "Claude Sonnet".into(),
             variants: vec![],
+            hidden_alias: false,
             default_variant: None,
             images: None,
         },
@@ -416,7 +417,7 @@ fn the_context_counts_cached_tokens_once_and_one_call_at_a_time() {
     let mut pane = open(&model, &dir);
     let meter = pane.port.inner.lock().unwrap().meter.clone();
     let total = |b: crate::opencode_chat::panels::TokenBreakdown| {
-        b.input + b.output + b.reasoning + b.cache_read + b.cache_write
+        b.input + b.output + b.reasoning.unwrap_or(0) + b.cache_read + b.cache_write
     };
     let tokens =
         |pane: &Pane| (pane.status.panels.context.tokens, meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
@@ -2460,6 +2461,56 @@ fn a_priced_model_adds_up_its_estimated_cost() {
     pane.send(2, "msg-2", "Two");
     pane.until("second", |p| p.status.run == RunState::Idle && p.items.len() >= 4);
     assert_eq!(pane.status.panels.context.total_cost_nanos, 2 * first, "the session's sum");
+}
+
+#[test]
+fn native_subagent_spend_counts_its_own_model_without_changing_context() {
+    let dir = crate::testing::Scratch::created("native-child-cost");
+    let root = "claude-sonnet-4-5";
+    let child = "claude-haiku-4-5";
+    let task = |id, input| fake::anthropic_turn(&[], &[Call(id, "Task", input)], Tokens::default());
+    let spent = Tokens { input: 2_000, output: 20, ..Tokens::default() };
+    let parent_spent = Tokens { input: 350, output: 10, ..Tokens::default() };
+    let model = FakeModel::start(vec![
+        task("one", json!({"description":"Read","prompt":"first","model":child})),
+        fake::anthropic_turn(&["first result"], &[], spent),
+        fake::anthropic_turn(&["done"], &[], parent_spent),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), root);
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    config.subagent_models = vec![child.into()];
+    let session = Session::open("native-child-cost", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: root.into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    let price = |model, n: Tokens, calls| {
+        let u = claude_switch_agent::Usage { input: n.input, output: n.output, calls, ..Default::default() };
+        (claude_switch_agent::probe::estimate_cost("anthropic", model, &u).unwrap() * 1e9).round() as u64
+    };
+    let parent_price = price(root, parent_spent, 2);
+    let child_price = price(child, spent, 1);
+    for turn in 1..=2 {
+        pane.send(turn, &format!("turn-{turn}"), "Go on");
+        pane.until("answered", |p| p.status.run == RunState::Idle && p.status.turn_number >= turn);
+        let c = &pane.status.panels.context;
+        assert_eq!(c.descendant_count, 1, "the same Task is only one child");
+        assert_eq!(c.descendant_cost_nanos, turn * child_price);
+        assert_eq!(c.root_cost_nanos, turn * parent_price);
+        assert_eq!(c.total_cost_nanos, turn * (parent_price + child_price));
+        assert_eq!(c.tokens, Some(180), "child tokens do not fill the parent's context");
+        if turn == 1 {
+            let id = &pane.status.panels.children[0].id;
+            model.push(task("two", json!({"description":"Check","prompt":"again","resume":id})));
+            model.push(fake::anthropic_turn(&["second result"], &[], spent));
+            model.push(fake::anthropic_turn(&["done"], &[], parent_spent));
+        }
+    }
 }
 
 #[test]

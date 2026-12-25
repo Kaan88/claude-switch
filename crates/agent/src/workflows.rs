@@ -348,6 +348,7 @@ struct Seen {
 struct SavedUsage {
     input: u64,
     output: u64,
+    reasoning: Option<u64>,
     cache_read: Option<u64>,
     cache_write: Option<u64>,
     calls: u32,
@@ -358,6 +359,7 @@ impl From<Usage> for SavedUsage {
         SavedUsage {
             input: u.input,
             output: u.output,
+            reasoning: u.reasoning,
             cache_read: u.cache_read,
             cache_write: u.cache_write,
             calls: u.calls,
@@ -367,7 +369,14 @@ impl From<Usage> for SavedUsage {
 
 impl From<SavedUsage> for Usage {
     fn from(u: SavedUsage) -> Self {
-        Usage { input: u.input, output: u.output, cache_read: u.cache_read, cache_write: u.cache_write, calls: u.calls }
+        Usage {
+            input: u.input,
+            output: u.output,
+            reasoning: u.reasoning,
+            cache_read: u.cache_read,
+            cache_write: u.cache_write,
+            calls: u.calls,
+        }
     }
 }
 

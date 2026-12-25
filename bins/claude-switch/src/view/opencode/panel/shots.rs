@@ -135,7 +135,7 @@ fn sample_panels() -> PanelSnapshot {
             step_breakdown: Some(TokenBreakdown {
                 input: 12_400,
                 output: 3_100,
-                reasoning: 800,
+                reasoning: Some(800),
                 cache_read: 24_000,
                 cache_write: 2_000,
             }),
@@ -160,7 +160,7 @@ fn sample_panels() -> PanelSnapshot {
             McpServer {
                 name: "postgres".into(),
                 title: None,
-                status: McpStatus::Failed("Connection refused on 5432".into()),
+                status: McpStatus::Failed("Connection refused on 5432".into(), 17),
             },
             McpServer { name: "slack".into(), title: Some("Slack".into()), status: McpStatus::Disabled },
         ]),
@@ -193,6 +193,7 @@ fn sample_pane() -> OpenCodePane {
             id: "claude-sonnet-4".into(),
             name: "Claude Sonnet 4".into(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
         }],
         loaded: true,
@@ -399,6 +400,40 @@ fn other_jobs_is_reachable_in_agents_even_when_the_chat_has_no_jobs() {
     render_pane(&mut pane, true);
     let r = pane.panel.hits.iter().find(|(_, h)| *h == PanelHit::OtherJobs).expect("Other jobs").0;
     assert_eq!(click_panel(&mut pane, r.cx(), r.cy()), Some(PanelEvent::OtherJobs));
+}
+
+#[test]
+fn native_mcp_retry_button_targets_only_the_displayed_failure() {
+    use crate::opencode_chat::panels::PanelRequest;
+    let mut pane = sample_pane();
+    pane.drain();
+    pane.set_native();
+    pane.set_panel_open(true);
+    render_at(&mut pane, true, 1800., 1.);
+    let buttons: Vec<_> =
+        pane.panel.hits.iter().filter_map(|(r, h)| matches!(h, PanelHit::RetryMcp(..)).then_some(*r)).collect();
+    assert_eq!(buttons.len(), 1, "only the failed server has a Retry button");
+    let (x, y) = (buttons[0].cx(), buttons[0].cy());
+    assert_eq!(
+        click_panel(&mut pane, x, y),
+        Some(PanelEvent::Command(Command::Panel(PanelRequest::RetryMcp { name: "postgres".into(), generation: 17 })))
+    );
+    let McpLoadState::Ready(servers) = &mut pane.status.panels.mcp else { panic!("MCP servers") };
+    servers.iter_mut().find(|s| s.name == "postgres").unwrap().status = McpStatus::Pending;
+    assert_eq!(click_panel(&mut pane, x, y), Some(PanelEvent::Redraw));
+}
+
+#[test]
+fn native_details_prefers_tasks_but_keeps_the_users_page() {
+    let mut pane = worker_pane();
+    pane.set_native();
+    assert!(!pane.status.panels.todos.is_empty());
+    assert_eq!(pane.panel.selected(&pane.status.panels), Side::Tasks);
+    pane.panel.open_tab(Side::Shells);
+    assert_eq!(pane.panel.selected(&pane.status.panels), Side::Shells);
+    pane.panel.side = None;
+    pane.status.panels.todos.clear();
+    assert_eq!(pane.panel.selected(&pane.status.panels), Side::Agents);
 }
 
 #[test]

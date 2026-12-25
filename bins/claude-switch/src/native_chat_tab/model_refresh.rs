@@ -727,6 +727,7 @@ mod tests {
                     window: claude_switch_core::config::ModelWindow { typed: Some(123_456), ..Default::default() },
                     efforts: Vec::new(),
                     image_input: None,
+                    gateway_provider: None,
                     default_effort: None,
                 },
                 NativeModel { id: "removed-model".into(), ..NativeModel::default() },
@@ -753,6 +754,7 @@ mod tests {
                 },
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             },
             NativeModel {
@@ -760,6 +762,7 @@ mod tests {
                 window: claude_switch_core::config::ModelWindow { reported: Some(250_000), ..Default::default() },
                 efforts: vec!["low".into(), "high".into()],
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             },
             NativeModel {
@@ -1767,6 +1770,7 @@ mod tests {
             generation,
             at: t0,
             result: Some(Ok(ModelRead {
+                kept: Vec::new(),
                 base_windows: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "static-catalogue-model".into(),
@@ -1774,6 +1778,7 @@ mod tests {
                     live_window: false,
                     efforts: Vec::new(),
                     image_input: None,
+                    gateway_provider: None,
                     default_effort: None,
                 }],
                 fallback: true,

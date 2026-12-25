@@ -115,6 +115,9 @@ pub struct Usage {
     /// `cache_read_input_tokens` and `cache_write_input_tokens` are subsets of this.
     pub input_tokens: Option<i64>,
     pub output_tokens: Option<i64>,
+    /// The reasoning subset of output_tokens, when reported separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<i64>,
     pub total_tokens: Option<i64>,
     pub cache_read_input_tokens: Option<i64>,
     pub cache_write_input_tokens: Option<i64>,
@@ -145,6 +148,7 @@ impl Add for Usage {
                 other.cache_write_input_tokens,
             ),
         )
+        .with_reasoning_tokens(sum_optionals(self.reasoning_tokens, other.reasoning_tokens))
     }
 }
 
@@ -174,10 +178,16 @@ impl Usage {
         Self {
             input_tokens,
             output_tokens,
+            reasoning_tokens: None,
             total_tokens: calculated_total,
             cache_read_input_tokens: None,
             cache_write_input_tokens: None,
         }
+    }
+
+    pub fn with_reasoning_tokens(mut self, reasoning_tokens: Option<i64>) -> Self {
+        self.reasoning_tokens = reasoning_tokens.filter(|count| *count >= 0);
+        self
     }
 
     pub fn with_cache_tokens(

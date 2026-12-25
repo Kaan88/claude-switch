@@ -1669,6 +1669,7 @@ pub(super) fn reset_changed_windows(st: &mut AppState, i: usize, old: &str) {
         for model in &mut endpoint.models {
             model.window = Default::default();
             model.image_input = None;
+            model.gateway_provider = None;
         }
         let slot = st.native_page.endpoint_slots[&endpoint.name];
         st.native_page.window_edits.retain(|(index, _), _| *index != slot);
@@ -2468,6 +2469,7 @@ mod tests {
         st.native_page.model_job_endpoint = Some((snapshot.clone(), slot, generation));
         let job = Job::start(st.wake_fn(), |_, _| {
             Done::Models(Ok(claude_switch_agent::probe::ModelRead {
+                kept: Vec::new(),
                 base_windows: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "old-model".into(),
@@ -2475,6 +2477,7 @@ mod tests {
                     live_window: true,
                     efforts: Vec::new(),
                     image_input: None,
+                    gateway_provider: None,
                     default_effort: None,
                 }],
                 fallback: false,
@@ -2686,6 +2689,7 @@ mod tests {
                 window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             }],
             cold_minutes: None,
@@ -3258,6 +3262,7 @@ mod tests {
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }];
         assert!(owns(GOAL_REVIEWER));
@@ -3540,6 +3545,7 @@ mod tests {
         let before = st.config.native_agent.endpoints[0].models.clone();
         let fallback = Job::start(st.wake_fn(), |_, _| {
             Done::Models(Ok(claude_switch_agent::probe::ModelRead {
+                kept: Vec::new(),
                 base_windows: Default::default(),
                 fallback: true,
                 models: vec![claude_switch_agent::providers::listed("openai", "gpt-5")],
@@ -3632,6 +3638,22 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_address_or_format_forgets_the_gateway_backend() {
+        let model = claude_switch_agent::fake::FakeModel::start(vec![]);
+        let (mut st, _) = real_state("address-backend", &model);
+        let changes = [(URL, Value::Text("http://localhost:7123/v1".into())), (FORMAT, Value::Choice(0))];
+        for (part, value) in changes {
+            st.config.native_agent.endpoints[0].models[0].gateway_provider =
+                Some(claude_switch_core::config::GatewayProvider::Claude);
+            assert!(st.native_models()[0].2.hidden_alias);
+            apply(&mut st, id(0, part), Some(value));
+            let shown = st.native_models()[0].2.clone();
+            assert_eq!((shown.name.as_str(), shown.hidden_alias), ("sonnet", false), "another server's own model");
+            assert_eq!(st.config.native_agent.endpoints[0].models[0].gateway_provider, None);
+        }
+    }
+
+    #[test]
     fn context_windows_take_numbers_and_empty() {
         let mut st = demo();
         add_one(&mut st, "Claude", "http://gw", 1);
@@ -3640,6 +3662,7 @@ mod tests {
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
@@ -3714,6 +3737,7 @@ mod tests {
                 },
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             }],
             "typed wins"

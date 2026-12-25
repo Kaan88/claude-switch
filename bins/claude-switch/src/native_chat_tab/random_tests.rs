@@ -602,6 +602,7 @@ fn model_info(id: &str) -> NativeModel {
         window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     }
 }

@@ -119,9 +119,38 @@ impl ModelWindow {
     }
 }
 
+/// The backend that serves a route in the model gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayProvider {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl GatewayProvider {
+    pub fn from_wire(provider: &str) -> Option<Self> {
+        match provider {
+            "Claude" => Some(Self::Claude),
+            "Codex" => Some(Self::Codex),
+            "Antigravity" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Model {
-    /// The id as the gateway lists it.
+    /// None for other endpoints and lists saved before Switch read gateway metadata.
+    pub gateway_provider: Option<GatewayProvider>,
+    /// The id as the endpoint lists it.
     pub id: String,
     pub window: ModelWindow,
     /// The effort levels the endpoint lists for it (`low` ... `max`), in its order; empty: the
@@ -839,6 +868,7 @@ pub(super) fn read_models(v: &Value) -> Vec<Model> {
         // Absent in old files; only a level the agent knows is kept.
         let default_effort = m["defaultEffort"].as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned);
         models.push(Model {
+            gateway_provider: m["gatewayProvider"].as_str().and_then(GatewayProvider::from_wire),
             id: id.to_owned(),
             window,
             efforts,
@@ -853,11 +883,15 @@ pub(super) fn models_json(models: &[Model]) -> Value {
     models
         .iter()
         .map(|m| {
-            json!({
+            let mut row = json!({
                 "id": m.id, "contextWindow": m.window.legacy(), "manualWindow": m.window.typed.is_some(),
                 "reportedWindow": m.window.reported, "clearedWindow": m.window.cleared, "efforts": m.efforts,
                 "defaultEffort": m.default_effort, "imageInput": m.image_input
-            })
+            });
+            if let Some(provider) = m.gateway_provider {
+                row["gatewayProvider"] = json!(provider.label());
+            }
+            row
         })
         .collect()
 }
@@ -1691,6 +1725,7 @@ mod tests {
                         window: crate::config::ModelWindow { typed: Some(1_000_000), ..Default::default() },
                         efforts: vec!["low".into(), "max".into()],
                         image_input: Some(false),
+                        gateway_provider: Some(GatewayProvider::Claude),
                         default_effort: Some("high".into()),
                     }],
                     cold_minutes: Some(55),
@@ -1708,6 +1743,7 @@ mod tests {
                         window: Default::default(),
                         efforts: Vec::new(),
                         image_input: None,
+                        gateway_provider: None,
                         default_effort: None,
                     }],
                     cold_minutes: None,
@@ -1755,6 +1791,7 @@ mod tests {
                 window: Default::default(),
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None
             }]
         );

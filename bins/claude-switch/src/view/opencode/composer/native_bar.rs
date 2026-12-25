@@ -97,21 +97,38 @@ struct PlannedChip {
     is_own: bool,
 }
 
+/// A model's name in the `/model` shortcuts, and on the bar while the effort has its own button.
+pub(in crate::view::opencode) fn short_model_name(id: &str, name: &str) -> String {
+    let (model, backend) = short_model_parts(id, name);
+    model + backend
+}
+
+/// The short name, and the gateway's backend as `name` has it after the id. Only the id is
+/// shortened: with the backend after it, the version would lose its last digit.
+fn short_model_parts<'a>(id: &str, name: &'a str) -> (String, &'a str) {
+    let (model, backend) = match name.strip_prefix(id) {
+        Some(rest) if rest.starts_with(" · ") => (id, rest),
+        _ if name.is_empty() => (id, ""),
+        _ => (name, ""),
+    };
+    let short = model.starts_with("claude-") || model.starts_with("Demo ");
+    (if short { compact_model(model) } else { model.to_owned() }, backend)
+}
+
 pub(super) fn native_model_label(status: &Status, separate_effort: bool) -> String {
     let Some(cur) = &status.model else {
         return "Model ▾".into();
     };
-    let raw = current_model_info(status)
-        .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
-        .unwrap_or(cur.id.as_str());
-    let base = if raw.starts_with("claude-") || raw.starts_with("Demo ") { compact_model(raw) } else { raw.to_owned() };
+    let (base, backend) = current_model_info(status)
+        .map_or_else(|| short_model_parts(&cur.id, ""), |m| short_model_parts(&m.id, &m.name));
     if separate_effort {
-        format!("{base} ▾")
+        format!("{base}{backend} ▾")
     } else {
+        // No room for the backend beside the effort; the menu shows it.
         match (cur.variant.as_deref().filter(|v| !v.is_empty()), default_effort(status)) {
             (Some(v), _) => format!("{base} · {v} ▾"),
             (None, Some(v)) => format!("{base} · {v} (default) ▾"),
-            (None, None) => format!("{base} ▾"),
+            (None, None) => format!("{base}{backend} ▾"),
         }
     }
 }
@@ -554,5 +571,30 @@ mod tests {
         assert_eq!(native_context_label(&status), "Context 12.3k");
         status.panels.context.tokens_estimated = true;
         assert_eq!(native_context_label(&status), "Context ≈12.3k");
+    }
+
+    #[test]
+    fn the_model_button_keeps_the_whole_version_and_the_gateway_backend() {
+        let mut status = Status::default();
+        for (id, name, label) in [
+            ("claude-opus-5-5", "claude-opus-5-5 · Claude", "Opus 5.5 · Claude ▾"),
+            ("claude-opus-5-5", "claude-opus-5-5", "Opus 5.5 ▾"),
+            ("named-gpt", "named-gpt · Codex", "named-gpt · Codex ▾"),
+        ] {
+            status.model = Some(ModelRef { provider: "gw".into(), id: id.into(), variant: None });
+            status.models = vec![crate::opencode_chat::types::ModelInfo {
+                provider: "gw".into(),
+                id: id.into(),
+                name: name.into(),
+                variants: Vec::new(),
+                default_variant: None,
+                hidden_alias: false,
+                images: None,
+            }];
+            assert_eq!(native_model_label(&status, true), label);
+            assert_eq!(native_model_label(&status, false), label, "no effort takes its place");
+        }
+        status.model.as_mut().unwrap().variant = Some("high".into());
+        assert_eq!(native_model_label(&status, false), "named-gpt · high ▾");
     }
 }

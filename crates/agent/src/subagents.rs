@@ -138,15 +138,15 @@ pub struct ChildAsk {
 /// (`news::launch`) and its id, as providers use call ids again.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ChildRecord {
-    id: String,
-    launch: String,
-    call: String,
+    pub(crate) id: String,
+    pub(crate) launch: String,
+    pub(crate) call: String,
     kind: String,
     title: String,
     model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<String>,
-    started_ms: i64,
+    pub(crate) started_ms: i64,
     /// How and when it ended; without them the session was closed while it ran.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_state")]
     state: Option<ChildState>,
@@ -472,6 +472,7 @@ pub struct Subagents {
     /// Every key the parent used: kept out of a child's file and of what it shows too.
     used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     dir: Option<PathBuf>,
+    pub(crate) costs: crate::history::child_cost::Shared,
     undo: Arc<crate::undo::Undo>,
     limit: Mutex<usize>,
     running: Mutex<Vec<Arc<str>>>,
@@ -529,6 +530,7 @@ impl Subagents {
             key_loader,
             used,
             dir,
+            costs: Arc::default(),
             undo,
             limit: Mutex::new(DEFAULT_LIMIT),
             running: Mutex::default(),
@@ -1555,9 +1557,19 @@ impl Subagents {
             let mut changed = !events.is_empty();
             for e in events {
                 match e {
-                    Event::Usage(usage) | Event::OtherUsage(usage) if child.lean.is_some() => {
+                    Event::Usage(usage) | Event::OtherUsage(usage) => {
                         if let Some(lean) = &child.lean {
                             (lean.usage)(usage);
+                        }
+                        let nanos = crate::history::child_cost::price(session.catalogue(), &child.model, &usage);
+                        self.costs.lock().unwrap().note(&child.id, nanos);
+                        if matches!(e, Event::OtherUsage(_))
+                            && !session.record_child_extra(nanos)
+                            && let Some(relay) = self.relay.get()
+                        {
+                            relay(Event::Warning(
+                                "Could not save extra subagent cost; reopened totals may be incomplete.".into(),
+                            ));
                         }
                     }
                     Event::Ask { id, name, input } => {

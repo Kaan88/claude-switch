@@ -1224,9 +1224,14 @@ impl AppState {
                     crate::opencode_chat::types::ModelInfo {
                         provider: e.name.clone(),
                         id: m.id.clone(),
-                        name: m.id.clone(),
+                        name: match m.gateway_provider {
+                            Some(provider) => format!("{} · {}", m.id, provider.label()),
+                            None => m.id.clone(),
+                        },
                         variants: m.efforts.clone(),
                         default_variant,
+                        hidden_alias: m.gateway_provider == Some(claude_switch_core::config::GatewayProvider::Claude)
+                            && matches!(m.id.as_str(), "default" | "opus" | "sonnet" | "haiku" | "fable"),
                         images: m.image_input,
                     },
                 ));

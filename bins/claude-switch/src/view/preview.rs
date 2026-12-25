@@ -1423,6 +1423,11 @@ impl Preview {
         )
     }
 
+    /// The [`Preview::text`] that [`Preview::with_code_headers`] has for `raw`, without laying it out.
+    pub fn text_of(raw: &str) -> String {
+        safe_document(&with_header_room(raw).0).text
+    }
+
     /// `sent`: a message in its bubble: its `widest` is measured, and it ends at its last line or
     /// code box, without the space the renderer keeps under a block ([`extent`]).
     fn build(

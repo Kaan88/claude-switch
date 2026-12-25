@@ -116,6 +116,7 @@ fn native_worktree_shots() {
                     window: Default::default(),
                     efforts: Vec::new(),
                     image_input: None,
+                    gateway_provider: None,
                     default_effort: None,
                 }],
             }];

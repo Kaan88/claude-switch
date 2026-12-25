@@ -69,6 +69,8 @@ pub struct Usage {
     /// All input tokens of the call, cached ones included: the context in use.
     pub input: u64,
     pub output: u64,
+    /// Of `output`: thinking tokens when the provider reports them separately.
+    pub reasoning: Option<u64>,
     /// Of `input`: read from the provider's cache, and written to it. `None` is "not reported",
     /// which is not the same as none.
     pub cache_read: Option<u64>,
@@ -90,6 +92,7 @@ impl Usage {
         Usage {
             input: n(u.usage.input_tokens),
             output: n(u.usage.output_tokens),
+            reasoning: known(u.usage.reasoning_tokens),
             cache_read: known(u.usage.cache_read_input_tokens),
             cache_write: known(u.usage.cache_write_input_tokens),
             calls,
@@ -119,6 +122,7 @@ impl Usage {
         Usage {
             input: self.input / n,
             output: self.output / n,
+            reasoning: self.reasoning.map(|r| r / n),
             cache_read: self.cache_read.map(|c| c / n),
             cache_write: self.cache_write.map(|c| c / n),
             calls: self.calls,
@@ -131,6 +135,7 @@ impl Usage {
         Usage {
             input: self.input + other.input,
             output: self.output + other.output,
+            reasoning: sum(self.reasoning, other.reasoning),
             cache_read: sum(self.cache_read, other.cache_read),
             cache_write: sum(self.cache_write, other.cache_write),
             calls: self.calls + other.calls,
