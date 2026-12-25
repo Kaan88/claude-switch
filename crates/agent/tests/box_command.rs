@@ -109,6 +109,32 @@ fn box_command_masks_a_key_first_loaded_by_the_submission_worker() {
 
 #[test]
 fn a_strict_reasoning_provider_accepts_a_normal_prompt_after_a_box_command() {
+    strict_replay(PriorTurn::Empty);
+}
+
+#[test]
+fn strict_replay_after_compaction_and_a_box_command() {
+    strict_replay(PriorTurn::Compacted);
+}
+
+#[test]
+fn strict_replay_after_a_stopped_prompt_and_a_box_command() {
+    strict_replay(PriorTurn::Stopped);
+}
+
+#[test]
+fn strict_replay_after_compacting_a_stopped_prompt_and_running_a_box_command() {
+    strict_replay(PriorTurn::StoppedThenCompacted);
+}
+
+enum PriorTurn {
+    Empty,
+    Compacted,
+    Stopped,
+    StoppedThenCompacted,
+}
+
+fn strict_replay(prior: PriorTurn) {
     use claude_switch_agent::providers::Choice;
     let dir = tempfile::tempdir().unwrap();
     let model = FakeModel::start_dynamic(|request| {
@@ -132,6 +158,33 @@ fn a_strict_reasoning_provider_accepts_a_normal_prompt_after_a_box_command() {
     config.claude_home = None;
     let session =
         Session::open_file("commands", config.clone(), &dir.path().join("commands.jsonl"), Arc::new(|| {})).unwrap();
+    match prior {
+        PriorTurn::Empty => {}
+        PriorTurn::Compacted => {
+            session.send("Summarize the notes.");
+            let events = until(&session, |e| matches!(e, Event::Idle(_)));
+            assert!(events.contains(&Event::Idle(End::Done)), "{events:?}");
+            session.compact("The notes were summarized.", session.version()).unwrap();
+        }
+        PriorTurn::Stopped | PriorTurn::StoppedThenCompacted => {
+            let (release, gate) = std::sync::mpsc::channel();
+            model.push(fake::Reply::Gate(gate, Box::new(fake::openai_turn(&["too late"], &[], None))));
+            session.send("A question left unanswered.");
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while model.model_requests().is_empty() {
+                assert!(Instant::now() < deadline, "the unanswered prompt never reached the provider");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            session.stop();
+            let events = until(&session, |e| matches!(e, Event::Idle(_)));
+            assert!(events.contains(&Event::Idle(End::Stopped)), "{events:?}");
+            drop(release);
+            if matches!(prior, PriorTurn::StoppedThenCompacted) {
+                session.compact("The last question is still open.", session.version()).unwrap();
+            }
+        }
+    }
+    model.clear_requests();
     assert!(session.try_box_command("m1".into(), "!echo local-proof".into()).unwrap());
     let ask = until(&session, |e| matches!(e, Event::Ask { .. }));
     let id = ask.iter().find_map(|e| if let Event::Ask { id, .. } = e { Some(id) } else { None }).unwrap();
@@ -140,8 +193,7 @@ fn a_strict_reasoning_provider_accepts_a_normal_prompt_after_a_box_command() {
     assert!(events.contains(&Event::Idle(End::Done)), "{events:?}");
     assert!(model.model_requests().is_empty());
     session.send("What did the command print?");
-    let events = until(&session, |e| matches!(e, Event::Idle(_)));
-    assert!(events.contains(&Event::Idle(End::Done)), "{events:?}");
+    let live = until(&session, |e| matches!(e, Event::Idle(_)));
     let request = model.model_requests()[0].json();
     assert!(
         request["messages"]
@@ -153,8 +205,11 @@ fn a_strict_reasoning_provider_accepts_a_normal_prompt_after_a_box_command() {
     drop(session);
     let reopened = Session::open_file("commands", config, &dir.path().join("commands.jsonl"), Arc::new(|| {})).unwrap();
     reopened.send("What was the command?");
-    let events = until(&reopened, |e| matches!(e, Event::Idle(_)));
-    assert!(events.contains(&Event::Idle(End::Done)), "{events:?}");
+    let restored = until(&reopened, |e| matches!(e, Event::Idle(_)));
+    assert!(
+        live.contains(&Event::Idle(End::Done)) && restored.contains(&Event::Idle(End::Done)),
+        "live: {live:?}, reopened: {restored:?}"
+    );
     assert_eq!(model.model_requests().len(), 2);
     for r in model.model_requests() {
         assert!(r.json()["messages"].as_array().unwrap().iter().any(|m| m["tool_calls"].is_array()
