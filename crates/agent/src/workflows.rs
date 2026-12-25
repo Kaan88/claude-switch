@@ -1080,6 +1080,18 @@ impl Workflows {
         }
     }
 
+    /// Waits, at most `limit`, until the runs that [`Self::close`] ended have written their
+    /// state: the last save has what the limits counted of an agent that was cut off, and the
+    /// next session on the file would else read the run as it stood before. Not on a thread of
+    /// the runtime, which the runs end on.
+    pub(crate) fn wait_closed(&self, limit: Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        let running = || self.flows.lock().unwrap().iter().any(|f| f.inner.lock().unwrap().running);
+        while running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub(crate) fn bring_back(&self) {
         let back: Vec<Arc<Flow>> = self.undone.lock().unwrap().drain(..).collect();
         let mut flows = self.flows.lock().unwrap();
@@ -1362,11 +1374,13 @@ impl Workflows {
                 // It stays a run under way in its file, with what it has used: the next session on
                 // it lets the run go on.
                 let mut inner = flow.inner.lock().unwrap();
-                inner.running = false;
                 inner.state = FlowState::Interrupted;
                 inner.work = None;
                 drop(inner);
+                // Written before it is no longer running: the closing session waits for that
+                // ([`Self::wait_closed`]), so the next one on the file reads this and not less.
                 self.save(&flow);
+                flow.inner.lock().unwrap().running = false;
                 flow.ended.notify_waiters();
                 return;
             }

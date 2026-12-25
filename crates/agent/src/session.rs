@@ -4146,6 +4146,12 @@ impl Session {
         }
         let inner = self.inner.clone();
         let finish = move || {
+            // The runs that were under way write where they stand, with what was counted of the
+            // agents this close cut off, before the next session on the file reads them. Never
+            // on the window's thread.
+            if background && let Some(w) = &inner.workflows {
+                let _ = panics::caught_now(|| w.wait_closed(RUNS_CLOSE_WAIT));
+            }
             let closed = panics::caught_now(|| inner.finish_close(was_running, had_asks));
             // The next session on the file can write it, whatever became of the rest.
             if closed.is_err()
@@ -4198,6 +4204,8 @@ const TURN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Maximum time close waits for OS process-tree termination before proceeding to seal and release
 /// the history writer, so a stuck process end never holds the writer indefinitely.
 const KILL_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a closing session waits for its workflows to write their last state.
+const RUNS_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn interrupt_bounded(items: Vec<Arc<crate::tools::shells::Background>>, limit: std::time::Duration) {
     let mut commands = Vec::new();
