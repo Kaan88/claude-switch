@@ -219,9 +219,14 @@ fn gives_option(script: &str) -> bool {
     let split = |c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}');
     let (mut before, mut last, mut looping) = ("", "", false);
     for word in script.split(split).filter(|w| !w.is_empty()) {
+        // A default inside an assignment: F="${F:--rf}".
+        if word.contains(":--") || word.contains(":=-") {
+            return true;
+        }
         if word == "in" && before == "for" {
             looping = true;
-        } else if word == "do" {
+        } else if word == "do" || word.ends_with('$') || word.contains('`') {
+            // From here on the words are a command's, not the loop's values.
             looping = false;
         } else if looping && dash(word) {
             return true;
@@ -597,6 +602,8 @@ mod tests {
             "set -- -rf dist; rm \"$@\"",
             "for o in -rf; do rm \"$o\" dist; done",
             "[ -d x ] && F=$'-rf'; rm \"$F\" dist",
+            "F=\"${F:--rf}\"; rm \"$F\" dist",
+            ": \"${F:=-rf}\"; rm \"$F\" dist",
         ] {
             assert!(asks(&rules, dir.path(), Shell::Bash, command), "{command}");
         }
@@ -608,6 +615,8 @@ mod tests {
             "rm \"$file\"",
             "git log --format='- %s'; rm \"$file\"",
             "for f in a b; do rm \"$f\"; done",
+            "for f in $(find . -name '*.tmp'); do rm \"$f\"; done",
+            "for f in `ls -a`; do rm \"$f\"; done",
             "true; rm \"$(pwd)/output\"",
             "cargo build && rm output",
         ] {
