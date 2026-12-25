@@ -85,7 +85,6 @@ enum PanelHit {
     Tab(Side),
     Fold(Section),
     Child(String),
-    StopChild(String, i64),
     /// A worker job's card, by its job id.
     Worker(String),
     OtherJobs,
@@ -504,6 +503,11 @@ impl SidePanel {
     }
 
     #[cfg(test)]
+    pub fn end_child_rect(&self) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::EndChild(..)).then_some(*r))
+    }
+
+    #[cfg(test)]
     pub fn child_rect(&self) -> Option<Rect> {
         self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::Child(_)).then_some(*r))
     }
@@ -648,10 +652,7 @@ impl SidePanel {
             }
             PanelHit::EndChild(id, started) => {
                 if self.confirm_child.take() == Some((id.clone(), started))
-                    && panels
-                        .children
-                        .iter()
-                        .any(|c| c.id == id && c.started == started && c.state.active() && c.name != "workflow")
+                    && panels.children.iter().any(|c| c.id == id && c.started == started && controllable(c))
                 {
                     Some(PanelEvent::Command(Command::Panel(PanelRequest::StopChild { id, started })))
                 } else {
@@ -683,13 +684,7 @@ impl SidePanel {
             PanelHit::Child(id) if panels.children.iter().any(|c| c.id == id) => {
                 Some(PanelEvent::Command(Command::ViewChild(Some(id))))
             }
-            PanelHit::StopChild(id, started)
-                if self.native
-                    && panels.children.iter().any(|c| c.id == id && c.started == started && controllable(c)) =>
-            {
-                Some(PanelEvent::Command(Command::StopChild(id)))
-            }
-            PanelHit::Child(_) | PanelHit::StopChild(..) => Some(PanelEvent::Redraw),
+            PanelHit::Child(_) => Some(PanelEvent::Redraw),
             PanelHit::OtherJobs => Some(PanelEvent::OtherJobs),
             PanelHit::Worker(job) => match panels.workers.iter().find(|w| w.job == job) {
                 Some(run) => Some(PanelEvent::WorkerJob(job, run.state.as_ref().map(|s| s.dir.clone()))),
@@ -1128,7 +1123,7 @@ impl SidePanel {
                 }
                 RailRow::Child(i) => {
                     let c = &panels.children[*i];
-                    let r = if self.native && c.state.active() && c.name != "workflow" {
+                    let r = if self.native && controllable(c) {
                         let b = Rect::new(r.x + 5., r.bottom() - 26., 81., 23.);
                         if self.confirm_child.as_ref().is_some_and(|(id, t)| id == &c.id && *t == c.started) {
                             // A double click on Stop… must never confirm it.
@@ -1168,14 +1163,7 @@ impl SidePanel {
                     } else {
                         format!("{} · {}", c.name, first_line(&c.title))
                     };
-                    let can_stop = self.native && controllable(c);
-                    let d = Card::detail_rect(r);
-                    let id = if can_stop {
-                        p.elide(Face::Ui, agent_card::DETAIL_SIZE, &c.id, (d.w - 56.).max(0.))
-                    } else {
-                        c.id.clone()
-                    };
-                    let detail = [first_line(&label), first_line(&model), &id]
+                    let detail = [first_line(&label), first_line(&model), &c.id]
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
@@ -1188,12 +1176,6 @@ impl SidePanel {
                         c.ended,
                     );
                     draw_card(p, pal, r, card, hot, true);
-                    if can_stop {
-                        let stop = Rect::new(d.right() - 48., d.y + 38., 48., 22.);
-                        let hot = add_hit(stop, PanelHit::StopChild(c.id.clone(), c.started));
-                        p.frame(stop, 5., if hot { pal.hover } else { pal.bar }, look::edge(pal));
-                        p.text_center(Face::Semibold, 12., stop, "Stop", pal.danger);
-                    }
                 }
                 RailRow::Worker(i) => {
                     let run = &panels.workers[*i];
@@ -1440,7 +1422,7 @@ impl SidePanel {
             }
             let y = rows.height;
             let row = entry.row();
-            let height = if self.native && matches!(&row,RailRow::Child(i) if panels.children[*i].state.active() && panels.children[*i].name!="workflow") {
+            let height = if self.native && matches!(&row, RailRow::Child(i) if controllable(&panels.children[*i])) {
                 height + 28.
             } else {
                 height

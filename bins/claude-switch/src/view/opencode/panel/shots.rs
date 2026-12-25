@@ -1499,6 +1499,7 @@ fn stop_agent_confirms_one_start_and_keeps_workflow_controls_separate() {
     let mut task = children[0].clone();
     task.id = "task_b".into();
     task.name = "Task".into();
+    task.workflow_managed = false;
     task.started = 42;
     children.push(task);
     let press = |pane: &mut OpenCodePane, target: PanelHit| {

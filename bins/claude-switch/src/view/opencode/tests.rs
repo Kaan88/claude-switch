@@ -4422,12 +4422,23 @@ fn native_child_stop_is_bound_to_the_painted_run() {
     click(&mut pane, agents, now);
     draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
     let stop = pane.panel.stop_child_rect().expect("a running subagent has a Stop button");
-    click(&mut pane, stop, now);
-    assert_eq!(port.take_commands(), vec![Command::StopChild("child".into())]);
+    // It asks first: the second press ends the agent.
+    let confirm = |pane: &mut OpenCodePane| {
+        click(pane, stop, now);
+        draw_frame(pane, &dark_pal(), 1100., 700., 1., now);
+        pane.panel.end_child_rect().expect("the question under the card")
+    };
+    let end = confirm(&mut pane);
+    assert!(port.take_commands().is_empty());
+    click(&mut pane, end, now);
+    let request = crate::opencode_chat::panels::PanelRequest::StopChild { id: "child".into(), started: 1 };
+    assert_eq!(port.take_commands(), vec![Command::Panel(request)]);
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    let end = confirm(&mut pane);
     Arc::make_mut(&mut st.panels.children)[0].started = 2;
     port.push_status(st.clone());
     pane.drain();
-    click(&mut pane, stop, now);
+    click(&mut pane, end, now);
     assert!(port.take_commands().is_empty(), "an old button must not stop a resumed task");
     st.panels.viewing = Some("child".into());
     port.push_status(st.clone());

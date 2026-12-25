@@ -2336,11 +2336,7 @@ impl Inner {
                 self.ack(operation);
                 self.send_held(&id);
             }
-            Command::StopChild(id) => {
-                if !self.session.stop_child(&id) {
-                    self.notice("That subagent is no longer running.");
-                }
-            }
+
             Command::MoveForeground { id } => {
                 if !self.session.move_foreground(&id) {
                     self.notice("The message waits for the current step to finish.");

@@ -1165,7 +1165,11 @@ impl Subagents {
     }
 
     pub(crate) fn stop_one(&self, id: &str) -> bool {
-        let Some(child) = self.task(id) else { return false };
+        self.task(id).is_some_and(|child| self.stop_task(&child))
+    }
+
+    /// Ends this start of a Task, and lets the parent hear of it.
+    fn stop_task(&self, child: &Child) -> bool {
         let mut run = child.run.lock().unwrap();
         if run.finishing || child.stop.swap(true, Ordering::SeqCst) {
             return false;
@@ -1174,6 +1178,7 @@ impl Subagents {
         if let Some(session) = child.session.get() {
             session.stop();
         }
+        self.place.notify_waiters();
         true
     }
 

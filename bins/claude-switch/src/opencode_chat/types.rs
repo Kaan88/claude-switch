@@ -958,8 +958,6 @@ pub enum Command {
     MoveForeground {
         id: String,
     },
-    /// Native only. Stop this subagent and leave its siblings running.
-    StopChild(String),
     /// Native only. Deliver to this subagent between steps.
     MessageChild {
         id: String,
