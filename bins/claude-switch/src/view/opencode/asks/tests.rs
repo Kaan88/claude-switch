@@ -2617,6 +2617,15 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
             ("Reject", Hit::Reject),
         ]
     );
+    let research =
+        PermissionAsk { native_scope: Some(NativeScope::WebResearch), action: "webresearch".into(), ..search };
+    let choices = layout::permission_choice_rows(&research, 440.0, 1.0);
+    let labels: Vec<&str> = choices.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["Allow once", "Allow web research for this session", "Always allow web research", "Reject"],
+        "its own grant, not web search's"
+    );
 
     let outside = PermissionAsk {
         key: AskKey { session: "s1".into(), id: "of1".into(), revision: 1 },

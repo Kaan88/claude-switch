@@ -507,6 +507,9 @@ pub(super) fn cold_row(i: usize, e: &Endpoint) -> Row {
     Row::choice(id(i, COLD), "Wait for a cold cache", &labels, at).help("Match the gateway's idle time.")
 }
 
+/// One line: the page cuts a longer one.
+const SEARCH_FOOTER: &str = "Native tabs use these providers from their next request";
+
 /// The search providers WebSearch can use (M5 L9, E8), and the form for a new one.
 fn search_rows(st: &AppState) -> Vec<Row> {
     let agent = &st.config.native_agent;
@@ -532,11 +535,16 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             let secret = claude_switch_core::config::search_secret(&p.name);
             let saved = page.saved.get(&secret).copied().unwrap_or(false);
             let typed = page.typed_keys.get(&secret).cloned().unwrap_or_default();
+            let help = if p.kind == SearchKind::Brave {
+                format!("In {}. Adds WebResearch.", store_name())
+            } else {
+                format!("Kept in {}, not in settings.", store_name())
+            };
             rows.push(
                 Row::text(sid(S_KEY), "API key", typed)
                     .secret()
                     .placeholder(if saved { "Saved" } else { "Not set" })
-                    .help(format!("Kept in {}, not in settings.", store_name())),
+                    .help(help),
             );
             let key_state = match (&p.key_env, saved) {
                 (Some(var), _) => format!("Key: from {var}"),
@@ -566,8 +574,8 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             .placeholder("http://searxng:8888")
             .help("Needed for SearXNG; optional for others."),
         Row::action(ADD_SEARCH, "The search provider above", "Add"),
-        Row::header("WebSearch asks unless the tab's mode or a rule allows it"),
-        Row::header("Native tabs use it from their next request"),
+        Row::header("Web search and research ask unless the mode or a rule allows them"),
+        Row::header(SEARCH_FOOTER),
     ]);
     rows
 }
@@ -614,7 +622,6 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     let var = (!t.is_empty()).then(|| t.to_owned());
                     if var.as_deref().is_none_or(claude_switch_core::config::valid_env) {
                         st.config.native_agent.search[i].key_env = var;
-                        st.invalidate_search_key_cache();
                         save(st);
                         st.sync_native_search();
                     }
@@ -636,12 +643,12 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                         return false;
                     }
                     st.native_page.typed_keys.remove(&secret);
+                    st.search_key_changed(&secret, None);
                     let agent = &mut st.config.native_agent;
                     agent.search.remove(i);
                     if agent.search_default.as_deref() == Some(p.name.as_str()) {
                         agent.search_default = None;
                     }
-                    st.invalidate_search_key_cache();
                     save(st);
                     st.sync_native_search();
                 }
@@ -1142,6 +1149,7 @@ fn rule_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
                 NativeRuleKind::Path => format!("Edits of {}", r.pattern),
                 NativeRuleKind::WebDomain => format!("Fetch from {}", r.pattern),
                 NativeRuleKind::WebSearch => "Web search".into(),
+                NativeRuleKind::WebResearch => "Web research".into(),
                 NativeRuleKind::WriteFolder => format!("Edits in {}", r.pattern),
             };
             let what = if r.disabled { format!("{base_what} (disabled)") } else { base_what };
@@ -3158,5 +3166,66 @@ mod tests {
         assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_REMOVE)));
         assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
         assert!(!outside_rule_rows_for(&[], true).is_empty());
+    }
+
+    /// The Brave row as the user sees it, light and dark: a masked key field, the help line that
+    /// says what the key adds. With CLAUDE_SWITCH_SEARCH_SHOTS set, the pictures go there.
+    #[test]
+    fn the_brave_key_row_is_masked_and_draws_in_both_themes() {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::anim::Animator;
+        use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
+
+        for (dark, theme) in [(false, "light"), (true, "dark")] {
+            let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
+            apply(&mut st, NEW_SEARCH_NAME, Some(Value::Text("Home".into())));
+            apply(&mut st, NEW_SEARCH_KIND, Some(Value::Choice(0)));
+            apply(&mut st, NEW_SEARCH_URL, Some(Value::Text("http://nas:8888".into())));
+            apply(&mut st, ADD_SEARCH, None);
+            apply(&mut st, NEW_SEARCH_NAME, Some(Value::Text("Brave".into())));
+            apply(&mut st, NEW_SEARCH_KIND, Some(Value::Choice(1)));
+            apply(&mut st, ADD_SEARCH, None);
+            st.native_page.saved.insert(claude_switch_core::config::search_secret("Brave"), true);
+            let key = SEARCH_FIRST + SEARCH_STRIDE + S_KEY;
+            apply(&mut st, key, Some(Value::Text("typed-not-a-real-key".into())));
+            let row = rows(&st).into_iter().find(|r| r.id() == Some(key)).expect("Brave has a key row");
+            assert!(
+                matches!(&row, Row::Text { secret: true, help, .. } if help.contains("WebResearch")),
+                "the key is masked and the row says what it adds"
+            );
+            let super::super::Dialog::Settings(mut page) = super::super::settings_page(&mut st, Some(NATIVE_AGENT))
+            else {
+                panic!("Settings must be open")
+            };
+            let window = Rect::new(0.0, 0.0, 900.0, 900.0);
+            let (mut gfx, mut anim) = (Gfx::new(), Animator::new());
+            let mut bmp = Bitmap::new(window.w as u32, window.h as u32);
+            {
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                p.fill(window, st.pal().page);
+                anim.begin_frame(Instant::now());
+                page.draw(&mut p, &st, window, 1.0, &mut anim);
+                // The page is long: its rows have places only once it was drawn, then it scrolls.
+                let at = page.form.rows().iter().position(|r| r.id() == Some(key)).unwrap();
+                let body = page.form.body_rect();
+                page.form.wheel(body.cx(), body.cy(), page.form.control_rect(at).y - body.y - 260.0);
+                p.fill(window, st.pal().page);
+                page.draw(&mut p, &st, window, 1.0, &mut anim);
+                let control = page.form.control_rect(at);
+                assert!(control.y > body.y && control.bottom() < body.bottom(), "the key row is in view: {control:?}");
+                let room = control.x - page.form.rect_of_row(at).x - 28.0;
+                let Row::Text { help, .. } = &page.form.rows()[at] else { panic!("the key is a text row") };
+                assert!(p.measure(Face::Ui, 11.5, help) <= room, "{help} (room {room})");
+                let footer = page.form.rows().iter().position(|r| matches!(r, Row::Header(h) if h == SEARCH_FOOTER));
+                let room = page.form.rect_of_row(footer.expect("the section ends with it")).w;
+                assert!(p.measure(Face::Semibold, 14.0, SEARCH_FOOTER) <= room, "{SEARCH_FOOTER} (room {room})");
+                anim.end_frame();
+            }
+            if let Some(dir) = std::env::var_os("CLAUDE_SWITCH_SEARCH_SHOTS") {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                bmp.write_png(&dir.join(format!("settings-brave-{theme}.png"))).unwrap();
+            }
+        }
     }
 }

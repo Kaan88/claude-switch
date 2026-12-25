@@ -409,6 +409,8 @@ pub enum RuleKind {
     WebDomain,
     /// WebSearch calls in this project.
     WebSearch,
+    /// WebResearch calls in this project.
+    WebResearch,
     /// Write and Edit in an extra folder outside the project (canonical path, and below).
     WriteFolder,
 }
@@ -890,6 +892,7 @@ impl NativeAgent {
                 Some("path") => RuleKind::Path,
                 Some("webDomain") => RuleKind::WebDomain,
                 Some("webSearch") => RuleKind::WebSearch,
+                Some("webResearch") => RuleKind::WebResearch,
                 Some("writeFolder") => RuleKind::WriteFolder,
                 _ => continue,
             };
@@ -1318,6 +1321,7 @@ impl NativeAgent {
                     RuleKind::Path => "path",
                     RuleKind::WebDomain => "webDomain",
                     RuleKind::WebSearch => "webSearch",
+                    RuleKind::WebResearch => "webResearch",
                     RuleKind::WriteFolder => "writeFolder",
                 };
                 let mut obj = json!({"folder": r.folder, "kind": kind, "pattern": r.pattern});
@@ -1758,6 +1762,15 @@ mod tests {
                     folder: Some(folder.into()),
                     folder_id: work_id.clone(),
                     kind: RuleKind::WebSearch,
+                    pattern: "*".into(),
+                    match_kind: CommandMatch::Prefix,
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
+                    kind: RuleKind::WebResearch,
                     pattern: "*".into(),
                     match_kind: CommandMatch::Prefix,
                     fingerprint: None,

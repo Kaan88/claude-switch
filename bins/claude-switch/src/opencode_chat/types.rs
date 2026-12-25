@@ -553,6 +553,7 @@ pub enum NativeScope {
     Mcp { server: String, tool: String },
     WebFetch { domain: String },
     WebSearch,
+    WebResearch,
     OutsideFolder { folder: String, display: String },
 }
 /// What a command card's choices cover, as the session will match it.

@@ -150,6 +150,8 @@ pub struct Rules {
     pub web_domains: Vec<String>,
     /// `WebSearch` runs without asking.
     pub web_search: bool,
+    /// `WebResearch` runs without asking.
+    pub web_research: bool,
 }
 
 /// Programs that run whatever their arguments say: "Always" keeps their whole command, never a
@@ -1811,6 +1813,9 @@ impl Rules {
                     || input["url"].as_str().is_some_and(|u| self.allows_web_fetch(u))
             }
             "WebSearch" => self.all_tools || self.web_search || self.tools.iter().any(|t| t == "WebSearch"),
+            // It asks where WebSearch asks, but has a grant of its own: its query goes to Brave, which
+            // someone who allowed searches of their own SearXNG has not agreed to.
+            "WebResearch" => self.all_tools || self.web_research || self.tools.iter().any(|t| t == "WebResearch"),
             _ if self.all_tools && name.starts_with(crate::mcp::PREFIX) => true,
             _ => self
                 .tools
@@ -3178,6 +3183,45 @@ mod tests {
         assert!(!rules.allows(&cwd, Shell::Bash, "WebSearch", &json!({"query": "rust"})));
         rules.web_search = true;
         assert!(rules.allows(&cwd, Shell::Bash, "WebSearch", &json!({"query": "rust"})));
+    }
+
+    /// WebResearch asks and runs where WebSearch does, in every mode; a grant for one is not the other's.
+    #[test]
+    fn web_research_follows_web_search_in_every_mode() {
+        let cwd = std::env::temp_dir();
+        let allows = |rules: &Rules, name: &str| rules.allows(&cwd, Shell::Bash, name, &json!({"query": "rust"}));
+        let with = |set: fn(&mut Rules)| {
+            let mut rules = Rules::default();
+            set(&mut rules);
+            rules
+        };
+        let asking = [
+            ("Ask", Rules::default()),
+            ("Edits", with(|r| r.folder_edits = true)),
+            ("Sandbox", with(|r| r.auto = true)),
+        ];
+        for (mode, rules) in &asking {
+            for name in ["WebSearch", "WebResearch"] {
+                assert!(!allows(rules, name), "{mode} asks for {name}");
+            }
+        }
+        for (how, rules) in [("Open", with(|r| r.open = true)), ("allow all tools", with(|r| r.all_tools = true))] {
+            for name in ["WebSearch", "WebResearch"] {
+                assert!(allows(&rules, name), "{how} lets {name} run");
+            }
+        }
+        let granted = [
+            ("WebSearch", "WebResearch", with(|r| r.web_search = true)),
+            ("WebSearch", "WebResearch", with(|r| r.tools.push("WebSearch".into()))),
+            ("WebResearch", "WebSearch", with(|r| r.web_research = true)),
+            ("WebResearch", "WebSearch", with(|r| r.tools.push("WebResearch".into()))),
+        ];
+        for (name, other, rules) in &granted {
+            assert!(allows(rules, name), "{name}'s grant lets it run");
+            assert!(!allows(rules, other), "{name}'s grant does not let {other} run");
+        }
+        assert!(!allows(&with(|r| r.tools.push("WebFetch".into())), "WebResearch"), "WebFetch's rule is not its");
+        assert!(crate::tools::ASKING.contains(&"WebResearch"));
     }
 
     #[test]

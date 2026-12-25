@@ -1388,6 +1388,18 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     };
     assert_eq!(st.config.native_agent.rules, vec![rule]);
     assert!(allows(&st, b, "Bash", &build), "the other tab in the folder has it");
+    // A saved web search rule is not one for WebResearch, nor the other way round.
+    let query = serde_json::json!({"query": "rust"});
+    let web = |st: &AppState| (allows(st, b, "WebSearch", &query), allows(st, b, "WebResearch", &query));
+    for (kind, then) in [(NativeRuleKind::WebSearch, (true, false)), (NativeRuleKind::WebResearch, (true, true))] {
+        let any = vec![("*".into(), NativeCommandMatch::Prefix)];
+        st.native_lives[&a].meter.always.lock().unwrap().push((kind, any, None));
+        st.check_native_points(Instant::now());
+        assert_eq!(web(&st), then, "{kind:?}");
+    }
+    st.config.native_agent.rules.retain(|r| r.kind != NativeRuleKind::WebSearch);
+    st.sync_native_rules(RulesFrom::Settings);
+    assert_eq!(web(&st), (false, true));
     let elsewhere = folder("always-elsewhere");
     let c = st.open_native_agent_tab(&elsewhere, None, None).unwrap();
     st.set_native_mode(c, NativeMode::Ask);
@@ -4258,6 +4270,38 @@ fn settings_search_and_mcp_changes_apply_to_open_native_tab_on_next_request() {
 }
 
 #[test]
+fn a_secondary_brave_key_adds_and_removes_research_on_the_open_tab() {
+    use claude_switch_core::config::{SearchKind, SearchProvider};
+
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["first"], &[], Tokens::default()),
+        fake::anthropic_turn(&["second"], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("live-research", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Live research").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+    for (name, kind) in [("Home", SearchKind::SearXng), ("Brave", SearchKind::Brave)] {
+        st.config.native_agent.search.push(SearchProvider {
+            name: name.into(),
+            kind,
+            base_url: "http://127.0.0.1:9".into(),
+            key_env: None,
+        });
+    }
+    let name = claude_switch_core::config::search_secret("Brave");
+    for (i, key) in [Some("live-brave-test"), None].into_iter().enumerate() {
+        st.search_key_changed(&name, key);
+        st.sync_native_search();
+        seed_turn(&mut st, id, if i == 0 { "one" } else { "two" });
+        let request = model.model_requests()[i].json();
+        let tools = request["tools"].to_string();
+        assert!(tools.contains("\"WebSearch\""));
+        assert_eq!(tools.contains("\"WebResearch\""), key.is_some());
+        assert!(!request.to_string().contains("live-brave-test"));
+    }
+}
+
+#[test]
 fn changed_mcp_server_loses_quiet_approval_and_pending_search_keeps_offered_provider() {
     use claude_switch_agent::tools::{SearchKind, SearchProvider};
     use claude_switch_agent::{Answer, Config, Format, Secret, Session};
@@ -4732,7 +4776,13 @@ fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
     };
     assert!(meter.session().is_none());
     meter.update_mcp(vec![spec], Vec::new());
-    meter.update_search(Some(searx.clone()));
+    let brave = SearchProvider {
+        name: "Brave".into(),
+        kind: SearchKind::Brave,
+        base_url: "http://127.0.0.1:9".into(),
+        key: Some(Secret::new("opening-research-key")),
+    };
+    meter.update_search((Some(searx.clone()), vec![brave]));
 
     let mut cfg = Config::new(Format::Anthropic, &model_open.url, Secret::new("k"), "claude-sonnet-4-5");
     cfg.system_prompt = "Test.".into();
@@ -4755,6 +4805,7 @@ fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
     }
     let tools_json = model_open.model_requests()[0].json()["tools"].to_string();
     assert!(tools_json.contains("\"WebSearch\""), "opening tab must get WebSearch queued during startup: {tools_json}");
+    assert!(tools_json.contains("\"WebResearch\""), "opening tab must get Brave queued during startup");
 
     // Part B: An already-running subagent picks up a live WebSearch change on its next request.
     let model_sub = FakeModel::start(vec![

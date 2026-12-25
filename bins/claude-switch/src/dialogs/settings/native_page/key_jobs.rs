@@ -179,6 +179,10 @@ pub(in super::super) fn remove(st: &mut AppState, name: &str, then: Option<Endpo
         st.error("The key removal was not kept", e.to_string());
         return false;
     }
+    if name.starts_with("search/") {
+        st.search_key_changed(name, None);
+        st.sync_native_search();
+    }
     enqueue(st, Action::Remove { name: name.to_owned(), then });
     true
 }
@@ -303,12 +307,15 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
                     confirm_saved(st, &name, &origin);
                     st.native_key_saved(&name, &origin, typed.trim());
                 } else {
-                    st.invalidate_search_key_cache();
+                    // A queued removal already revoked this key while the save was in flight.
+                    if !st.native_page.credentials.changing(&name) {
+                        st.search_key_changed(&name, Some(typed.trim()));
+                    }
                     st.sync_native_search();
                 }
                 st.toast("The key is saved.".into(), Instant::now());
             } else if origin.is_none() {
-                st.invalidate_search_key_cache();
+                st.search_key_changed(&name, None);
                 st.sync_native_search();
             }
             if let Some(endpoint) = then {

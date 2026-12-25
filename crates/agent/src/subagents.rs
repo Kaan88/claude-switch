@@ -288,7 +288,7 @@ pub struct Subagents {
     /// The agent files of the folder and the user, read when the session opens.
     agents: Vec<AgentFile>,
     /// Live search provider inherited by newly spawned subagents.
-    search: Mutex<Option<crate::tools::SearchProvider>>,
+    search: Mutex<(Option<crate::tools::SearchProvider>, Vec<crate::tools::SearchProvider>)>,
 }
 
 fn now_ms() -> i64 {
@@ -310,7 +310,7 @@ impl Subagents {
     ) -> Subagents {
         let agents = crate::agents::load(cx, config.claude_home.as_deref());
         let shells = cx.shells.clone();
-        let search = Mutex::new(config.search.clone());
+        let search = Mutex::new((config.search.clone(), config.search_more.clone()));
         let windows = Mutex::new((config.context_window, config.subagent_windows.clone()));
         Subagents {
             shells,
@@ -337,12 +337,16 @@ impl Subagents {
         }
     }
 
-    pub(crate) fn set_search(&self, provider: Option<crate::tools::SearchProvider>) {
-        *self.search.lock().unwrap() = provider.clone();
+    pub(crate) fn set_search(
+        &self,
+        provider: Option<crate::tools::SearchProvider>,
+        more: Vec<crate::tools::SearchProvider>,
+    ) {
+        *self.search.lock().unwrap() = (provider.clone(), more.clone());
         let sessions: Vec<Arc<Session>> =
             self.children.lock().unwrap().iter().filter_map(|c| c.session.get().cloned()).collect();
         for session in sessions {
-            session.update_search(provider.clone());
+            session.set_search_providers(provider.clone(), more.clone());
         }
     }
 
@@ -954,7 +958,7 @@ impl Subagents {
         panics::point(&child.id, "child");
         if child.session.get().is_none() {
             let mut config = self.config.clone();
-            config.search = self.search.lock().unwrap().clone();
+            (config.search, config.search_more) = self.search.lock().unwrap().clone();
             config.context_window = self.window_for(&child.model);
             config.model = child.model.clone();
             config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
@@ -988,7 +992,10 @@ impl Subagents {
         }
         let session = child.session.get().unwrap();
         // Ensure a resumed or freshly created child sees the latest search configuration.
-        session.update_search(self.search.lock().unwrap().clone());
+        {
+            let search = self.search.lock().unwrap();
+            session.set_search_providers(search.0.clone(), search.1.clone());
+        }
         // Resuming reuses the writer and conversation, but the saved key and the model's window may
         // have changed.
         session.follow_context_window(self.window_for(&child.model));

@@ -486,9 +486,8 @@ pub struct AppState {
     pub(crate) native_lives: crate::native_chat_tab::Lives,
     /// Per-endpoint background model refresh timestamps and in-flight jobs.
     pub(crate) native_model_refresh: crate::native_chat_tab::model_refresh::State,
-    /// Cached search provider key `(provider_name, key_env, key)` so editing URLs or unrelated
-    /// settings does not repeatedly read the OS credential store on the UI thread.
-    pub(crate) search_key_cache: Option<(String, Option<String>, Option<String>)>,
+    /// Search credentials read on the opener or changed by Settings.
+    pub(crate) search_key_cache: Option<crate::native_chat_tab::SearchKeys>,
     /// Pane UI state (composer undo history, scroll, find, panel choice) kept across closing and
     /// reopening a native session in the same Switch run.
     pub(crate) native_ui_memory: HashMap<String, crate::view::opencode::PaneUiState>,

@@ -233,6 +233,7 @@ const WORDS: &[&str] = &[
     "userVisible",
     "visibility",
     "WebFetch",
+    "WebResearch",
     "WebSearch",
 ];
 
