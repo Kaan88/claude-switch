@@ -1460,3 +1460,50 @@ fn worker_credentials_in_split_headers_and_shell_quotes_are_hidden() {
         assert_eq!(finished_reply(docs, &State::Done).as_deref(), Some(docs));
     }
 }
+
+#[test]
+fn worker_masks_indented_authorization_continuations_for_any_scheme() {
+    for header in ["Authorization: Basic", "authorization: Digest abc", "Authorization : Sample"] {
+        let reply = format!("public\n{header}\n  made-up\n\tsecond-part\nvisible");
+        assert_eq!(
+            finished_reply(&reply, &State::Done).unwrap(),
+            format!("public\n{}visible", "[key removed]\n".repeat(3))
+        );
+    }
+}
+
+#[test]
+fn worker_masks_key_values_after_block_or_shell_continuations() {
+    for key in ["api_key: |", "access_token: >", "export API_KEY=\\", "password=\\"] {
+        let reply = format!("before\n{key}\n  made-up\nvisible");
+        let safe = finished_reply(&reply, &State::Done).unwrap();
+        assert!(safe.starts_with("before\n") && safe.ends_with("\nvisible") && !safe.contains("made-up"));
+    }
+}
+
+#[test]
+fn worker_masks_a_random_value_after_bearer_token() {
+    for line in ["bearer token eyJmadeUpForTestingOnly.ZZZ.XXX", "Bearer token example78942"] {
+        assert_eq!(redact_worker_text(line), GONE);
+    }
+    assert_eq!(redact_worker_text("Use a bearer token for access."), "Use a bearer token for access.");
+}
+
+#[test]
+fn worker_masks_passwords_with_raw_url_delimiters() {
+    for separator in ["/", "?", "#"] {
+        let url = format!("postgres://app:made{separator}up@host/db");
+        assert_eq!(redact_worker_text(&url), GONE);
+    }
+    for url in ["https://example.org:8443/package/@scope/x", "https://[::1]:8080/user/@profile"] {
+        assert_eq!(redact_worker_text(url), url);
+    }
+}
+
+#[test]
+fn worker_keeps_public_ssh_git_links_readable() {
+    let url = "ssh://git@github.com/example/demo.git";
+    assert_eq!(redact_worker_text(url), url);
+    assert_eq!(redact_worker_text("ssh://git:made-up@example.org/demo"), GONE);
+    assert_eq!(redact_worker_text("https://git@example.org/demo"), GONE);
+}
