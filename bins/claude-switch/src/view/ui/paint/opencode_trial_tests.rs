@@ -516,7 +516,7 @@ fn draw_side_by_side(
 
     p.fill(Rect::new(0.0, 0.0, total_w, total_h), pal.page);
     p.fill(Rect::new(0.0, 0.0, total_w, header_h), pal.bar);
-    p.text(Face::Semibold, 12.5, 14.0, header_h / 2.0, "OpenCode (in-memory Model)", pal.text, pane_w - 28.0);
+    p.text(Face::Semibold, 12.5, 14.0, header_h / 2.0, "Native (in-memory Model)", pal.text, pane_w - 28.0);
     p.text(Face::Semibold, 12.5, pane_w + 15.0, header_h / 2.0, "Claude (JSONL Reader)", pal.text, pane_w - 28.0);
     p.fill(Rect::new(0.0, header_h - 1.0, total_w, 1.0), pal.line);
 
@@ -742,6 +742,7 @@ fn opencode_tags_split_across_deltas_and_literal_at_end() {
 fn in_memory_opencode_conversation_matches_claude_layout_and_has_no_claude_identity() {
     let scratch = crate::testing::Scratch::created("cs-oc-compare");
     let mut oc = opencode_model();
+    oc.compact = Some(Default::default());
     let mut cl = claude_model(&scratch);
 
     assert!(oc.is_memory());
@@ -1264,8 +1265,8 @@ fn review_compact_reopened_turn_footers() {
         draw_ui(&mut ui, &mut model, &DARK, 860., 1200., 1.);
         for i in [1, 3, 5].into_iter().filter(|i| *i < len as u64) {
             let row = ui.rows.iter().find(|r| r.id == Id::Message(ItemId { offset: i, block: 0 })).unwrap();
-            assert_eq!(row.actions.is_some(), i != 1);
-            assert_eq!(row.message_time.is_some(), i != 1);
+            assert!(row.actions.is_some());
+            assert!(row.message_time.is_some());
         }
     }
 }
@@ -1369,4 +1370,85 @@ fn review_wheel_yields_to_thumb_and_tool_jump() {
         }
         assert!(ui.motion.wheel_offset(ui.max).is_none());
     }
+}
+
+#[test]
+fn native_running_agent_stands_alone_between_other_tools() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    let mut model = opencode_model();
+    model.compact = Some(
+        vec![Child {
+            name: "Scout".into(),
+            id: "s".into(),
+            title: "Find files".into(),
+            state: ChildState::Running,
+            ..Default::default()
+        }]
+        .into(),
+    );
+    let mut launch = model.items[&ID_SHELL].clone();
+    let ItemKind::Tool { name, subagent, card, .. } = &mut launch.kind else { unreachable!() };
+    *name = "Agent".into();
+    *subagent = Some("s".into());
+    *card = None;
+    model.set_items([
+        (ID_SHELL, model.items[&ID_SHELL].clone()),
+        (ID_READ, launch),
+        (ID_EDIT, model.items[&ID_READ].clone()),
+    ]);
+    let mut ui = new_chat_ui(&DARK);
+    draw_ui(&mut ui, &mut model, &DARK, 500., 700., 1.);
+    let row = ui.rows.iter().find(|r| r.id == Id::Tool(ID_READ)).unwrap();
+    assert!(row.running && row.title == "Running");
+    assert_eq!(row.target, "Scout · Find files");
+    let hit = ui.hits.iter().find_map(|(r, a)| matches!(a, Action::Agent(s) if s == "s").then_some(*r)).unwrap();
+    assert_eq!(click(&mut ui, &mut model, hit), Release::ViewChild(Some("s".into())));
+}
+
+#[test]
+fn tool_path_links_only_cover_checked_names_and_leave_disclosure_working() {
+    let demo = crate::demo::Transcript::new().unwrap();
+    let path = "field-notes.md";
+    let file = crate::view::links::resolve(path, demo.cwd(), &Default::default()).unwrap();
+    for name in ["Read", "Write", "Edit"] {
+        let mut model = opencode_model();
+        let mut tool = model.items[&if name == "Read" { ID_READ } else { ID_EDIT }].clone();
+        let ItemKind::Tool { name: tool_name, file_path, card, .. } = &mut tool.kind else { unreachable!() };
+        *tool_name = name.into();
+        *file_path = Some(path.into());
+        if let Some(ToolCard::Edit { path: target, .. }) = card {
+            *target = path.into();
+        }
+        model.set_items([(ID_READ, tool)]);
+        let mut ui = new_chat_ui(&DARK);
+        draw_ui(&mut ui, &mut model, &DARK, 500., 700., 1.);
+        assert!(!ui.hits.iter().any(|(_, a)| matches!(a, Action::File(_))));
+        model.files.insert(ID_READ, [(path.into(), file.clone())].into());
+        model.revision += 1;
+        draw_ui(&mut ui, &mut model, &DARK, 500., 700., 1.);
+        let head = ui.hits.iter().find_map(|(r, a)| (*a == Action::Tool(ID_READ)).then_some(*r)).unwrap();
+        let link = ui
+            .hits
+            .iter()
+            .find_map(|(r, a)| {
+                (matches!(a, Action::File(f) if f == &file) && head.contains(r.cx(), r.cy())).then_some(*r)
+            })
+            .expect("link inside tool header");
+        assert!(link.w > 0. && link.x > head.x && link.right() < head.right());
+        click(&mut ui, &mut model, Rect::new(head.x, head.y, 8., head.h));
+        draw_ui(&mut ui, &mut model, &DARK, 500., 700., 1.);
+        assert!(ui.rows.iter().any(|r| r.id == Id::Tool(ID_READ) && r.open));
+        assert_eq!(click(&mut ui, &mut model, link), Release::Handled);
+        assert!(ui.markdown.is_some());
+    }
+}
+
+#[test]
+fn native_copy_does_not_report_success_before_clipboard_acknowledgement() {
+    let mut model = opencode_model();
+    let mut ui = new_chat_ui(&DARK);
+    draw_ui(&mut ui, &mut model, &DARK, 860., 1800., 1.);
+    let hit = ui.hits.iter().find_map(|(r, a)| matches!(a, Action::CopyMessage(_)).then_some(*r)).unwrap();
+    assert!(matches!(click(&mut ui, &mut model, hit), Release::Copy(_)));
+    assert!(ui.copied.is_none());
 }
