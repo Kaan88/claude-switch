@@ -180,6 +180,8 @@ fn a_disconnected_server_does_not_restart_after_its_working_folder_is_removed() 
         fake::anthropic_turn(&["Lost the server."], &[], Tokens::default()),
         fake::anthropic_turn(&[], &[Call("again", "mcp__fake__echo", json!({"text": "hello"}))], Tokens::default()),
         fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("back", "mcp__fake__echo", json!({"text": "back"}))], Tokens::default()),
+        fake::anthropic_turn(&["Done again."], &[], Tokens::default()),
     ]);
     let server = ServerSpec {
         env: vec![("FAKE_RECONNECT".into(), record.to_string_lossy().into_owned())],
@@ -192,7 +194,7 @@ fn a_disconnected_server_does_not_restart_after_its_working_folder_is_removed() 
     assert!(events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
         if id == "drop" && output.contains("disconnected during the call"))));
 
-    std::fs::remove_dir(cwd).unwrap();
+    std::fs::remove_dir(&cwd).unwrap();
     s.send("Try again");
     let events = settle(&s, &wake);
     assert!(
@@ -202,10 +204,76 @@ fn a_disconnected_server_does_not_restart_after_its_working_folder_is_removed() 
     );
     assert!(matches!(&s.mcp()[0].state, ServerState::Failed(why) if why.contains("working folder is unavailable")));
     assert_eq!(std::fs::read_to_string(&record).unwrap(), "called\n");
-    std::fs::remove_file(record).unwrap();
-    std::fs::remove_dir(dir).unwrap();
+
+    // The connection that ended must not stand in the way of the one Retry makes.
+    std::fs::create_dir(&cwd).unwrap();
+    assert!(s.retry_mcp("fake", Some(s.mcp()[0].generation)));
+    until_ready(&s, &wake);
+    s.send("Once more");
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "back" && output.contains("echo: back"))),
+        "{events:?}"
+    );
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
+fn until_ready(s: &Session, wake: &mpsc::Receiver<()>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !matches!(s.mcp()[0].state, ServerState::Ready { .. }) {
+        assert!(Instant::now() < deadline, "{:?}", s.mcp());
+        let _ = wake.recv_timeout(Duration::from_millis(50));
+    }
+}
+
+/// Retry starts the same approved server again: a card that already asks for it stays valid.
+#[test]
+fn a_card_open_while_its_server_is_retried_can_still_be_allowed() {
+    let dir = std::env::temp_dir().join(format!("cs-mcp-retry-card-{}", uuid::Uuid::new_v4()));
+    let cwd = dir.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let echo =
+        |id, text| fake::anthropic_turn(&[], &[Call(id, "mcp__fake__echo", json!({"text": text}))], Tokens::default());
+    let done = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
+    let model =
+        FakeModel::start(vec![echo("drop", "drop"), done(), echo("again", "hi"), done(), echo("card", "kept"), done()]);
+    let server = ServerSpec {
+        env: vec![("FAKE_RECONNECT".into(), dir.join("calls").to_string_lossy().into_owned())],
+        ..fake_server("fake")
+    };
+    let (s, wake) = open_in(&model, vec![server], cwd.clone());
+    let ask = |id: &str| {
+        s.send("Echo it");
+        let events = settle(&s, &wake);
+        assert!(events.iter().any(|e| matches!(e, Event::Ask { id: call, .. } if call == id)), "{events:?}");
+    };
+    ask("drop");
+    s.answer("drop", Answer::Once);
+    settle(&s, &wake);
+    ask("again");
+    std::fs::remove_dir(&cwd).unwrap();
+    s.answer("again", Answer::Once);
+    settle(&s, &wake);
+    assert!(matches!(s.mcp()[0].state, ServerState::Failed(_)), "{:?}", s.mcp());
+    std::fs::create_dir(&cwd).unwrap();
+    ask("card");
+    assert!(s.retry_mcp("fake", Some(s.mcp()[0].generation)));
+    assert_eq!(s.pending_mcp_is_current("card"), Some(true), "the same server, started again");
+    until_ready(&s, &wake);
+    s.answer("card", Answer::Once);
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "card" && output.contains("echo: kept"))),
+        "{events:?}"
+    );
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
 #[test]
 fn a_tool_picture_reaches_the_model_with_and_without_compaction() {
     use claude_switch_agent::compaction::Policy;

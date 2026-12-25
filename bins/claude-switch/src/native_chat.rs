@@ -4107,7 +4107,7 @@ impl Inner {
         }
     }
 
-    /// `/mcp` lists servers; `allow NAME` grants access and `retry NAME` retries a failed start.
+    /// `/mcp` lists servers; `allow NAME` grants access and `retry NAME` retries one that failed.
     fn mcp_command(&mut self, text: &str) {
         use claude_switch_agent::mcp::ServerState;
         if let Some(name) = text.strip_prefix("allow").filter(|_| text.split_whitespace().next() == Some("allow")) {
@@ -4131,7 +4131,7 @@ impl Inner {
             if self.session.retry_mcp(name, None) {
                 self.notice(&format!("Retrying MCP server {name}."));
             } else {
-                self.notice(&format!("No allowed MCP server named \"{name}\" has failed to start."));
+                self.notice(&format!("No allowed MCP server named \"{name}\" has failed."));
             }
             self.mcp_panel();
             return;

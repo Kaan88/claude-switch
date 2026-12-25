@@ -2731,7 +2731,7 @@ impl Session {
         self.inner.config.shared_mcp.as_ref().map(|m| m.list()).unwrap_or_default()
     }
 
-    /// Retry a configured server that failed to start, without waiting for its process.
+    /// Retry a configured server that failed to start or to reconnect, without waiting for its process.
     pub fn retry_mcp(&self, name: &str, generation: Option<u64>) -> bool {
         self.inner.config.shared_mcp.as_ref().is_some_and(|m| m.retry(name, generation))
     }

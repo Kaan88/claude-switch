@@ -159,7 +159,8 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
   and when a compaction or handover summary is being written (39, 40). Undo and Redo rebuild Tasks from the effective transcript
   (59; `native_chat.rs:3982,4438`). Details opens on Tasks first when there are tasks and keeps the
   page the user chose (60); background MCP calls are named MCP tasks in Shells. Loaded rows jump to the call and
-  still have their output and Stop controls (63). Failed MCP starts can be retried in Details or with `/mcp retry NAME` (64).
+  still have their output and Stop controls (63). Failed MCP starts and reconnects can be retried in Details or with
+  `/mcp retry NAME` (64).
 - **Larger native audit items:** run a command with `!` (52), send a queued message without stopping a movable command
   or Task or wait for a step that cannot move (57), and message an open running Task (61), all in #233 and its
   follow-ups in #250. Sessions rows offer topics and suggested names (72), Related links in Details (73), and
