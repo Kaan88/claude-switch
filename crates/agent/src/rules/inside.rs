@@ -497,6 +497,17 @@ mod tests {
     }
 
     #[test]
+    fn sandboxed_plain_cleanup_after_a_build_does_not_ask() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let rules = sandbox_mode();
+        for command in ["cargo build && rm output", "file=output; rm \"$file\""] {
+            assert!(!asks(&rules, dir.path(), Shell::Bash, command), "{command}");
+        }
+        assert!(asks(&rules, dir.path(), Shell::Bash, "cargo build && rm -f ../outside"));
+    }
+
+    #[test]
     fn package_and_build_operations_are_not_direct_file_removals() {
         let _sb = SandboxOverride::availability(Availability::Ready);
         let dir = tempfile::tempdir().unwrap();

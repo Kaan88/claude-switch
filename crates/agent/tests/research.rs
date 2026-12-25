@@ -751,3 +751,39 @@ fn a_long_title_is_bounded_on_primary_search_and_both_fallback_paths() {
         assert!(out.len() < CAP + 700);
     }
 }
+
+#[test]
+fn stop_during_the_primary_request_prevents_both_fallbacks() {
+    for name in ["WebSearch", "WebResearch"] {
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(gate);
+        let primary = fake(move |_| {
+            let _ = gate.lock().unwrap().recv_timeout(Duration::from_secs(10));
+            status(429, "{}")
+        });
+        let fallback = fake(|_| web_ok());
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&[], &[Call("web", name, json!({"query":"rust"}))], Tokens::default()),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        let mut rules = Rules::default();
+        rules.open = true;
+        let (session, wake) = session_with(&model, rules, |c| {
+            let (home, other) = if name == "WebSearch" { (&primary, &fallback) } else { (&fallback, &primary) };
+            c.search = Some(searx(home));
+            c.search_more = vec![brave(other)];
+        });
+        session.send("search");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while primary.count() == 0 {
+            assert!(Instant::now() < deadline);
+            let _ = wake.recv_timeout(Duration::from_millis(20));
+        }
+        session.stop();
+        release.send(()).unwrap();
+        settle(&session, &wake);
+        // A detached blocking worker may outlive the turn.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(fallback.count(), 0, "{name}");
+    }
+}
