@@ -41,6 +41,7 @@ mod shots;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -533,8 +534,16 @@ struct PermissionReview {
     resources: SeenRanges,
 }
 
+/// Only the front permission owns wrapped lines. set() drops them on a card or scope change.
+struct CachedWell {
+    width: f32,
+    scale: f32,
+    metrics: layout::WellMetrics,
+}
+
 #[derive(Default)]
 pub struct Asks {
+    well_cache: RefCell<Option<CachedWell>>,
     history: AnswerHistory,
     lists: Arc<RequestLists>,
     pub(super) asks: Vec<Ask>,
@@ -742,6 +751,7 @@ impl Asks {
         }
 
         if prev_front_key != next_front_key || changed_scope {
+            *self.well_cache.get_mut() = None;
             self.permission_review = PermissionReview::default();
             self.reviewed_through.clear();
             self.reviewed_intro = 0.0;
@@ -868,14 +878,39 @@ impl Asks {
         self.heights(width, p).0
     }
 
+    fn measured_well(&self, width: f32, p: &mut Painter) -> Option<layout::WellMetrics> {
+        let Ask::Permission(perm) = self.asks.first()? else { return None };
+        if perm.resources.is_empty() && perm.preview.is_empty() {
+            return None;
+        }
+        let mut cache = self.well_cache.borrow_mut();
+        let scale = p.scale;
+        let entry = match cache.as_ref() {
+            Some(entry) if entry.width == width && entry.scale == scale => entry,
+            _ => {
+                let inner_w = (width - 2.0 * layout::INSET).max(40.0);
+                let metrics = layout::measure_well(perm, inner_w, false, p);
+                cache.insert(CachedWell { width, scale, metrics })
+            }
+        };
+        // Share the lines, but let expansion and short-card painting adjust only this copy.
+        let mut well = entry.metrics.clone();
+        if self.well_expanded {
+            let height = well.content_h.min(layout::WELL_EXPANDED_H);
+            well.total_h += height - well.viewport_h;
+            well.viewport_h = height;
+        }
+        Some(well)
+    }
+
     pub fn heights(&self, width: f32, p: &mut Painter) -> (f32, f32) {
         let Some(front) = self.asks.first() else {
             return if self.retained_notice().is_some() { (56.0, 56.0) } else { (0.0, 0.0) };
         };
         let status = self.status_line();
         let draft = self.drafts.get(&draft_key(front));
-        let (_, capped, minimum) =
-            layout::measure_card_height(front, draft, self.well_expanded, status.as_ref(), width, p);
+        let well = self.measured_well(width, p);
+        let (_, capped, minimum) = layout::measure_card_height(front, draft, well.as_ref(), status.as_ref(), width, p);
         (capped, minimum)
     }
 

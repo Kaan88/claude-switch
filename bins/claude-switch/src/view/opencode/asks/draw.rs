@@ -140,8 +140,9 @@ impl Asks {
         let scale = p.scale;
 
         // Measure the whole card to decide whether the body needs vertical scrolling.
+        let mut well = self.measured_well(area.w, p);
         let (mut natural, _, minimum) =
-            layout::measure_card_height(&Ask::Permission(perm.clone()), None, self.well_expanded, status, area.w, p);
+            layout::measure_card_height(&Ask::Permission(perm.clone()), None, well.as_ref(), status, area.w, p);
         let foot_h = FOOT_H
             + status.map_or(0.0, |(s, _)| layout::text_height(s, scale, w, NOTE_SIZE, false).max(STATUS_H) + 4.0);
         let foot_top = area.bottom() - BOTTOM_PAD - foot_h;
@@ -159,8 +160,6 @@ impl Asks {
             self.draw_pill_button(p, pal, reject, "No", false, enabled, Hit::Reject, FocusTarget::Reject, painted);
             return;
         }
-        let mut well = (!perm.resources.is_empty() || !perm.preview.is_empty())
-            .then(|| layout::measure_well(perm, w, self.well_expanded, p));
         // In a short card use a single scroll coordinate for heading, resources
         // and choices so the resource list can use the full body height.
         if minimum > area.h

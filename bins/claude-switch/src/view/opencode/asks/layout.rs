@@ -339,7 +339,7 @@ fn wrap_scope(resources: &[String], preview: &[String], width: f32, p: &mut Pain
 /// Summary of the measured well geometry for a permission card.
 #[derive(Clone, Debug)]
 pub(super) struct WellMetrics {
-    pub lines: Vec<WellLine>,
+    pub lines: std::sync::Arc<[WellLine]>,
     pub text_w: f32,
     pub complete: bool,
     pub content_h: f32,
@@ -362,7 +362,7 @@ pub(super) fn measure_well(perm: &PermissionAsk, inner_w: f32, expanded: bool, p
     let viewport_h = content_h.min(max_h);
     let total_h = viewport_h + if overflow { WELL_BAR_H } else { 0.0 };
     WellMetrics {
-        lines,
+        lines: lines.into(),
         text_w,
         complete,
         content_h,
@@ -653,7 +653,7 @@ pub(super) fn action_buttons_height(primary: &str, secondary: &str, inner_w: f32
 pub(super) fn measure_card_height(
     ask: &Ask,
     draft: Option<&FormDraft>,
-    expanded: bool,
+    well: Option<&WellMetrics>,
     status: Option<&(String, bool)>,
     width: f32,
     p: &mut Painter,
@@ -677,8 +677,7 @@ pub(super) fn measure_card_height(
             if let Some(msg) = perm.message.as_deref().filter(|m| !m.trim().is_empty()) {
                 h += text_height(msg, scale, inner_w, BODY_SIZE, false) + 8.0;
             }
-            if !perm.resources.is_empty() || !perm.preview.is_empty() {
-                let well = measure_well(perm, inner_w, expanded, p);
+            if let Some(well) = well {
                 h += well.total_h + WELL_GAP;
             }
             if perm.incomplete {
