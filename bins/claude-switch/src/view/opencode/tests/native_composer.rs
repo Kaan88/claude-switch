@@ -641,6 +641,7 @@ fn up_in_an_empty_box_recalls_a_prompt_and_leaves_a_waiting_card_alone() {
     let mut status = native_status();
     status.session = Some("sess-drafts".into());
     status.asks = vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         native_scope: None,
         for_session: false,
         covers: Default::default(),
@@ -2765,6 +2766,19 @@ fn idle_offer_guards_the_button_and_send_now_but_allows_compact() {
     pane.text("/compact", now);
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert!(matches!(port.take_commands().as_slice(), [Command::Compact { .. }]));
+}
+
+#[test]
+fn automatic_summary_has_a_working_clock_but_handover_is_separate() {
+    let mut status = native_status();
+    status.native_writing = true;
+    let (mut pane, _) = make_native_pane(status.clone());
+    pane.drain();
+    assert!(pane.working_label_for_test(Instant::now()).unwrap().starts_with("Compacting…"));
+    status.native_handover_writing = true;
+    let (mut pane, _) = make_native_pane(status);
+    pane.drain();
+    assert!(pane.working_label_for_test(Instant::now()).is_none());
 }
 
 /// A native chat's effort menu ends with Workflows, where a Claude tab's has Ultracode: checked

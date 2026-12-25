@@ -840,9 +840,20 @@ impl History {
         result
     }
 
-    /// Copies the journal up to the selected prompt, using the history as it was when that
-    /// prompt arrived. A later compaction or undo must not rewrite the new session's prefix.
+    /// Copy the journal before the selected prompt. A later compaction or undo must
+    /// not rewrite the new session's prefix.
     pub fn fork_before(source: &Path, target: &Path, session: &str, prompt: &str) -> io::Result<()> {
+        Self::branch_at(source, target, session, prompt, false)
+    }
+
+    /// A branch reopens a prompt for editing, or keeps a completed answer.
+    pub fn branch_at(
+        source: &Path,
+        target: &Path,
+        session: &str,
+        prompt: &str,
+        include_answer: bool,
+    ) -> io::Result<()> {
         let mut input = BufReader::new(File::open(source)?);
         let dir = target.parent().ok_or_else(|| io::Error::other("The fork has no history folder."))?;
         std::fs::create_dir_all(dir)?;
@@ -855,13 +866,15 @@ impl History {
                 line.clear();
                 let read = input.read_until(b'\n', &mut line)? as u64;
                 if read == 0 {
-                    return Err(io::Error::new(io::ErrorKind::NotFound, "The prompt is no longer in the journal."));
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "The message is no longer in the journal."));
                 }
                 let at = offset;
                 offset += read;
                 let Ok(mut record) = serde_json::from_slice::<Value>(&line) else { continue };
                 let kind = record["type"].as_str();
-                if kind == Some("user") && record["native"]["id"].as_str() == Some(prompt) {
+                let selected = record["native"]["id"].as_str() == Some(prompt);
+                let end_here = selected && include_answer && kind == Some("assistant");
+                if selected && kind == Some("user") {
                     break;
                 }
                 if !matches!(kind, Some("user" | "assistant" | OWN_TYPE)) {
@@ -883,6 +896,24 @@ impl History {
                 record["sessionId"] = json!(session);
                 serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
                 output.write_all(b"\n")?;
+                if end_here {
+                    break;
+                }
+            }
+            if include_answer {
+                // IDs from providers can be reused after a retry or rewind.
+                // Never publish a branch at a different occurrence.
+                loop {
+                    line.clear();
+                    if input.read_until(b'\n', &mut line)? == 0 {
+                        break;
+                    }
+                    if let Ok(record) = serde_json::from_slice::<Value>(&line)
+                        && record["native"]["id"].as_str() == Some(prompt)
+                    {
+                        return Err(io::Error::other("This message ID occurs more than once."));
+                    }
+                }
             }
             serde_json::to_writer(&mut output, &json!({"type": OWN_TYPE, "op": FORK_PREFIX, "sessionId": session}))
                 .map_err(io::Error::other)?;
@@ -2555,6 +2586,67 @@ mod usage_tests {
 #[cfg(test)]
 mod fork_tests {
     use super::*;
+
+    #[test]
+    fn branching_at_an_answer_includes_it_but_no_later_prompt() {
+        let dir = std::env::temp_dir().join(format!("cs-answer-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("original.jsonl");
+        let target = dir.join("branch.jsonl");
+        let (source, _) = History::open(&path, "original", &dir, "test", Default::default()).unwrap();
+        let mut reply = Message::assistant().with_text("First answer");
+        reply.id = Some("answer".into());
+        for message in [Message::user().with_text("First question"), reply, Message::user().with_text("Later")] {
+            source.message(&message, None).unwrap();
+        }
+        History::branch_at(&path, &target, "branch", "answer", true).unwrap();
+        let (fork, prefix) = History::open(&target, "branch", &dir, "test", Default::default()).unwrap();
+        assert_eq!(prefix.messages().len(), 2);
+        assert_eq!(prefix.messages()[1].id.as_deref(), Some("answer"));
+        let mut duplicate = Message::user().with_text("Reused ID");
+        duplicate.id = Some("answer".into());
+        source.message(&duplicate, None).unwrap();
+        let ambiguous = dir.join("ambiguous.jsonl");
+        assert!(History::branch_at(&path, &ambiguous, "second", "answer", true).is_err());
+        assert!(!ambiguous.exists());
+        drop((source, fork));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_torn_line_after_an_answer_does_not_hide_later_message_ids() {
+        let dir = std::env::temp_dir().join(format!("cs-torn-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("original.jsonl");
+        let target = dir.join("branch.jsonl");
+        let (source, _) = History::open(&path, "original", &dir, "test", Default::default()).unwrap();
+        let mut reply = Message::assistant().with_text("First answer");
+        reply.id = Some("answer".into());
+        source.message(&Message::user().with_text("Question"), None).unwrap();
+        source.message(&reply, None).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        source.message(&Message::user().with_text("Later 🦀"), None).unwrap();
+        let records = std::fs::read(&path).unwrap();
+        source.message(&reply, None).unwrap();
+        drop(source);
+        let all = std::fs::read(&path).unwrap();
+        let cut = records.iter().position(|&b| b == 0xf0).unwrap() + 1;
+        let mut damaged = records[..cut].to_vec();
+        damaged.push(b'\n');
+        damaged.extend_from_slice(&records[before.len()..]);
+        std::fs::write(&path, &damaged).unwrap();
+        History::branch_at(&path, &target, "branch", "answer", true).unwrap();
+        let (fork, prefix) = History::open(&target, "branch", &dir, "test", Default::default()).unwrap();
+        assert_eq!(prefix.messages().len(), 2);
+        assert_eq!(prefix.messages()[1].id.as_deref(), Some("answer"));
+        drop(fork);
+        damaged.extend_from_slice(&all[records.len()..]);
+        std::fs::write(&path, &damaged).unwrap();
+        let ambiguous = dir.join("ambiguous.jsonl");
+        let err = History::branch_at(&path, &ambiguous, "second", "answer", true).unwrap_err();
+        assert!(err.to_string().contains("more than once"));
+        assert!(!ambiguous.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn a_fork_restores_the_context_at_the_prompt_even_after_compaction() {

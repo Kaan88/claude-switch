@@ -24,7 +24,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::theme::Palette;
 
 use super::links::NamedFile;
-use super::model::{Follow, Group, Model};
+use super::model::{Follow, Model};
 use super::outputs::{Destination, Output};
 use super::scroll;
 use super::segment::{Segment, State, wrapped_rects};
@@ -84,6 +84,7 @@ enum Action {
     /// A long paste's card in a sent message: its text in the viewer.
     Pasted(ItemId, usize),
     File(NamedFile),
+    ToolFile(NamedFile),
     Editor,
     Reading,
     CloseMarkdown,
@@ -767,6 +768,8 @@ impl Ui {
         self.chat_scroll_wake = None;
         if self.generation.replace(m.generation).is_some_and(|g| g != m.generation) {
             self.pointer_lost();
+            // Item ids can repeat in another transcript.
+            self.jump = Default::default();
             self.copied = None;
             self.expanded.clear();
             self.tool_expanded.clear();
@@ -822,7 +825,7 @@ impl Ui {
             let shown = m.agents.iter().find(|a| a.id == *agent);
             // An agent of a workflow run is named by its label there, and its state is the run's.
             let flow = shown.is_none().then(|| super::chat::side::agent_header(m, agent)).flatten();
-            let child = m.compact.as_ref().and_then(|rows| rows.iter().find(|r| r.id == *agent));
+            let child = m.native_children.as_ref().and_then(|rows| rows.iter().find(|r| r.id == *agent));
             let header = child.map(|r| (r.header(), r.state.active()));
             let title = shown
                 .and_then(|a| a.description.as_deref())
@@ -1031,10 +1034,10 @@ impl Ui {
             };
             match self.page {
                 Page::Conversation => {
-                    if m.compact.is_some()
+                    if m.native_children.is_some()
                         && let Some((Id::Tool(id), _)) = self.restore_row
                     {
-                        self.expanded.extend(rows::group_start(m, id));
+                        self.expanded.extend(rows::tool_part(m, id).and_then(|part| part.group_start()));
                     }
                     r.conversation(m, &self.expanded, &self.tool_expanded, self.cut.hidden);
                     if r.list.is_empty() && !self.chat && !self.embedded {
@@ -1160,7 +1163,7 @@ impl Ui {
             && body.h > 0.0
             && cy >= body.y
             && cy <= body.bottom();
-        if m.compact.is_some() && work.label == "Waiting for subagents" {
+        if m.native_children.is_some() && work.label == "Waiting for subagents" {
             p.text(Face::Ui, 13., body.x + 4., cy, &work.label, pal.muted, room);
             p.restore(clip);
             return;
@@ -1293,17 +1296,8 @@ impl Ui {
 
     pub(super) fn jump_to_tool(&mut self, model: &Model, id: ItemId) -> bool {
         self.navigate();
-        let Some(ids) = model.groups.iter().find_map(|group| match group {
-            Group::Tools(ids) if ids.binary_search(&id).is_ok() => Some(ids),
-            _ => None,
-        }) else {
-            return false;
-        };
-        // The run the call is a step of opens; a call that is a line of its own has none.
-        let run = rows::parts(&model.items, ids).into_iter().find_map(|part| match part {
-            rows::Part::Run(run) if run.len() > 1 && run.contains(&id) => run.first().copied(),
-            _ => None,
-        });
+        let Some(part) = rows::tool_part(model, id) else { return false };
+        let run = part.group_start();
         if self.page != Page::Conversation {
             self.show(Page::Conversation);
         } else {

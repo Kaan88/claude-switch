@@ -189,6 +189,21 @@ impl ChatMotion {
         self.moving
     }
 
+    pub(super) fn jump_growth(&mut self, amount: &mut f32, target: f32, last: &mut Option<Instant>) {
+        if let Some(now) = self.now {
+            let elapsed = now.saturating_duration_since(last.replace(now).unwrap_or(now));
+            let step = (elapsed.as_secs_f32() / ENTER.as_secs_f32()).min(1.);
+            *amount += (target - *amount).clamp(-step, step);
+            self.moving |= (*amount - target).abs() > 0.001;
+            if *amount == target {
+                *last = None;
+            }
+        } else {
+            *amount = target;
+            *last = None;
+        }
+    }
+
     pub(super) fn working(&mut self) -> f32 {
         let Some(now) = self.now else { return 1.0 };
         self.moving = true;

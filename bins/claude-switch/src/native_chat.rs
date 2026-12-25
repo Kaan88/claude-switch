@@ -37,6 +37,7 @@ use claude_switch_core::config::{NativeCommandMatch, NativeRuleKind};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod cards;
 mod notices;
 pub(crate) mod review_log;
 mod reviewed;
@@ -1968,11 +1969,7 @@ impl Inner {
         if let Some(why) = &reason {
             self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
         }
-        let resources = ["command", "file_path", "path", "url", "query"]
-            .iter()
-            .find_map(|k| input[*k].as_str())
-            .map(|s| vec![s.to_owned()])
-            .unwrap_or_default();
+        let (resources, preview) = cards::details(&name, &input);
         if self.status.asks.is_empty() {
             self.rules_version = self.session.rules().version();
         }
@@ -1990,9 +1987,9 @@ impl Inner {
         let message = compose_permission_message(policy, reason.as_deref()).or_else(|| {
             (is_command && offer.card.for_session).then(|| {
                 if claude_switch_agent::tools::bash::outside(&input) {
-                    "Auto mode needs your approval to run this command outside the sandbox.".into()
+                    "Sandbox mode needs your approval to run this command outside the sandbox.".into()
                 } else {
-                    "Auto mode needs your approval before running this command.".into()
+                    "Sandbox mode needs your approval before running this command.".into()
                 }
             })
         });
@@ -2002,6 +1999,7 @@ impl Inner {
             native_scope: offer.card.native_scope,
             action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name.clone() } else { name.to_lowercase() },
             resources,
+            preview: Arc::new(preview),
             save: offer.card.save,
             for_session: offer.card.for_session,
             covers: offer.card.covers,
@@ -3479,6 +3477,13 @@ impl Inner {
                     form.fields = form_ask(form.key.clone(), questions).fields;
                 }
                 if let Ask::Permission(card) = ask {
+                    // A newly registered key may span several preview lines.
+                    if let Some((name, original)) = self.ask_calls.get(&(card.key.session.clone(), card.key.id.clone()))
+                    {
+                        let mut masked = original.clone();
+                        self.session.mask_value(&mut masked);
+                        card.preview = Arc::new(cards::details(name, &masked).1);
+                    }
                     for resource in &mut card.resources {
                         if let std::borrow::Cow::Owned(clean) = self.session.masked(resource) {
                             *resource = clean;
@@ -4295,6 +4300,24 @@ impl Inner {
             items.insert(id, item);
         }
         self.pictures.retain(|id, _| known.contains(id));
+        // Live and unsaved blocks may share an offset with a stored prompt.
+        // Only publish the last answer block of a complete, tool-free message.
+        let mut answers = BTreeMap::new();
+        for blocks in shown.chunk_by(|a, b| a.message == b.message) {
+            if let Some(last) = blocks.last()
+                && last.message >= cutoff
+                && undone.is_none_or(|at| last.message < at)
+                && matches!(last.kind, ShownKind::Answer(_))
+                && !blocks.iter().any(|s| matches!(s.kind, ShownKind::Tool { .. }))
+                && let Some(message) = &last.message_id
+            {
+                answers.insert(ItemId { offset: last.message as u64 + 1, block: last.block }, message.clone());
+            }
+        }
+        if *self.status.native_answers != answers {
+            self.status.native_answers = Arc::new(answers);
+            self.status_changed = true;
+        }
         let stored = message_ids.clone();
         // The task list is the newest TodoWrite call's (its input, as Claude Code's).
         let todos = shown.iter().rev().find_map(|s| match &s.kind {
@@ -4505,7 +4528,7 @@ fn form_ask(key: AskKey, questions: &[Question]) -> FormAsk {
         subagent: None,
         title: if n == 1 { "A question for you".into() } else { format!("{n} questions for you") },
         description: String::new(),
-        fields: Some(fields),
+        fields: (n > 0).then_some(fields),
     }
 }
 

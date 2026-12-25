@@ -368,6 +368,10 @@ pub(crate) struct PaneUiState {
     side_question: btw::SideQuestion,
 }
 
+fn shows_compaction(status: &Status) -> bool {
+    status.compaction.is_active() || (status.native_writing && !status.native_handover_writing)
+}
+
 impl OpenCodePane {
     pub(crate) fn arm_handover_as(&mut self, id: String) {
         self.handover = Some((Unsent::new(id, self.composer.prompt()), false));
@@ -488,9 +492,10 @@ impl OpenCodePane {
         self.panel.native = true;
         self.revert.native = true;
         self.panel.enable_diff_comments();
-        self.ui.set_memory_rewind(false);
         self.ui.allow_shift_copy = true;
-        self.model.compact_task_notifications = true;
+        // Construction drains the first status before the tab selects native mode.
+        // Preserve restored Task links even when no further event arrives.
+        self.model.native_children = Some(self.status.panels.children.clone());
     }
 
     pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {
@@ -575,11 +580,14 @@ impl OpenCodePane {
                     changed = true;
                 }
                 Update::Status(st) => {
+                    if self.model.native_message_ids != st.native_answers {
+                        self.model.native_message_ids = st.native_answers.clone();
+                        self.model.revision += 1;
+                    }
                     self.model.set_streaming(&st.streaming);
                     let was_running = matches!(self.status.run, RunState::Running | RunState::Stopping)
-                        || self.status.compaction.is_active();
-                    let now_running =
-                        matches!(st.run, RunState::Running | RunState::Stopping) || st.compaction.is_active();
+                        || shows_compaction(&self.status);
+                    let now_running = matches!(st.run, RunState::Running | RunState::Stopping) || shows_compaction(&st);
                     if !was_running && now_running {
                         self.turn_started = Some(Instant::now());
                     } else if !now_running {
@@ -589,7 +597,8 @@ impl OpenCodePane {
                     if st.session.is_some() {
                         self.planned_session = None;
                     }
-                    if self.model.compact.as_ref() != Some(&st.panels.children) || self.model.agent != st.panels.viewing
+                    if self.model.native_children.as_ref() != Some(&st.panels.children)
+                        || self.model.agent != st.panels.viewing
                     {
                         if self.model.agent != st.panels.viewing {
                             self.lost_press();
@@ -608,7 +617,7 @@ impl OpenCodePane {
                             self.conv_menu = None;
                             self.outgoing_focus = None;
                         }
-                        self.model.compact = Some(st.panels.children.clone());
+                        self.model.native_children = Some(st.panels.children.clone());
                         self.model.agent.clone_from(&st.panels.viewing);
                         self.model.revision += 1;
                     }
@@ -1392,6 +1401,7 @@ impl OpenCodePane {
         let answer_covered = self.side_question.rect.contains(self.mouse.0, self.mouse.1);
         let bg_mouse = if popup || answer_covered { (-1.0, -1.0) } else { self.mouse };
 
+        self.ui.set_awaiting(self.asks.awaited(&self.model, self.status.session.as_deref()));
         let card = self.status.asks.first().filter(|_| asks_rect.h > 0.0).map(|a| mdshared_ui::anim::Id::new(a.id()));
         let visible = !self.ui.working_covered && !self.ui.overlay_open() && conv_rect.h > 0.;
         self.ui.motion.begin(now, motion && visible, &self.model, outgoing_rows.len(), card);
@@ -1578,7 +1588,7 @@ impl OpenCodePane {
             && self.status.asks.is_empty()
             && !self.revert.is_open()
             && self.status.revert.is_none()
-            && !self.status.compaction.is_active()
+            && !shows_compaction(&self.status)
     }
 
     fn empty_conversation_line(&self) -> Option<&'static str> {
@@ -1646,7 +1656,7 @@ impl OpenCodePane {
         y += 26.0;
 
         if matches!(self.status.link, LinkState::Ready { .. }) {
-            let hint = "Write a message below. Enter sends, Shift+Enter adds a line.";
+            let hint = "Describe a task, / for commands, @ for files";
             let hint_w = p.measure(Face::Ui, 12.0, hint).min(area.w);
             p.text(Face::Ui, 12.0, area.x + (area.w - hint_w) / 2.0, y + 8.0, hint, pal.faint, hint_w + 1.0);
         }
@@ -1662,14 +1672,16 @@ impl OpenCodePane {
             let agents = panels.children.iter().filter(|c| c.state.active()).count();
             let workers = panels.workers.iter().filter(|w| w.live()).count();
             self.ui.set_running_work(agents, workers);
-            if agents == 0 && workers > 0 && self.status.run == RunState::Idle && !self.status.compaction.is_active() {
+            if agents == 0 && workers > 0 && self.status.run == RunState::Idle && !shows_compaction(&self.status) {
                 // The answer is complete, and the count needs its line.
                 idle_work = Some(if workers == 1 { "A worker is running" } else { "Workers are running" });
             }
         }
         if self.model.agent.is_some()
             || idle_work.is_some()
-            || self.status.panels.children.iter().any(|c| c.state.active()) && self.status.run == RunState::Idle
+            || !shows_compaction(&self.status)
+                && self.status.panels.children.iter().any(|c| c.state.active())
+                && self.status.run == RunState::Idle
         {
             let waiting = self.model.agent.is_none();
             let label = idle_work.unwrap_or("Waiting for subagents");
@@ -1678,7 +1690,7 @@ impl OpenCodePane {
             self.working_deadline = None;
             return;
         }
-        let compacting = self.status.compaction.is_active();
+        let compacting = shows_compaction(&self.status);
         if compacting || matches!(self.status.run, RunState::Running | RunState::Stopping) {
             let since = *self.turn_started.get_or_insert(now);
             let age = now.saturating_duration_since(since).as_secs();
@@ -2554,7 +2566,6 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
-            AskEvent::Terminal => Some(PaneEvent::OpenTerminal),
             AskEvent::Redraw => Some(PaneEvent::Redraw),
         }
     }
@@ -2817,7 +2828,22 @@ impl OpenCodePane {
     }
 
     fn fork_from_menu(&self) -> Option<PaneEvent> {
-        let item = self.model.items.get(&self.ui.menu_item()?)?;
+        let id = self.ui.menu_item()?;
+        if self.conv_fork_prompt.as_deref()? != self.model.native_branch(id)? {
+            return None;
+        }
+        self.branch_at(id)
+    }
+
+    fn branch_at(&self, id: claude_switch_core::transcript::ItemId) -> Option<PaneEvent> {
+        let message = self.model.native_branch(id)?;
+        if !self.native || self.painted_ids.get(&id.offset)? != message {
+            return None;
+        }
+        let item = self.model.items.get(&id)?;
+        if matches!(item.kind, claude_switch_core::transcript::ItemKind::Assistant { .. }) {
+            return Some(PaneEvent::Fork { prompt: message.to_owned(), draft: DraftText::default() });
+        }
         let claude_switch_core::transcript::ItemKind::Prompt {
             text,
             uuid: Some(prompt),
@@ -2829,9 +2855,6 @@ impl OpenCodePane {
         else {
             return None;
         };
-        if !self.native || self.conv_fork_prompt.as_ref() != Some(prompt) {
-            return None;
-        }
         let draft = DraftText {
             prompt: PromptText {
                 full: text.clone(),
@@ -3382,14 +3405,14 @@ impl OpenCodePane {
                                 _ => None,
                             }
                         });
-                    if let Some(prompt) = current_prompt
-                        && self.model.agent.is_none()
+                    if current_prompt.is_some() && self.model.agent.is_none() {
+                        items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Rewind").sep());
+                    }
+                    if self.native
+                        && let Some(message) = self.ui.menu_item().and_then(|id| self.model.native_branch(id))
                     {
-                        items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Undo to here…").sep());
-                        if self.native {
-                            self.conv_fork_prompt = Some(prompt.clone());
-                            items.push(mdshared_ui::menu::Item::new(MENU_FORK, "Fork from this prompt"));
-                        }
+                        self.conv_fork_prompt = Some(message.to_owned());
+                        items.push(mdshared_ui::menu::Item::new(MENU_FORK, "Branch"));
                     }
                     let mut menu = Menu::new(items, x, y, false);
                     menu.set_high_contrast(self.high_contrast);
@@ -3496,6 +3519,7 @@ impl OpenCodePane {
             return match rel {
                 ui::Release::Copy(text) => Some(PaneEvent::Copy(text)),
                 ui::Release::OpenLink(url) => Some(PaneEvent::OpenLink(url)),
+                ui::Release::Branch(item_id) => self.branch_at(item_id).or(Some(PaneEvent::Redraw)),
                 ui::Release::Rewind(item_id) => {
                     self.open_revert_for_item(item_id, now);
                     Some(PaneEvent::Redraw)
@@ -4478,6 +4502,10 @@ impl ChatPane for OpenCodePane {
         let before = self.composer.durable_draft();
         let event = OpenCodePane::text(self, text, now);
         pane_event_to_outcome(event, self.composer.durable_draft() != before, false)
+    }
+
+    fn copied_to_clipboard(&mut self, text: &str) {
+        self.ui.copied_to_clipboard(text);
     }
 
     fn complete_cut(&mut self, text: &str) -> bool {

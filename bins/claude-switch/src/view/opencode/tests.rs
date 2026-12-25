@@ -252,7 +252,7 @@ fn thought_item(text: &str) -> Item {
     }
 }
 
-fn edit_tool_item() -> Item {
+pub(super) fn edit_tool_item() -> Item {
     Item {
         timestamp: Some("2026-12-16T10:15:06Z".into()),
         kind: ItemKind::Tool {
@@ -1539,8 +1539,8 @@ fn long_conversation_scroll_copy_links_expand_and_find_work() {
     let link_r = Rect::new(link_pt.0 - 1.0, link_pt.1 - 1.0, 2.0, 2.0);
     assert_eq!(click(&mut pane, link_r, now), Some(PaneEvent::OpenLink("https://example.com/issues/42".into())));
 
-    // Compact starts folded. Open the run before testing the individual edit disclosure.
-    assert!(pane.ui.test_edit_card_rect().is_none());
+    // The Edit is visible even when the preceding group of steps is folded.
+    assert!(pane.ui.test_edit_card_rect().is_some());
     let activity = pane.ui.test_activity_rect().expect("activity group");
     click(&mut pane, activity, now);
     draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
@@ -1657,6 +1657,7 @@ fn lost_press_cancels_held_buttons_and_notifies_asks() {
     let mut st = ready_status();
     st.outgoing = vec![Outgoing { id: "u1".into(), text: "retry me".into(), state: SendState::Uncertain }];
     st.asks = vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "p1".into(), revision: 1 },
         subagent: None,
         action: "bash".into(),
@@ -1734,6 +1735,7 @@ fn permission_under_overlay(native: bool) -> (OpenCodePane, FakePort) {
     let port = FakePort::new();
     let mut st = ready_status();
     st.asks = vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         native_scope: None,
         for_session: false,
         covers: Default::default(),
@@ -1817,6 +1819,7 @@ fn asks_keyboard_isolation_and_real_card_routing() {
     let mut st = ready_status();
     let perm_key = crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "perm_1".into(), revision: 1 };
     let perm = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: perm_key.clone(),
         subagent: None,
         action: "edit".into(),
@@ -1859,7 +1862,7 @@ fn asks_keyboard_isolation_and_real_card_routing() {
         vec![Command::Permission { key: perm_key, decision: Decision::Once, message: None }]
     );
 
-    // Terminal-only form: Tab to OpenTerminal and Enter returns PaneEvent::OpenTerminal.
+    // An unavailable question can be dismissed without opening a terminal.
     st.asks = vec![Ask::Form(FormAsk {
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "frm_term".into(), revision: 1 },
         subagent: None,
@@ -1871,12 +1874,12 @@ fn asks_keyboard_isolation_and_real_card_routing() {
     pane.drain();
     draw_frame(&mut pane, &dark_pal(), 900.0, 760.0, 1.0, armed);
     let armed2 = Instant::now() + Duration::from_millis(600);
-    // Focus stops: title, Dismiss, Open in terminal.
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
     assert_eq!(pane.asks.focus, Some(super::asks::FocusTarget::FormIntro));
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
-    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
-    assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2), Some(PaneEvent::OpenTerminal));
+    assert_eq!(pane.asks.focus, Some(super::asks::FocusTarget::Dismiss));
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2);
+    assert!(matches!(port.take_commands().as_slice(), [Command::FormCancel { key }] if key.id == "frm_term"));
 }
 
 #[test]
@@ -2238,6 +2241,7 @@ fn opencode_pane_pictures() {
             let mut st = ready_status();
             st.run = RunState::Running;
             st.asks = vec![Ask::Permission(PermissionAsk {
+                preview: Default::default(),
                 key: crate::opencode_chat::types::AskKey {
                     session: "ses_01".into(),
                     id: "per_shot".into(),
@@ -2874,6 +2878,7 @@ fn scope_status(kind: &str) -> Status {
         _ => (1..=if kind == "six" { 6 } else { 3 }).map(|i| format!("src/module_{i}.rs")).collect(),
     };
     status.asks = vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "scope".into(), revision: 1 },
         subagent: None,
         action: if kind == "wrapped" { "shell" } else { "edit" }.into(),
@@ -3101,6 +3106,7 @@ fn outgoing_room_permission_and_strip_controls() {
             for keyboard in [false, true] {
                 let mut st = ready_status();
                 st.asks = vec![Ask::Permission(PermissionAsk {
+                    preview: Default::default(),
                     key: crate::opencode_chat::types::AskKey {
                         session: "ses_01".into(),
                         id: "edit".into(),
@@ -3589,6 +3595,7 @@ fn current_request_error_and_retained_answer_have_separate_lines() {
     let mut st = ready_status();
     let permission = |id: &str| {
         Ask::Permission(PermissionAsk {
+            preview: Default::default(),
             key: AskKey { session: "ses_01".into(), id: id.into(), revision: 1 },
             subagent: None,
             action: "edit".into(),
@@ -3723,6 +3730,7 @@ fn temporary_controls_return_navigation_to_the_child_or_root_reader() {
             }
             if matches!(control, "card" | "answer") {
                 st.asks.push(Ask::Permission(PermissionAsk {
+                    preview: Default::default(),
                     key: crate::opencode_chat::types::AskKey {
                         session: "ses_01".into(),
                         id: "ask".into(),

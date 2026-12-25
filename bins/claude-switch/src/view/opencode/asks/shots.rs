@@ -1,4 +1,4 @@
-//! Offscreen comparison pictures for OpenCode ask cards beside Claude's permission and question
+//! Offscreen comparison pictures for native ask cards beside Claude's permission and question
 //! cards: light and dark, wide and narrow. Run by hand:
 //!
 //! ```text
@@ -185,45 +185,26 @@ fn compose_grid(pal: &Palette, items: &[(&str, (Bitmap, f32, f32))]) -> Bitmap {
 }
 
 fn permission_shell_ask() -> Vec<Ask> {
-    use crate::opencode_chat::types::AskKey;
-    vec![
-        Ask::Permission(PermissionAsk {
-            key: AskKey { session: "ses_child".into(), id: "per_001".into(), revision: 1 },
-            subagent: Some("general".into()),
-            action: "shell".into(),
-            resources: vec!["cargo bench -p tiles --bench eviction".into()],
-            save: vec!["cargo bench *".into()],
-            message: Some("Run the eviction benchmark".into()),
-            native_scope: None,
-            for_session: false,
-            covers: Default::default(),
-            incomplete: false,
-        }),
-        Ask::Permission(PermissionAsk {
-            key: AskKey { session: "ses_1".into(), id: "per_002".into(), revision: 1 },
-            subagent: None,
-            action: "edit".into(),
-            resources: vec!["src/lib.rs".into()],
-            save: vec![],
-            message: None,
-            native_scope: None,
-            for_session: false,
-            covers: Default::default(),
-            incomplete: false,
-        }),
-        Ask::Form(FormAsk {
-            key: AskKey { session: "ses_1".into(), id: "frm_003".into(), revision: 1 },
-            subagent: None,
-            title: "Follow-up".into(),
-            description: String::new(),
-            fields: None,
-        }),
-    ]
+    use crate::opencode_chat::types::{AskKey, Covers, NativeScope, SessionCommand};
+    vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
+        key: AskKey { session: "ses_1".into(), id: "per_001".into(), revision: 1 },
+        subagent: None,
+        action: "bash".into(),
+        resources: vec!["cargo bench -p tiles --bench eviction".into()],
+        save: vec!["cargo bench".into()],
+        message: None,
+        native_scope: Some(NativeScope::Shell),
+        for_session: true,
+        covers: Covers { session: Some(SessionCommand::Exact { outside: false }), exact: vec![false], cache: None },
+        incomplete: false,
+    })]
 }
 
 fn permission_200_resources() -> Ask {
     use crate::opencode_chat::types::AskKey;
     Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "ses_1".into(), id: "per_200".into(), revision: 1 },
         subagent: None,
         action: "edit".into(),
@@ -240,6 +221,7 @@ fn permission_200_resources() -> Ask {
 fn permission_no_save_long_cmd() -> Ask {
     use crate::opencode_chat::types::AskKey;
     Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "ses_1".into(), id: "per_long".into(), revision: 1 },
         subagent: None,
         action: "shell".into(),
@@ -274,7 +256,9 @@ fn question_rich_form() -> Ask {
                         Choice {
                             value: "shared".into(),
                             label: "Beside the map tiles (Recommended)".into(),
-                            description: "One cache folder and one size limit for both kinds of tile.".into(),
+                            description:
+                                "One cache folder and one size limit for both kinds of tile.\nPreview\ncache/tiles/"
+                                    .into(),
                         },
                         Choice {
                             value: "separate".into(),
@@ -340,7 +324,7 @@ fn form_validation_and_text() -> Ask {
     })
 }
 
-fn form_terminal_only() -> Ask {
+fn unavailable_form() -> Ask {
     use crate::opencode_chat::types::AskKey;
     Ask::Form(FormAsk {
         key: AskKey { session: "ses_child".into(), id: "frm_term".into(), revision: 1 },
@@ -355,6 +339,7 @@ fn command_scope_asks() -> Vec<(&'static str, Ask)> {
     use crate::opencode_chat::types::{AskKey, Covers, NativeScope, SessionCommand};
     let ask = |id: &str, command: &str, scope: Option<NativeScope>, save: &[&str], session, exact: &[bool]| {
         Ask::Permission(PermissionAsk {
+            preview: Default::default(),
             key: AskKey { session: "s1".into(), id: id.into(), revision: 1 },
             subagent: None,
             native_scope: scope,
@@ -363,7 +348,7 @@ fn command_scope_asks() -> Vec<(&'static str, Ask)> {
             save: save.iter().map(|s| (*s).to_owned()).collect(),
             for_session: true,
             covers: Covers { session: Some(session), exact: exact.to_vec(), cache: None },
-            message: Some("Auto mode needs your approval to run this command.".into()),
+            message: Some("Sandbox mode needs your approval to run this command.".into()),
             incomplete: false,
         })
     };
@@ -375,6 +360,7 @@ fn command_scope_asks() -> Vec<(&'static str, Ask)> {
     };
     let folder = "D:\\work\\feature-x";
     let worktree = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "s1".into(), id: "w".into(), revision: 1 },
         subagent: None,
         native_scope: Some(NativeScope::OutsideFolder { folder: folder.into(), display: "worktree feature-x".into() }),
@@ -458,7 +444,7 @@ fn command_scope_asks() -> Vec<(&'static str, Ask)> {
 }
 
 #[test]
-#[ignore = "writes offscreen comparison pictures of OpenCode ask cards beside Claude's cards"]
+#[ignore = "writes offscreen comparison pictures of native ask cards beside Claude's cards"]
 fn opencode_asks_shots() {
     let dir = output_dir();
     std::fs::create_dir_all(&dir).unwrap();
@@ -468,21 +454,15 @@ fn opencode_asks_shots() {
     for (theme_name, dark, pal) in [("dark", true, &DARK), ("light", false, &LIGHT)] {
         for (size_name, card_w) in [("wide", 660.0_f32), ("narrow", 340.0_f32)] {
             // 1. Permission card beside Claude's permission card.
-            let mut oc_perm = Asks { test_clock: Some(t0), ..Default::default() };
+            let mut oc_perm = Asks { test_clock: Some(t0), native: true, ..Default::default() };
             oc_perm.set(&permission_shell_ask());
             let left = render_asks_card(&mut oc_perm, pal, card_w);
             let right = capture_claude_card(dark, card_w, true);
-            let sheet = compose_side_by_side(
-                pal,
-                "OpenCode Permission (subagent + 1 of 3 + save)",
-                &left,
-                "Claude Permission",
-                &right,
-            );
+            let sheet = compose_side_by_side(pal, "Native permission", &left, "Claude Permission", &right);
             sheet.write_png(&dir.join(format!("permission-vs-claude-{theme_name}-{size_name}.png"))).unwrap();
 
             // 2. Question / Form card beside Claude's question card.
-            let mut oc_form = Asks { test_clock: Some(t0), ..Default::default() };
+            let mut oc_form = Asks { test_clock: Some(t0), native: true, ..Default::default() };
             oc_form.set(&[question_rich_form()]);
             let _ = render_asks_card(&mut oc_form, pal, card_w);
             // Select first option and tick first checkbox so both selected states are visible.
@@ -494,23 +474,23 @@ fn opencode_asks_shots() {
             }
             let left_q = render_asks_card(&mut oc_form, pal, card_w);
             let right_q = capture_claude_card(dark, card_w, false);
-            let sheet_q = compose_side_by_side(pal, "OpenCode Question / Form", &left_q, "Claude Question", &right_q);
+            let sheet_q = compose_side_by_side(pal, "Native question", &left_q, "Claude Question", &right_q);
             sheet_q.write_png(&dir.join(format!("question-vs-claude-{theme_name}-{size_name}.png"))).unwrap();
 
-            // 3. Other card variants: 200 resources, no-save long cmd, terminal-only, validation error.
-            let mut a200 = Asks { test_clock: Some(t0), ..Default::default() };
+            // 3. Other card variants: 200 resources, no-save long cmd, unavailable question, validation error.
+            let mut a200 = Asks { test_clock: Some(t0), native: true, ..Default::default() };
             a200.set(&[permission_200_resources()]);
             let c200 = render_asks_card(&mut a200, pal, card_w);
 
-            let mut along = Asks { test_clock: Some(t0), ..Default::default() };
+            let mut along = Asks { test_clock: Some(t0), native: true, ..Default::default() };
             along.set(&[permission_no_save_long_cmd()]);
             let clong = render_asks_card(&mut along, pal, card_w);
 
-            let mut aterm = Asks { test_clock: Some(t0), ..Default::default() };
-            aterm.set(&[form_terminal_only()]);
+            let mut aterm = Asks { test_clock: Some(t0), native: true, ..Default::default() };
+            aterm.set(&[unavailable_form()]);
             let cterm = render_asks_card(&mut aterm, pal, card_w);
 
-            let mut aerr = Asks { test_clock: Some(t0), ..Default::default() };
+            let mut aerr = Asks { test_clock: Some(t0), native: true, ..Default::default() };
             aerr.set(&[form_validation_and_text()]);
             let _ = render_asks_card(&mut aerr, pal, card_w);
             // Trigger required-field validation error and focus text field.
@@ -523,13 +503,42 @@ fn opencode_asks_shots() {
                 aerr.key(&KeyPress { name: Some(KeyName::Tab), mods: Mods::default(), text: None, repeat: false }, t1);
             let cerr = render_asks_card(&mut aerr, pal, card_w);
 
+            let mut change = Asks { test_clock: Some(t0), native: true, ..Default::default() };
+            change.set(&[Ask::Permission(PermissionAsk {
+                key: AskKey { session: "ses_1".into(), id: "edit".into(), revision: 1 },
+                subagent: None,
+                action: "edit".into(),
+                resources: vec!["src/cache.rs".into()],
+                preview: Arc::new(vec![
+                    "−     let limit = 100;".into(),
+                    r#"−     log("loading");"#.into(),
+                    "+     let limit = 500;".into(),
+                    r#"+     let path = r"cache\index";"#.into(),
+                    "+     if refresh {".into(),
+                    r#"+         log("refreshing");"#.into(),
+                    "+         clear(path)?;".into(),
+                    "+     }".into(),
+                    "+     for item in items.take(limit) {".into(),
+                    "+         save(path, item)?;".into(),
+                    "+     }".into(),
+                ]),
+                save: vec![],
+                message: None,
+                native_scope: None,
+                for_session: false,
+                covers: Default::default(),
+                incomplete: false,
+            })]);
+            let edit = render_asks_card(&mut change, pal, card_w);
+            edit.0.write_png(&dir.join(format!("indented-code-{theme_name}-{size_name}.png"))).unwrap();
             let grid = compose_grid(
                 pal,
                 &[
                     ("Permission: 200 resources (scrollable + Show all)", c200),
                     ("Permission: no Always allow + long command", clong),
-                    ("Form: fields = None (terminal only + subagent)", cterm),
+                    ("Form: unavailable question from a subagent", cterm),
                     ("Form: required validation + focus ring", cerr),
+                    ("Proposed edit", edit),
                 ],
             );
             grid.write_png(&dir.join(format!("other-cards-{theme_name}-{size_name}.png"))).unwrap();
@@ -554,7 +563,7 @@ fn opencode_asks_shots() {
             let cards: Vec<_> = command_scope_asks()
                 .into_iter()
                 .map(|(label, ask)| {
-                    let mut asks = Asks { test_clock: Some(t0), ..Default::default() };
+                    let mut asks = Asks { test_clock: Some(t0), native: true, ..Default::default() };
                     asks.set(&[ask]);
                     (label, render_asks_card(&mut asks, pal, card_w))
                 })
@@ -563,5 +572,5 @@ fn opencode_asks_shots() {
             grid.write_png(&dir.join(format!("command-scopes-{theme_name}-{size_name}.png"))).unwrap();
         }
     }
-    eprintln!("Wrote OpenCode ask card comparison pictures to: {}", dir.display());
+    eprintln!("Wrote native ask card comparison pictures to: {}", dir.display());
 }

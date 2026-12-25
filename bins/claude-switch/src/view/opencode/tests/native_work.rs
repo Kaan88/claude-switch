@@ -160,10 +160,10 @@ fn paths_in_a_native_tab_are_links_under_the_same_rules_as_a_claude_chat() {
         tab.pane.wheel(200.0, 200.0, 0.0, 9000.0, Instant::now());
         tab.draw();
         assert!(tab.pane.ui.test_link_point(&made).is_none());
-        let group = tab.pane.ui.test_activity_rect().unwrap();
-        tab.click(group);
+        assert!(tab.pane.ui.test_activity_rect().is_none(), "a single Read stands alone");
         let row = tab.pane.ui.test_edit_card_rect().unwrap();
-        tab.click(row);
+        // The file name opens the file. Click the verb to expand the output.
+        tab.click(at((row.x + 8., row.cy())));
         let link = tab.pane.ui.test_link_point(&made).unwrap();
         assert_eq!(tab.pane.cursor(link.0, link.1), mdshared_ui::cursor::Cursor::Hand);
 
@@ -374,11 +374,14 @@ fn a_click_on_a_task_row_opens_its_own_subagent_also_after_a_reopen() {
             answer("Child done."),
             answer("Child done."),
             answer("All done."),
+            answer("Task row navigation"),
         ]);
         let mut tab = open(&model, &dir, size);
         tab.send("m1", "Go");
         let done = |p: &OpenCodePane| p.status.run == RunState::Idle && says(p, "All done.");
         tab.until("done", done);
+        // The title uses the same model queue. Finish it before scripting the next turn.
+        tab.until("title saved", |p| p.status.title.as_deref() == Some("Task row navigation"));
         let check = |tab: &mut Tab| {
             let rows = tab.pane.ui.test_agent_rects();
             assert_eq!(rows.len(), 2, "the one that never started opens nothing");
@@ -419,6 +422,7 @@ fn a_click_on_a_task_row_opens_its_own_subagent_also_after_a_reopen() {
         tab.pane.wheel(200.0, 200.0, 0.0, 9000.0, Instant::now());
         tab.draw();
         let rows = tab.pane.ui.test_agent_rects();
+        assert!(rows.len() >= 2, "both original task rows remain clickable after reopen at {size:?}");
         tab.click(rows[1].0);
         assert_eq!(tab.pane.model.agent.as_deref(), Some(second.as_str()));
         tab.until("its file", |p| says(p, "Do the second") && says(p, "More done."));

@@ -550,13 +550,13 @@ fn scrolling_while_a_claude_tab_catches_up_cancels_the_jump_to_the_line() {
 
 #[test]
 fn steps_a_run_on_screen_grew_by_never_carry_the_line() {
-    // Review 1: open or folded, in the timeline and in OpenCode's compact one.
-    for compact in [false, true] {
+    // Review 1: open or folded, in Claude and native chats.
+    for native in [false, true] {
         for open in [true, false] {
             let mut m = Model::in_memory();
             m.set_items([(id(1), prompt("Build it.", 0)), (id(2), tool(1)), (id(3), tool(2))]);
-            if compact {
-                m.compact = Some(Default::default());
+            if native {
+                m.native_children = Some(Default::default());
             }
             let mut ui = chat();
             if open {
@@ -567,18 +567,18 @@ fn steps_a_run_on_screen_grew_by_never_carry_the_line() {
             m.upsert_item(id(4), tool(3));
             ui.tab_shown(&m, end(&m));
             draw(&mut ui, &mut m);
-            assert_eq!(ui.unread_label(), None, "compact {compact}, open {open}");
+            assert_eq!(ui.unread_label(), None, "native {native}, open {open}");
             // Opened after coming back: still nothing.
             ui.expanded.insert(id(2));
             ui.relayout = true;
             draw(&mut ui, &mut m);
-            assert_eq!(ui.unread_label(), None, "compact {compact}, opened later");
+            assert_eq!(ui.unread_label(), None, "native {native}, opened later");
             // A new row after the run does carry it.
             ui.tab_left(0);
             m.upsert_item(id(5), answer("Built.", 4));
             ui.tab_shown(&m, end(&m));
             draw(&mut ui, &mut m);
-            assert_eq!(ui.unread_label(), Some(expected_label(4).as_str()), "compact {compact}");
+            assert_eq!(ui.unread_label(), Some(expected_label(4).as_str()), "native {native}");
         }
     }
 }

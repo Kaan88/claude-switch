@@ -1,4 +1,4 @@
-//! Permission and question cards above the OpenCode message box.
+//! Permission and question cards above the native message box.
 //!
 //! Styled to match Claude's Chat cards (`view::chat::question::cards`), showing the oldest
 //! pending request with `"1 of N"` when more wait and a subagent badge when a subagent asks.
@@ -8,7 +8,6 @@
 //! ```ignore
 //! pub enum AskEvent {
 //!     Command(Command),
-//!     Terminal,
 //!     Redraw,
 //! }
 //!
@@ -36,10 +35,13 @@
 mod draw;
 mod layout;
 #[cfg(test)]
+mod metrics_tests;
+#[cfg(test)]
 mod shots;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -67,7 +69,6 @@ const SLOW_REPLY_DELAY: Duration = Duration::from_secs(8);
 #[derive(Clone, Debug, PartialEq)]
 pub enum AskEvent {
     Command(Command),
-    Terminal,
     Redraw,
 }
 
@@ -86,7 +87,6 @@ pub(super) enum Hit {
     FieldText(usize),
     FieldYesNo(usize, bool),
     SendAnswer,
-    OpenTerminal,
     Dismiss,
 }
 
@@ -106,7 +106,6 @@ pub(super) enum FocusTarget {
     FieldYesNo(usize, bool),
     Dismiss,
     SendAnswer,
-    OpenTerminal,
 }
 
 impl FocusTarget {
@@ -125,7 +124,6 @@ impl FocusTarget {
             Self::FieldYesNo(field, yes) => Hit::FieldYesNo(field, yes),
             Self::Dismiss => Hit::Dismiss,
             Self::SendAnswer => Hit::SendAnswer,
-            Self::OpenTerminal => Hit::OpenTerminal,
         })
     }
 
@@ -381,6 +379,8 @@ pub(super) struct PaintedLayout {
     pub(super) permission_scope_complete: bool,
     pub(super) approval_at_top: bool,
     approval_pages: Vec<f32>,
+    page_past_preview: bool,
+    well_step: f32,
     pub(super) well_over: f32,
     pub(super) hits: Vec<(Rect, Hit)>,
     pub(super) focus_spans: Vec<(FocusTarget, f32, f32)>,
@@ -536,14 +536,22 @@ struct PermissionReview {
     resources: SeenRanges,
 }
 
+/// Only the front permission owns wrapped lines. set() drops them on a card or scope change.
+struct CachedWell {
+    width: f32,
+    scale: f32,
+    metrics: layout::WellMetrics,
+}
+
 #[derive(Default)]
 pub struct Asks {
+    well_cache: RefCell<Option<CachedWell>>,
     history: AnswerHistory,
     lists: Arc<RequestLists>,
     pub(super) asks: Vec<Ask>,
     pub(super) drafts: HashMap<AskDraftKey, FormDraft>,
     pub(super) reject_fields: HashMap<AskDraftKey, TextEntry>,
-    /// A native agent tab's asks: the reason field names the agent, not OpenCode.
+    /// Use native agent wording for the question and reason field.
     pub(super) native: bool,
     card_gen: u64,
     painted_gen: Option<u64>,
@@ -574,6 +582,24 @@ pub struct Asks {
 }
 
 impl Asks {
+    /// Match only the call on the visible card. Another session can reuse a tool id.
+    pub(super) fn awaited(
+        &self,
+        model: &crate::view::model::Model,
+        parent: Option<&str>,
+    ) -> Option<claude_switch_core::transcript::ItemId> {
+        use claude_switch_core::transcript::{ItemKind, ToolState};
+
+        let ask = self.asks.first()?;
+        if self.is_pending() || model.agent.as_deref().or(parent)? != ask.session() {
+            return None;
+        }
+        model.items.iter().rev().find_map(|(at, item)| match &item.kind {
+            ItemKind::Tool { id, state: ToolState::Running, .. } if id == ask.id() => Some(*at),
+            _ => None,
+        })
+    }
+
     pub(crate) fn has_drafts(&self) -> bool {
         !self.history.retained.is_empty()
             || self.history.awaiting_result().next().is_some()
@@ -727,6 +753,7 @@ impl Asks {
         }
 
         if prev_front_key != next_front_key || changed_scope {
+            *self.well_cache.get_mut() = None;
             self.permission_review = PermissionReview::default();
             self.reviewed_through.clear();
             self.reviewed_intro = 0.0;
@@ -853,14 +880,39 @@ impl Asks {
         self.heights(width, p).0
     }
 
+    fn measured_well(&self, width: f32, p: &mut Painter) -> Option<layout::WellMetrics> {
+        let Ask::Permission(perm) = self.asks.first()? else { return None };
+        if perm.resources.is_empty() && perm.preview.is_empty() {
+            return None;
+        }
+        let mut cache = self.well_cache.borrow_mut();
+        let scale = p.scale;
+        let entry = match cache.as_ref() {
+            Some(entry) if entry.width == width && entry.scale == scale => entry,
+            _ => {
+                let inner_w = (width - 2.0 * layout::INSET).max(40.0);
+                let metrics = layout::measure_well(perm, inner_w, false, p);
+                cache.insert(CachedWell { width, scale, metrics })
+            }
+        };
+        // Share the lines, but let expansion and short-card painting adjust only this copy.
+        let mut well = entry.metrics.clone();
+        if self.well_expanded {
+            let height = well.content_h.min(layout::WELL_EXPANDED_H);
+            well.total_h += height - well.viewport_h;
+            well.viewport_h = height;
+        }
+        Some(well)
+    }
+
     pub fn heights(&self, width: f32, p: &mut Painter) -> (f32, f32) {
         let Some(front) = self.asks.first() else {
             return if self.retained_notice().is_some() { (56.0, 56.0) } else { (0.0, 0.0) };
         };
         let status = self.status_line();
         let draft = self.drafts.get(&draft_key(front));
-        let (_, capped, minimum) =
-            layout::measure_card_height(front, draft, self.well_expanded, status.as_ref(), width, p);
+        let well = self.measured_well(width, p);
+        let (_, capped, minimum) = layout::measure_card_height(front, draft, well.as_ref(), status.as_ref(), width, p);
         (capped, minimum)
     }
 
@@ -1128,7 +1180,7 @@ impl Asks {
             && well.contains(x, y)
             && self.painted.well_over > 0.5
         {
-            let limit = (well.h - layout::WELL_BAR_H - 2.0 * layout::WELL_PAD_Y - layout::WELL_LINE).max(1.0);
+            let limit = self.painted.well_step;
             let next = (self.well_scroll + delta.clamp(-limit, limit)).clamp(0.0, self.painted.well_over);
             if next != self.well_scroll {
                 self.well_scroll = next;
@@ -1254,8 +1306,11 @@ impl Asks {
             KeyName::PageDown | KeyName::PageUp if k.mods.none() => {
                 let sign = if *name == KeyName::PageDown { 1.0 } else { -1.0 };
                 let step = sign * (layout::WELL_COLLAPSED_H - 2.0 * layout::WELL_PAD_Y - layout::WELL_LINE);
-                if self.painted.well_over > 0.5 {
-                    let next = (self.well_scroll + step).clamp(0.0, self.painted.well_over);
+                // In short cards, let the user page straight to the choices after seeing the
+                // resources. Expanding the preview gives it keyboard paging again.
+                if self.painted.well_over > 0.5 && !self.painted.page_past_preview {
+                    let inner_step = sign * step.abs().min(self.painted.well_step);
+                    let next = (self.well_scroll + inner_step).clamp(0.0, self.painted.well_over);
                     if next != self.well_scroll {
                         self.well_scroll = next;
                         self.pressed = None;
@@ -1726,7 +1781,9 @@ impl Asks {
                     }
                 }
                 stops.push(FocusTarget::Dismiss);
-                stops.push(if form.fields.is_some() { FocusTarget::SendAnswer } else { FocusTarget::OpenTerminal });
+                if form.fields.is_some() {
+                    stops.push(FocusTarget::SendAnswer);
+                }
             }
         }
         stops.retain(|target| self.focus_reachable(*target));
@@ -1780,7 +1837,7 @@ impl Asks {
 
     fn visible_hit(&self, hit: Hit) -> bool {
         self.painted.key.as_ref() == self.front_key()
-            && (matches!(hit, Hit::Dismiss | Hit::OpenTerminal | Hit::SendAnswer)
+            && (matches!(hit, Hit::Dismiss | Hit::SendAnswer)
                 || (self.card_scroll == self.painted.card_scroll && self.well_scroll == self.painted.well_scroll))
             && self.painted.hits.iter().any(|(_, visible)| *visible == hit)
     }
@@ -1910,7 +1967,6 @@ impl Asks {
             }
             (Ask::Permission(_), Hit::Reject | Hit::Close) => self.send_permission(key, Decision::Reject, None, now),
             (Ask::Permission(_), Hit::RejectSend) => self.submit_reject_reason(key, now),
-            (Ask::Form(_), Hit::OpenTerminal) => Some(AskEvent::Terminal),
             (Ask::Form(_), Hit::Dismiss | Hit::Close) => {
                 self.mark_pending(key.clone(), now);
                 Some(AskEvent::Command(Command::FormCancel { key }))

@@ -4779,6 +4779,13 @@ impl AppState {
             Item::new(NATIVE_COMPACT, "Compact this conversation").enabled(ready && !writing && !self.source.is_demo()),
             Item::new(NATIVE_HANDOVER, "Hand over to a new session")
                 .enabled(ready && !writing && !self.source.is_demo()),
+            Item::new(NATIVE_COPY, "Open a copy").enabled(
+                !writing
+                    && self.compact.copy_job.is_none()
+                    && native.is_some_and(|n| {
+                        self.by_id.get(&n.session).and_then(|&i| self.sessions.get(i)).is_some_and(|s| s.is_native())
+                    }),
+            ),
             Item::new(NATIVE_MOVE_FOLDER, "Continue in another folder…").enabled(ready && folder.is_some() && !writing),
             Item::new(crate::tabcontrols::OPEN_FOLDER, "Open working folder")
                 .enabled(self.tab_folder(id).is_some())
@@ -6336,6 +6343,7 @@ fn wait_in_background(bridge: &mut claude_switch_agent::mcp::ServerSpec) {
 /// "Hand over to a new session" in a native tab's menu.
 pub(crate) const NATIVE_HANDOVER: u32 = 100_030;
 /// "Compact this conversation" in a native tab's menu.
+pub(crate) const NATIVE_COPY: u32 = 100_062;
 pub(crate) const NATIVE_COMPACT: u32 = 100_032;
 pub(crate) const NATIVE_ALL_TOOLS: u32 = 100_039;
 /// The tab's modes ([`NativeMode`]); `NATIVE_AUTO` is Sandbox.

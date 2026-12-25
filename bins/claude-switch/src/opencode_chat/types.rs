@@ -547,6 +547,9 @@ pub struct PermissionAsk {
     pub action: String,
     /// What it wants to touch, whole: never shortened without saying so.
     pub resources: Vec<String>,
+    /// Masked proposed changes and arguments for the local card. Keep file contents
+    /// separate from the resource names that notifications and the phone show.
+    pub preview: std::sync::Arc<Vec<String>>,
     /// What "Always" would allow from now on in this project. Empty: there is no Always.
     pub save: Vec<String>,
     pub for_session: bool,
@@ -603,7 +606,7 @@ pub struct FormAsk {
     pub title: String,
     pub description: String,
     /// None: a form this chat cannot show (other field types, conditions, sign-ins, secrets). The
-    /// pane says so and offers the terminal.
+    /// pane says so and lets the user dismiss it.
     pub fields: Option<Vec<Field>>,
 }
 
@@ -772,6 +775,8 @@ pub struct Status {
     pub(crate) ask_deadlines: Vec<AskDeadline>,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
+    /// Last text block of a stored reply with no pending tool request.
+    pub native_answers: std::sync::Arc<std::collections::BTreeMap<ItemId, String>>,
     pub link: LinkState,
     pub run: RunState,
     /// Present while a failed model request is being retried.

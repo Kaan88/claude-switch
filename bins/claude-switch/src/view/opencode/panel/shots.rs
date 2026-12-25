@@ -791,7 +791,7 @@ fn opencode_compact_shots() {
                 })
                 .collect::<Vec<_>>()
                 .into();
-        pane.model.compact = Some(pane.status.panels.children.clone());
+        pane.model.native_children = Some(pane.status.panels.children.clone());
         pane.model.set_items(items);
         use crate::opencode_chat::panels::Shell;
         use crate::view::chat::Side;
@@ -832,7 +832,7 @@ fn opencode_compact_shots() {
                     network shares, long paths, junctions and files that vanish mid-operation\nSecond line"
                     .into();
                 pane.status.panels.children = rows.into();
-                pane.model.compact = Some(pane.status.panels.children.clone());
+                pane.model.native_children = Some(pane.status.panels.children.clone());
             }
             if kind.starts_with("agent") && kind != "agents-tall" {
                 pane.model.agent = Some("ses_review".into());
@@ -1244,6 +1244,17 @@ fn fork_prompt_menu(dark: bool, width: f32) -> OpenCodePane {
         (ItemId { offset: i as u64 + 1, block: 0 }, item)
     });
     pane.model.set_items(items);
+    // The real port sends the durable offset map with the rows, before paint.
+    pane.message_ids = std::sync::Arc::new(
+        pane.model
+            .items
+            .iter()
+            .filter_map(|(id, item)| {
+                let ItemKind::Prompt { uuid: Some(uuid), .. } = &item.kind else { return None };
+                Some((id.offset, uuid.clone()))
+            })
+            .collect(),
+    );
     render_size(&mut pane, dark, width, 750., 1.);
     let (x, y) = pane.ui.prompt_point().unwrap();
     pane.pointer_press(x, y, Button::Right, 1, Mods::default(), Instant::now());
@@ -1258,6 +1269,15 @@ fn a_native_prompt_menu_carries_the_source_id_and_draft_into_the_fork() {
     };
     assert_eq!(prompt, "source-prompt");
     assert!(draft.prompt.full.starts_with("Add the OpenCode side panel"));
+}
+
+#[test]
+fn a_native_prompt_menu_cannot_branch_from_a_different_painted_message() {
+    let mut pane = fork_prompt_menu(true, W);
+    let id = pane.ui.menu_item().unwrap();
+    assert!(pane.fork_from_menu().is_some());
+    std::sync::Arc::make_mut(&mut pane.painted_ids).insert(id.offset, "another-message".into());
+    assert!(pane.fork_from_menu().is_none());
 }
 
 #[test]

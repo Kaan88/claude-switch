@@ -1058,6 +1058,7 @@ mod native_attention_tests {
 
     fn question(session: &str, revision: u64) -> Ask {
         Ask::Permission(PermissionAsk {
+            preview: Default::default(),
             key: AskKey { session: session.into(), id: "same".into(), revision },
             subagent: None,
             action: "read".into(),

@@ -171,13 +171,37 @@ pub(super) enum Part<'a> {
     Solo(&'a [ItemId]),
 }
 
+impl Part<'_> {
+    pub(super) fn group_start(&self) -> Option<ItemId> {
+        match self {
+            Part::Run(run) if run.len() > 1 => run.first().copied(),
+            _ => None,
+        }
+    }
+}
+
+/// Resolve an anchor or jump against the same runs the current layout uses.
+pub(super) fn tool_part(model: &Model, id: ItemId) -> Option<Part<'_>> {
+    let ids = model.groups.iter().find_map(|group| match group {
+        Group::Tools(ids) if ids.binary_search(&id).is_ok() => Some(ids),
+        _ => None,
+    })?;
+    parts(model, ids).into_iter().find(|part| match part {
+        Part::Run(run) | Part::Solo(run) => run.contains(&id),
+    })
+}
+
 /// Splits a group of tool calls into runs and the rows that stand alone between them.
-pub(super) fn parts<'a>(items: &BTreeMap<ItemId, Item>, ids: &'a [ItemId]) -> Vec<Part<'a>> {
+pub(super) fn parts<'a>(model: &Model, ids: &'a [ItemId]) -> Vec<Part<'a>> {
     let mut out = Vec::new();
     let mut start = 0;
     for (i, id) in ids.iter().enumerate() {
         // A call that is not loaded (it cannot be, in a group) would only be skipped when drawn.
-        if items.get(id).is_some_and(solo) {
+        if model.items.get(id).is_some_and(|item| {
+            solo(item)
+                || model.native_children.is_some()
+                    && matches!(&item.kind, ItemKind::Tool { name, .. } if matches!(name.as_str(), "Agent" | "Task"))
+        }) {
             if start < i {
                 out.push(Part::Run(&ids[start..i]));
             }
@@ -333,12 +357,10 @@ pub(super) struct MessageActions {
     pub on: bool,
     /// Rewind to here: Claude Code transcripts (and opt-in in-memory chats).
     pub rewind: bool,
-    /// Allow Rewind on every non-synthetic user prompt (used by OpenCode, where slash-prefixed
-    /// user messages also have server message IDs).
-    pub rewind_all_prompts: bool,
+    /// Native prompts can rewind at the same stable IDs used to branch.
+    pub native_actions: bool,
     /// The newest answer: its buttons always show; the other answers' while the pointer is over them.
     pub newest: Option<ItemId>,
-    answers: BTreeSet<ItemId>,
     /// The messages a branch can be made at.
     pub branch: BTreeSet<ItemId>,
     /// OpenCode supplies exact paste ranges on the prompt itself.
@@ -353,11 +375,11 @@ impl MessageActions {
         if !chat {
             return Self::default();
         }
-        let (answers, newest) = answer_actions(&m.items);
+        let newest = newest_answer(&m.items);
         let opencode = m.is_memory().then(|| m.streaming.clone());
         let tag_slots = if m.is_memory() { m.tag_slots.clone() } else { BTreeMap::new() };
         if m.agent.is_some() {
-            return Self { answers, opencode, tag_slots, ..Self::default() };
+            return Self { opencode, tag_slots, ..Self::default() };
         }
         let (rewind, branch) = if m.is_memory() {
             (false, BTreeSet::new())
@@ -369,21 +391,20 @@ impl MessageActions {
             opencode,
             tag_slots,
             rewind,
-            rewind_all_prompts: false,
+            native_actions: false,
             newest,
-            answers,
             branch,
             inline_pastes: m.is_memory(),
             pastes: None,
         }
     }
 
-    /// Opts an in-memory chat model into the under-prompt Rewind/Undo button without changing
-    /// file-backed Claude transcripts or default in-memory models.
+    /// Opts the native pane into rewind and branch for its stored messages.
     pub fn with_memory_rewind(mut self, m: &Model, allow: bool) -> Self {
         if allow && m.is_memory() && self.on {
             self.rewind = true;
-            self.rewind_all_prompts = true;
+            self.native_actions = true;
+            self.branch = m.items.keys().copied().filter(|id| m.native_branch(*id).is_some()).collect();
         }
         self
     }
@@ -553,7 +574,7 @@ pub(super) fn typed_text(text: &str, pastes: &[std::ops::Range<usize>]) -> Strin
 }
 
 pub(super) struct Row {
-    pub compact: Vec<(String, String)>,
+    pub target_file: Option<NamedFile>,
     pub id: Id,
     pub style: Style,
     pub geo: Geometry,
@@ -811,25 +832,14 @@ pub(super) struct Rows<'a> {
     pub unread: super::unread::Marker,
 }
 
-/// The answers that carry the buttons in Chat: the last answer before each prompt and the last of
-/// all, which is the newest.
-pub(super) fn answer_actions(items: &BTreeMap<ItemId, Item>) -> (BTreeSet<ItemId>, Option<ItemId>) {
-    let mut set = BTreeSet::new();
-    let mut last = None;
-    for (&id, item) in items {
-        match item.kind {
-            ItemKind::Prompt { synthetic: false, .. } => set.extend(last.take()),
-            ItemKind::Assistant { thought: false, .. } => last = Some(id),
-            _ => {}
-        }
-    }
-    set.extend(last);
-    let newest = set.last().copied();
-    (set, newest)
+/// Only the latest answer keeps its buttons visible without hovering.
+fn newest_answer(items: &BTreeMap<ItemId, Item>) -> Option<ItemId> {
+    items
+        .iter()
+        .rev()
+        .find_map(|(&id, item)| matches!(item.kind, ItemKind::Assistant { thought: false, .. }).then_some(id))
 }
 
-mod compact;
-pub(super) use compact::group_start;
 impl Rows<'_> {
     fn shape(&mut self, id: &Id, raw: &str, width: f32, kind: BodyKind, files: Option<&Files>) -> Body {
         if let Some(body) = self.previous.remove(id)
@@ -936,7 +946,7 @@ impl Rows<'_> {
             top: self.end,
             h: 0.0,
             title: String::new(),
-            compact: vec![],
+            target_file: None,
             stamp: String::new(),
             body: None,
             pastes: Vec::new(),
@@ -1030,9 +1040,6 @@ impl Rows<'_> {
         tool_expanded: &BTreeSet<ItemId>,
         hidden: Option<[ItemId; 2]>,
     ) {
-        if let Some(children) = &m.compact {
-            return self.compact(m, children, expanded, tool_expanded);
-        }
         let hidden = hidden.filter(|_| self.chat && m.agent.is_none());
         let mut writes = TurnFiles::default();
         let backgrounds = m.shells.iter().map(|shell| shell.tool).collect::<BTreeSet<_>>();
@@ -1062,7 +1069,7 @@ impl Rows<'_> {
                     }
                 }
                 Group::Tools(ids) => {
-                    for part in parts(&m.items, ids) {
+                    for part in parts(m, ids) {
                         if matches!(part, Part::Solo([id]) if hidden.is_some_and(|pair| pair[1] == *id)) {
                             continue;
                         }
@@ -1080,7 +1087,16 @@ impl Rows<'_> {
                                 open: tool_expanded.contains(&id),
                                 background: backgrounds.contains(&id),
                             };
-                            self.item(id, item, line, m.files.get(&id));
+                            if let ItemKind::Tool { subagent: Some(child), .. } = &item.kind
+                                && let Some(child) = m
+                                    .native_children
+                                    .as_ref()
+                                    .and_then(|children| children.iter().find(|c| c.id == *child))
+                            {
+                                self.native_agent(id, child);
+                            } else {
+                                self.item(id, item, line, m.files.get(&id));
+                            }
                         }
                         self.unread.in_run = false;
                     }
@@ -1104,6 +1120,29 @@ impl Rows<'_> {
             }
         }
         self.put_files(&mut writes);
+    }
+
+    /// A Task with a child opens that child directly. A failed launch without
+    /// one keeps the ordinary tool row and its expandable explanation.
+    fn native_agent(&mut self, id: ItemId, child: &crate::opencode_chat::panels::Child) {
+        use crate::opencode_chat::panels::ChildState;
+        let mut row = self.row(Id::Tool(id), Style::Tool);
+        row.head = tool_h(self.chat);
+        row.kind = Kind::Agent;
+        row.agent = Some(child.id.clone());
+        row.running = child.state.active();
+        row.title = match child.state {
+            ChildState::Running => "Running",
+            ChildState::Finished => "Finished",
+            ChildState::Waiting => "Waiting",
+            ChildState::Failed => "Failed",
+            ChildState::Stopped => "Stopped",
+            ChildState::Unknown => "Status unavailable",
+        }
+        .into();
+        row.target = one_line(&child.header().0, 320);
+        row.tone = if child.state == ChildState::Failed { Tone::Warning } else { Tone::Normal };
+        self.put(row);
     }
 
     /// The line of a run of calls: what they did, in words; what is running, while one is; how
@@ -1194,7 +1233,11 @@ impl Rows<'_> {
             ItemKind::Prompt { text, pictures, synthetic, pastes, .. } => {
                 let mut row = self.row(Id::Message(id), Style::Prompt);
                 let rewind = self.actions.rewind
-                    && (self.actions.rewind_all_prompts || crate::view::chat::question::rewind::listed(text));
+                    && if self.actions.native_actions {
+                        self.actions.branch.contains(&id)
+                    } else {
+                        crate::view::chat::question::rewind::listed(text)
+                    };
                 let branch = self.actions.branch.contains(&id);
                 row.actions = (self.actions.on && !synthetic).then_some(Actions { rewind, newest: false, branch });
                 // Each long paste Switch recorded is a card above what was typed (owner,
@@ -1253,6 +1296,7 @@ impl Rows<'_> {
                 row.head = EDIT_H;
                 row.kind = Kind::Edit;
                 row.target = one_line(path, 320);
+                row.target_file = files.and_then(|files| files.get(path)).cloned();
                 row.counts = (*added, *removed);
                 row.running = *state == ToolState::Running;
                 if row.running {
@@ -1284,6 +1328,9 @@ impl Rows<'_> {
                 row.mono = words.mono;
                 let target = file_path.as_deref().unwrap_or(summary);
                 row.target = one_line(target, 320);
+                if matches!(name.as_str(), "Read" | "Write" | "Edit") && file_path.is_some() {
+                    row.target_file = files.and_then(|files| files.get(target)).cloned();
+                }
                 // A command's one-line reply ("Set model to …", "Settings dialog dismissed") reads on
                 // its row like a note; longer output is a mono card under it.
                 let reply = match card {

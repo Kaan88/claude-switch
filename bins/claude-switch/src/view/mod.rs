@@ -1304,8 +1304,7 @@ impl AppState {
             return None;
         }
         let ui = &self.tabs.shown()?.pane.as_ref()?.ui;
-        // Or the first line of the message a jump line stands for.
-        let (link, anchor) = ui.sent_link_at(x, y).or_else(|| ui.jump_tip_at(x, y))?;
+        let (link, anchor) = ui.sent_link_at(x, y)?;
         Some((link.to_owned(), anchor))
     }
 
