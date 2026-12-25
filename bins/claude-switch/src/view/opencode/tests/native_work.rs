@@ -640,8 +640,8 @@ fn the_open_list_keeps_text_pastes_and_menus_from_the_composer() {
 }
 
 #[test]
-fn a_subagent_that_waits_for_its_place_says_so_until_it_starts() {
-    let dir = Scratch::created("cs-native-waiting");
+fn a_task_over_the_limit_names_the_running_child_without_queuing_another() {
+    let dir = Scratch::created("cs-native-at-limit");
     let (gate, held) = mpsc::channel();
     let model = FakeModel::start(vec![
         fake::anthropic_turn(
@@ -650,7 +650,6 @@ fn a_subagent_that_waits_for_its_place_says_so_until_it_starts() {
             Tokens::default(),
         ),
         Reply::Gate(held, Box::new(answer("Child done."))),
-        answer("Child done."),
         answer("All done."),
     ]);
     let mut tab = open(&model, &dir, WIDE);
@@ -662,16 +661,25 @@ fn a_subagent_that_waits_for_its_place_says_so_until_it_starts() {
         raw: "/subagents 1".into(),
     }));
     tab.send("m1", "Go");
-    let state = crate::opencode_chat::panels::ChildState::Waiting;
-    tab.until("one waits", |p| p.status.panels.children.iter().any(|c| c.state == state));
-    let id = tab.pane.status.panels.children.iter().find(|c| c.state == state).unwrap().id.clone();
-    assert!(tab.pane.port.send(Command::ViewChild(Some(id))));
-    let waits = |p: &OpenCodePane| {
-        p.model.items.values().any(|i| matches!(&i.kind, ItemKind::Notice { text, .. } if text.contains("waits")))
-    };
-    tab.until("its page says it waits", waits);
+    tab.until("the first child runs", |p| {
+        p.status
+            .panels
+            .children
+            .iter()
+            .any(|c| c.title == "First" && c.state == crate::opencode_chat::panels::ChildState::Running)
+    });
+    assert_eq!(tab.pane.status.panels.children.len(), 1);
     drop(gate);
-    tab.until("its conversation", |p| says(p, "Child done.") && !waits(p));
+    tab.until("the turn goes on", |p| says(p, "All done."));
+    assert_eq!(tab.pane.ui.test_agent_rects().len(), 1);
+    assert!(
+        tab.pane.model.items.values().any(|item| {
+            matches!(&item.kind, ItemKind::Tool {
+            name, state: ToolState::Failed, subagent: None, card: Some(ToolCard::Shell { result, .. }), ..
+        } if name == "Task" && result.iter().any(|line| line.contains("Not started: 1 of 1") && line.contains("First")))
+        }),
+        "the failed Task should say which child occupies the slot"
+    );
     tab.close();
 }
 
@@ -685,8 +693,9 @@ fn a_subagent_that_cannot_be_saved_to_the_history_is_said() {
     ]);
     let mut tab = open_unsaved(&model, &dir, WIDE, Some("native-child"));
     tab.send("m1", "Go");
-    let said =
-        |p: &OpenCodePane| p.status.notice.as_deref().is_some_and(|n| n.starts_with("Could not save a subagent"));
+    let said = |p: &OpenCodePane| {
+        p.status.notice.as_deref().is_some_and(|n| n.starts_with("Could not save subagent history or settings"))
+    };
     tab.until("the notice", said);
     tab.until("the turn goes on", |p| says(p, "All done."));
     tab.close();
