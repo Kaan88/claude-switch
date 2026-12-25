@@ -387,24 +387,50 @@ fn review_places_the_editable_summary_above_destinations_and_keeps_actions_reach
     dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nFix the export.\n\nTest the midnight boundary.".into())));
     dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
     for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
-        for (width, w, h) in [("normal", 680.0, 607.0), ("narrow", 368.0, 607.0), ("short", 368.0, 480.0)] {
+        for (width, w, h) in
+            [("normal", 680.0, 607.0), ("narrow", 368.0, 607.0), ("short", 368.0, 480.0), ("wide-short", 760.0, 480.0)]
+        {
             for scale in [1.0, 1.5, 2.0] {
                 let shot = (scale == 1.0).then(|| format!("review-handover-{theme}-{width}"));
                 let hits = paint_review(&mut dialog, w, h, scale, shot.as_deref(), pal);
                 let hit = |id| hits.iter().find(|(_, t)| *t == Target::Dialog(id)).unwrap().0;
                 assert!(hit(NAME_FIELD).bottom() < hit(EDITOR).y);
-                assert!(hit(EDITOR).bottom() < hit(CLAUDE_DESTINATION).y, "{w}x{h}");
+                assert!(hit(EDITOR).bottom() + 16.0 <= hit(CLAUDE_DESTINATION).y, "{w}x{h}: no room for the label");
                 assert!(hit(ACCOUNT).bottom() < hit(OK).y);
                 for id in [OK, CANCEL, BACK] {
                     let r = hit(id);
                     assert!(r.x >= 0.0 && r.right() <= w && r.bottom() <= h, "{id}: {r:?}");
                 }
                 if w < 400.0 {
-                    assert!(hit(MORE).bottom() <= hit(OK).y);
+                    // Clear of the footer, which starts 20 above its buttons, and of the last tick
+                    // with the note between them.
+                    assert!(hit(MORE).bottom() + 6.0 <= hit(OK).y - 20.0, "{width}");
+                    assert!(hit(DELETE_ORIGINAL).bottom() + 18.0 <= hit(MORE).y, "{width}: the note is cut off");
                 }
             }
         }
     }
+    // A message, and the longest note, take their room from the summary, never from each other.
+    for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
+        for (name, message, agent) in [
+            ("message", true, ""),
+            ("agent", false, "main-reviewer"),
+            ("both", true, "main-reviewer"),
+            ("long-agent", false, "a-reviewer-with-a-name-that-is-much-too-long-for-one-line-and-even-for-two-of-them"),
+        ] {
+            for (width, h) in [("narrow", 607.0), ("short", 480.0)] {
+                dialog.message = message.then(|| ("Could not save the handover: access is denied.".into(), true));
+                dialog.session_agent = (!agent.is_empty()).then(|| agent.into());
+                let shot = format!("review-handover-{theme}-{width}-{name}");
+                let hits = paint_review(&mut dialog, 368.0, h, 1.0, Some(&shot), pal);
+                let hit = |id| hits.iter().find(|(_, t)| *t == Target::Dialog(id)).unwrap().0;
+                assert!(crate::fieldmouse::text_area(hit(NAME_FIELD)).h >= 19.0, "the name is cut off");
+                assert!(hit(EDITOR).bottom() + 16.0 <= hit(CLAUDE_DESTINATION).y, "{shot}: no room for the label");
+                assert!(hit(MORE).bottom() + 6.0 <= hit(OK).y - 20.0, "{shot}");
+            }
+        }
+    }
+    (dialog.message, dialog.session_agent) = (None, None);
     draw_review(&mut dialog, 368.0, 607.0, 1.0, None);
     assert!(dialog.click(&mut st, Instant::now(), MORE, 0.0));
     let Some((crate::state::MenuKind::HandoverMore, menu)) = &st.menu else { panic!("More opens its menu") };

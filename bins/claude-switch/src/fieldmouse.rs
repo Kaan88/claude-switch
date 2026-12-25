@@ -56,6 +56,13 @@ pub enum FieldId {
 const ACTIONS: [MenuAction; 6] =
     [MenuAction::Undo, MenuAction::Redo, MenuAction::Cut, MenuAction::Copy, MenuAction::Paste, MenuAction::SelectAll];
 
+/// Where the text of the field framed at `r` goes: 7 in from its edges, less above and below in a
+/// low field, so that its letters are not cut off.
+pub(crate) fn text_area(r: Rect) -> Rect {
+    let v = ((r.h - 19.0) / 2.0).clamp(0.0, 7.0);
+    Rect::new(r.x + 7.0, r.y + v, r.w - 14.0, r.h - 2.0 * v)
+}
+
 /// A single-line field with undo and redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z, and the edit menu).
 pub fn undoable() -> TextField {
     let mut field = TextField::new();

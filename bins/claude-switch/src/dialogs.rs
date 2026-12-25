@@ -7,7 +7,7 @@ use std::time::Instant;
 use claude_switch_core::App;
 use claude_switch_core::share::{LinkState, ShareState};
 use claude_switch_core::usage::Demand;
-use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, Wrap, mix};
 use mdshared_ui::host::Cx;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay::{
@@ -393,6 +393,45 @@ impl Draw<'_> {
         let t = Some(Target::Dialog(id));
         draw_dialog_button(p, &self.pal, r, label, primary, self.hover == t, self.pressed == t);
         self.hits.push((r, Target::Dialog(id)));
+    }
+
+    /// The ink for a reason or an error on a dialog's card, readable in both themes.
+    pub(crate) fn danger_ink(&self) -> Rgb {
+        mdshared_ui::tokens::legible(self.pal.danger, self.pal.popup, mdshared_ui::tokens::ACCENT_CONTRAST)
+    }
+
+    /// The look of what is chosen or ticked: a quiet fill and an accent outline over the button at
+    /// `r`. Solid accent is for a window's main button only. Returns the ink for its label.
+    pub(crate) fn mark_chosen(&self, p: &mut Painter, r: Rect, id: u32) -> Rgb {
+        let hovered = self.hover == Some(Target::Dialog(id));
+        let fill = if hovered { mix(self.pal.on, self.pal.text, 0.06) } else { self.pal.on };
+        p.frame(r, 5.0, fill, self.pal.accent);
+        mdshared_ui::tokens::legible(self.pal.accent, fill, mdshared_ui::tokens::ACCENT_CONTRAST)
+    }
+
+    /// One of several choices, marked when it is the `chosen` one.
+    pub(crate) fn choice(&mut self, p: &mut Painter, r: Rect, label: &str, chosen: bool, id: u32) {
+        self.button(p, r, if chosen { "" } else { label }, false, id);
+        if chosen {
+            let ink = self.mark_chosen(p, r, id);
+            p.text_center(Face::Semibold, 13.0, r, label, ink);
+        }
+    }
+
+    /// A tick box with its label in a button's frame; quiet, and not pressable, unless `enabled`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tick_row(&mut self, p: &mut Painter, r: Rect, label: &str, on: bool, enabled: bool, id: u32) {
+        use mdshared_ui::check::{TICK, Tick, draw_tick};
+        let mut ink = if enabled { self.pal.text } else { self.pal.muted };
+        if enabled {
+            self.button(p, r, "", false, id);
+            if on {
+                ink = self.mark_chosen(p, r, id);
+            }
+        }
+        let tick = if enabled { Tick::new(on) } else { Tick::disabled(on) };
+        draw_tick(p, &self.pal, Rect::new(r.x + 8.0, r.cy() - TICK / 2.0, TICK, TICK), tick);
+        p.text(Face::Ui, 13.0, r.x + TICK + 16.0, r.cy(), label, ink, r.w - TICK - 24.0);
     }
 
     /// Footer buttons from the right, the first given rightmost. Buttons that would not fit

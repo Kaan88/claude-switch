@@ -44,7 +44,14 @@ impl Compact {
         self.summary_area = None;
         let card = dialog_card(width.min(w - 28.0), height.min(h - 24.0), w, h);
         let footer = d.card(p, card);
-        let body = Rect::new(card.x + DIALOG_PAD, card.y + 51.0, card.w - DIALOG_PAD * 2.0, footer.y - card.y - 51.0);
+        let head = if self.phase != Phase::Preview || self.choice.is_some() {
+            51.0
+        } else if card.h < 520.0 {
+            57.0
+        } else {
+            65.0
+        };
+        let body = Rect::new(card.x + DIALOG_PAD, card.y + head, card.w - DIALOG_PAD * 2.0, footer.y - card.y - head);
         d.title(
             p,
             card,
@@ -71,7 +78,7 @@ impl Compact {
                 body.x,
                 footer.y - 12.0,
                 message,
-                if *error { d.pal.danger } else { d.pal.muted },
+                if *error { d.danger_ink() } else { d.pal.muted },
                 body.w,
             );
         }
@@ -213,9 +220,14 @@ impl Compact {
         let start = d.hits.len();
         let narrow = body.w < 424.0;
         // With all CLI options present, reserve an editable line even at the minimum height.
-        let compact = narrow || body.h < 385.0;
-        let row_h = if compact { 24.0 } else { 30.0 };
-        let step = row_h + if compact { 3.0 } else { 6.0 };
+        let tight = body.h < 330.0;
+        let (row_h, step) = if tight {
+            (21.0, 23.0)
+        } else if narrow || body.h < 385.0 {
+            (24.0, 27.0)
+        } else {
+            (30.0, 36.0)
+        };
         let claude = self.destination == CLAUDE_DESTINATION;
         let cli = claude && !self.use_desktop;
         let native = self.destination == NATIVE_DESTINATION;
@@ -223,14 +235,34 @@ impl Compact {
         let json = cli && self.json_offered;
         let option_rows =
             usize::from(claude) + usize::from(cli) + usize::from(native) + usize::from(delete) + usize::from(json);
-        let gap = if compact { 33.0 } else { 48.0 };
-        let option_top = footer.y - gap - (if narrow { 31.0 } else { 0.0 }) - option_rows as f32 * step - row_h;
+        // Up from the footer: the line a message is shown on, More where it has a row of its own,
+        // the note under the choices, the choices. In a tight window a message takes the note's place.
+        let note = match &self.message {
+            Some(_) if tight => String::new(),
+            _ => self.review_note(),
+        };
+        let line_h = p.paragraph_height_wrapped(Face::Ui, 11.5, body.w, "A", Wrap::Words);
+        let mut note_h = p.paragraph_height_wrapped(Face::Ui, 11.5, body.w, &note, Wrap::Words);
+        // A tight window has room for two lines. More, with a very long agent's name, are one cut off.
+        let cut = tight && note_h > line_h * 2.5;
+        if cut {
+            note_h = line_h;
+        }
+        let (more_h, more_gap) = if tight { (24.0, 4.0) } else { (26.0, 6.0) };
+        let bottom = match &self.message {
+            None if tight => 6.0,
+            None if !narrow => 14.0,
+            _ => 20.0,
+        };
+        let below = bottom + if narrow { more_h + more_gap } else { 0.0 };
+        let note_top = footer.y - below - note_h;
+        let option_top = note_top - if tight { 4.0 } else { 5.0 } - option_rows as f32 * step - row_h;
         let line = |y| Rect::new(body.x, y, body.w, row_h);
 
         p.text(Face::Ui, FONT, body.x, body.y + 5.0, "New session name", d.pal.muted, body.w);
         let field = line(body.y + 17.0);
         p.frame(field, 5.0, d.pal.field, if self.name_has_keys() { d.pal.accent } else { d.pal.line });
-        let inner = field.inset(7.0);
+        let inner = crate::fieldmouse::text_area(field);
         self.name_hit = crate::fieldmouse::hit(p, inner, FONT);
         let colors =
             FieldColors { text: d.pal.text, placeholder: d.pal.muted, selection: d.pal.selection, caret: d.pal.text };
@@ -245,7 +277,7 @@ impl Compact {
         if body.w > 120.0 + p.measure(Face::Ui, 11.5, &size) {
             p.text_right(Face::Ui, 11.5, body.right(), y, &size, d.pal.muted);
         }
-        let editor = Rect::new(body.x, y + 11.0, body.w, (option_top - y - 36.0).max(32.0));
+        let editor = Rect::new(body.x, y + 11.0, body.w, (option_top - y - if tight { 31.0 } else { 37.0 }).max(32.0));
         let focused = self.summary_focused();
         p.frame(editor, 6.0, d.pal.field, if focused { d.pal.accent } else { d.pal.line });
         let area = mdshared_ui::textarea::Area::new(editor.inset(8.0), Face::Ui, 13.0, p.scale);
@@ -266,11 +298,7 @@ impl Compact {
                 p.frame(r, 5.0, d.pal.field, d.pal.line);
                 p.text_center(Face::Ui, FONT, r, label, d.pal.muted);
             } else {
-                d.button(p, r, label, false, id);
-                if self.destination == id {
-                    p.frame(r, 5.0, d.pal.selection, d.pal.accent);
-                    p.text_center(Face::Semibold, 13.0, r, label, d.pal.text);
-                }
+                d.choice(p, r, label, self.destination == id, id);
             }
         }
 
@@ -300,41 +328,19 @@ impl Compact {
             y += step;
         }
         if json {
-            self.draw_review_check(
-                d,
-                p,
-                line(y),
-                JSON_BOX,
-                self.json,
-                self.json_enabled(),
-                if self.in_place { "JSON mode · new tabs only" } else { "Open in JSON mode · Alt+J" },
-            );
+            let label = if self.in_place { "JSON mode · new tabs only" } else { "Open in JSON mode · Alt+J" };
+            d.tick_row(p, line(y), label, self.json, self.json_enabled(), JSON_BOX);
             y += step;
         }
         if delete {
-            self.draw_review_check(
-                d,
-                p,
-                line(y),
-                DELETE_ORIGINAL,
-                self.delete_original,
-                true,
-                "Delete original after creation · Alt+D",
-            );
-            y += step;
+            let label = "Delete original after creation · Alt+D";
+            d.tick_row(p, line(y), label, self.delete_original, true, DELETE_ORIGINAL);
         }
-        let note = if cli {
-            if crate::compact_open::uses_file(self.preview.text()) {
-                "The summary is too long to pass directly: the session will read it from a file.".into()
-            } else {
-                self.agent_note()
-            }
-        } else if claude {
-            "Paste the copied summary into Claude Desktop. The original is kept.".into()
+        if cut {
+            p.text(Face::Ui, 11.5, body.x, note_top + line_h / 2.0, &note, d.pal.muted, body.w);
         } else {
-            "Opens a new tab and keeps the original.".into()
-        };
-        p.text(Face::Ui, 11.5, body.x, y + 8.0, &note, d.pal.muted, body.w);
+            p.paragraph_wrapped(Face::Ui, 11.5, body.x, note_top, body.w, &note, d.pal.muted, Wrap::Words);
+        }
 
         let right = [
             (
@@ -356,7 +362,7 @@ impl Compact {
             left.push(("ChatGPT", false, CHATGPT));
         }
         if narrow {
-            let r = Rect::new(body.x, footer.y - 43.0, body.w, 26.0);
+            let r = Rect::new(body.x, note_top + note_h + more_gap, body.w, more_h);
             d.button(p, r, "Copy, save or share  ▾", false, MORE);
             self.more_at = Some(r);
             d.footer(p, footer, &right);
@@ -393,32 +399,19 @@ impl Compact {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn draw_review_check(
-        &self,
-        d: &mut Draw<'_>,
-        p: &mut Painter,
-        r: Rect,
-        id: u32,
-        set: bool,
-        enabled: bool,
-        label: &str,
-    ) {
-        use mdshared_ui::check::{TICK, Tick, draw_tick};
-        if enabled {
-            d.button(p, r, "", false, id);
+    /// The line under the choices: what continuing there means.
+    fn review_note(&self) -> String {
+        if self.claude_cli() {
+            if crate::compact_open::uses_file(self.preview.text()) {
+                "The summary is too long to pass directly: the session will read it from a file.".into()
+            } else {
+                self.agent_note()
+            }
+        } else if self.destination == CLAUDE_DESTINATION {
+            "Paste the copied summary into Claude Desktop. The original is kept.".into()
+        } else {
+            "Opens a new tab and keeps the original.".into()
         }
-        let tick = if enabled { Tick::new(set) } else { Tick::disabled(set) };
-        draw_tick(p, &d.pal, Rect::new(r.x + 8.0, r.cy() - TICK / 2.0, TICK, TICK), tick);
-        p.text(
-            Face::Ui,
-            FONT,
-            r.x + TICK + 16.0,
-            r.cy(),
-            label,
-            if enabled { d.pal.text } else { d.pal.muted },
-            r.w - TICK - 24.0,
-        );
     }
 
     fn draw_history(&self, d: &mut Draw<'_>, p: &mut Painter, body: Rect, footer: Rect) {
@@ -437,8 +430,8 @@ impl Compact {
                 let info = i.checked_sub(1).and_then(|i| self.agents.get(i));
                 let (name, description) =
                     info.map_or((agents::DEFAULT, "No agent override"), |a| (a.name.as_str(), a.description.as_str()));
-                d.button(p, row, "", self.agent_focus == i, OPTION + i as u32);
-                let color = if self.agent_focus == i { d.pal.on_accent } else { d.pal.text };
+                d.button(p, row, "", false, OPTION + i as u32);
+                let color = if self.agent_focus == i { d.mark_chosen(p, row, OPTION + i as u32) } else { d.pal.text };
                 let mark = if self.agent == i { "✓  " } else { "" };
                 // Give the name its own line so descriptions never push it out of view.
                 p.text(Face::Semibold, 11.5, row.x + 9.0, row.y + 7.0, &format!("{mark}{name}"), color, row.w - 18.0);
@@ -459,7 +452,7 @@ impl Compact {
                 Some(Choice::Agent) => unreachable!(),
                 None => (self.history[i].file_name().and_then(|n| n.to_str()).unwrap_or("Handover").into(), false),
             };
-            d.button(p, row, &label, selected, OPTION + i as u32);
+            d.choice(p, row, &label, selected, OPTION + i as u32);
             y += 29.0;
         }
         if self.scroll > 0 {

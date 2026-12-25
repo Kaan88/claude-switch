@@ -23,7 +23,7 @@ impl Compact {
 
     /// The line under the choices about the agent: kept, dropped, or not kept where it cannot be.
     pub(super) fn agent_note(&self) -> String {
-        const CLI_ONLY: &str = "Agent choice (Alt+A) is CLI-only. There is no supported Desktop launch option.";
+        const CLI_ONLY: &str = "Agent choice (Alt+A) is CLI-only.";
         let Some(own) = self.session_agent.as_deref() else { return CLI_ONLY.into() };
         if self.in_place {
             return format!("Continues in this tab, which keeps its process and the agent “{own}”.");
@@ -31,11 +31,10 @@ impl Compact {
         let account = self.accounts.get(self.account).map_or("this account", |a| a.1.as_str());
         match self.agent_name() {
             Some(name) if name == own => format!("Keeps the session's agent “{own}”."),
-            _ if self.agents_loaded && !self.agents.iter().any(|a| a.name == own) => format!(
-                "The session ran as “{own}”, which was not found for {account} in its folder, so the new chat starts as {}.",
-                self.agent_label()
-            ),
-            _ => format!("The session ran as “{own}”; the new chat starts as {} as chosen.", self.agent_label()),
+            _ if self.agents_loaded && !self.agents.iter().any(|a| a.name == own) => {
+                format!("The session's agent “{own}” was not found for {account}. Starts as {}.", self.agent_label())
+            }
+            _ => format!("Starts as {}, not the session's agent “{own}”.", self.agent_label()),
         }
     }
 
