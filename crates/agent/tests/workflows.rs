@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
 use claude_switch_agent::subagents::ChildState;
-use claude_switch_agent::workflows::{FlowState, StepState};
+use claude_switch_agent::workflows::{FlowInfo, FlowState, StepState};
 use claude_switch_agent::{Answer, Config, Effort, Event, Format, Secret, Session};
 use oi_kit_provider_types::conversation::Conversation;
 use serde_json::{Value, json};
@@ -1885,6 +1885,61 @@ fn undoing_such_a_turn_after_a_model_change_ends_the_command_too() {
     drop(s);
     changed.close();
     drop(changed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How often the card of `flow` has the agent whose session is `child`, by all that the run lists
+/// of its steps.
+fn on_card(flow: &FlowInfo, child: &str) -> usize {
+    format!("{:?}", flow.phases).matches(child).count()
+}
+
+#[test]
+fn every_agent_of_a_run_stays_on_its_card_once() {
+    let dir = scratch("earlier");
+    // A loop of two rounds with an agent in each, then an agent whose first request is refused.
+    let plan = json!({"steps": [
+        {"id": "loop", "repeat": {"max": 2, "until": "fix", "steps": [{"id": "fix", "agent": {"prompt": "Fix it."}}]}},
+        {"id": "sum", "agent": {"prompt": "Sum up."}}
+    ]});
+    let sums = Mutex::new(0);
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("It failed."), say("Done.")], move |body| {
+        if !asked(body).contains("Sum up.") {
+            return say("Still broken.");
+        }
+        let mut sums = sums.lock().unwrap();
+        *sums += 1;
+        if *sums == 1 { refused(429, "rate_limit_error", "no more runs today") } else { say("All fixed.") }
+    });
+    let (s, wake) = open_saved(&model, &dir, |_| {});
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    let every_child_once = |s: &Session, when: &str| {
+        let flow = s.workflows().remove(0);
+        let children: Vec<String> = s.children().into_iter().map(|child| child.id).collect();
+        for child in &children {
+            assert_eq!(on_card(&flow, child), 1, "{when}: {child} in {:?}", flow.phases);
+        }
+        children.len()
+    };
+    // The agent of the first round is no longer the one its step has, and is the run's all the
+    // same: an agent the card does not have is listed as if it were nobody's.
+    let flow = s.workflows().remove(0);
+    assert_eq!(flow.state, FlowState::Failed, "{}", flow.note);
+    assert_eq!(every_child_once(&s, "after two rounds"), 3);
+    // The run goes on: the replies of both rounds are kept, and the last step's agent runs again.
+    // The one that failed stays too.
+    s.resume_workflow(&flow.id).unwrap();
+    until(&s, &wake, "told", told);
+    assert_eq!(s.workflows()[0].state, FlowState::Done);
+    assert_eq!(every_child_once(&s, "after it went on"), 4);
+    // And in the session that follows, which has the run from its file.
+    s.close();
+    drop(s);
+    let (again, _wake) = open_saved(&model, &dir, |_| {});
+    assert!(every_child_once(&again, "after a restart") >= 3);
+    again.close();
+    drop(again);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

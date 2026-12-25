@@ -39,10 +39,17 @@ fn phase(step: &StepInfo, over: bool, mask: &dyn Fn(&str) -> String) -> Workflow
         detail.push_str(" · ");
         detail.push_str(&mask(first));
     }
+    // The agents of an earlier round or run after those it has now, marked as such: they are the
+    // run's, so its card lists them and they get no card of their own.
+    let earlier = step.earlier.iter().map(|a| {
+        let mut row = agent(a, true, mask);
+        row.label.push_str(" · earlier");
+        row
+    });
     WorkflowPhase {
         title: format!("{inside}{} · {}", step.id, step.kind),
         detail: Some(detail),
-        agents: step.agents.iter().map(|a| agent(a, over, mask)).collect(),
+        agents: step.agents.iter().map(|a| agent(a, over, mask)).chain(earlier).collect(),
     }
 }
 
@@ -97,7 +104,7 @@ mod tests {
     use claude_switch_agent::Usage;
 
     fn step(id: &str, kind: &'static str, state: StepState, detail: &str, agents: Vec<AgentInfo>) -> StepInfo {
-        StepInfo { id: id.into(), kind, state, depth: 0, detail: detail.into(), agents }
+        StepInfo { id: id.into(), kind, state, depth: 0, detail: detail.into(), agents, earlier: Vec::new() }
     }
 
     fn worker(label: &str, state: StepState, child: Option<&str>) -> AgentInfo {
@@ -169,5 +176,43 @@ mod tests {
             ]
         );
         assert_eq!(row.run.agents().next().unwrap().id, "child-a");
+    }
+
+    #[test]
+    fn a_workflows_earlier_agents_stay_in_their_steps_phase() {
+        let now = vec![worker("a.rs", StepState::Running, Some("new"))];
+        let mut fix = step("fix", "agents", StepState::Running, "round 1", now);
+        fix.earlier =
+            vec![worker("a.rs", StepState::Done, Some("old")), worker("b.rs", StepState::Failed, Some("bad"))];
+        let flow = FlowInfo {
+            id: "flow_2".into(),
+            name: "fix".into(),
+            call: "call".into(),
+            state: FlowState::Running,
+            note: String::new(),
+            started_ms: 10,
+            ended_ms: None,
+            usage: Usage::default(),
+            spent: 0,
+            limit_tokens: 3_000,
+            agents: 3,
+            counted_agents: 3,
+            limit_agents: 6,
+            expected: None,
+            too_large: false,
+            phases: vec![vec![fix]],
+        };
+        let rows = rows(&[flow], &|text| text.to_owned());
+        // Each has its session, so the Agents tab lists it here and not as a card of its own.
+        let agents: Vec<_> =
+            rows[0].run.agents().map(|a| (a.id.as_str(), a.label.as_str(), a.state, a.has_transcript)).collect();
+        assert_eq!(
+            agents,
+            [
+                ("new", "a.rs", AgentRun::Running, true),
+                ("old", "a.rs · earlier", AgentRun::Done, true),
+                ("bad", "b.rs · earlier", AgentRun::Failed, true)
+            ]
+        );
     }
 }
