@@ -397,15 +397,25 @@ pub(in crate::view) fn mcp_task(offset: u64, id: &str, status: McpStatus, result
 }
 
 #[test]
-fn an_opencode_jobs_row_offers_its_output_in_the_workers_tab() {
-    let mut opencode = mcp_task(4, "kjob", McpStatus::Running, None);
-    opencode.name = "workers/run".into();
+fn a_worker_row_opens_details_directly_before_and_after_its_result() {
+    let mut job = mcp_task(4, "kjob", McpStatus::Running, None);
+    job.name = "workers/run".into();
     let other = mcp_task(5, "kother", McpStatus::Running, None);
     let mut details = Details::default();
-    for task in [&opencode, &other] {
+    let opens = Some(Action::WorkerJob(job.job.clone()));
+    assert_eq!(details.mcp_action(&job, Part::Open), opens);
+    assert_eq!(details.mcp_action(&job, Part::Workers), None, "the button needs the expanded row");
+    job.status = McpStatus::Completed;
+    job.result = Some("reply".into());
+    job.name = "cliworkers/run".into();
+    assert_eq!(details.mcp_action(&job, Part::Open), opens);
+    assert_eq!(details.mcp_action(&other, Part::Open), Some(Action::Jump(other.tool)));
+    for task in [&job, &other] {
         details.expanded.insert(Key::Mcp(task.id.clone()));
     }
-    assert_eq!(details.mcp_action(&opencode, Part::Workers), Some(Action::WorkerJob("job_4".into())));
+    assert_eq!(details.mcp_action(&job, Part::Workers), opens);
+    assert_eq!(details.mcp_action(&job, Part::Full), Some(Action::McpResult(job.id.clone())));
+    assert_eq!(details.mcp_action(&job, Part::Call), Some(Action::Jump(job.tool)));
     assert_eq!(details.mcp_action(&other, Part::Workers), None, "only the bridge's jobs are in Details");
 }
 

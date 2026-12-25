@@ -1445,3 +1445,40 @@ fn stop_agent_confirms_one_start_and_keeps_workflow_controls_separate() {
     Arc::make_mut(&mut pane.status.panels.children)[0].started = 43;
     assert_eq!(click_panel(&mut pane, r.cx(), r.cy()), Some(PanelEvent::Redraw));
 }
+
+#[test]
+fn native_details_route_session_files_tasks_and_outputs_beside_turn_diffs() {
+    use claude_switch_core::transcript::{Task, TaskStatus};
+    let mut pane = sample_pane();
+    pane.drain();
+    pane.set_native();
+    pane.set_panel_open(true);
+    let id = |offset| ItemId { offset, block: 0 };
+    let edit = crate::view::opencode::tests::edit_tool_item();
+    let mut todo = edit.clone();
+    if let ItemKind::Tool { name, .. } = &mut todo.kind {
+        *name = "TodoWrite".into();
+    }
+    pane.model.items.insert(id(3), edit);
+    pane.model.items.insert(id(4), todo);
+    pane.model.tasks = vec![Task { content: "Update docs".into(), status: TaskStatus::Completed, rewound: false }];
+    let answer = Item {
+        timestamp: None,
+        kind: ItemKind::Assistant { markdown: "https://example.org/report".into(), thought: false },
+    };
+    pane.model.output_list = crate::view::outputs::collect(id(5), &answer, None, None);
+    pane.model.revision += 1;
+    let rows = |pane: &mut OpenCodePane, side| {
+        pane.panel.open_tab(side);
+        render_at(pane, true, 1800., 1.);
+        pane.panel.hits.iter().filter_map(|(r, h)| matches!(h, PanelHit::Detail(_)).then_some(*r)).collect::<Vec<_>>()
+    };
+    assert!(!rows(&mut pane, Side::Files).is_empty());
+    assert!(pane.panel.hits.iter().any(|(_, h)| matches!(h, PanelHit::File(_))), "latest turn diff still opens");
+    let tasks = rows(&mut pane, Side::Tasks);
+    assert_eq!(tasks.len(), 2, "separate disclosure and plan jump");
+    let event = click_panel(&mut pane, tasks[0].cx(), tasks[0].cy()).unwrap();
+    pane.handle_panel_event(event);
+    assert_eq!(rows(&mut pane, Side::Tasks).len(), 3, "expanded task has a jump button too");
+    assert_eq!(rows(&mut pane, Side::Outputs).len(), 1);
+}
