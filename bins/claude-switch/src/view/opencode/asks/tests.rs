@@ -1565,6 +1565,30 @@ fn a_file_preview_shows_overflow_but_only_resources_require_review() {
 }
 
 #[test]
+fn a_file_preview_does_not_trap_paging_in_a_short_card() {
+    let now = Instant::now();
+    let mut asks = Asks::default();
+    let Ask::Permission(mut card) = sample_permission("edit", vec![]) else { unreachable!() };
+    card.action = "edit".into();
+    card.resources = vec!["src/main.rs".into()];
+    card.preview = Arc::new((0..300).map(|i| format!("+     line {i}")).collect());
+    asks.set(&[Ask::Permission(card)]);
+    let area = Rect::new(0.0, 0.0, 640.0, 220.0);
+    paint_asks(&mut asks, area, now);
+    assert!(!asks.visible_hit(Hit::AllowOnce));
+    assert!(asks.enter_focus(true));
+    let ready = now + ARM_DELAY;
+    for _ in 0..4 {
+        asks.key(&key(KeyName::PageDown), ready);
+        paint_asks(&mut asks, area, ready);
+        if asks.visible_hit(Hit::AllowOnce) {
+            return;
+        }
+    }
+    panic!("Page Down should reach Yes without paging through 300 lines");
+}
+
+#[test]
 fn a_file_preview_preserves_indentation_and_code_but_marks_hidden_characters() {
     let Ask::Permission(mut card) = sample_permission("edit", vec![]) else { unreachable!() };
     card.resources = vec![r"src\main.rs".into()];
