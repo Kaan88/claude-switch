@@ -1192,6 +1192,7 @@ mod tests {
         st.drain_config();
         let info = st.info.as_ref().unwrap();
         assert_eq!(info.title(), "The endpoint was not removed");
+        assert_eq!(st.info_over_dialog.title, Some(info.title()));
         assert!(info.message().contains("sessionsMode") && info.message().contains("endpoints"));
         assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(45));
         assert_eq!(st.config.native_agent.endpoints, claude_switch_core::config::load(&roots).native_agent.endpoints);

@@ -1436,7 +1436,7 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (TEST, None) => start(st, i, false),
         (REMOVE, None) => {
             if st.config_damaged {
-                st.error("The endpoint was not removed", "Repair the settings file first, then try again.".into());
+                st.endpoint_removal_failed("Repair the settings file first, then try again.".into());
                 return false;
             }
             let chatgpt = st.config.native_agent.endpoints[i].chatgpt;
@@ -2450,6 +2450,7 @@ mod tests {
         apply(&mut st, id(0, REMOVE), None);
         assert_eq!(st.config.native_agent.endpoints.len(), 1);
         assert_eq!(st.info.as_ref().unwrap().title(), "The endpoint was not removed");
+        assert_eq!(st.info_over_dialog.title, Some("The endpoint was not removed"));
     }
 
     #[test]

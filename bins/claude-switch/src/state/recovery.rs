@@ -145,10 +145,32 @@ impl AppState {
         }
     }
 
+    pub(crate) fn endpoint_removal_failed(&mut self, message: String) {
+        const TITLE: &str = "The endpoint was not removed";
+        self.error(TITLE, message);
+        // Settings covers the usual message bar, even at the smallest width.
+        self.info_over_dialog.title = Some(TITLE);
+    }
+
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
         let showed_history = self.config.show_opencode_sessions;
         let remote = self.config.remote.clone();
         let endpoints = self.config.native_agent.endpoints.clone();
+        let removed: Vec<_> = self
+            .config_baseline
+            .native_agent
+            .endpoints
+            .iter()
+            .filter(|old| !endpoints.iter().any(|e| e.name == old.name))
+            .map(|old| old.name.clone())
+            .collect();
+        let report = |st: &mut Self, message| {
+            if st.config.native_agent.endpoints.iter().any(|e| removed.contains(&e.name)) {
+                st.endpoint_removal_failed(message);
+            } else {
+                st.error("The settings were not saved", message);
+            }
+        };
         let done = match done {
             Some(done) => done,
             None => Err(Box::new((
@@ -182,7 +204,7 @@ impl AppState {
                     self.sync_worker_accounts();
                 }
                 if let Some(error) = refused {
-                    self.error("The settings were not saved", error.to_string());
+                    report(self, error.to_string());
                 }
                 if edited {
                     self.save_config();
@@ -205,11 +227,6 @@ impl AppState {
                     && matches!(error, claude_switch_core::Refusal::Invalid(_))
                     && file != self.config_baseline;
                 let again = self.native_model_refresh.save_ended(other_window);
-                let removal_failed = self.config_baseline.native_agent.endpoints.iter().any(|old| {
-                    !endpoints.iter().any(|e| e.name == old.name)
-                        && config.native_agent.endpoints.iter().any(|e| e.name == old.name)
-                });
-                let title = if removal_failed { "The endpoint was not removed" } else { "The settings were not saved" };
                 self.config_baseline = file;
                 self.config = config;
                 self.cc_follow_base();
@@ -218,7 +235,7 @@ impl AppState {
                 }
                 if again {
                     if let Some(error) = refused {
-                        self.error(title, error.to_string());
+                        report(self, error.to_string());
                     }
                     if edited {
                         self.save_config();
@@ -228,7 +245,7 @@ impl AppState {
                         Some(later) => format!("{later}\n{error}"),
                         None => error.to_string(),
                     };
-                    self.error(title, message);
+                    report(self, message);
                     // Remove may already have signed out or queued key removal while the
                     // earlier save ran. Persist a removal that survived the three-way merge
                     // before exit, without repeating the refused change or looping on I/O.
