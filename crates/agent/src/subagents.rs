@@ -225,6 +225,8 @@ struct LeanPart {
     tools: Vec<String>,
     usage: UsageSink,
     calls: Arc<LeanCalls>,
+    may_start: MayStart,
+    started: HasPlace,
 }
 
 /// The model calls a workflow's agent may make. Asked before each one, where nothing is sent yet
@@ -237,9 +239,11 @@ struct LeanCalls {
 }
 
 impl LeanCalls {
-    fn admit(&self) -> Result<(), String> {
+    /// `counted`: how many of its calls have given token counts. Every call it was let make has
+    /// ended when it asks for the next, so the others gave none.
+    fn admit(&self, counted: u32) -> Result<(), String> {
         let mut made = self.made.lock().unwrap();
-        let why = if !(self.goes_on)() {
+        let why = if !(self.goes_on)(made.0.saturating_sub(counted)) {
             "Its workflow ended before it was done.".to_owned()
         } else if made.0 >= self.max {
             format!("It was ended after {} model calls, its step's limit.", self.max)
@@ -257,7 +261,9 @@ impl LeanCalls {
 }
 
 type UsageSink = Arc<dyn Fn(crate::Usage) + Send + Sync>;
-type GoesOn = Arc<dyn Fn() -> bool + Send + Sync>;
+type GoesOn = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+type MayStart = Arc<dyn Fn() -> bool + Send + Sync>;
+type HasPlace = Arc<dyn Fn() + Send + Sync>;
 
 /// What a workflow gives for one of its agents ([`crate::workflows`]): a child with its own short
 /// instructions and only the tools its step names, in place of the tab's. It takes a place like
@@ -281,9 +287,15 @@ pub(crate) struct Lean {
     pub max_calls: u32,
     /// Told the counts of each model call as it ends.
     pub usage: UsageSink,
-    /// Asked before each of its model calls. `false` once its workflow lets no agent call the
-    /// model again (it reached a limit): the call under way ends and counts, the next is not made.
+    /// Asked before each of its model calls, with how many of its calls so far gave no token
+    /// counts. `false` once its workflow lets no agent call the model again (it reached a limit):
+    /// the call under way ends and counts, the next is not made.
     pub goes_on: GoesOn,
+    /// Asked while it waits for a place. `false` while its workflow is paused: it takes no place
+    /// then, and [`Subagents::places_changed`] has it ask again.
+    pub may_start: MayStart,
+    /// Told when it has its place and runs.
+    pub started: HasPlace,
 }
 
 /// Why a workflow's agent did not start.
@@ -321,6 +333,12 @@ impl LeanRun {
     /// Whether it was told to stop: by its workflow, the user's Stop, an undo or the tab's closing.
     pub(crate) fn stopped(&self) -> bool {
         self.0.stop.load(Ordering::SeqCst)
+    }
+
+    /// How many of the model calls it made gave no token counts. For one that has ended.
+    pub(crate) fn uncounted_calls(&self) -> u32 {
+        let made = self.0.lean.as_ref().map_or(0, |lean| lean.calls.made.lock().unwrap().0);
+        made.saturating_sub(self.0.session.get().map_or(0, |s| s.counted_calls()))
     }
 }
 
@@ -541,6 +559,8 @@ impl Subagents {
                 tools: lean.tools,
                 usage: lean.usage,
                 calls: Arc::new(LeanCalls { max: lean.max_calls, goes_on: lean.goes_on, made: Mutex::default() }),
+                may_start: lean.may_start,
+                started: lean.started,
             }),
         });
         children.push(child.clone());
@@ -572,6 +592,25 @@ impl Subagents {
                 s.stop();
             }
         }
+        self.place.notify_waiters();
+    }
+
+    /// Ends one workflow agent whose turn was undone: as [`Self::stop_lean`], and the background
+    /// work it started ends with it, as for a Task's child ([`Self::discard_from`]).
+    pub(crate) fn discard_lean(&self, run: &LeanRun) {
+        {
+            let _run = run.0.run.lock().unwrap();
+            run.0.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = run.0.session.get() {
+                s.discard_child();
+            }
+        }
+        self.place.notify_waiters();
+    }
+
+    /// What a waiting agent asks before it takes a place changed ([`Lean::may_start`]): its
+    /// workflow goes on after a pause.
+    pub(crate) fn places_changed(&self) {
         self.place.notify_waiters();
     }
 
@@ -1132,7 +1171,8 @@ impl Subagents {
             if child.stop.load(Ordering::SeqCst) {
                 return Err("The subagent was stopped before it started.".into());
             }
-            {
+            // A paused workflow's agent leaves the place to others until its run goes on.
+            if child.lean.as_ref().is_none_or(|lean| (lean.may_start)()) {
                 let mut running = self.running.lock().unwrap();
                 if *running < self.limit() {
                     *running += 1;
@@ -1142,6 +1182,9 @@ impl Subagents {
             place.await;
         }
         let _place = Place(self);
+        if let Some(lean) = &child.lean {
+            (lean.started)();
+        }
         self.run_child(child).await
     }
 
@@ -1190,7 +1233,7 @@ impl Subagents {
                 config.system_prompt.clone_from(&lean.system);
                 config.tools_only = Some(lean.tools.clone());
                 let calls = lean.calls.clone();
-                config.call_gate = Some(crate::config::CallGate(Arc::new(move || calls.admit())));
+                config.call_gate = Some(crate::config::CallGate(Arc::new(move |counted| calls.admit(counted))));
             }
             if let Some(agent) = &child.agent {
                 config

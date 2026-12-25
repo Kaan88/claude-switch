@@ -38,8 +38,8 @@ pub use plan::{DEFAULT_AGENTS, DEFAULT_TOKENS, MAX_AGENTS, MAX_TOKENS};
 pub const NAME: &str = "Workflow";
 pub(crate) const STARTED: &str = "Workflow running in the background with ID: ";
 /// What the model reads of a run that the session's closing cut off.
-pub(crate) const LOST: &str = "It can go on where it was: call Workflow with its id and action resume. Agents that had \
-     finished are not run again.";
+pub(crate) const LOST: &str = "It can go on where it was, but only if the user asks for that: then call Workflow with its \
+     id and action resume. Agents that had finished are not run again.";
 /// And of a result too long for one notice.
 pub(crate) const CUT: &str = "Only the end of its result is here. Workflow with its id, action read and a step gives that \
      step's whole output.";
@@ -47,6 +47,13 @@ const CLOSED: &str = "The session closed while it ran.";
 /// What the model reads of a run that ended at its limit.
 const PAST_LIMIT: &str = "Only the user can let it go on past the limit, with Resume on its card in the Agents tab; \
      agents that answered are not run again. Say what is missing and let the user decide.";
+/// And of one whose next step is sized above its whole limit: going on cannot help.
+const TOO_LARGE: &str = "Going on would end the same way. Say what it needs, and send the plan again with a higher \
+     budget.tokens or with fewer or smaller items.";
+/// And of one the user stopped or paused on its card: the model's own resume does not lift that.
+const USER_STOPPED: &str = "The user stopped it. Only the user lets it go on, with Resume on its card in the Agents tab; \
+     agents that answered are not run again.";
+const USER_PAUSED: &str = "The user paused it. Only the user lets it go on, with Resume on its card in the Agents tab.";
 /// The file, beside the runs' own, that keeps whether the user turned workflows on for the chat.
 const CHOICE: &str = "workflows-mode.json";
 /// The folder under `.claude`, in the project and in the user's home, that holds saved workflows.
@@ -93,6 +100,9 @@ const QUICK: Duration = Duration::from_secs(30);
 const REPLY_TOKENS: u64 = 700;
 const TOOL_TOKENS: u64 = 450;
 const ROUND_TOKENS: u64 = 1_200;
+/// How long a step without a model may take: a folder that does not answer ends the step, not
+/// the run's way to an end.
+const STEP_TIME: Duration = Duration::from_secs(135);
 
 pub fn description(free: bool) -> &'static str {
     if free { FREE } else { ASKED }
@@ -196,7 +206,24 @@ pub struct FlowInfo {
     /// Those that count against its limit of agents: since the user last resumed it.
     pub counted_agents: u32,
     pub limit_agents: u32,
+    /// What the run under way is sized at, once its steps without a model have run on the side.
+    pub expected: Option<Expected>,
+    /// It ended because a step is sized above its whole limit: going on would end the same way.
+    pub too_large: bool,
     pub phases: Vec<Vec<StepInfo>>,
+}
+
+/// What a run is expected to start and use. Both are the least it will: a loop is counted for one
+/// round, a step that reads agents' replies is sized without them, and a step whose items are
+/// replies counts no agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Expected {
+    /// The agents the plan's steps would start with what they found.
+    pub agents: u32,
+    /// The most the plan can start at all.
+    pub most_agents: u32,
+    /// Tokens of the kind the limit counts.
+    pub tokens: u64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -232,6 +259,22 @@ enum Halt {
     Closing,
     /// Its prompt was undone.
     Gone,
+}
+
+/// The user's own word on a run's card, which the model's resume does not lift.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    Stopped,
+    Paused,
+}
+
+impl Held {
+    fn said(self) -> &'static str {
+        match self {
+            Held::Stopped => USER_STOPPED,
+            Held::Paused => USER_PAUSED,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -318,6 +361,11 @@ struct File {
     done: HashMap<String, Saved>,
     #[serde(default)]
     result: Option<String>,
+    /// "stopped" or "paused": the user's own word on its card ([`Held`]).
+    #[serde(default)]
+    held: Option<String>,
+    #[serde(default)]
+    too_large: bool,
 }
 
 struct Inner {
@@ -344,6 +392,19 @@ struct Inner {
     caller_waits: bool,
     /// The run ended while its call waited: the call gives the result, and no notice does.
     delivered: bool,
+    /// The user stopped or paused it: only the user lets it go on.
+    held: Option<Held>,
+    /// A step is sized above the whole limit.
+    too_large: bool,
+    /// What the agent steps that run now were sized at and have used of it, by step: the part
+    /// not used yet is not there for a step that starts beside them.
+    reserved: HashMap<String, (u64, u64)>,
+    /// The model calls, by agent, that gave no token counts and were taken for an estimate, and
+    /// the tokens of `spent` that are such estimates.
+    guesses: HashMap<String, u32>,
+    guessed: u64,
+    /// What the run under way is sized at: agents and tokens ([`Expected`]).
+    expected: Option<(u32, u64)>,
 }
 
 struct Flow {
@@ -470,6 +531,12 @@ impl Flow {
                 running: false,
                 caller_waits: false,
                 delivered: false,
+                held: None,
+                too_large: false,
+                reserved: HashMap::new(),
+                guesses: HashMap::new(),
+                guessed: 0,
+                expected: None,
             }),
             plan,
             raw,
@@ -557,7 +624,45 @@ impl Flow {
             agents: inner.all_agents,
             counted_agents: inner.agents,
             limit_agents: self.plan.budget.agents,
+            expected: inner.expected.filter(|_| inner.running).map(|(agents, tokens)| Expected {
+                agents,
+                most_agents: self.plan.most_agents().max(agents),
+                tokens,
+            }),
+            too_large: inner.too_large,
             phases: inner.view.clone(),
+        }
+    }
+
+    /// Takes `missing` of an agent's model calls, those that ended without token counts, for
+    /// `each` tokens: what was taken for it before is put right, up or down. Whether the run is
+    /// over its limit with that.
+    fn guess(&self, key: &str, missing: u32, each: u64) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let had = inner.guesses.get(key).copied().unwrap_or(0);
+        if missing >= had {
+            let more = u64::from(missing - had) * each;
+            (inner.spent, inner.guessed) = (inner.spent + more, inner.guessed + more);
+        } else {
+            let less = u64::from(had - missing) * each;
+            (inner.spent, inner.guessed) = (inner.spent.saturating_sub(less), inner.guessed.saturating_sub(less));
+        }
+        if missing == 0 {
+            inner.guesses.remove(key);
+        } else {
+            inner.guesses.insert(key.to_owned(), missing);
+        }
+        inner.spent > self.plan.budget.tokens
+    }
+}
+
+/// What an agent step was sized at is kept from the steps beside it for as long as it runs.
+struct Reserved<'a>(&'a Flow, &'a str);
+
+impl Drop for Reserved<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.0.inner.lock() {
+            inner.reserved.remove(self.1);
         }
     }
 }
@@ -695,6 +800,8 @@ impl Workflows {
                 counted: inner.agents,
                 done: inner.done.clone(),
                 result: inner.result.clone(),
+                held: inner.held.map(|held| if held == Held::Paused { "paused" } else { "stopped" }.to_owned()),
+                too_large: inner.too_large,
             })
         };
         let Ok(text) = text else { return };
@@ -708,7 +815,9 @@ impl Workflows {
 
     /// Takes the runs the session's folder holds: of the tool calls the conversation still has.
     /// One that was running when the session closed is interrupted, and can go on. `undone`, the
-    /// first message a staged undo hides, keeps what it hides for a redo.
+    /// first message a staged undo hides, keeps what it hides for a redo. Read again when the
+    /// session takes its file over from another window: a run no engine drives here is then as
+    /// its file has it now, since that window may have gone on with it.
     pub(crate) fn restore(&self, conversation: &Conversation, undone: Option<&str>) {
         let Some(dir) = &self.dir else { return };
         let Ok(entries) = std::fs::read_dir(dir) else { return };
@@ -757,17 +866,47 @@ impl Workflows {
                 (inner.spent, inner.agents) = (file.spent, file.counted);
                 inner.done = file.done;
                 inner.result = file.result;
+                inner.held = match file.held.as_deref() {
+                    Some("paused") => Some(Held::Paused),
+                    Some(_) => Some(Held::Stopped),
+                    None => None,
+                };
+                inner.too_large = file.too_large && inner.state == FlowState::Limit;
                 kept_view(&flow.plan, &mut inner);
             }
             found.push(Arc::new(flow));
         }
         found.sort_by_key(|f| (f.position, f.started_ms));
         let mut flows = self.flows.lock().unwrap();
-        found.retain(|f| !flows.iter().any(|live| live.id == f.id));
+        let mut undone = self.undone.lock().unwrap();
+        // One that an engine drives here stays. Any other gives way to what its file says now.
+        let drives = |live: &Arc<Flow>| live.inner.lock().unwrap().running;
+        found.retain(|f| !flows.iter().chain(undone.iter()).any(|live| live.id == f.id && drives(live)));
+        flows.retain(|live| !found.iter().any(|f| f.id == live.id));
+        undone.retain(|live| !found.iter().any(|f| f.id == live.id));
         let hidden: Vec<Arc<Flow>> = found.extract_if(.., |f| f.position >= cut).collect();
         flows.extend(found);
-        drop(flows);
-        self.undone.lock().unwrap().extend(hidden);
+        flows.sort_by_key(|f| (f.position, f.started_ms));
+        undone.extend(hidden);
+    }
+
+    /// The turns of `prompts` are undone: a run that one of them let go on ends with them, as
+    /// what a turn started does. Its call is of an earlier turn, so the run itself stays, stopped.
+    pub(crate) fn undone_turns(&self, prompts: &[String]) {
+        let went_on: Vec<Arc<Flow>> = {
+            let flows = self.flows.lock().unwrap();
+            let of_them = |f: &&Arc<Flow>| {
+                f.inner.lock().unwrap().running
+                    && f.anchor.lock().unwrap().as_ref().is_some_and(|a| prompts.contains(a))
+            };
+            flows.iter().filter(of_them).cloned().collect()
+        };
+        for flow in &went_on {
+            self.halt(flow, Halt::Gone);
+        }
+        if !went_on.is_empty() {
+            self.changed();
+        }
     }
 
     /// The runs the turns from `at` started go, as their agents do ([`Subagents::discard_from`]).
@@ -829,10 +968,11 @@ impl Workflows {
 
     /// Tells `flow` to end. Its agents that run are stopped, except at a limit: there a model call
     /// under way ends and its reply counts, since it is paid for either way, and no agent is let
-    /// make another ([`Lean::goes_on`]).
+    /// make another ([`Lean::goes_on`]). A stop or an undo that comes while it ends at a limit
+    /// takes the limit's place: the run then ends stopped, and nobody is told of it.
     fn halt(&self, flow: &Flow, why: Halt) {
         flow.ctl.send_modify(|c| {
-            if c.halt.is_none() {
+            if c.halt.is_none() || (c.halt == Some(Halt::Limit) && matches!(why, Halt::Stop | Halt::Gone)) {
                 c.halt = Some(why);
             }
         });
@@ -842,28 +982,46 @@ impl Workflows {
         }
         let active = flow.inner.lock().unwrap().active.clone();
         for run in active {
-            self.subagents.stop_lean(&run);
+            match why {
+                Halt::Gone => self.subagents.discard_lean(&run),
+                _ => self.subagents.stop_lean(&run),
+            }
         }
     }
 
-    /// Stops the run of `id`: what it has so far stays, and it can go on later.
-    pub(crate) fn stop(&self, id: &str) -> bool {
+    /// Stops the run of `id`: what it has so far stays, and it can go on later. `user`: on its
+    /// card, not by the model's call. Only the user then lets it go on.
+    pub(crate) fn stop(&self, id: &str, user: bool) -> bool {
         let Some(flow) = self.find(id) else { return false };
-        if !flow.inner.lock().unwrap().running {
-            return false;
+        {
+            let mut inner = flow.inner.lock().unwrap();
+            if !inner.running {
+                return false;
+            }
+            if user {
+                inner.held = Some(Held::Stopped);
+            }
         }
         self.halt(&flow, Halt::Stop);
         self.changed();
         true
     }
 
-    /// No new agent of `id` starts until [`Self::resume`]; those that run finish.
-    pub(crate) fn pause(&self, id: &str) -> bool {
+    /// No new agent of `id` starts until [`Self::resume`]; those that run finish. `user` as for
+    /// [`Self::stop`].
+    pub(crate) fn pause(&self, id: &str, user: bool) -> bool {
         let Some(flow) = self.find(id) else { return false };
-        if !flow.inner.lock().unwrap().running || flow.halted().is_some() {
-            return false;
+        {
+            let mut inner = flow.inner.lock().unwrap();
+            if !inner.running || flow.halted().is_some() {
+                return false;
+            }
+            if user {
+                inner.held = Some(Held::Paused);
+            }
         }
         flow.ctl.send_modify(|c| c.paused = true);
+        self.save(&flow);
         self.changed();
         true
     }
@@ -892,18 +1050,41 @@ impl Workflows {
     ) -> Result<Option<Arc<Flow>>, String> {
         let flow = self.find(id).ok_or("There is no workflow with that id in this session.")?;
         let fresh = {
-            let inner = flow.inner.lock().unwrap();
+            let mut inner = flow.inner.lock().unwrap();
+            // What the user stopped or paused on its card is the user's to let go on.
+            let held = inner.held.filter(|_| !user);
             if inner.running {
                 if flow.halted().is_some() {
                     return Err("It is ending. Try again in a moment.".into());
                 }
+                if let Some(held) = held {
+                    return Err(held.said().to_owned());
+                }
+                inner.held = None;
                 drop(inner);
                 flow.ctl.send_modify(|c| c.paused = false);
+                // Its agents that wait for a place ask again whether they may take one.
+                self.subagents.places_changed();
+                self.save(&flow);
                 self.changed();
                 return Ok(None);
             }
             if !inner.state.resumable() {
                 return Err("It is done: there is nothing to go on with.".into());
+            }
+            if let Some(held) = held {
+                return Err(held.said().to_owned());
+            }
+            if inner.too_large {
+                let limit = tokens(flow.plan.budget.tokens);
+                return Err(if user {
+                    format!(
+                        "Its next step needs more than its whole limit of {limit} tokens, so going on would end at \
+                         once again. It needs a plan with a higher limit: ask for that in the chat."
+                    )
+                } else {
+                    format!("Its next step needs more than its whole limit of {limit} tokens. {TOO_LARGE}")
+                });
             }
             if inner.state == FlowState::Limit && !user {
                 return Err(format!("It ended at its limit, and a limit is not yours to lift. {PAST_LIMIT}"));
@@ -960,8 +1141,13 @@ impl Workflows {
                 inner.outs.clear();
                 inner.failures.clear();
                 if fresh {
-                    (inner.spent, inner.agents) = (0, 0);
+                    (inner.spent, inner.agents, inner.guessed) = (0, 0, 0);
+                    // The user's own word: what they stopped or paused goes on.
+                    inner.held = None;
                 }
+                inner.guesses.clear();
+                inner.reserved.clear();
+                (inner.too_large, inner.expected) = (false, None);
                 (inner.note, inner.ended_ms, inner.result) = (String::new(), None, None);
                 flow.ctl.send_modify(|c| *c = Ctl { paused: false, halt: None });
                 *flow.cancel.lock().unwrap() = CancellationToken::new();
@@ -979,8 +1165,51 @@ impl Workflows {
         Ok(())
     }
 
+    /// Sizes the run of `flow` that starts, for its card: the plan runs once more beside it as a
+    /// dry run does, with the replies the run has kept, so its steps without a model find and
+    /// read what the real ones do and no agent starts. No model is asked, the run does not wait
+    /// for it, and what ends the run ends this too.
+    fn size(self: &Arc<Self>, flow: &Arc<Flow>) {
+        let mut dry = Flow::new(flow.id.clone(), &flow.call, flow.plan.clone(), Value::Null);
+        (dry.position, dry.dry) = (flow.position, true);
+        let cancel = flow.cancel.lock().unwrap().clone();
+        *dry.cancel.lock().unwrap() = cancel.clone();
+        let run = {
+            let inner = flow.inner.lock().unwrap();
+            let mut sized = dry.inner.lock().unwrap();
+            sized.done = inner.done.clone();
+            sized.running = true;
+            inner.runs
+        };
+        let (this, flow, dry) = (self.clone(), flow.clone(), Arc::new(dry));
+        crate::runtime::get().spawn(async move {
+            let sized = tokio::select! {
+                ended = panics::caught(this.phases(&dry, &dry.plan.phases, 0)) => matches!(ended, Ok(Ok(()))),
+                () = cancel.cancelled() => false,
+            };
+            if !sized {
+                return;
+            }
+            let expected = {
+                let sized = dry.inner.lock().unwrap();
+                (sized.agents, sized.spent)
+            };
+            {
+                let mut inner = flow.inner.lock().unwrap();
+                if !inner.running || inner.runs != run {
+                    return;
+                }
+                inner.expected = Some(expected);
+            }
+            this.changed();
+        });
+    }
+
     /// Runs `flow` to its end and tells of it.
     async fn drive(self: Arc<Self>, flow: Arc<Flow>) {
+        if !flow.dry {
+            self.size(&flow);
+        }
         let outcome = panics::caught(self.phases(&flow, &flow.plan.phases, 0)).await;
         let (state, note) = match outcome {
             Err(fault) => (FlowState::Failed, fault.told("The workflow ended because of an internal fault in Switch.")),
@@ -1010,6 +1239,12 @@ impl Workflows {
                 return;
             }
         };
+        // A stop or an undo that came while it ended at a limit: it ends stopped, and nobody is told.
+        let (state, note) = match (state, flow.halted()) {
+            (FlowState::Limit, Some(Halt::Stop)) => (FlowState::Stopped, "It was stopped.".to_owned()),
+            (FlowState::Limit, Some(Halt::Gone)) => (FlowState::Stopped, "Its prompt was undone.".to_owned()),
+            _ => (state, note),
+        };
         let gone = flow.halted() == Some(Halt::Gone);
         let (work, text, direct) = {
             let mut inner = flow.inner.lock().unwrap();
@@ -1020,6 +1255,7 @@ impl Workflows {
             }
             inner.state = state;
             inner.note = note;
+            inner.too_large &= state == FlowState::Limit;
             inner.ended_ms = Some(now_ms());
             let text = report(&flow, &inner);
             inner.result = Some(text.clone());
@@ -1104,15 +1340,31 @@ impl Workflows {
                     _ => None,
                 };
                 let (cx, kind) = (self.cx.clone(), step.kind.clone());
-                let until = Until::stopped_by(flow.cancel.lock().unwrap().clone());
+                let cancel = flow.cancel.lock().unwrap().clone();
+                let until = Until::stopped_by(cancel.clone());
                 let work = tokio::task::spawn_blocking(move || {
                     panics::caught_now(|| steps::run(&cx, &kind, files.as_deref(), &until))
                         .unwrap_or_else(|fault| Err(fault.told(panics::CALL)))
                 });
-                match work.await {
-                    Ok(Ok(out)) => Ok(out),
-                    Ok(Err(why)) => Err(End::Failed(format!("Step {}: {why}", step.id))),
-                    Err(_) => Err(End::Failed(format!("Step {}: {}", step.id, panics::CALL))),
+                // The run does not wait for a disk that does not answer: what ends it ends the
+                // wait, and so does the step's time. The read itself is left to end by itself.
+                tokio::select! {
+                    done = work => match done {
+                        Ok(Ok(mut out)) => {
+                            for note in &mut out.notes {
+                                *note = format!("Step {}: {note}", step.id);
+                            }
+                            Ok(out)
+                        }
+                        Ok(Err(why)) => Err(End::Failed(format!("Step {}: {why}", step.id))),
+                        Err(_) => Err(End::Failed(format!("Step {}: {}", step.id, panics::CALL))),
+                    },
+                    () = cancel.cancelled() => Err(End::Halt(flow.halted().unwrap_or(Halt::Stop))),
+                    () = tokio::time::sleep(STEP_TIME) => Err(End::Failed(format!(
+                        "Step {}: it did not end within {} seconds. A folder it reads may not answer.",
+                        step.id,
+                        STEP_TIME.as_secs()
+                    ))),
                 }
             }
             Kind::Agent(spec) => self.agents(flow, step, vec![None], spec, round).await,
@@ -1252,15 +1504,32 @@ impl Workflows {
         }
         {
             let mut inner = flow.inner.lock().unwrap();
-            let left = flow.plan.budget.tokens.saturating_sub(inner.spent);
-            if estimate > left && !flow.dry {
+            let limit = flow.plan.budget.tokens;
+            if !flow.dry && estimate > limit {
+                // No resume helps here: the limits start over and the step is still larger.
+                inner.too_large = true;
                 return Err(End::Limit(format!(
-                    "Step {} was not started: it needs about {} tokens and {} of the limit of {} are left.",
+                    "Step {} was not started: it needs about {} tokens, more than the whole limit of {}.",
+                    step.id,
+                    tokens(estimate),
+                    tokens(limit)
+                )));
+            }
+            // What the steps that run beside this one were sized at and have not used yet is theirs.
+            let theirs: u64 = inner.reserved.values().map(|(sized, used)| sized.saturating_sub(*used)).sum();
+            let left = limit.saturating_sub(inner.spent).saturating_sub(theirs);
+            if !flow.dry && estimate > left {
+                let beside = if theirs > 0 { " beside the steps that run now" } else { "" };
+                return Err(End::Limit(format!(
+                    "Step {} was not started: it needs about {} tokens and {} of the limit of {} are left{beside}.",
                     step.id,
                     tokens(estimate),
                     tokens(left),
-                    tokens(flow.plan.budget.tokens)
+                    tokens(limit)
                 )));
+            }
+            if !flow.dry {
+                inner.reserved.insert(step.id.clone(), (estimate, 0));
             }
             if let Some(view) = inner.view.iter_mut().flatten().find(|s| s.id == step.id) {
                 view.agents = labels
@@ -1280,9 +1549,12 @@ impl Workflows {
         self.changed();
         if flow.dry {
             // Summed, so that the dry run can say what the whole plan is sized at.
-            flow.inner.lock().unwrap().spent += estimate;
+            let mut inner = flow.inner.lock().unwrap();
+            inner.spent += estimate;
+            inner.agents += new.len() as u32;
             return Ok(Out { items: vec![String::new(); items.len()], labels, notes: Vec::new() });
         }
+        let _reserved = Reserved(flow, &step.id);
         // The others wait for the first one's first answer when there is a shared part worth it.
         let warmed = Arc::new(tokio::sync::watch::channel(!warm).0);
         let runs = tails.iter().enumerate().map(|(index, tail)| {
@@ -1376,13 +1648,29 @@ impl Workflows {
         };
         // Counted before it runs: a run that is cut off has started it all the same.
         self.save(flow);
+        // What a model call of this agent is taken for when the endpoint gives no counts for it:
+        // what it sends at the least, and a reply. Else such calls would be free, and the limit
+        // would never act.
+        let each = (system.len() + tail.len()) as u64 / 4 + spec.tools.len() as u64 * TOOL_TOKENS + REPLY_TOKENS;
         let usage = {
-            let (this, flow, step) = (Arc::downgrade(self), flow.clone(), step.to_owned());
+            let (this, flow, step, key) = (Arc::downgrade(self), flow.clone(), step.to_owned(), key.to_owned());
             Arc::new(move |used: Usage| {
                 let over = {
                     let mut inner = flow.inner.lock().unwrap();
                     inner.usage = inner.usage.plus(used);
                     inner.spent += counted(&used);
+                    // Counts that come as one sum for several calls stand for what those were taken for.
+                    let had = inner.guesses.get(&key).copied().unwrap_or(0);
+                    let back = had.min(used.calls.saturating_sub(1));
+                    if back > 0 {
+                        let less = u64::from(back) * each;
+                        (inner.spent, inner.guessed) =
+                            (inner.spent.saturating_sub(less), inner.guessed.saturating_sub(less));
+                        inner.guesses.insert(key.clone(), had - back);
+                    }
+                    if let Some((_, of_it)) = inner.reserved.get_mut(&step) {
+                        *of_it += counted(&used);
+                    }
                     if let Some(agent) =
                         inner.view.iter_mut().flatten().find(|s| s.id == step).and_then(|s| s.agents.get_mut(index))
                     {
@@ -1417,8 +1705,41 @@ impl Workflows {
             max_calls: spec.max_calls,
             usage,
             goes_on: {
+                let (this, flow, key) = (Arc::downgrade(self), flow.clone(), key.to_owned());
+                Arc::new(move |uncounted| {
+                    if flow.halted().is_some() {
+                        return false;
+                    }
+                    // Its calls so far that gave no counts are counted now, before the next is sent.
+                    if !flow.guess(&key, uncounted, each) {
+                        return true;
+                    }
+                    if let Some(this) = this.upgrade() {
+                        this.halt(&flow, Halt::Limit);
+                        this.changed();
+                    }
+                    false
+                })
+            },
+            may_start: {
                 let flow = flow.clone();
-                Arc::new(move || flow.halted().is_none())
+                Arc::new(move || {
+                    let ctl = *flow.ctl.borrow();
+                    !ctl.paused || ctl.halt.is_some()
+                })
+            },
+            started: {
+                let (this, flow, step) = (Arc::downgrade(self), flow.clone(), step.to_owned());
+                Arc::new(move || {
+                    flow.agent(&step, index, |a| {
+                        if a.state == StepState::Waiting {
+                            a.state = StepState::Running;
+                        }
+                    });
+                    if let Some(this) = this.upgrade() {
+                        this.changed();
+                    }
+                })
             },
         };
         let run = match self.subagents.start_lean(lean) {
@@ -1445,10 +1766,9 @@ impl Workflows {
         if flow.halted().is_some() {
             self.subagents.stop_lean(&run);
         }
-        flow.agent(step, index, |a| {
-            a.state = StepState::Running;
-            (a.child, a.model) = (Some(run.id().to_owned()), run.model().to_owned());
-        });
+        // It is running once it has a place among the tab's subagents ([`Lean::started`]): one
+        // that waits for a place, or for its paused run to go on, still waits.
+        flow.agent(step, index, |a| (a.child, a.model) = (Some(run.id().to_owned()), run.model().to_owned()));
         self.changed();
         let reply = match run.wait().await {
             // No reply is nothing to keep or to hand on: it failed, and a later run asks it again.
@@ -1458,6 +1778,10 @@ impl Workflows {
         flow.inner.lock().unwrap().active.retain(|r| !Arc::ptr_eq(r, &run));
         match reply {
             Ok(text) => {
+                // Its last call too, where that gave no counts.
+                if flow.guess(key, run.uncounted_calls(), each) && flow.halted().is_none() {
+                    self.halt(flow, Halt::Limit);
+                }
                 let out = steps::cut(text, REPLY_MAX);
                 let saved = Saved {
                     hash: asked.to_owned(),
@@ -1720,7 +2044,7 @@ impl Workflows {
                 Ok(text)
             }
             "stop" => {
-                if !self.stop(&flow.id) {
+                if !self.stop(&flow.id, false) {
                     return Err(format!("It does not run: it is {}.", flow.info().state.word()));
                 }
                 let ended = tokio::time::timeout(Duration::from_secs(20), self.wait(&flow, cancel)).await;
@@ -1730,7 +2054,7 @@ impl Workflows {
                 }
             }
             "pause" => {
-                if !self.pause(&flow.id) {
+                if !self.pause(&flow.id, false) {
                     return Err(format!("It does not run: it is {}.", flow.info().state.word()));
                 }
                 Ok(format!("Workflow {} is paused: the agents that run finish, and no new one starts.", flow.id))
@@ -1878,6 +2202,12 @@ fn report(flow: &Flow, inner: &Inner) -> String {
     if !inner.note.is_empty() {
         text.push_str(&format!("\n{}", inner.note));
     }
+    if inner.guessed > 0 {
+        text.push_str(&format!(
+            "\n{} tokens of its limit were counted by size: the endpoint gave no token counts for some model calls.",
+            tokens(inner.guessed)
+        ));
+    }
     for failure in inner.failures.iter().take(5) {
         text.push_str(&format!("\nFailed: {}", steps::cut(failure.clone(), 400)));
     }
@@ -1903,8 +2233,12 @@ fn report(flow: &Flow, inner: &Inner) -> String {
             ));
         }
     }
-    if inner.state == FlowState::Limit {
+    if inner.state == FlowState::Limit && inner.too_large {
+        text.push_str(&format!("\n\n{TOO_LARGE}"));
+    } else if inner.state == FlowState::Limit {
         text.push_str(&format!("\n\n{PAST_LIMIT}"));
+    } else if let Some(held) = inner.held.filter(|_| inner.state.resumable()) {
+        text.push_str(&format!("\n\n{}", held.said()));
     } else if inner.state.resumable() {
         text.push_str(&format!(
             "\n\nIt can go on: Workflow {{\"id\": \"{}\", \"action\": \"resume\"}}. Agents that answered are not run again.",
