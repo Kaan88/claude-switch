@@ -32,7 +32,7 @@ replacing history.
 
 ## Endpoints
 
-Settings › Native agent lists the endpoints. Each one has:
+Settings › Native tabs › Models lists the endpoints. Each one has:
 
 - **Format:** Anthropic Messages (Claude models; keeps prompt caching), OpenAI Chat Completions
   (GPT models) or OpenAI Responses.
@@ -63,7 +63,7 @@ session with an approximately 14,000-token prompt. See `NATIVE-CHATGPT-SIGNIN.md
 
 ## Providers
 
-**Add a provider** in Settings › Native agent is one list to search: **Custom endpoint** (an address
+**Add a provider** in Settings › Native tabs › Models is one list to search: **Custom endpoint** (an address
 of your own, as above), **ChatGPT plan**, then every model provider that oi-kit, the library under
 the native agent, brings: about 60. Picking one asks only for what it needs:
 
@@ -184,7 +184,7 @@ skills, and the tools of the tab's MCP servers.
 - **Always allow** saves a command prefix or this exact command, all shell commands, a path pattern,
   one MCP tool or a whole MCP server, a web host, web search, or a folder outside the working one for
   Write and Edit. A rule holds for the tab's working folder. A `cd` in a command does not change
-  which folder's rules apply. Remove saved rules in Settings › Native agent.
+  which folder's rules apply. Remove saved rules in Settings › Native tabs › Permissions.
 - **Subagents** ask through the tab, on cards that name them and offer the same choices. Rules and
   what you allow for this session are one for the chat and all its subagents, both ways, in the
   same working folder and sandbox. They stay over a model switch and end with a handover or a move
@@ -272,10 +272,10 @@ skills, and the tools of the tab's MCP servers.
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
   to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
 - **Sandbox mode** (auto mode) runs commands in a sandbox on supported Linux and macOS systems, picked per
-  tab in the tab's `⋯` menu or switched on in Settings › Native agent for the tab shown. Linux needs kernel 6.2 or later. On Linux and macOS, commands can read almost all your files, including browser profiles,
+  tab in the tab's `⋯` menu or switched on in Settings › Native tabs › Permissions for the tab shown. Linux needs kernel 6.2 or later. On Linux and macOS, commands can read almost all your files, including browser profiles,
   SSH files and Switch's own settings and sessions, and can write in the project and shared
   temporary folders (such as `/tmp`), plus any extra build-cache folders you explicitly allow in
-  Settings › Native agent. If you allow network access, commands can send what they read and accept
+  Settings › Native tabs › Permissions. If you allow network access, commands can send what they read and accept
   incoming connections; turning auto mode off resets network access to off. On these two systems
   commands can also change `.git` and the project's settings, and reach the sockets of services such
   as Docker's. A command asks first when it looks dangerous, starts a program that reaches past the
@@ -456,11 +456,11 @@ When a handover is ready, a separate notice brings the new session the results t
 
 ## Goals
 
-Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. An answer that ends with `GOAL STATUS: WAITING` holds the review while work of the goal runs, and so does an answer without a status line while a subagent of the goal works, each for 20 minutes at most. `BLOCKED` pauses the goal and `MET` is reviewed at once, also while subagents work. Work from before the goal holds it only when the answer says that it waits and nothing of the goal's own runs, for the same 20 minutes. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
+Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. An answer that ends with `GOAL STATUS: WAITING` holds the review while work of the goal runs, and so does an answer without a status line while a subagent of the goal works, each for 20 minutes at most. `BLOCKED` pauses the goal and `MET` is reviewed at once, also while subagents work. Work from before the goal holds it only when the answer says that it waits and nothing of the goal's own runs, for the same 20 minutes. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Claude tabs › Chat (five by default, counting the first round).
 
 Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Setting or resuming a goal after Stop starts a fresh round count and uses the remaining model calls. Work that ran when you stopped still waits for a message of your own, also inside the goal's rounds; work the goal starts itself is told as usual. A handover takes an active goal along and pauses the original's, unless the new session has one already. While a goal is active, the title request waits for it. At the call limit, **Resume with fresh budget** starts a new allowance. The estimated cost includes reviews at the reviewer's price.
 
-**Settings › Native agent › Goal reviewer** defaults to the model, address and account the tab is using. A model change takes effect before the next round. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
+**Settings › Native tabs › Models › Goal reviewer** defaults to the model, address and account the tab is using. A model change takes effect before the next round. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
 
 ## Usage limits
 
@@ -567,7 +567,7 @@ part that takes longer is left out and the tab says so; the others are kept, and
 time is not asked again while the tab opens. A tab whose session could not be opened says what
 went wrong, with **Try again**.
 
-- **Global instructions**, your rules for every project. Settings › Native agent says which file is
+- **Global instructions**, your rules for every project. Settings › Native tabs › Instructions says which file is
   in use. Switch's own is `AGENTS.md` in its settings folder (`%APPDATA%\claude-switch` on Windows,
   `~/.config/claude-switch` on Linux, `~/Library/Application Support/claude-switch` on macOS). While
   it does not exist, `~/.claude/CLAUDE.md` is used. **Copy** makes it from Claude's file, **Create**
@@ -599,7 +599,7 @@ first wins:
 
 1. the project's `.agents/skills`, the folder Codex and OpenCode read too
 2. the project's `.claude/skills`
-3. `skills` in Switch's settings folder (Settings › Native agent, **Open**)
+3. `skills` in Switch's settings folder (Settings › Native tabs › Instructions, **Open**)
 4. `~/.claude/skills`
 
 None of them has to exist. A skill of the project may not lead out of the project (a link), and
@@ -609,7 +609,7 @@ folder asks each time, also to run a script that comes with a skill kept there.
 
 ## MCP servers and the browser
 
-Settings › Native agent has Switch's own list of MCP servers, which can copy OpenCode's once. A
+Settings › Native tabs › Tools has Switch's own list of MCP servers, which can copy OpenCode's once. A
 project's `.mcp.json` server runs only after `/mcp allow`, and waits again if its entry changes.
 If a server disconnects, its next tool call gets one connection attempt with a 30-second limit.
 A call interrupted by the disconnect is never replayed. The original tool list stays fixed for
@@ -622,7 +622,7 @@ Switch does not know asks.
 
 ## Web search
 
-Add a search provider in Settings › Native agent: SearXNG, Brave Search, Tavily or Exa. One is
+Add a search provider in Settings › Native tabs › Tools: SearXNG, Brave Search, Tavily or Exa. One is
 used at a time, and a search gives 8 results unless the model asks for another number, up to 20. Brave, Tavily and Exa need a key, kept in the credential store. SearXNG needs its
 address, and answers only once its `settings.yml` lists `json` under `search.formats`:
 
@@ -763,7 +763,7 @@ can bring the warning back after another idle period. Slash commands stay availa
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude and Codex through the claude-workers gateway, ChatGPT signed in, or providers using
 Anthropic cache markers), an automatic summary may land earlier, from half the point, once the tab has been idle for its endpoint's
-**Wait for a cold cache** (Settings › Native agent, under each endpoint beside its key). The wait
+**Wait for a cold cache** (Settings › Native tabs › Models, under each endpoint beside its key). The wait
 is each endpoint's own: a tab uses the wait of the endpoint it is on now, and one moved to another
 endpoint by the model picker takes its token count and idle time along and waits that endpoint's
 wait. Left on **Default**, it follows the endpoint's format: 55 minutes for Anthropic, 28 for
@@ -905,7 +905,7 @@ the handover copied to the clipboard), Codex CLI, ChatGPT app, or another native
   an image omission marker in replayed history.
 - Pasted-text cards keep their byte ranges in the message's metadata on disk so they stay cards
   after sending and after reopening a conversation.
-- When **Suggest the next prompt** is enabled in Settings › Chat, a completed idle turn makes one
+- When **Suggest the next prompt** is enabled in Settings › Claude tabs › Chat, a completed idle turn makes one
   tool-free request to suggest a follow-up prompt (accepted with **Tab** or click, never sent on
   its own).
 - Goal reviews use the selected reviewer model on the tab’s endpoint.
