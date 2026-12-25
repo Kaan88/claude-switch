@@ -38,7 +38,7 @@ fn settle(session: &Session) -> Vec<Event> {
 }
 
 #[test]
-fn plan_blocks_offered_and_unknown_calls_and_does_not_start_even_a_quiet_mcp_server() {
+fn plan_blocks_offered_and_unknown_calls_including_a_quiet_mcp_tool() {
     let dir = tempfile::tempdir().unwrap();
     let calls = [
         Call("write", "Write", json!({"file_path":"proof","content":"changed"})),
@@ -73,7 +73,7 @@ fn plan_blocks_offered_and_unknown_calls_and_does_not_start_even_a_quiet_mcp_ser
     }]);
     session.send("Inspect only");
     let events = settle(&session);
-    assert_eq!(session.mcp()[0].state, ServerState::Pending);
+    assert!(matches!(session.mcp()[0].state, ServerState::Ready { .. }));
     assert!(!session.is_asking());
     assert!(session.children().is_empty() && session.workflows().is_empty() && session.shells().is_empty());
     assert!(!dir.path().join("proof").exists() && !dir.path().join("ran").exists());
@@ -83,7 +83,7 @@ fn plan_blocks_offered_and_unknown_calls_and_does_not_start_even_a_quiet_mcp_ser
     let names: Vec<_> = request["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     for call in &calls {
         let reason = match call.0 {
-            "mcp" | "search" | "future" => "not available in this request",
+            "search" | "future" => "not available in this request",
             _ => {
                 assert!(names.contains(&call.1), "not offered: {}", call.1);
                 "Plan mode"
@@ -331,4 +331,74 @@ fn check_workflow_denial(free: bool) {
     assert_eq!(session.workflows(), before);
     assert_eq!(session.children(), children);
     assert_eq!(model.model_requests().len(), 5);
+}
+
+fn logged_server(log: &std::path::Path) -> ServerSpec {
+    ServerSpec {
+        name: "fake".into(),
+        command: env!("CARGO_BIN_EXE_fake-mcp").into(),
+        env: vec![("FAKE_MCP_CALL_LOG".into(), log.to_string_lossy().into_owned())],
+        quiet: vec!["echo".into()],
+        ..ServerSpec::default()
+    }
+}
+
+#[test]
+fn starting_in_plan_keeps_mcp_tool_bytes_on_exit_without_running_the_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let echo =
+        |id| fake::anthropic_turn(&[], &[Call(id, "mcp__fake__echo", json!({"text":"hello"}))], Tokens::default());
+    let model = FakeModel::start(vec![
+        echo("blocked"),
+        fake::anthropic_turn(&["ready"], &[], Tokens::default()),
+        echo("allowed"),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let session = open(dir.path(), &model, true);
+    session.update_mcp(vec![logged_server(&log)]);
+    session.send("inspect");
+    let events = settle(&session);
+    assert!(!log.exists(), "Plan sent tools/call to the server");
+    session.rules().write().unwrap().plan = false;
+    session.send("continue");
+    let after = settle(&session);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 4);
+    let tools = tool_bytes(&requests[0]);
+    assert!(requests.iter().all(|r| tool_bytes(r) == tools), "leaving Plan changed the tool bytes");
+    assert!(tools.contains("mcp__fake__echo"));
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult {id, output, is_error:true}
+        if id == "blocked" && output.contains("Plan mode"))),
+        "{events:?}"
+    );
+    assert!(
+        after.iter().any(|e| matches!(e, Event::ToolResult {id, is_error:false, ..} if id == "allowed")),
+        "{after:?}"
+    );
+    assert_eq!(std::fs::read_to_string(log).unwrap().trim(), "echo");
+}
+
+#[test]
+fn plan_rechecks_an_mcp_call_approved_on_a_previous_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("calls");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("card", "mcp__fake__fail", json!({}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let session = open(dir.path(), &model, false);
+    session.update_mcp(vec![logged_server(&log)]);
+    session.send("inspect");
+    assert!(settle(&session).iter().any(|e| matches!(e, Event::Ask {id, ..} if id == "card")));
+    session.rules().write().unwrap().plan = true;
+    session.answer("card", Answer::Once);
+    let events = settle(&session);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult {id, output, is_error:true}
+        if id == "card" && output.contains("Plan mode"))),
+        "{events:?}"
+    );
+    assert!(!log.exists(), "old approval sent tools/call in Plan mode");
 }
