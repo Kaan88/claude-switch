@@ -841,6 +841,12 @@ fn prune_blobs(dir: &Path, state: &State) {
 fn leads(path: &Path) -> String {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return folded(path) };
     let file = crate::path_policy::resolve_path(Path::new(""), folder).join(name);
+    // A folder link can resolve to a non-UTF-8 path even when the tool's path is UTF-8.
+    // Keep the exact bytes apart from normal paths (which cannot contain NUL) and from
+    // older logs that replaced invalid bytes with U+FFFD. A mismatch leaves the file alone.
+    if file.to_str().is_none_or(|s| s.contains('\u{fffd}')) {
+        return format!("\0{:x?}", file.as_os_str().as_encoded_bytes());
+    }
     if ignores_case() { folded_but(&file, heeds_case) } else { folded(&file) }
 }
 
