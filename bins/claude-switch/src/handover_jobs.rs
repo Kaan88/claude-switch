@@ -337,6 +337,8 @@ impl AppState {
                     self.toast(text, now);
                 }
                 if earlier {
+                    let failed = if let State::Failed(why) = &job.state { Some(why.as_str()) } else { None };
+                    job.dialog.drop_summary_message(failed);
                     job.dialog.back_to_review();
                     job.state = State::Ready;
                     self.compact.jobs.list.insert(i, job);

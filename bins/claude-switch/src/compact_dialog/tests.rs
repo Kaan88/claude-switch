@@ -1,6 +1,11 @@
 use super::*;
 use crate::dialogs;
 
+thread_local! {
+    /// What `copy_text` last put on the clipboard.
+    pub(super) static COPIED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 #[test]
 fn a_regeneration_that_cannot_be_saved_keeps_the_previous_paid_copy() {
     let mut st = app();
@@ -1035,6 +1040,7 @@ fn saved_review(scratch: &std::path::Path) -> (AppState, claude_switch_core::Roo
 fn opening_desktop(st: &mut AppState) -> mpsc::Sender<Result<String, String>> {
     let (tx, rx) = mpsc::channel();
     let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("the review") };
+    copy_text(dialog.preview_text());
     dialog.hand_to_desktop(st, "Main");
     st.dialog = Some(Dialog::Compact(dialog));
     st.desktop_job = Some(Job::start(|| {}, move |_, _| rx.recv().unwrap()).unwrap());
@@ -1159,6 +1165,109 @@ fn another_continue_being_saved_outlives_the_opening_of_claude_desktop() {
         let dialog = compact(&st);
         assert!(dialog.review_busy, "opens {opens}: its text can change under the launch being saved");
         assert!(matches!(dialog.review_write, Some((Some(OK), _))), "opens {opens}: the launch goes on");
+    }
+}
+
+/// Finding: a text saved while Claude Desktop opened (another Continue, refused or left) was saved
+/// once more when Desktop had opened, and both were offered again at the next start.
+#[test]
+fn a_review_saved_again_while_claude_desktop_opens_leaves_one_unopened_copy() {
+    use crate::save_queue;
+    let now = Instant::now();
+    for (way, more) in [
+        ("desktop again", false),
+        ("desktop again", true),
+        ("another place fails", false),
+        ("left, saved before", false),
+        ("left, saved before", true),
+        ("left, saved after", false),
+    ] {
+        let case = format!("{way}, edited again {more}");
+        let scratch = crate::testing::Scratch::created("cs-desktop-review-twice");
+        let (mut st, roots, first) = saved_review(&scratch);
+        let handed = compact(&st).preview_text().to_owned();
+        let tx = opening_desktop(&mut st);
+        leave_and_reopen(&mut st);
+        let dialog = compact_mut(&mut st);
+        dialog.edit_for_test(" Edited.");
+        dialog.desktop = true;
+        dialog.native = true;
+        dialog.native_targets = vec![("gone".into(), "model".into())];
+        let mut release = None;
+        match way {
+            "desktop again" | "another place fails" => {
+                let place = if way == "desktop again" { DESKTOP } else { NATIVE };
+                dialogs::click(&mut st, now, place, 0.0);
+                assert!(compact(&st).error_message().is_some(), "{case}: refused, and it says so");
+            }
+            _ => {
+                save_queue::set_threaded(true);
+                let (go, wait) = mpsc::channel::<()>();
+                let _slow = save_queue::submit(|| {}, move || wait.recv());
+                dialogs::click(&mut st, now, DESKTOP, 0.0);
+                leave_and_reopen(&mut st);
+                if way == "left, saved before" {
+                    go.send(()).unwrap();
+                    save_queue::flush();
+                    st.take_review_launch(now);
+                    assert_ne!(compact(&st).saved.as_ref(), Some(&first), "{case}");
+                } else {
+                    release = Some(go);
+                }
+            }
+        }
+        if more {
+            compact_mut(&mut st).edit_for_test(" Again.");
+        }
+        end_desktop(&mut st, &tx, true);
+        if let Some(go) = release {
+            go.send(()).unwrap();
+        }
+        save_queue::flush();
+        save_queue::set_threaded(false);
+        st.take_review_launch(now);
+
+        let dialog = compact(&st);
+        let kept = dialog.saved.clone().expect("the edits are saved");
+        let unopened = compact::unopened(&roots).unwrap();
+        assert_eq!(unopened, [(dialog.session.id.clone(), kept.clone())], "{case}: one copy is offered again");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), dialog.preview_text(), "{case}");
+        assert!(dialog.notice_text().is_some_and(|t| t.contains("earlier text")), "{case}");
+        assert_eq!(COPIED.with(|copied| copied.borrow().clone()), handed, "{case}: Desktop's text is on the clipboard");
+    }
+}
+
+/// Finding: what the opening of Claude Desktop had come to was wiped when the review was reopened
+/// from the setup step. What that step itself said does not go along.
+#[test]
+fn a_review_left_from_the_setup_step_still_says_what_claude_desktop_came_to() {
+    let now = Instant::now();
+    for opens in [true, false] {
+        let scratch = crate::testing::Scratch::created("cs-desktop-review-notice");
+        let (mut st, ..) = saved_review(&scratch);
+        let tx = opening_desktop(&mut st);
+        leave_and_reopen(&mut st);
+        compact_mut(&mut st).edit_for_test(" Edited.");
+        dialogs::click(&mut st, now, BACK, 0.0);
+        dialogs::key(&mut st, now, &KeyName::Enter, Mods { ctrl: true, ..Mods::default() }, None);
+        assert!(compact(&st).notice_text().is_some_and(|t| t.contains("Tab")));
+        dialogs::click(&mut st, now, CANCEL, 0.0);
+        let id = st.compact.jobs.list[0].id;
+        st.handover_act(id, crate::handover_jobs::Act::Review, now);
+        assert!(compact(&st).is_review() && compact(&st).message.is_none(), "the setup step's hint stays there");
+
+        dialogs::click(&mut st, now, BACK, 0.0);
+        dialogs::click(&mut st, now, CANCEL, 0.0);
+        end_desktop(&mut st, &tx, opens);
+        let id = st.compact.jobs.list[0].id;
+        st.handover_act(id, crate::handover_jobs::Act::Review, now);
+        assert!(compact(&st).is_review());
+        if opens {
+            let said = compact(&st).notice_text();
+            assert!(said.is_some_and(|t| t.contains("earlier text")), "{said:?}");
+        } else {
+            assert_eq!(compact(&st).error_message(), Some("Desktop did not open."));
+        }
     }
 }
 

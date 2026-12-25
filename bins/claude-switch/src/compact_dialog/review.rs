@@ -3,6 +3,13 @@
 use super::*;
 use mdshared_ui::host::{Cx, Event};
 
+/// What Claude Desktop was given: the review's text and name, and the file they were saved as.
+pub(super) struct Handed {
+    pub text: String,
+    pub name: String,
+    pub saved: Option<PathBuf>,
+}
+
 impl Compact {
     pub(super) fn can_delete(&self) -> bool {
         self.import.is_none() && !self.session.is_native()
@@ -207,7 +214,15 @@ impl Compact {
         if let Some((target, _)) = &mut self.review_write {
             *target = None;
         }
-        if std::mem::take(&mut self.review_busy) {
+        // What another step said is about that step. What a job says from now on stays.
+        if std::mem::take(&mut self.review_busy) || self.phase != Phase::Preview {
+            self.message = None;
+        }
+    }
+
+    /// The new summary is given up: why it failed goes with it, not what another job said since.
+    pub(crate) fn drop_summary_message(&mut self, failed: Option<&str>) {
+        if failed.is_none_or(|why| self.error_message() == Some(why)) {
             self.message = None;
         }
     }
@@ -217,7 +232,7 @@ impl Compact {
     /// this review runs, which goes on. Edits get a file of their own, marked unopened: the one
     /// Desktop took is settled.
     fn settle_desktop(&mut self, st: &AppState, result: Result<(), &str>) -> bool {
-        let Some((text, name)) = self.handed.take() else { return true };
+        let Some(Handed { text, name, saved: taken }) = self.handed.take() else { return true };
         let edited = self.preview.text() != text || self.new_name.text() != name;
         let launching = matches!(self.review_write, Some((Some(_), _)));
         // A launch being saved keeps the review locked and says so itself.
@@ -238,21 +253,26 @@ impl Compact {
             if !busy {
                 self.message = Some(("Desktop opened with the earlier text, not your edits.".into(), false));
             }
-            self.keep_edits(st);
+            self.keep_edits(st, taken.as_deref());
         }
         true
     }
 
-    /// Saves the text as a new handover not opened yet. A save still running does that already.
-    fn keep_edits(&mut self, st: &AppState) {
+    /// Saves the text as a handover not opened yet, apart from the file Desktop has `taken`. One
+    /// saved since then is reused or replaced. A save still running does that already.
+    fn keep_edits(&mut self, st: &AppState, taken: Option<&std::path::Path>) {
         let Source::Real(roots) = &st.source else { return };
         if self.review_write.is_some() {
             return;
         }
-        (self.saved, self.arrived) = (None, None);
+        for file in [&mut self.saved, &mut self.arrived] {
+            file.take_if(|file| Some(file.as_path()) == taken);
+        }
+        let previous = self.arrived.clone();
         let (roots, id, text) = (roots.clone(), self.session.id.clone(), self.preview.text().to_owned());
-        let ticket =
-            crate::save_queue::submit(st.wake_fn(), move || compact_open::keep_unopened(&roots, &id, &text, None));
+        let ticket = crate::save_queue::submit(st.wake_fn(), move || {
+            compact_open::keep_unopened(&roots, &id, &text, previous.as_deref())
+        });
         self.review_write = Some((None, ticket));
         self.take_kept_write();
     }

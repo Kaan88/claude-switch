@@ -257,9 +257,9 @@ pub struct Compact {
     native_target: usize,
     review_busy: bool,
     review_write: Option<ReviewWrite>,
-    /// The text and the name Claude Desktop is being opened with, until that ended. The review may
-    /// be left, reopened and edited meanwhile ([`AppState::settle_desktop_review`]).
-    handed: Option<(String, String)>,
+    /// What Claude Desktop is being opened with, until that ended. The review may be left,
+    /// reopened and edited meanwhile ([`AppState::settle_desktop_review`]).
+    handed: Option<review::Handed>,
     prepared: Option<PathBuf>,
     pub(crate) saved: Option<PathBuf>,
     /// The copy saved the moment the model's handover arrived, while it is not yet opened: a
@@ -635,6 +635,14 @@ impl AppState {
         self.compact.retiring.retain(Job::running);
         !self.compact.retiring.is_empty()
     }
+}
+
+/// Tests only note the text: the clipboard is the user's.
+fn copy_text(text: &str) {
+    #[cfg(test)]
+    tests::COPIED.with(|copied| text.clone_into(&mut copied.borrow_mut()));
+    #[cfg(not(test))]
+    platform::set_clipboard_text(text);
 }
 
 impl Compact {
@@ -1310,6 +1318,10 @@ impl Compact {
     /// must paste the copied text). Returns `Ok(true)` when opened synchronously/demo, or
     /// `Ok(false)` when a Windows Desktop launch is pending so `take_desktop_job` settles it (B11).
     fn open_in_desktop(&mut self, st: &mut AppState, now: Instant) -> Result<bool, String> {
+        // The clipboard holds the text of the opening that runs: it is not to be replaced.
+        if st.desktop_job.is_some() {
+            return Err("Claude Desktop is still opening. Wait until it has, then continue.".into());
+        }
         st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
@@ -1324,7 +1336,7 @@ impl Compact {
             self.saved = Some(saved.clone());
             self.arrived = Some(saved);
         }
-        platform::set_clipboard_text(self.preview.text());
+        copy_text(self.preview.text());
         if st.source.is_demo() {
             st.toast(
                 format!(
@@ -1362,7 +1374,11 @@ impl Compact {
     /// The window waits for `AppState::desktop_job` to open Claude Desktop with this text.
     pub(crate) fn hand_to_desktop(&mut self, st: &mut AppState, account_name: &str) {
         self.review_busy = true;
-        self.handed = Some((self.preview.text().to_owned(), self.new_name.text().to_owned()));
+        self.handed = Some(review::Handed {
+            text: self.preview.text().to_owned(),
+            name: self.new_name.text().to_owned(),
+            saved: self.saved.clone(),
+        });
         st.desktop_handover = Some(crate::actions::DesktopHandoverPending {
             saved: self.saved.clone(),
             delete_original: self.delete_original,
@@ -1527,7 +1543,7 @@ impl Compact {
                 self.message = None;
             }
             COPY if self.phase == Phase::Preview => {
-                platform::set_clipboard_text(self.preview.text());
+                copy_text(self.preview.text());
                 self.message = Some(("Handover copied.".into(), false));
             }
             SAVE if self.phase == Phase::Preview => self.export(st),
@@ -1925,7 +1941,6 @@ impl Compact {
     pub(crate) fn back_to_review(&mut self) {
         if self.has_review && self.phase != Phase::Preview {
             self.phase = Phase::Preview;
-            self.message = None;
         }
     }
 
