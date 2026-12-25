@@ -30,7 +30,7 @@ const SETTLES: Duration = Duration::from_secs(if cfg!(windows) { 2 } else { 0 })
 
 /// The store's clock, in the steps of 100 ns Windows dates an entry with. Only Windows' is asked.
 #[cfg(windows)]
-fn clock() -> u64 {
+pub(super) fn clock() -> u64 {
     // SAFETY: a plain call; the result is a value.
     let now = unsafe {
         let mut now = std::mem::zeroed();

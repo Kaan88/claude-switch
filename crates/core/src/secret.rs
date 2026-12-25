@@ -349,12 +349,39 @@ mod file {
         crate::util::write_private(&file(roots), &bytes).map_err(|e| io::Error::other(e.to_string()))
     }
 
+    /// Dated as Credential Manager does, and each later than all before it: its clock can stand
+    /// still between two saves.
+    #[cfg(windows)]
+    pub fn save_dated(roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
+        let mut keys = load(roots)?;
+        let last = keys.values().filter_map(|kept| dated(kept)).map(|(date, _)| date).max().unwrap_or(0);
+        keys.insert(target.to_owned(), format!("{} {key}", super::entry::clock().max(last + 1)));
+        store(roots, &keys)
+    }
+
+    #[cfg(windows)]
+    pub fn read_dated(roots: &crate::Roots, target: &str) -> io::Result<Option<super::entry::Shown>> {
+        let kept = load(roots)?.remove(target);
+        Ok(kept
+            .as_deref()
+            .and_then(dated)
+            .map(|(date, value)| super::entry::Shown { value: value.to_owned(), written: Some(date) }))
+    }
+
+    #[cfg(windows)]
+    fn dated(kept: &str) -> Option<(u64, &str)> {
+        let (date, value) = kept.split_once(' ')?;
+        Some((date.parse().ok()?, value))
+    }
+
+    #[cfg(not(windows))]
     pub fn save(roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
         let mut keys = load(roots)?;
         keys.insert(target.to_owned(), key.to_owned());
         store(roots, &keys)
     }
 
+    #[cfg(not(windows))]
     pub fn read(roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
         Ok(load(roots)?.remove(target))
     }
@@ -476,7 +503,7 @@ mod imp {
     pub fn save(_roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
         #[cfg(any(test, feature = "test-support"))]
         if of_a_test(target) {
-            return super::file::save(_roots, &super::entry::id(target), key);
+            return super::file::save_dated(_roots, &super::entry::id(target), key);
         }
         let target = wide(target);
         let user = wide("claude-switch");
@@ -511,8 +538,7 @@ mod imp {
     pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<super::entry::Shown>> {
         #[cfg(any(test, feature = "test-support"))]
         if of_a_test(target) {
-            let value = super::file::read(_roots, &super::entry::id(target))?;
-            return Ok(value.map(|value| super::entry::Shown { value, written: None }));
+            return super::file::read_dated(_roots, &super::entry::id(target));
         }
         credential(&wide(target), |cred| {
             let date = cred.LastWritten;
