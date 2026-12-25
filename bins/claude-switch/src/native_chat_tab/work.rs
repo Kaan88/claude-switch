@@ -268,6 +268,7 @@ mod tests {
                 reply: None,
                 review: None,
                 owner_gone: false,
+                takes_messages: false,
                 started_ms: 1_000,
                 running_ms: Some(1_000),
                 finished_ms: None,

@@ -2,7 +2,8 @@
 //! `~/.claude/mcp-servers/workers`), read from the state folder its server instances share:
 //! `%TEMP%\claude-workers`. Each job has `<id>.json`, its state, which the bridge replaces whole
 //! (a temporary file renamed over it), and `<id>.jsonl`, the worker's raw event stream, which only
-//! grows. Switch only reads them: it never writes, renames or deletes a file of the bridge's.
+//! grows. Switch only reads them: it never writes, renames or deletes a file of the bridge's. The
+//! one file it adds is a user's message to a running job ([`message`]), which it takes away again.
 //!
 //! The state's fields, as the bridge writes them: `id`, `owner` (the pid of the server instance
 //! that runs it), `status` (`queued`, `running`, `done`, `failed`, `cancelled`, `timeout`),
@@ -23,6 +24,7 @@ pub mod calls;
 pub mod folders;
 pub mod ledger;
 pub mod log;
+pub mod message;
 pub mod process;
 pub mod reviews;
 pub mod usage;
@@ -205,6 +207,8 @@ pub struct Job {
     pub waiting: Option<String>,
     pub owner: Option<u32>,
     pub child_pid: Option<u32>,
+    /// Its bridge takes a message for it from outside ([`message::send`]) while it runs.
+    pub takes_messages: bool,
     /// When the bridge last saved the state (the file's modification time, ms since 1970).
     pub saved_ms: u64,
     /// The job's event stream: `<id>.jsonl` beside the state, never a path the file names.
@@ -293,6 +297,7 @@ impl Job {
             waiting: text("waiting"),
             owner: pid("owner"),
             child_pid: pid("childPid"),
+            takes_messages: message::relayed(&v),
             saved_ms,
             log: dir.join(format!("{id}.jsonl")),
         })

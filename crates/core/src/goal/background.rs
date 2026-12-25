@@ -317,6 +317,7 @@ mod tests {
             waiting: None,
             owner: Some(1),
             child_pid: None,
+            takes_messages: false,
             saved_ms: 1_000,
             log: Default::default(),
         };
