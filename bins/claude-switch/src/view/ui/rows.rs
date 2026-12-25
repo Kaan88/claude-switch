@@ -590,6 +590,7 @@ pub(super) struct Row {
     pub background: bool,
     pub target: String,
     pub duration: String,
+    pub command_start: Option<i64>,
     pub open: bool,
     pub agent: Option<String>,
     pub tone: Tone,
@@ -617,6 +618,16 @@ pub(super) struct Row {
 }
 
 impl Row {
+    /// Read the clock at paint time. A long command can go minutes without a row rebuild.
+    pub(super) fn elapsed(&self) -> std::borrow::Cow<'_, str> {
+        if let Some(start) = self.command_start {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis()
+                as i64;
+            return mdshared_app::fmt::duration(now.saturating_sub(start).max(0) as u64 / 1000).into();
+        }
+        self.duration.as_str().into()
+    }
+
     /// What Copy gives for the row's message: all of it, its pastes too.
     pub fn copy_source(&self) -> Option<&str> {
         self.source.as_deref().or_else(|| self.body.as_ref().map(Body::copy_text))
@@ -954,6 +965,7 @@ impl Rows<'_> {
             background: false,
             target: String::new(),
             duration: String::new(),
+            command_start: None,
             open: false,
             agent: None,
             tone: Tone::Normal,
@@ -1363,6 +1375,9 @@ impl Rows<'_> {
                     row.target = target;
                 }
                 row.duration = duration_ms.map(duration).unwrap_or_default();
+                if row.running && matches!(card, Some(ToolCard::Shell { .. })) && self.awaiting != Some(id) {
+                    row.command_start = item.timestamp.as_deref().and_then(timestamp_ms);
+                }
                 // A plan is read before it is approved: always open. Command output starts open and a
                 // click folds it; everything else starts folded.
                 row.open = match card {

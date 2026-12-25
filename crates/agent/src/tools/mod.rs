@@ -1358,6 +1358,8 @@ impl Tools {
             None
         };
         let cancel = emit.cancel_token().clone();
+        let patch = std::sync::Arc::new(std::sync::OnceLock::new());
+        let applied = patch.clone();
         let work = move || {
             let _edit = if writes { cx.undo.as_ref().map(|undo| undo.edits.lock().unwrap()) } else { None };
             crate::panics::point(cx.session_id(), "file tool");
@@ -1368,7 +1370,10 @@ impl Tools {
                 "Write" => {
                     write::Write::call_checked(&cx, &input, rule_write).map(|text| vec![ContentBlock::text(text)])
                 }
-                "Edit" => edit::Edit::call_checked(&cx, &input, rule_write).map(|text| vec![ContentBlock::text(text)]),
+                "Edit" => edit::Edit::recorded(&cx, &input, rule_write, |value| {
+                    let _ = applied.set(value);
+                })
+                .map(|text| vec![ContentBlock::text(text)]),
                 "Grep" => grep::Grep
                     .search(&cx, &input, approved_target.as_deref(), &Until::stopped_by(cancel))
                     .map(|text| vec![ContentBlock::text(text)]),
@@ -1401,7 +1406,13 @@ impl Tools {
             reads.read(request_id, &id, to, true);
         }
         Ok(match output {
-            Ok(content) => CallToolResult::success(content),
+            Ok(content) => {
+                let mut result = CallToolResult::success(content);
+                if let Some(value) = patch.get() {
+                    result.meta.get_or_insert_default().0.insert("switch/structuredPatch".into(), value.clone());
+                }
+                result
+            }
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         })
     }

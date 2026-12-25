@@ -489,7 +489,8 @@ fn draw_line(p: &mut Painter, pal: &Palette, r: Rect, row: &Row, look: ToolLook)
     let end = (r.right() - look.reserve).max(r.x);
     let stamp = if row.stamp.is_empty() { String::new() } else { format!("· {}", row.stamp) };
     let stamp_w = if stamp.is_empty() { 0.0 } else { p.measure(Face::Ui, size - 0.5, &stamp) + 8.0 };
-    let duration = if row.open { row.duration.as_str() } else { "" };
+    let clock = row.elapsed();
+    let duration = if row.open || row.command_start.is_some() { clock.as_ref() } else { "" };
     let duration_w = if duration.is_empty() { 0.0 } else { p.measure(Face::Ui, size - 2.0, duration) + 10.0 };
     let room = (end - r.x - stamp_w - 18.0 - duration_w).max(0.0);
     let mut x = r.x;
@@ -554,7 +555,8 @@ fn draw_step(p: &mut Painter, pal: &Palette, frame: Rect, row: &Row, look: ToolL
     let faint = legible(pal.faint, ground, 3.0);
     let warn = legible(pal.warn, ground, 4.5);
     let soft = legible(crate::view::look::soft(pal), ground, 4.5);
-    let duration_w = if row.duration.is_empty() { 0.0 } else { p.measure(Face::Ui, size - 1.5, &row.duration) + 10.0 };
+    let clock = row.elapsed();
+    let duration_w = if clock.is_empty() { 0.0 } else { p.measure(Face::Ui, size - 1.5, &clock) + 10.0 };
     let stamp_w = if row.stamp.is_empty() { 0.0 } else { p.measure(Face::Ui, size - 1.0, &row.stamp) + 8.0 };
     let room = (end - tx - duration_w - stamp_w - 6.0).max(0.0);
     let verb = match row.tone {
@@ -576,8 +578,8 @@ fn draw_step(p: &mut Painter, pal: &Palette, frame: Rect, row: &Row, look: ToolL
     if !row.stamp.is_empty() {
         p.text(Face::Ui, size - 1.0, x, cy, &row.stamp, warn, stamp_w);
     }
-    if !row.duration.is_empty() {
-        p.text_right(Face::Ui, size - 1.5, end - 4.0, cy, &row.duration, faint);
+    if !clock.is_empty() {
+        p.text_right(Face::Ui, size - 1.5, end - 4.0, cy, &clock, faint);
     }
     target
 }

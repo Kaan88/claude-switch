@@ -2563,6 +2563,7 @@ fn a_native_pane_draws_empty_and_with_an_ask() {
 fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
     use claude_switch_agent::shown::Shown;
     let tool = |message, id: &str, name: &str, result: Option<(&str, bool)>| Shown {
+        trace: Default::default(),
         message,
         block: 0,
         message_id: None,
@@ -3476,6 +3477,7 @@ fn the_call_limit_is_not_shown_as_an_api_error() {
     let row = |text: &str| {
         let kind = ShownKind::Error(text.into());
         let shown = Shown {
+            trace: Default::default(),
             message: 0,
             block: 0,
             message_id: None,
@@ -3486,7 +3488,7 @@ fn the_call_limit_is_not_shown_as_an_api_error() {
             pastes: vec![],
             subagent: None,
         };
-        item(&shown, false).kind
+        decoder::Conversation::decode(&[shown], false, 1, 0, None).items.pop_first().unwrap().1.kind
     };
     let recorded =
         "I've reached the maximum number of actions I can do without user input. Would you like me to continue?";

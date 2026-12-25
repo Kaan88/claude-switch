@@ -609,6 +609,7 @@ pub(crate) struct Submission {
     /// The work that a notice of the running program tells of ([`Session::send_notice`]).
     tells: Vec<String>,
     /// May steer a running turn, but cannot take this goal's place at idle.
+    queued: bool,
     after_goal: Option<u64>,
 }
 
@@ -625,6 +626,9 @@ impl Submission {
     pub(crate) fn message(&self, text: String) -> Message {
         let mut message = self.prompt.message(text);
         message.id = Some(self.id.clone());
+        if self.queued {
+            message.metadata.set_operation_note("native", "queued", true.into());
+        }
         if self.own {
             message.metadata.set_operation_note("background", "own", serde_json::json!(true));
         }
@@ -2917,6 +2921,7 @@ impl Session {
             id: id.clone(),
             prompt: notice.into(),
             pastes: Vec::new(),
+            queued: false,
             after_goal: None,
             tells,
         });
@@ -2928,7 +2933,15 @@ impl Session {
     pub fn send_after_ends(&self, id: String, prompt: impl Into<Prompt>) -> Option<bool> {
         let own = self.inner.caller == Caller::Parent;
         self.sent_when(
-            Submission { own, id, prompt: prompt.into(), pastes: Vec::new(), after_goal: None, tells: Vec::new() },
+            Submission {
+                own,
+                id,
+                prompt: prompt.into(),
+                pastes: Vec::new(),
+                queued: false,
+                after_goal: None,
+                tells: Vec::new(),
+            },
             When::EndsRead,
         )
     }
@@ -2940,6 +2953,7 @@ impl Session {
             id,
             prompt: prompt.into(),
             pastes: Vec::new(),
+            queued: false,
             after_goal: None,
             tells: Vec::new(),
         })
@@ -2952,6 +2966,7 @@ impl Session {
             id,
             prompt: prompt.into(),
             pastes: Vec::new(),
+            queued: false,
             after_goal: None,
             tells: Vec::new(),
         })
@@ -3009,6 +3024,7 @@ impl Session {
                 id,
                 prompt: prompt.into(),
                 pastes,
+                queued: false,
                 after_goal: None,
                 tells: Vec::new(),
             },
@@ -3025,7 +3041,8 @@ impl Session {
         pastes: Vec<std::ops::Range<usize>>,
         goal: u64,
     ) -> Result<Option<bool>, ActionError> {
-        let submission = Submission { own: true, id, prompt, pastes, tells: Vec::new(), after_goal: Some(goal) };
+        let submission =
+            Submission { own: true, id, prompt, pastes, tells: Vec::new(), queued: false, after_goal: Some(goal) };
         self.submit_inner(submission, None, When::Always)
     }
 
@@ -3063,7 +3080,15 @@ impl Session {
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
         self.submit(
-            Submission { own: false, id, prompt: prompt.into(), pastes, after_goal: None, tells: Vec::new() },
+            Submission {
+                own: false,
+                id,
+                prompt: prompt.into(),
+                pastes,
+                queued: false,
+                after_goal: None,
+                tells: Vec::new(),
+            },
             confirmed,
         )
     }
@@ -3077,7 +3102,15 @@ impl Session {
         let id = format!("msg_{}", uuid::Uuid::new_v4());
         let mut prompt = prompt.into();
         prompt.text = self.mask_text(&prompt.text);
-        let submission = Submission { id, prompt, own: false, pastes: Vec::new(), after_goal: None, tells: Vec::new() };
+        let submission = Submission {
+            id,
+            prompt,
+            own: false,
+            pastes: Vec::new(),
+            queued: false,
+            after_goal: None,
+            tells: Vec::new(),
+        };
         self.submit_inner(submission, None, When::Idle).is_ok_and(Option::unwrap_or_default)
     }
 
@@ -3172,6 +3205,8 @@ impl Session {
             self.inner.bash_approvals().held().clear_turn_refusals();
         }
         if state.running {
+            let mut submission = submission;
+            submission.queued = true;
             state.queue.push_back(submission);
             return Ok(Some(true));
         }
@@ -3180,6 +3215,8 @@ impl Session {
         let submission = if when == When::Idle && state.pending_goals > 0 {
             submission
         } else if let Some(first) = state.queue.pop_front() {
+            let mut submission = submission;
+            submission.queued = true;
             state.queue.push_back(submission);
             first
         } else {
@@ -3364,7 +3401,11 @@ impl Session {
             Answer::Reject | Answer::RejectWith(_) | Answer::Error(_) | Answer::Unanswered => Permission::DenyOnce,
             Answer::Reply(_) => Permission::AllowOnce,
         };
-        let mut saved = self.inner.store.append(confirmation_response_message(id, permission));
+        let mut confirmation = confirmation_response_message(id, permission);
+        if matches!(effective_answer, Answer::Reject | Answer::RejectWith(_)) {
+            confirmation.metadata.set_operation_note("native", "refused", id.into());
+        }
+        let mut saved = self.inner.store.append(confirmation);
         // The reason or reply is the call's result, so the approval step and the tool step have
         // nothing left to do for it.
         let result = match &effective_answer {
@@ -3925,6 +3966,7 @@ impl Session {
                     false
                 }
             };
+            keys.json(&mut item.trace.patch);
             match &mut item.kind {
                 Prompt(t) => {
                     if mask(t) {
@@ -4737,6 +4779,13 @@ impl Inner {
                 self.close_asks().await;
             }
 
+            if end == End::Stopped && !self.state.lock().unwrap().closed {
+                // A UI-only boundary. Never inject a fake prompt into the model's context.
+                let mut marker = Message::assistant().with_generated_id_if_missing();
+                marker.metadata.agent_visible = false;
+                marker.metadata.set_operation_note("native", "interrupted", true.into());
+                let _ = self.store.append(marker);
+            }
             if let Some(routing) = &self.config.chatgpt_turn {
                 routing.clear();
             }
@@ -5582,6 +5631,7 @@ mod tests {
 }
 
 mod keys;
+mod panel;
 mod reload;
 mod unanswered;
 

@@ -44,6 +44,14 @@ impl Handler for Edit {
 
 impl Edit {
     pub(super) fn call_checked(cx: &Context, input: &serde_json::Map<String, Value>, rule_authorized: bool) -> Output {
+        Self::recorded(cx, input, rule_authorized, |_| {})
+    }
+    pub(super) fn recorded(
+        cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        rule_authorized: bool,
+        record: impl FnOnce(Value),
+    ) -> Output {
         let raw_path = string(input, "file_path").ok_or("file_path is required.")?;
         let named = cx.resolve(raw_path);
         let old = string(input, "old_string").ok_or("old_string is required.")?;
@@ -85,12 +93,29 @@ impl Edit {
         cx.after_change(&path, &out);
         cx.note_written(&path, &out);
         let link = where_it_is(&named, &path)?;
+        record(applied(text, &changed));
         Ok(if count == 1 {
             format!("Edited {}.{link}{names}", shown(&path))
         } else {
             format!("Edited {}: {count} places replaced.{link}{names}", shown(&path))
         })
     }
+}
+
+/// Only record lines that actually changed. In particular the whitespace-tolerant
+/// matcher may have removed different bytes than the ones in the model's input.
+fn applied(before: &str, after: &str) -> Value {
+    let prefix = before.lines().zip(after.lines()).take_while(|(a, b)| a == b).count();
+    let old = before.lines().skip(prefix).collect::<Vec<_>>();
+    let new = after.lines().skip(prefix).collect::<Vec<_>>();
+    let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
+    let mut lines = Vec::new();
+    for (sign, part) in [('-', &old[..old.len() - suffix]), ('+', &new[..new.len() - suffix])] {
+        for line in part.iter().take(60) {
+            lines.push(format!("{sign}{}", line.chars().take(240).collect::<String>()));
+        }
+    }
+    json!([{"oldStart":prefix+1,"newStart":prefix+1,"lines":lines}])
 }
 
 /// A text as the model sees it (Read shows no `\r`), and its line ends.
