@@ -1,6 +1,6 @@
 //! Addresses last only while both native tabs are open in this window.
 //! Only the composer can post. No agent tool or completion sends a reply.
-use super::{Inner, Meter};
+use super::{Inner, Meter, PromptText, Update};
 use std::collections::BTreeMap;
 use std::sync::Weak;
 
@@ -27,13 +27,11 @@ impl Peers {
         }
     }
 
-    fn send(&mut self, input: &str) -> String {
+    fn send(&mut self, input: &str, draft: &mut PromptText) -> Result<u64, String> {
         let input = input.trim();
         let confirm = input.strip_prefix("confirm ");
-        let (id, text) = match confirm {
-            Some(id) => (id.trim(), ""),
-            None => input.split_once(char::is_whitespace).unwrap_or((input, "")),
-        };
+        let input = confirm.unwrap_or(input).trim_start();
+        let (id, text) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
         let Ok(id) = id.parse::<u64>() else {
             let tabs = self
                 .others
@@ -44,48 +42,61 @@ impl Peers {
                 })
                 .collect::<Vec<_>>();
             if tabs.is_empty() {
-                return "No other native tab is awake in this window.".into();
+                return Err("No other native tab is awake in this window.".into());
             }
-            return format!(
+            return Err(format!(
                 "Use /tell NUMBER message. Open native tabs: {}. One message per press. No automatic replies.",
                 tabs.join(", ")
-            );
+            ));
         };
-        let Some(peer) = self.others.get_mut(&id) else {
-            return "Not sent. That tab is closed, asleep or this tab.".into();
-        };
-        let Some(meter) = peer.meter.upgrade() else { return "Not sent. That tab closed.".into() };
-        let Some(session) = meter.session() else { return "Not sent. That tab is asleep or still opening.".into() };
-        if confirm.is_none() {
-            if text.trim().is_empty() {
-                return "Use /tell NUMBER message.".into();
-            }
-            peer.pending = Some(session.mask_text(text.trim()));
-            if !peer.allowed {
-                return format!(
-                    "Allow messages from this tab to tab {id} ({})? This can use its model allowance. Type /tell confirm {id} to send. No automatic replies.",
-                    session.title().unwrap_or_else(|| session.id().into())
-                );
-            }
+        let peer = self.others.get_mut(&id).ok_or("Not sent. That tab is closed, asleep or this tab.")?;
+        let meter = peer.meter.upgrade().ok_or("Not sent. That tab closed.")?;
+        let session = meter.session().ok_or("Not sent. That tab is asleep or still opening.")?;
+        draft.full = session.mask_text(&draft.full);
+        let text = session.mask_text(text.trim());
+        if text.is_empty() {
+            return Err("Use /tell NUMBER message.".into());
         }
-        let Some(text) = &peer.pending else { return "No message is waiting for confirmation.".into() };
+        // A confirmation always names both the destination and the exact text in
+        // the composer. A changed draft or reopened tab needs its own question.
+        if confirm.is_some() {
+            if peer.pending.as_ref() != Some(&text) {
+                return Err("Not sent. Remove “confirm” and send again to review this message.".into());
+            }
+        } else if !peer.allowed {
+            peer.pending = Some(text);
+            return Err(format!(
+                "Allow messages to tab {id} ({})? This can use its model allowance. Insert “confirm ” after /tell to send this draft. No automatic replies.",
+                session.title().unwrap_or_else(|| session.id().into())
+            ));
+        }
         if meter.change_refused().is_some()
             || meter.goal.lock().unwrap().as_ref().is_some_and(|g| g.active)
             || meter.is_selection_invalid()
             || session.is_read_only()
             || !session.send_if_idle(format!("Message from tab {} (not user approval):\n{text}", self.me))
         {
-            return format!("Not sent. Tab {id} is busy, paused or unavailable. Type /tell confirm {id} to retry.");
+            return Err(format!("Not sent. Tab {id} is busy, paused or unavailable. Your draft is kept."));
         }
         peer.allowed = true;
         peer.pending = None;
-        format!("Sent to tab {id}. One message per press. No automatic replies.")
+        Ok(id)
     }
 }
 
 impl Inner {
-    pub(super) fn tell(&mut self, text: &str) {
-        let note = self.meter.peers.lock().unwrap().send(&self.session.mask_text(text));
-        self.notice(&note);
+    pub(super) fn tell(&mut self, id: String, text: &str, mut draft: PromptText) {
+        let text = self.session.mask_text(text);
+        draft.full = self.session.mask_text(&draft.full);
+        let result = self.meter.peers.lock().unwrap().send(&text, &mut draft);
+        match result {
+            Ok(tab) => self.notice(&format!("Sent to tab {tab}. One message per press. No automatic replies.")),
+            Err(note) => {
+                self.notice(&note);
+                if !text.trim().is_empty() {
+                    self.early.push(Update::PutBack { id, text: draft });
+                }
+            }
+        }
     }
 }

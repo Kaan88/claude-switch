@@ -2399,11 +2399,13 @@ impl Inner {
                 self.status.session_check = Some(SessionCheck { request, target });
                 self.status_changed = true;
             }
-            Command::Slash { operation, name, text, .. } | Command::NativeSlash { operation, name, text, .. }
-                if name.eq_ignore_ascii_case("tell") =>
-            {
+            Command::Slash { operation, id, name, text, raw } if name.eq_ignore_ascii_case("tell") => {
                 self.ack(operation);
-                self.tell(&text);
+                self.tell(id, &text, raw.into());
+            }
+            Command::NativeSlash { operation, id, name, text, prompt } if name.eq_ignore_ascii_case("tell") => {
+                self.ack(operation);
+                self.tell(id, &text, prompt);
             }
             Command::Slash { operation, id, name, text, .. }
             | Command::NativeSlash { operation, id, name, text, .. }

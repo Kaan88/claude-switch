@@ -78,7 +78,10 @@ fn sequence(pool: &WorkerPool, index: usize, seed: u64, fault: Option<Fault>) {
                 && !other.shown().iter().any(|m| matches!(&m.kind, ShownKind::Prompt(p) if p.contains(&tab_note))),
             "sent without consent"
         );
-        assert!(try_stage_and_dispatch(st, sender, &format!("/tell confirm {receiver}")));
+        let pane = st.tabs.get_mut(sender).unwrap().opencode_chat.as_mut().unwrap();
+        assert_eq!(pane.draft().unwrap().prompt.full, format!("/tell {receiver} {tab_note}"));
+        pane.clear_editor_command_text("tell");
+        assert!(try_stage_and_dispatch(st, sender, &format!("/tell confirm {receiver} {tab_note}")));
         wait(st, seed, "confirmed message wakes receiver", |_| {
             !other.is_running()
                 && pool.b.model_requests().iter().any(|r| r.json()["messages"].to_string().contains(&tab_note))
