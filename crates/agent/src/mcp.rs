@@ -454,6 +454,17 @@ impl Mcp {
             s.reconnect.clone()
         };
         let _restart = reconnect.lock().await;
+        // Retry already starts it: wait for that start instead of making another. Whoever holds
+        // the start lock never waits for `reconnect`.
+        let starting = self
+            .servers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.generation == generation && s.spec == *spec && matches!(s.state, ServerState::Pending));
+        if starting {
+            self.discover_generation(generation, spec).await?;
+        }
         let old = {
             let servers = self.servers.lock().unwrap();
             let Some(s) = servers.iter().find(|s| s.generation == generation && s.spec == *spec) else {
