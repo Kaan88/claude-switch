@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Native chats now show full message rows, linked file names and approval previews. Use **Rewind** on a prompt or **Branch** on a prompt or saved answer. In either kind of chat, hover over the marks on the right to preview messages.
+
 - OpenCode tabs have been removed. Save any unsent OpenCode drafts before updating. Switch skips those tabs silently and keeps previously converted native chats. OpenCode can still write summaries and search answers and run workers.
 - Native tabs let you review and discard unfinished answers from the tab menu before restarting for an update.
 

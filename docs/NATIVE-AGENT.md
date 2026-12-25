@@ -540,7 +540,14 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   suggested name. Switch starts a new branch at this tab’s commit and uses the project’s worktree
   location, falling back to `.claude/worktrees`. The checkout shows in the existing worktree inventory.
   If it has submodules, the new tab shows the command to initialize them in that checkout.
-- Right-click a sent prompt and choose **Fork from this prompt**. A new tab starts with the
+- Native chats use the same full rows as Claude chats. Click a file name to open it, or a Task
+  to see its subagent. Hover over a mark at the right to preview a message and its picture count.
+  Reduced motion keeps the marks still. Permission cards show the proposed change or arguments
+  before approval. The choices still apply to the scope named on each native button.
+- Use **Rewind** to go back to a prompt. Choose **Branch** on a saved final answer to keep
+  that answer in a separate conversation. Switch checks the journal position before branching.
+  A streaming answer or a tool call cannot be used as a branch point.
+- Choose **Branch** on a sent prompt. A new tab starts with the
   conversation before that prompt and puts the prompt in its message box. This also works across
   compaction. The new tab uses the same working folder and leaves project files as they are.
   The fork starts in its tab's permission mode and has its own live jobs. Earlier notices belong to the source and do not count as reads in the fork.
