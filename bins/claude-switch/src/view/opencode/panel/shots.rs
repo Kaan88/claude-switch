@@ -1412,8 +1412,6 @@ fn native_workflow_shots() {
     for (name, state) in [("running", FlowRunState::Running), ("limit", FlowRunState::Limit)] {
         for (theme, dark) in [("dark", true), ("light", false)] {
             let mut pane = flow_pane(state);
-            // A native chat has no Magic Context: the cards have the room.
-            pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
             pane.panel.open_flows.insert("flow_1".into());
             render_pane(&mut pane, dark);
             render_pane(&mut pane, dark).write_png(&dir.join(format!("native-workflow-{name}-{theme}.png"))).unwrap();
