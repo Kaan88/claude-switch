@@ -75,6 +75,29 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
 - **Storage:** access, refresh and ID tokens stay in the system's credential store (plan decision
   D4), never in `config.json`, logs, URLs or tab rows.
 
+## Fast mode for subagents (not implemented)
+
+- Codex's [model catalog code](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/openai_models.rs)
+  checks for `priority` in `service_tiers[].id` before sending it. Its
+  [Fast setting](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/config_types.rs)
+  maps to the request field `"service_tier": "priority"`. The
+  [API Fast guide](https://developers.openai.com/api/docs/guides/fast-mode) also accepts `fast`
+  on supported API models.
+- The [Codex pricing table](https://learn.chatgpt.com/docs/pricing#speed-multipliers) lists Fast at
+  2× the Standard rate for included usage on GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol, and
+  2.5× on GPT-6.1 Sol, GPT-6.1 Terra, GPT-6 Astra, GPT-6 Sol and GPT-6 Luna, where available.
+  The table lists 2× for purchased credits and pay-as-you-go on those models.
+- Codex's [built-in ChatGPT provider](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/model-provider-info/src/lib.rs)
+  uses the Codex backend. Switch instead reads the account's public `GET /v1/models` catalog.
+  OpenAI's [sign-in model guide](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+  describes how that catalog identifies available models, but not how it identifies Fast entitlement
+  for a model. Switch's signed-in fixtures contain no such signal. Neither the Codex catalog nor
+  a general pricing table can tell us which models this account can run fast through Switch.
+
+Before offering Fast, verify the account catalog's Fast capability field and confirm that a request
+through this sign-in path is served at that tier and what it charges against the plan. Switch does
+not infer Fast from model names or change any requests.
+
 ## Built (A8, A9)
 
 - `crates/agent/src/chatgpt.rs`: discovery, the sign-in with PKCE and a loopback listener on

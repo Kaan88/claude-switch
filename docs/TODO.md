@@ -113,10 +113,11 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
   - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
     `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
-- **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25), not started. Switch sends no
-  service tier today. To do:
-  - Find out from the signed-in model list, or from Codex's source, which models have a fast tier, how a request asks for it
-    and what it costs of the plan. Offer it only where the account has it.
+- **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25). Switch sends no
+  service tier today. [Codex's tier field and rates](NATIVE-CHATGPT-SIGNIN.md#fast-mode-for-subagents-not-implemented) are known,
+  but Fast is not verified for the sign-in path Switch uses. To do:
+  - Verify how the signed-in model list identifies Fast access and how the Responses API applies and charges for the tier.
+    Offer it only where the account has it.
   - The models offered to the Task tool include the fast version, named as such and with what is known of its extra cost. The
     agent picks it only when the user or an agent file asks for it.
   - The subagent's card shows that it ran fast, also after a restart and a resume.
