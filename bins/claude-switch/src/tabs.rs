@@ -937,13 +937,21 @@ pub fn draw(
         0.0
     };
     let avail = (w - 2.0 * LEFT - chat_reserve - if look.session_view.is_some() { 112.0 } else { 0.0 }).max(0.0);
-    let widths = chrome::tab_widths(&natural, avail);
+    // At its default 36 px floor the toolkit lets the row overflow. Keep all tabs
+    // reachable, including the last one, by lowering that floor only when necessary.
+    let share = avail / labels.len() as f32;
+    let metrics = chrome::Metrics::DEFAULT.with_tab_floor(share.min(chrome::TAB_FLOOR));
+    let widths = chrome::tab_widths_with(&metrics, &natural, avail);
     let active = tabs.shown_id();
     let hovered = |id: u64| matches!(look.hover, Some(Target::Tab(t) | Target::TabClose(t)) if t == id);
     let origin = p.offset(0.0, top);
-    let clip = p.clip(Rect::new(0.0, 0.0, w, STRIP_H));
+    // The active tab's outward curve can use the gap before Session view.
+    let clip = p.clip(Rect::new(0.0, 0.0, LEFT + avail + 7., STRIP_H));
     let mut x = LEFT;
     for (k, (id, label, ended)) in labels.iter().enumerate() {
+        if avail == 0. {
+            break;
+        }
         let tw = widths[k];
         let next_quiet = labels.get(k + 1).is_some_and(|(n, _, _)| *n != active && !hovered(*n));
         let s = TabState {
@@ -961,6 +969,38 @@ pub fn draw(
             .filter(|_| s.active && !fixed(*id))
             .map(|colors| crate::termtheme::active_tab_palette(pal, colors));
         let pal = active_pal.as_ref().unwrap_or(pal);
+        let tab = tabs.get(*id);
+        let gx = x + glyph_center(tw);
+        let waiting = tab.is_some_and(|t| {
+            t.attention.marked
+                || t.cli_rename_status.is_some()
+                || t.handover_waiting().is_some()
+                || t.auto.waiting_status(t.resume_id.as_deref()).is_some()
+        });
+        let busy = tab.and_then(|t| t.busy(s.active));
+        // Below the width of a centred icon and its attention badge, use a
+        // static status dot. A moving 16 px mark would repaint adjacent tabs.
+        if tw < 28. {
+            let r = chrome::tab_rects_with(&metrics, x, tw, &s, &chrome::TabStyle::DEFAULT).tab;
+            if s.active || s.hovered || s.dragging {
+                p.fill(r, if s.active { pal.bar } else { pal.hover });
+            }
+            let ink = if waiting {
+                pal.warn
+            } else if busy.is_some() || s.active {
+                pal.accent
+            } else {
+                pal.muted
+            };
+            let d = (tw * 0.6).min(8.);
+            p.rbox(Rect::new(gx - d / 2., r.cy() - d / 2., d, d), d / 2., ink);
+            if s.active {
+                p.fill(Rect::new(x, TITLE_H - 5., tw, 2.), pal.accent);
+            }
+            hits.push((Rect { y: r.y + top, ..r }, Target::Tab(*id)));
+            x += tw;
+            continue;
+        }
         let fitted;
         let label = if *ended && tw >= 64.0 {
             // Match the toolkit's text face and space reserved for the icon and close button.
@@ -976,18 +1016,8 @@ pub fn draw(
         let fade = anim.get::<f32>(hover_id.with("hover")).unwrap_or(f32::from(u8::from(s.hovered)));
         moving |= !s.active && fade != f32::from(u8::from(s.hovered));
         let under = if s.active { pal.bar } else { mix(pal.title, pal.hover, fade) };
-        let tab = tabs.get(*id);
-        let gx = x + glyph_center(tw);
-        let icon = activity::Icon::of(*id, tab);
-        let waiting = tab.is_some_and(|t| {
-            t.attention.marked
-                || t.cli_rename_status.is_some()
-                || t.handover_waiting().is_some()
-                || t.auto.waiting_status(t.resume_id.as_deref()).is_some()
-        });
-        let busy = tab.and_then(|t| t.busy(s.active));
         let glyph = activity::Mark {
-            icon,
+            icon: activity::Icon::of(*id, tab),
             x: gx,
             y: 23.,
             top: 0.,
@@ -998,8 +1028,7 @@ pub fn draw(
             ink: if s.active { pal.accent } else { pal.muted },
         };
         glyph.paint(p, pal, phase);
-        // The tab floor can push a mark behind the right-hand mode buttons.
-        if glyph.working && anim.animates() && gx + 8. <= avail + 2. * LEFT - 5. {
+        if glyph.working && anim.animates() {
             animated.push((*id, activity::Mark { top, ..glyph }));
         }
         let mark = anim.toggle(("tab-mark", id), s.active, document::HOVER);
