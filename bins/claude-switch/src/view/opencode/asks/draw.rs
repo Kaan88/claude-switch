@@ -164,6 +164,7 @@ impl Asks {
         // In a short card use a single scroll coordinate for heading, resources
         // and choices so the resource list can use the full body height.
         if minimum > area.h
+            && perm.preview.is_empty()
             && let Some(well) = &mut well
         {
             natural += well.content_h - well.total_h;
@@ -256,7 +257,7 @@ impl Asks {
             let well_rect = Rect::new(x, origin + scope_end, w, well.total_h);
             painted.well_rect = Some(well_rect);
             self.draw_well(p, pal, well_rect, well, well_over, body_origin_y, painted, record.then_some(viewport));
-            reviewed &= well.lines.last().is_some_and(|last| self.permission_review.resources.covers(last.content.end));
+            reviewed &= self.permission_review.resources.covers(well.resource_end);
             scope_end += well.total_h + WELL_GAP;
         }
 
@@ -423,7 +424,9 @@ impl Asks {
                 _ => pal.text,
             };
             p.text(Face::Mono, MONO_SIZE, text_x, cy, &line.text, ink, text_w);
-            if review_clip.is_some_and(|clip| contains_rect(clip, Rect::new(text_x, top, text_w, WELL_LINE))) {
+            if line.content.start < well.resource_end
+                && review_clip.is_some_and(|clip| contains_rect(clip, Rect::new(text_x, top, text_w, WELL_LINE)))
+            {
                 self.permission_review.resources.record(line.content.clone());
             }
         }
@@ -444,6 +447,8 @@ impl Asks {
 
             let toggle_label = if self.well_expanded {
                 "Show less".to_owned()
+            } else if well.preview_count > 0 {
+                "Expand".to_owned()
             } else if well.resource_count > 1 {
                 format!("Show all ({})", well.resource_count)
             } else {
@@ -472,7 +477,9 @@ impl Asks {
 
             let info_w = (btn.x - bar.x - 8.0).max(0.0);
             if info_w > 40.0 {
-                let info = if well.resource_count > 1 {
+                let info = if well.preview_count > 0 {
+                    format!("{} lines · scroll to read all", well.preview_count)
+                } else if well.resource_count > 1 {
                     format!("{} items · scroll to read all", well.resource_count)
                 } else {
                     format!("{} lines · scroll to read all", well.lines.len())

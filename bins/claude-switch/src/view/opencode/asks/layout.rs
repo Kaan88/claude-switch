@@ -71,6 +71,10 @@ static NONPRINTING: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Preserve readable scope text while marking characters whose appearance could hide a change.
 pub(super) fn escape_visible(text: &str) -> String {
+    escape_text(text, false)
+}
+
+fn escape_text(text: &str, code: bool) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(text.len());
@@ -87,12 +91,12 @@ pub(super) fn escape_visible(text: &str) -> String {
         for ch in cluster.chars() {
             let after = following.next();
             match ch {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
+                '\\' if !code => out.push_str("\\\\"),
+                '"' if !code => out.push_str("\\\""),
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
-                ' ' if !(before.is_some_and(non_space) && after.is_some_and(non_space)) => out.push('␠'),
+                ' ' if !code && !(before.is_some_and(non_space) && after.is_some_and(non_space)) => out.push('␠'),
                 ' '..='~' => {
                     has_visible_base = non_space(ch);
                     out.push(ch);
@@ -206,10 +210,12 @@ fn scope_lines(
     literal: &str,
     width: f32,
     marker_w: f32,
+    mark_edges: bool,
     mut wrap: impl FnMut(f32) -> Vec<Range<usize>>,
 ) -> (Vec<String>, bool) {
     let mut ranges = wrap(width);
-    if ranges.len() > 1
+    if mark_edges
+        && ranges.len() > 1
         && ranges.iter().any(|r| {
             let line = &literal[r.clone()];
             line.starts_with(' ') || line.ends_with(' ')
@@ -229,7 +235,7 @@ fn scope_lines(
             next = range.end;
             let line = &literal[range];
             line.char_indices()
-                .map(|(i, c)| if c == ' ' && (i == 0 || i + 1 == line.len()) { '␠' } else { c })
+                .map(|(i, c)| if mark_edges && c == ' ' && (i == 0 || i + 1 == line.len()) { '␠' } else { c })
                 .collect()
         })
         .collect();
@@ -252,7 +258,7 @@ fn scope_text(header: &str, save: &[String], exact: &[bool], width: f32, scale: 
         if exact.get(i) == Some(&true) {
             entry.push_str(" (this exact command only)");
         }
-        let (lines, fitted) = scope_lines(&entry, width, marker_w, |wrap_w| {
+        let (lines, fitted) = scope_lines(&entry, width, marker_w, true, |wrap_w| {
             text_layout(&entry, pal, pal.text, scale, wrap_w, NOTE_SIZE, false).line_ranges().collect()
         });
         complete &= fitted;
@@ -282,11 +288,13 @@ pub(super) struct WellLine {
 
 #[cfg(test)]
 pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) -> (Vec<WellLine>, bool) {
-    wrap_scope(resources, &[], width, p)
+    let (lines, complete, _) = wrap_scope(resources, &[], width, p);
+    (lines, complete)
 }
 
-/// Keep arguments and changes inside the same review ranges as the command and file names.
-fn wrap_scope(resources: &[String], preview: &[String], width: f32, p: &mut Painter) -> (Vec<WellLine>, bool) {
+/// Wrap previews alongside the resources, but require review only through the last resource.
+fn wrap_scope(resources: &[String], preview: &[String], width: f32, p: &mut Painter) -> (Vec<WellLine>, bool, usize) {
+    let mut resource_end = 0;
     let mut lines = Vec::new();
     let mut complete = width > 0.0;
     let marker_w = p.measure(Face::Mono, MONO_SIZE, "␠");
@@ -295,19 +303,23 @@ fn wrap_scope(resources: &[String], preview: &[String], width: f32, p: &mut Pain
         let (change, escaped) = if index >= resources.len()
             && let Some((sign @ ("+" | "−"), text)) = resource.split_once(' ')
         {
-            (sign.chars().next(), format!("{sign} {}", scope_literal(text)))
+            let trimmed = text.trim_end_matches(' ');
+            let mut code = format!("{sign} {}", escape_text(trimmed, true));
+            code.extend(std::iter::repeat_n('␠', text.len() - trimmed.len()));
+            (sign.chars().next(), code)
         } else {
             (None, scope_literal(resource))
         };
-        let (wrapped, fitted) = scope_lines(&escaped, width, marker_w, |wrap_w| {
+        let (wrapped, fitted) = scope_lines(&escaped, width, marker_w, change.is_none(), |wrap_w| {
             p.paragraph_lines_wrapped(Face::Mono, MONO_SIZE, wrap_w, &escaped, [0; 3], Wrap::Anywhere)
                 .into_iter()
                 .map(|line| line.range)
                 .collect()
         });
-        complete &= fitted;
+        let required = index < resources.len();
+        complete &= !required || fitted;
         for (i, text) in wrapped.into_iter().enumerate() {
-            complete &= p.measure(Face::Mono, MONO_SIZE, &text) <= width;
+            complete &= !required || p.measure(Face::Mono, MONO_SIZE, &text) <= width;
             let end = offset + text.chars().count();
             lines.push(WellLine {
                 content: offset..end,
@@ -317,8 +329,11 @@ fn wrap_scope(resources: &[String], preview: &[String], width: f32, p: &mut Pain
             });
             offset = end;
         }
+        if required {
+            resource_end = offset;
+        }
     }
-    (lines, complete)
+    (lines, complete, resource_end)
 }
 
 /// Summary of the measured well geometry for a permission card.
@@ -332,11 +347,13 @@ pub(super) struct WellMetrics {
     pub total_h: f32,
     pub overflow: bool,
     pub resource_count: usize,
+    pub resource_end: usize,
+    pub preview_count: usize,
 }
 
 pub(super) fn measure_well(perm: &PermissionAsk, inner_w: f32, expanded: bool, p: &mut Painter) -> WellMetrics {
     let text_w = inner_w - 2.0 * WELL_PAD_X - 8.0 - p.px();
-    let (lines, complete) = wrap_scope(&perm.resources, &perm.preview, text_w, p);
+    let (lines, complete, resource_end) = wrap_scope(&perm.resources, &perm.preview, text_w, p);
     let content_h = (lines.len().max(1) as f32) * WELL_LINE + 2.0 * WELL_PAD_Y;
     let max_h = if expanded { WELL_EXPANDED_H } else { WELL_COLLAPSED_H };
     let overflow = content_h > WELL_COLLAPSED_H + 0.5;
@@ -351,6 +368,8 @@ pub(super) fn measure_well(perm: &PermissionAsk, inner_w: f32, expanded: bool, p
         total_h,
         overflow,
         resource_count: perm.resources.len(),
+        resource_end,
+        preview_count: perm.preview.len(),
     }
 }
 
