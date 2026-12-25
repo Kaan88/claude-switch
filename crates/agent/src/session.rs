@@ -5032,6 +5032,29 @@ mod tests {
     }
 
     #[test]
+    fn no_news_skips_history_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "sonnet");
+        config.cwd = dir.path().to_owned();
+        config.claude_home = None;
+        config.wake = true;
+        let session = Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap();
+        let inner = &session.inner;
+        let checks = &inner.file.as_ref().unwrap().verification_calls;
+        let before = checks.load(Ordering::Relaxed);
+        {
+            // A newly opened tab is quiet. Make sure admission alone would check its file.
+            let mut state = inner.state.lock().unwrap();
+            state.quiet = false;
+            inner.wake_admission(&state).unwrap();
+        }
+        assert_eq!(checks.load(Ordering::Relaxed), before + 1);
+        assert!(!inner.has_news());
+        assert!(!session.will_wake_for_news());
+        assert_eq!(checks.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
     fn a_failed_stage_wakes_the_job_that_finished_during_it() {
         let dir = tempfile::tempdir().unwrap();
         let reply = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
