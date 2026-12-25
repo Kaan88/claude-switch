@@ -120,7 +120,7 @@ impl AppState {
             return;
         }
         let Some(session) = self.native_session(id) else { return };
-        let Some(_) = session.review_plan(revision) else {
+        if session.review_plan(revision).is_none() {
             self.toast("The plan changed or is still saving. Review it again.".into(), Instant::now());
             return;
         };
@@ -257,8 +257,8 @@ pub(super) struct Opening {
 pub(super) fn rows(mode: Option<NativeMode>) -> Vec<Item<u32>> {
     let row = |id, label: &str, of| Item::new(id, label).enabled(mode.is_some()).checked(mode == Some(of));
     let mut items = vec![
-        row(super::NATIVE_PLAN, "Plan: read files and prepare a plan", NativeMode::Plan),
         row(NATIVE_ASK, "Ask: changes and commands ask first", NativeMode::Ask).sep(),
+        row(super::NATIVE_PLAN, "Plan: read files and prepare a plan", NativeMode::Plan),
         row(NATIVE_EDITS, "Edits: file edits in this folder run without asking", NativeMode::Edits),
         row(NATIVE_OPEN, "Open: everything runs without asking", NativeMode::Open),
     ];
