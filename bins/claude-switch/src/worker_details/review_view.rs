@@ -1,4 +1,4 @@
-//! "Reviews and fixes" in the Workers tab's details: the findings of the change the selected job
+//! "Reviews and fixes" in worker details: the findings of the change the selected job
 //! made or reviewed, as one list, and two briefs to copy: a full review, and a check of the fixes.
 //! The list is core's (`bridge::reviews`). Switch starts no review, and never says a change may be
 //! merged.

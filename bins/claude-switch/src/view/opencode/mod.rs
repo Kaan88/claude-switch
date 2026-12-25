@@ -111,8 +111,9 @@ pub enum PaneEvent {
     Copy(String),
     Cut(String),
     OpenLink(String),
-    /// Show a worker job in the Workers tab.
+    /// Show a worker job in Details.
     WorkerJob(String, Option<PathBuf>),
+    OtherJobs,
     DiffComment(crate::opencode_chat::panels::DiffComment),
     Fork {
         prompt: String,
@@ -507,6 +508,7 @@ impl OpenCodePane {
         // Construction drains the first status before the tab selects native mode.
         // Preserve restored Task links even when no further event arrives.
         self.model.native_children = Some(self.status.panels.children.clone());
+        self.panel.sync_shells(&mut self.model, &self.status.panels);
     }
 
     pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {
@@ -666,6 +668,11 @@ impl OpenCodePane {
                         || self.status.native_model_unlisted != st.native_model_unlisted
                         || self.status.native_models_note != st.native_models_note;
                     let held = self.holds_messages();
+                    if st.panels.work.notice != self.status.panels.work.notice
+                        && let Some(reason) = st.panels.work.notice
+                    {
+                        self.composer.set_notice(reason);
+                    }
                     self.status = *st;
                     if held {
                         self.settle_target_notice();
@@ -674,6 +681,7 @@ impl OpenCodePane {
                         self.composer.refresh_model_picker(&self.status);
                     }
                     self.side_question.apply_usage(&mut self.status.panels.context);
+                    self.workers.set_dirs(&self.status.worker_dirs);
                     self.workers.want(&self.status.panels.workers, Instant::now());
                     self.workers.fill(&mut self.status.panels.workers);
                     self.panel.observe_order(&self.status.panels);
@@ -694,6 +702,10 @@ impl OpenCodePane {
                     changed = true;
                 }
             }
+        }
+        self.model.native_details(&self.status.details);
+        if self.panel.native && changed {
+            self.panel.sync_shells(&mut self.model, &self.status.panels);
         }
         self.sync_ime_surface(had_preedit);
         changed
@@ -1571,6 +1583,8 @@ impl OpenCodePane {
             composer_box,
             self.ui.motion.sending() || outgoing_rect.h > 0.0 || asks_rect.h > 0.0 || revert_rect.h > 0.0,
             hide_toggle_chip,
+            &self.model,
+            &self.folder,
             &self.status.panels,
             diff,
             bg_mouse,
@@ -1578,6 +1592,11 @@ impl OpenCodePane {
             motion,
         );
 
+        if self.window_focused
+            && let Some(request) = self.panel.read_shell(&self.model, &self.status.panels, now)
+        {
+            let _ = self.port.send(Command::Panel(request));
+        }
         // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu, panel modals.
         if let Some(menu) = &mut self.conv_menu {
             menu.draw_in(p, pal, area);
@@ -2630,8 +2649,19 @@ impl OpenCodePane {
 
     fn handle_panel_event(&mut self, event: PanelEvent) -> Option<PaneEvent> {
         match event {
+            PanelEvent::Detail(hit) => {
+                let side = self.panel.selected(&self.status.panels);
+                if let crate::view::chat::side::Activated::Stop(tool) =
+                    self.panel.shared.activate(&mut self.ui, &mut self.model, 0, side, hit)
+                    && let Some(request) = self.panel.stop_shell(tool, &self.model, &self.status.panels)
+                {
+                    let _ = self.port.send(Command::Panel(request));
+                }
+                Some(PaneEvent::Redraw)
+            }
             PanelEvent::None => None,
             PanelEvent::Redraw => Some(PaneEvent::Redraw),
+            PanelEvent::OtherJobs => Some(PaneEvent::OtherJobs),
             PanelEvent::WorkerJob(job, dir) => Some(PaneEvent::WorkerJob(job, dir)),
             PanelEvent::DiffComment(location) => Some(PaneEvent::DiffComment(location)),
             PanelEvent::Command(cmd) => {
@@ -3624,6 +3654,15 @@ impl OpenCodePane {
                     self.open_revert_for_item(item_id, now);
                     Some(PaneEvent::Redraw)
                 }
+                ui::Release::Shell(id) => {
+                    self.panel.open_tab(crate::view::chat::Side::Shells);
+                    self.panel.shared.select_shell(id, self.model.generation);
+                    Some(PaneEvent::Redraw)
+                }
+                ui::Release::ShellList => {
+                    self.panel.open_tab(crate::view::chat::Side::Shells);
+                    Some(PaneEvent::Redraw)
+                }
                 ui::Release::ViewChild(id) => self.handle_panel_event(PanelEvent::Command(Command::ViewChild(id))),
                 ui::Release::RunningWork(at) => {
                     self.list_running_work(at);
@@ -4262,6 +4301,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
             PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
             PaneEvent::OpenLink(url) => out.actions.push(HostAction::OpenLink(url)),
+            PaneEvent::OtherJobs => out.actions.push(HostAction::OtherJobs),
             PaneEvent::WorkerJob(job, dir) => out.actions.push(HostAction::ShowWorkerJob(job, dir)),
             PaneEvent::DiffComment(location) => out.actions.push(HostAction::DiffComment(location)),
             PaneEvent::Fork { prompt, draft } => out.actions.push(HostAction::Fork { prompt, draft }),
@@ -4762,6 +4802,43 @@ impl ChatPane for OpenCodePane {
         InputOutcome { handled: redraw, redraw, save, checkpoint_send: false, actions: self.session_actions(now) }
     }
 
+    fn agent_workers(&self) -> &[crate::opencode_chat::panels::WorkerRun] {
+        &self.status.panels.workers
+    }
+
+    fn show_worker_call(&mut self, job: &str) -> bool {
+        use claude_switch_core::transcript::ItemKind;
+        if !self.native || self.model.agent.is_some() || job.is_empty() {
+            return false;
+        }
+        let Some(run) = self.status.panels.workers.iter().find(|run| run.job == job && !run.call.is_empty()) else {
+            return false;
+        };
+        // A newer call can reuse the ID of an older launch outside the
+        // loaded page. Only the successful result identifies this job.
+        let mut calls = self.model.items.iter().filter_map(|(&at, item)| {
+            let ItemKind::Tool { id, state: claude_switch_core::transcript::ToolState::Ok, .. } = &item.kind else {
+                return None;
+            };
+            if id != &run.call {
+                return None;
+            }
+            let result = self.status.details.results.get(&at)?;
+            crate::opencode_chat::session::worker_runs::started_jobs(&result.text)
+                .iter()
+                .any(|(id, _)| id == job)
+                .then_some(at)
+        });
+        let Some(at) = calls.next() else { return false };
+        calls.next().is_none() && self.ui.jump_to_tool(&self.model, at)
+    }
+
+    fn worker_deadline(&self) -> Option<Instant> {
+        self.workers.deadline()
+    }
+    fn tick_workers(&mut self, now: Instant) {
+        self.workers.tick(now);
+    }
     fn deadline(&self) -> Option<Instant> {
         self.next_deadline()
     }

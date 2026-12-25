@@ -414,6 +414,8 @@ impl AgentSeen {
 }
 
 pub struct Model {
+    native_details: std::sync::Arc<claude_switch_core::transcript::Details>,
+    dirty_outputs: BTreeSet<ItemId>,
     pub(super) awaiting_monitors: bool,
     pub(super) running: RunningCounts,
     pub items: BTreeMap<ItemId, Item>,
@@ -627,6 +629,8 @@ impl Model {
             replaced: Default::default(),
             outputs: Default::default(),
             output_list: Vec::new(),
+            native_details: Default::default(),
+            dirty_outputs: Default::default(),
             shells: Vec::new(),
             root_shells: Vec::new(),
             mcp_tasks: Vec::new(),
@@ -805,7 +809,9 @@ impl Model {
                 }
                 Event::Markdown(..) => continue,
                 Event::Files(view, files) if self.links.as_ref().is_some_and(|l| l.view == view) => {
+                    self.dirty_outputs.extend(files.iter().map(|(id, _)| *id));
                     self.take_files(files);
+                    self.native_details(&self.native_details.clone());
                     self.revision += 1;
                 }
                 Event::Files(..) => continue,
@@ -833,6 +839,43 @@ impl Model {
         }
         changed
     }
+    /// One streamed piece must not search the entire transcript for links again.
+    pub(super) fn native_details(&mut self, details: &Arc<claude_switch_core::transcript::Details>) {
+        if !self.in_memory {
+            return;
+        }
+        if !Arc::ptr_eq(details, &self.native_details) {
+            self.tasks.clone_from(&details.tasks);
+            self.dirty_outputs.extend(
+                self.native_details
+                    .results
+                    .keys()
+                    .chain(details.results.keys())
+                    .filter(|id| self.native_details.results.get(id) != details.results.get(id))
+                    .copied(),
+            );
+            self.native_details = details.clone();
+            self.revision += 1;
+        }
+        let mut changed = false;
+        for id in std::mem::take(&mut self.dirty_outputs) {
+            let next = self
+                .items
+                .get(&id)
+                .map(|item| outputs::collect(id, item, details.results.get(&id), self.files.get(&id)))
+                .unwrap_or_default();
+            if next.is_empty() {
+                changed |= self.outputs.remove(&id).is_some();
+            } else if self.outputs.get(&id) != Some(&next) {
+                self.outputs.insert(id, next);
+                changed = true;
+            }
+        }
+        if changed {
+            self.output_list = outputs::latest(&self.outputs);
+        }
+    }
+
     fn take_files(&mut self, changed: Vec<(ItemId, Files)>) {
         for (id, files) in changed {
             if files.is_empty() {
@@ -1073,9 +1116,7 @@ impl Model {
             return None;
         }
         match &self.items.get(&id)?.kind {
-            ItemKind::Prompt { uuid: Some(uuid), synthetic: false, queued: false, .. } if !uuid.is_empty() => {
-                Some(uuid)
-            }
+            ItemKind::Prompt { uuid: Some(uuid), synthetic: false, .. } if !uuid.is_empty() => Some(uuid),
             ItemKind::Assistant { thought: false, .. } => {
                 let message = self.native_message_ids.get(&id)?;
                 let fallback = message.strip_prefix("native-").is_some_and(|n| n.parse::<u64>().is_ok());
@@ -1137,6 +1178,8 @@ impl Model {
             replaced: Default::default(),
             outputs: Default::default(),
             output_list: Vec::new(),
+            native_details: Default::default(),
+            dirty_outputs: Default::default(),
             shells: Vec::new(),
             root_shells: Vec::new(),
             mcp_tasks: Vec::new(),
@@ -1183,6 +1226,7 @@ impl Model {
         self.hidden_replies.clear();
         self.tag_slots.clear();
         self.items = items.into_iter().filter_map(|(id, item)| self.visible_item(id, item)).collect();
+        self.dirty_outputs.extend(self.outputs.keys().chain(self.items.keys()).copied());
         self.refer_all();
         self.groups = group(&self.items);
         self.revision += 1;
@@ -1214,6 +1258,7 @@ impl Model {
         }
         let old = std::mem::replace(&mut self.streaming, ids.iter().copied().collect());
         for id in old.symmetric_difference(&self.streaming).copied().collect::<Vec<_>>() {
+            self.dirty_outputs.insert(id);
             if let Some(item) = self.items.remove(&id).or_else(|| self.hidden_replies.remove(&id))
                 && let Some(entry) = self.visible_item(id, item)
             {
@@ -1238,6 +1283,7 @@ impl Model {
         if self.items.get(&id) == Some(&item) {
             return;
         }
+        self.dirty_outputs.insert(id);
         let Some((_, item)) = self.visible_item(id, item) else {
             if self.items.remove(&id).is_some() {
                 self.refer(id, None);
@@ -1269,6 +1315,7 @@ impl Model {
         self.hidden_replies.remove(&id);
         self.tag_slots.remove(&id);
         let removed = self.items.remove(&id)?;
+        self.dirty_outputs.insert(id);
         self.refer(id, None);
         if !refs(&removed).is_empty() {
             self.forget_pictures(id);
@@ -1906,6 +1953,35 @@ mod tests {
     use super::*;
     use claude_switch_core::transcript::ToolState;
     use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn native_result_pictures_are_outputs_until_their_call_is_removed() {
+        let id = ItemId { offset: 3, block: 0 };
+        let mut model = Model::in_memory();
+        let item = Item {
+            timestamp: None,
+            kind: ItemKind::Tool {
+                id: "p".into(),
+                name: "Read".into(),
+                summary: "picture".into(),
+                state: ToolState::Ok,
+                file_path: None,
+                duration_ms: Some(20),
+                pictures: vec![Picture::inline("image/png", vec![1])],
+                card: None,
+                denial: None,
+                subagent: None,
+            },
+        };
+        let details = Arc::default();
+        model.set_items([(id, item)]);
+        model.native_details(&details);
+        assert_eq!(model.outputs[&id].len(), 1);
+        assert_eq!(model.output_list.len(), 1);
+        model.remove_item(id);
+        model.native_details(&details);
+        assert!(model.output_list.is_empty());
+    }
 
     #[test]
     fn a_tool_row_names_its_file_and_the_folders_its_command_and_result_print() {

@@ -101,7 +101,7 @@ pub fn list(d: &Detected) -> Vec<Piece> {
             "Handover notes by a model of your choice.",
             "Optional: handover notes are written by Claude.",
         ),
-        piece("claude-workers", &d.workers, "Workers and the Workers tab.", "Optional: no Workers tab and no workers."),
+        piece("claude-workers", &d.workers, "Background jobs in Agents.", "Optional: no background worker jobs."),
         piece("Node.js", &d.node, "Runs claude-workers.", "Needed by claude-workers only: workers cannot run."),
         piece(
             "Codex CLI",
@@ -216,7 +216,7 @@ mod tests {
         assert_eq!(desktop.state, "Not found");
         assert!(!desktop.ok && desktop.help.contains("greyed out"), "{}", desktop.help);
         assert_eq!(row(&rows, "OpenCode").state, "Found");
-        assert!(row(&rows, "claude-workers").help.contains("no Workers tab"));
+        assert!(row(&rows, "claude-workers").help.contains("no background worker jobs"));
         assert_eq!(row(&rows, "Node.js").state, "Looking\u{2026}");
         assert!(row(&rows, "Codex CLI").help.starts_with("GPT workers"));
         assert!(row(&rows, "Switch plugin").help.contains("Switch's own dialog"));

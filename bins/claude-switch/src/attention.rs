@@ -621,7 +621,10 @@ impl AppState {
         self.deferred_toasts_present(cx);
         let mode = self.config.notifications.attention;
         let now = cx.now();
-        let present = cx.focused() && !self.notifications.hidden && cx.window().is_minimized() != Some(true);
+        let present = !self.tabs.workers_shown()
+            && cx.focused()
+            && !self.notifications.hidden
+            && cx.window().is_minimized() != Some(true);
         let mut samples = Vec::new();
         let mut sampled_bells = Vec::new();
         if self.notifications.watched_bells.is_some()

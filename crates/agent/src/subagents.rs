@@ -12,6 +12,7 @@
 //! lists its children and opens them, to read.
 
 use std::path::PathBuf;
+mod panel;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 

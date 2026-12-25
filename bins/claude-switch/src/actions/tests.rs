@@ -693,3 +693,24 @@ fn a_settled_opening_waits_while_a_dialog_is_over_the_window_and_keeps_its_folde
     assert!(app.release_held_open(Instant::now()));
     assert!(app.held_open.is_empty());
 }
+
+#[test]
+fn agents_other_jobs_can_scan_and_return_to_sessions_without_any_chat() {
+    let mut app = AppState::new(crate::source::Source::Demo, None, Default::default());
+    app.workers = crate::worker_details::WorkerDetails::demo();
+    app.main_menu(Rect::default());
+    let (_, menu) = app.menu.take().unwrap();
+    let item = menu.items.iter().find(|item| item.label == "Agents › Other jobs").expect("jobs without a chat");
+    app.command(Instant::now(), item.id, None);
+    assert!(app.tabs.workers_shown());
+    assert!(!app.tabs.strip_shown());
+    let start = Instant::now();
+    while !app.workers.scanned {
+        assert!(start.elapsed().as_secs() < 10, "opening Other jobs starts a scan");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        app.take_workers();
+    }
+    assert!(app.workers.jobs.iter().any(|job| job.pending()));
+    app.workers_activate(crate::state::Target::WorkerBack);
+    assert!(app.tabs.is_empty() && !app.tabs.workers_shown());
+}

@@ -69,6 +69,46 @@ fn a_text_that_only_names_a_key_is_kept_and_one_with_a_value_is_hidden() {
 }
 
 #[test]
+fn worker_replies_keep_documentation_and_public_urls() {
+    for line in [
+        "Install https://www.npmjs.com/package/@scope/x",
+        "See https://example.org?contact=user@example.com",
+        "See https://example.org#@anchor",
+        "Check the `Authorization:` header, `Bearer` scheme and `password=` option.",
+        "Bearer authentication is optional.",
+        "Authorization:",
+        "The command requires password=",
+    ] {
+        assert_eq!(finished_reply(line, &State::Done).as_deref(), Some(line), "{line}");
+    }
+}
+
+#[test]
+fn worker_replies_hide_credentials_without_losing_surrounding_lines() {
+    for line in [
+        "git clone https://user:pass@example.org/repo",
+        "https://token@example.org",
+        "Bearer private-token",
+        "password=hidden",
+        "password = 'with spaces'",
+        "api_key=hidden",
+        "sk-private-credential",
+    ] {
+        let reply = format!("before\n{line}\n  after\n");
+        assert_eq!(finished_reply(&reply, &State::Done).as_deref(), Some("before\n[key removed]\n  after\n"), "{line}");
+    }
+    for block in [
+        "-----BEGIN PRIVATE KEY-----\nhidden\n-----END PRIVATE KEY-----",
+        "Authorization: Bearer\n  hidden",
+        "api_key =\n  hidden",
+    ] {
+        let reply = format!("before\n{block}\nafter");
+        let safe = finished_reply(&reply, &State::Done).unwrap();
+        assert!(safe.starts_with("before\n") && safe.ends_with("\nafter") && !safe.contains("hidden"), "{safe}");
+    }
+}
+
+#[test]
 fn the_job_files_texts_are_one_bounded_line_without_control_characters() {
     let t = TempDir::new("bridge-plain");
     let long = format!("C:\\work\\{}", "d".repeat(5_000));
@@ -1372,5 +1412,168 @@ fn scanner_job_read_and_log_tail_enforce_size_cap_and_reject_symlinks() {
     if made_log.is_ok() {
         let mut tail = Tail::new(&link_log);
         assert!(tail.read().is_err());
+    }
+}
+
+#[test]
+fn only_finished_bridge_jobs_keep_a_bounded_multiline_reply() {
+    let job = |status: &str, reply: Value| {
+        let text = state("job_a_1", status, json!({"reply":reply,"result":"unrelated","output":"do not use"}));
+        Job::parse("job_a_1", text.as_bytes(), Path::new("state"), 1).unwrap()
+    };
+    for status in ["done", "failed", "timeout", "cancelled"] {
+        let saved = job(status, json!("summary\r\n    line\t2\u{1b}"));
+        assert_eq!(saved.reply.as_deref(), Some("summary\n    line\t2 "));
+        assert!(!format!("{saved:?}").contains("summary"));
+    }
+    for status in ["running", "queued", "unknown"] {
+        assert!(job(status, json!("incomplete")).reply.is_none());
+    }
+    for invalid in [Value::Null, json!(" \n\t"), json!({"text":"other"}), json!(["other"]), json!("λ".repeat(20_001))]
+    {
+        assert!(job("done", invalid).reply.is_none());
+    }
+    let text = "λ".repeat(20_000);
+    assert_eq!(job("done", json!(text)).reply.as_deref(), Some(text.as_str()));
+    let sensitive = job("done", json!("summary\nAuthorization: Bearer hunter"));
+    assert_eq!(sensitive.reply.as_deref(), Some("summary\n[key removed]"));
+    let large = state("job_a_1", "done", json!({"reply":"ok","padding":"x".repeat(MAX_JOB_FILE)}));
+    assert!(Job::parse("job_a_1", large.as_bytes(), Path::new("state"), 1).is_none());
+}
+
+#[test]
+fn worker_credentials_in_split_headers_and_shell_quotes_are_hidden() {
+    for credentials in [
+        "Authorization:  Bearer\n  opaque-secret",
+        "Authorization:\tBearer\n  x",
+        "Authorization : \t Bearer \n  y",
+        r#"export "password="hidden"#,
+        r#"export "password="z"#,
+        "export 'password='q",
+    ] {
+        let reply = format!("before\n{credentials}\nafter");
+        let safe = finished_reply(&reply, &State::Done).unwrap();
+        assert_eq!(safe, format!("before\n{}after", "[key removed]\n".repeat(credentials.lines().count())));
+    }
+    for docs in [r#"Look for "password=" in the logs"#, "Check 'Authorization:' syntax", "Use `password=` here"] {
+        assert_eq!(finished_reply(docs, &State::Done).as_deref(), Some(docs));
+    }
+}
+
+#[test]
+fn worker_masks_indented_authorization_continuations_for_any_scheme() {
+    for header in [
+        "Authorization: Basic dXNlcjpwYXNz",
+        "Authorization: Basic",
+        "authorization: Digest abc",
+        "Authorization : Sample",
+    ] {
+        let reply = format!("public\n{header}\n  made-up\n\tsecond-part\nvisible");
+        assert_eq!(
+            finished_reply(&reply, &State::Done).unwrap(),
+            format!("public\n{}visible", "[key removed]\n".repeat(3))
+        );
+    }
+}
+
+#[test]
+fn worker_masks_key_values_after_block_or_shell_continuations() {
+    for key in ["api_key: |", "access_token: >", "export API_KEY=\\", "password=\\"] {
+        let reply = format!("before\n{key}\n  made-up\nvisible");
+        let safe = finished_reply(&reply, &State::Done).unwrap();
+        assert!(safe.starts_with("before\n") && safe.ends_with("\nvisible") && !safe.contains("made-up"));
+    }
+}
+
+#[test]
+fn worker_masks_a_random_value_after_bearer_token() {
+    for line in ["bearer token eyJmadeUpForTestingOnly.ZZZ.XXX", "Bearer token example78942"] {
+        assert_eq!(redact_worker_text(line), GONE);
+    }
+    assert_eq!(redact_worker_text("Use a bearer token for access."), "Use a bearer token for access.");
+}
+
+#[test]
+fn worker_masks_passwords_with_raw_url_delimiters() {
+    for separator in ["/", "?", "#"] {
+        let url = format!("postgres://app:made{separator}up@host/db");
+        assert_eq!(redact_worker_text(&url), GONE);
+    }
+    for url in ["https://example.org:8443/package/@scope/x", "https://[::1]:8080/user/@profile"] {
+        assert_eq!(redact_worker_text(url), url);
+    }
+}
+
+#[test]
+fn worker_keeps_public_ssh_git_links_readable() {
+    let url = "ssh://git@github.com/example/demo.git";
+    assert_eq!(redact_worker_text(url), url);
+    assert_eq!(redact_worker_text("ssh://git:made-up@example.org/demo"), GONE);
+    assert_eq!(redact_worker_text("https://git@example.org/demo"), GONE);
+}
+
+#[test]
+fn worker_block_keeps_markdown_table_rows() {
+    let reply = "| field | rule |\n| --- | --- |\n| password | required |\n| username | optional |";
+    assert_eq!(redact_worker_text(reply), reply);
+}
+
+#[test]
+fn worker_block_keeps_html_after_a_password_field() {
+    let reply = "<form>\n  <input type=\"password\">\n  <button>Sign in</button>\n</form>";
+    assert_eq!(redact_worker_text(reply), reply);
+}
+
+#[test]
+fn worker_block_keeps_sibling_headers_and_the_rest_of_the_example() {
+    let reply =
+        "  headers:\n    Authorization: Basic\n      made-up\n      second-part\n    Accept: text/plain\n  send()";
+    assert_eq!(
+        redact_worker_text(reply),
+        "  headers:\n[key removed]\n[key removed]\n[key removed]\n    Accept: text/plain\n  send()"
+    );
+}
+
+#[test]
+fn worker_block_keeps_text_under_a_quoted_header_name() {
+    for marker in ["`Authorization:`", "'Authorization:'", "\"Authorization:\""] {
+        let reply = format!("Look for {marker} in this example\n  Keep this line.");
+        assert_eq!(redact_worker_text(&reply), reply);
+    }
+}
+
+#[test]
+fn worker_block_masks_stripped_literal_values() {
+    let safe = redact_worker_text("api_key: |-\n  made-up\n  second-part\nvisible");
+    assert!(safe.ends_with("\nvisible") && !safe.contains("made-up") && !safe.contains("second-part"));
+}
+
+#[test]
+fn worker_block_masks_stripped_folded_values() {
+    let safe = redact_worker_text("password: >-\n  made-up\n  second-part\nvisible");
+    assert!(safe.ends_with("\nvisible") && !safe.contains("made-up") && !safe.contains("second-part"));
+}
+
+#[test]
+fn worker_block_accepts_only_the_continuation_marker_after_an_option() {
+    let safe = redact_worker_text("run --password \\\n  made-up\nvisible");
+    assert!(safe.ends_with("\nvisible") && !safe.contains("made-up"));
+    let table = "| run | use --api-key |\n| next | row |";
+    assert_eq!(redact_worker_text(table), table);
+    assert!(!redact_worker_text("PGPASSWORD=\\\n  made-up\nvisible").contains("made-up"));
+    let docs = "run --password help |\n  sort";
+    assert_eq!(redact_worker_text(docs), docs);
+}
+
+#[test]
+fn worker_block_distinguishes_quoted_markers_from_folded_headers() {
+    for header in ["Proxy-Authorization: Basic", "curl -H 'Authorization: Bearer", "Authorization: |"] {
+        let reply = format!("  {header}\n    made-up\n  Accept: text/plain");
+        let safe = redact_worker_text(&reply);
+        assert!(!safe.contains("made-up") && safe.ends_with("\n  Accept: text/plain"), "{header}");
+    }
+    for header in ["Authorization: Bearer", "Authorization:", "Authorization: |"] {
+        let reply = format!("  {header}\n  Accept: text/plain");
+        assert!(redact_worker_text(&reply).ends_with("\n  Accept: text/plain"), "{header}");
     }
 }

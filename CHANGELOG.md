@@ -7,6 +7,9 @@
 - Idle native tabs skip the history check when no background news is waiting.
 
 - Native Undo and Redo leave a redirected folder alone even when two names look identical. Writes to a link whose target name cannot be saved now stop safely.
+- Open worker output and usage from **Agents** inside the chat. The separate Workers tab is gone. Finished jobs in hidden native chats stop blocking restart, and workers from approved project bridges can use their own state folders.
+- Running commands show elapsed time in both kinds of chat. Native Details includes session files, outputs and shell controls.
+
 - Native chats now show full message rows, linked file names and approval previews. Use **Rewind** on a prompt or **Branch** on a prompt or saved answer. In either kind of chat, hover over the marks on the right to preview messages.
 
 - Settings opens on General and lets you search across pages. Claude and native tabs have separate groups.

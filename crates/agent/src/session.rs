@@ -663,6 +663,7 @@ pub(crate) struct Submission {
     /// The work that a notice of the running program tells of ([`Session::send_notice`]).
     tells: Vec<String>,
     /// May steer a running turn, but cannot take this goal's place at idle.
+    queued: bool,
     after_goal: Option<u64>,
 }
 
@@ -681,6 +682,9 @@ impl Submission {
     pub(crate) fn message(&self, text: String) -> Message {
         let mut message = self.prompt.message(text);
         message.id = Some(self.id.clone());
+        if self.queued {
+            message.metadata.set_operation_note("native", "queued", true.into());
+        }
         if self.own {
             message.metadata.set_operation_note("background", "own", serde_json::json!(true));
         }
@@ -3147,6 +3151,7 @@ impl Session {
             id: id.clone(),
             prompt: notice.into(),
             pastes: Vec::new(),
+            queued: false,
             after_goal: None,
             tells,
         });
@@ -3158,7 +3163,15 @@ impl Session {
     pub fn send_after_ends(&self, id: String, prompt: impl Into<Prompt>) -> Option<bool> {
         let own = self.inner.caller == Caller::Parent;
         self.sent_when(
-            Submission { own, id, prompt: prompt.into(), pastes: Vec::new(), after_goal: None, tells: Vec::new() },
+            Submission {
+                own,
+                id,
+                prompt: prompt.into(),
+                pastes: Vec::new(),
+                queued: false,
+                after_goal: None,
+                tells: Vec::new(),
+            },
             When::EndsRead,
         )
     }
@@ -3170,6 +3183,7 @@ impl Session {
             id,
             prompt: prompt.into(),
             pastes: Vec::new(),
+            queued: false,
             after_goal: None,
             tells: Vec::new(),
         })
@@ -3182,6 +3196,7 @@ impl Session {
             id,
             prompt: prompt.into(),
             pastes: Vec::new(),
+            queued: false,
             after_goal: None,
             tells: Vec::new(),
         })
@@ -3239,6 +3254,7 @@ impl Session {
                 id,
                 prompt: prompt.into(),
                 pastes,
+                queued: false,
                 after_goal: None,
                 tells: Vec::new(),
             },
@@ -3255,7 +3271,8 @@ impl Session {
         pastes: Vec<std::ops::Range<usize>>,
         goal: u64,
     ) -> Result<Option<bool>, ActionError> {
-        let submission = Submission { own: true, id, prompt, pastes, tells: Vec::new(), after_goal: Some(goal) };
+        let submission =
+            Submission { own: true, id, prompt, pastes, tells: Vec::new(), queued: false, after_goal: Some(goal) };
         self.submit_inner(submission, None, When::Always)
     }
 
@@ -3293,7 +3310,15 @@ impl Session {
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
         self.submit(
-            Submission { own: false, id, prompt: prompt.into(), pastes, after_goal: None, tells: Vec::new() },
+            Submission {
+                own: false,
+                id,
+                prompt: prompt.into(),
+                pastes,
+                queued: false,
+                after_goal: None,
+                tells: Vec::new(),
+            },
             confirmed,
         )
     }
@@ -3314,7 +3339,15 @@ impl Session {
 
     fn automatic_prompt(&self, when: When, id: String, mut prompt: Prompt) -> bool {
         prompt.text = self.mask_text(&prompt.text);
-        let submission = Submission { id, prompt, own: false, pastes: Vec::new(), after_goal: None, tells: Vec::new() };
+        let submission = Submission {
+            id,
+            prompt,
+            own: false,
+            pastes: Vec::new(),
+            queued: false,
+            after_goal: None,
+            tells: Vec::new(),
+        };
         self.submit_inner(submission, None, when).is_ok_and(Option::unwrap_or_default)
     }
 
@@ -3329,6 +3362,10 @@ impl Session {
     /// Called by the opening worker before publishing a saved-key tab.
     pub fn prepare_credentials(&self) -> Result<Config, String> {
         self.inner.prepare()
+    }
+
+    pub fn worker_state_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.inner.config.shared_mcp.as_ref().map(|m| m.worker_state_dirs()).unwrap_or_default()
     }
 
     pub fn mask_revision(&self) -> usize {
@@ -3408,6 +3445,8 @@ impl Session {
             self.inner.bash_approvals().held().clear_turn_refusals();
         }
         if state.running {
+            let mut submission = submission;
+            submission.queued = true;
             state.queue.push_back(submission);
             return Ok(Some(true));
         }
@@ -3416,6 +3455,8 @@ impl Session {
         let submission = if idle_only && state.pending_goals > 0 {
             submission
         } else if let Some(first) = state.queue.pop_front() {
+            let mut submission = submission;
+            submission.queued = true;
             state.queue.push_back(submission);
             first
         } else {
@@ -3599,7 +3640,11 @@ impl Session {
             Answer::Reject | Answer::RejectWith(_) | Answer::Error(_) | Answer::Unanswered => Permission::DenyOnce,
             Answer::Reply(_) => Permission::AllowOnce,
         };
-        let mut saved = self.inner.store.append(confirmation_response_message(id, permission));
+        let mut confirmation = confirmation_response_message(id, permission);
+        if matches!(effective_answer, Answer::Reject | Answer::RejectWith(_)) {
+            confirmation.metadata.set_operation_note("native", "refused", id.into());
+        }
+        let mut saved = self.inner.store.append(confirmation);
         // The reason or reply is the call's result, so the approval step and the tool step have
         // nothing left to do for it.
         let result = match &effective_answer {
@@ -3857,6 +3902,7 @@ impl Session {
             let inner = self.inner.clone();
             crate::runtime::get().spawn(async move {
                 inner.close_asks().await;
+                inner.mark_interrupted();
                 inner.finish(End::Stopped, None);
             });
         }
@@ -4189,14 +4235,26 @@ impl Session {
         self.inner.redactor()
     }
 
-    /// The conversation as the window shows it.
+    /// Conversation messages, without display-only interruption markers.
     pub fn shown(&self) -> Vec<crate::shown::Shown> {
+        self.messages_for_display(true)
+    }
+
+    /// Transcript rows include stop markers. A marker neither answers a prompt
+    /// nor tells the model that a background job finished.
+    pub fn transcript_rows(&self) -> Vec<crate::shown::Shown> {
         self.shown_with_pictures(true)
     }
 
     /// The text of the displayed conversation. Its pictures are named, without copies of their data.
     pub fn shown_text(&self) -> Vec<crate::shown::Shown> {
-        self.shown_with_pictures(false)
+        self.messages_for_display(false)
+    }
+
+    fn messages_for_display(&self, pictures: bool) -> Vec<crate::shown::Shown> {
+        let mut messages = self.shown_with_pictures(pictures);
+        messages.retain(|row| !row.trace.interrupted);
+        messages
     }
 
     fn shown_with_pictures(&self, pictures: bool) -> Vec<crate::shown::Shown> {
@@ -4230,6 +4288,7 @@ impl Session {
                     false
                 }
             };
+            keys.json(&mut item.trace.patch);
             match &mut item.kind {
                 Prompt(t) => {
                     if mask(t) {
@@ -5039,6 +5098,17 @@ impl Inner {
         }
     }
 
+    fn mark_interrupted(&self) {
+        if self.state.lock().unwrap().closed {
+            return;
+        }
+        // UI-only. Never inject a synthetic prompt into the model's context.
+        let mut marker = Message::assistant().with_generated_id_if_missing();
+        marker.metadata.agent_visible = false;
+        marker.metadata.set_operation_note("native", "interrupted", true.into());
+        let _ = self.store.append(marker);
+    }
+
     async fn turns(self: &Arc<Self>, mut cancel: CancellationToken) {
         loop {
             let Some(end) = self.turn(cancel.clone()).await else {
@@ -5052,6 +5122,9 @@ impl Inner {
                 self.close_asks().await;
             }
 
+            if end == End::Stopped {
+                self.mark_interrupted();
+            }
             if let Some(routing) = &self.config.chatgpt_turn {
                 routing.clear();
             }
@@ -5938,6 +6011,7 @@ mod tests {
 }
 
 mod keys;
+mod panel;
 mod reload;
 mod unanswered;
 

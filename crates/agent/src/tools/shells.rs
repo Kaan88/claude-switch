@@ -441,6 +441,8 @@ pub enum Ending {
 /// One piece of background work as the Shells panel shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShellInfo {
+    /// Tool call that launched this entry.
+    pub call: String,
     pub id: String,
     /// The call's description, else the command.
     pub title: String,
@@ -1492,6 +1494,7 @@ impl Shells {
             .iter()
             .filter(|b| !b.is_agent() && b.visible_to(owner))
             .map(|b| ShellInfo {
+                call: b.call().to_owned(),
                 id: b.id().to_owned(),
                 title: b.title(),
                 is_call: b.is_call(),

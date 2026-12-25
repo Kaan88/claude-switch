@@ -2449,6 +2449,7 @@ fn opencode_preserves_background_running_slash_catalog_and_ctrl_shift_c() {
             dir: PathBuf::new(),
             state: claude_switch_core::bridge::State::Running,
             session: None,
+            reply: None,
             review: None,
             owner_gone: false,
             started_ms: 0,

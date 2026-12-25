@@ -1,4 +1,4 @@
-//! "Usage" in the Workers tab's details: what the selected job used, its session and its branch,
+//! "Usage" in worker details: what the selected job used, its session and its branch,
 //! side by side. The counting is core's (`bridge::ledger`): it runs on a worker thread a little at
 //! a time, and the numbers are the workers' own reports. What they leave out is said under them.
 

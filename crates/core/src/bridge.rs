@@ -11,7 +11,7 @@
 //! the run passed one or the worker defines one;
 //! bridge 0.6.0 also writes it for a runner default alongside `effortDefault: true`),
 //! `lastTool`, `inFlight` (`{label, since}` or null), `waiting` (why it is queued), `childPid` (the
-//! worker process it started), `lastEvent`. A job whose owner has exited stays `running` or
+//! worker process it started), `lastEvent`, `reply` (the final text). A job whose owner has exited stays `running` or
 //! `queued` in its file; the bridge then calls it lost, and so does Switch ("owner gone").
 //!
 //! A bridge started with `WORKERS_STATE_DIR` writes to that folder instead (OpenCode's
@@ -27,6 +27,7 @@ pub mod process;
 pub mod reviews;
 pub mod usage;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -174,7 +175,7 @@ impl WorkerCall {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Job {
     pub id: String,
     pub label: Option<String>,
@@ -208,8 +209,17 @@ pub struct Job {
     pub saved_ms: u64,
     /// The job's event stream: `<id>.jsonl` beside the state, never a path the file names.
     pub log: PathBuf,
+    /// A finished job's bounded plain-text reply. Mask known keys before displaying it.
+    pub reply: Option<String>,
     /// The list of findings its reply ends with, when it reviewed a change.
     pub review: Option<std::sync::Arc<reviews::Review>>,
+}
+
+// Jobs are also nested in debug-printable snapshots. Never print a reply or its findings.
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job").field("id", &self.id).field("state", &self.state).finish_non_exhaustive()
+    }
 }
 
 impl Job {
@@ -247,6 +257,9 @@ impl Job {
 
     /// Reads a state file's JSON. `None` when it is not a job's state.
     pub fn parse(id: &str, bytes: &[u8], dir: &Path, saved_ms: u64) -> Option<Self> {
+        if bytes.len() > MAX_JOB_FILE {
+            return None;
+        }
         let v: Value = serde_json::from_slice(bytes).ok()?;
         if str_field(&v, "id") != Some(id) {
             return None;
@@ -259,6 +272,7 @@ impl Job {
         let state = State::parse(str_field(&v, "status").unwrap_or(""));
         Some(Self {
             id: id.to_owned(),
+            reply: str_field(&v, "reply").and_then(|text| finished_reply(text, &state)),
             review: reviews::in_reply(str_field(&v, "reply"), &state),
             label: text("label"),
             worker: text("worker"),
@@ -320,25 +334,182 @@ fn value_follows(text: &str, start: usize, end: usize) -> bool {
     })
 }
 
-/// A worker may quote provider credentials in a finding or its evidence. Drop the entire
-/// field before clipping or storing any part of it, even when no native tab holds that key.
+/// Check a worker's finding or evidence before clipping or storing any part of it.
 fn protected(text: &str, max: usize) -> String {
-    let lower = text.to_ascii_lowercase();
-    let sensitive = ["authorization:", "bearer ", "password=", "github_pat_", "ghp_", "gho_", "-----begin "];
-    // A finding may be about these: naming one gives nothing away.
-    let names = ["api_key", "apikey", "api-key", "access_token", "refresh_token"];
-    let given = |name: &&str| lower.match_indices(*name).any(|(at, _)| value_follows(text, at, at + name.len()));
-    let key = lower
+    plain(&redact_worker_text(text), max)
+}
+
+/// Only the bridge's final reply is a result. Ignore malformed overlong values instead
+/// of retaining a fragment that could cut a key in half. Keep indentation and newlines.
+fn finished_reply(text: &str, state: &State) -> Option<String> {
+    if !matches!(state, State::Done | State::Failed | State::Cancelled | State::TimedOut)
+        || text.chars().nth(20_000).is_some()
+    {
+        return None;
+    }
+    let clean: String = text
+        .replace("\r\n", "\n")
+        .chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => ' ',
+            _ => c,
+        })
+        .collect();
+    if clean.trim().is_empty() {
+        return None;
+    }
+    Some(redact_worker_text(&clean).into_owned())
+}
+
+/// A URL can carry a password or access token before its host. An @ in a package
+/// path, query or fragment is ordinary content.
+fn url_credentials(text: &str) -> bool {
+    text.match_indices("://").any(|(at, separator)| {
+        let rest = &text[at + separator.len()..];
+        let word = rest.split(char::is_whitespace).next().unwrap_or("");
+        let authority = word.split(['/', '?', '#']).next().unwrap_or("");
+        if let Some((user, _)) = authority.rsplit_once('@') {
+            let scheme = text[..at].rsplit(|c: char| !c.is_ascii_alphanumeric() && !"+-.".contains(c)).next();
+            return !user.is_empty() && (scheme != Some("ssh") || user != "git");
+        }
+        // An unescaped delimiter can split a password before its @. A real host
+        // can only have digits after its port colon. Skip the colons of IPv6.
+        let host = authority.strip_prefix('[').and_then(|s| s.split_once(']')).map_or(authority, |(_, suffix)| suffix);
+        word.contains('@') && host.split_once(':').is_some_and(|(_, port)| !port.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
+
+const KEY_NAMES: [&str; 5] = ["api_key", "apikey", "api-key", "access_token", "refresh_token"];
+
+fn credential_line(line: &str) -> bool {
+    if url_credentials(line) || ["github_pat_", "ghp_", "gho_"].iter().any(|prefix| line.contains(prefix)) {
+        return true;
+    }
+    let key = line
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
         .any(|word| (word.starts_with("sk-") || word.starts_with("aiza")) && word.len() >= 8);
-    if key
-        || sensitive.iter().any(|needle| lower.contains(needle))
-        || names.iter().any(given)
-        || lower.split_whitespace().any(|w| w.contains("://") && w.contains('@'))
+    if key || KEY_NAMES.iter().any(|name| line.match_indices(name).any(|(i, _)| value_follows(line, i, i + name.len())))
     {
-        return GONE.into();
+        return true;
     }
-    plain(text, max)
+    for (name, delimiter) in [("authorization", ':'), ("password", '=')] {
+        for (i, _) in line.match_indices(name) {
+            let rest = &line[i + name.len()..];
+            let Some(value) = rest.trim_start().strip_prefix(delimiter) else { continue };
+            let value = value.trim_start();
+            // A quoted marker such as `password=` is documentation. A quoted
+            // value such as password='hunter' is still a credential.
+            if let Some(quote @ ('`' | '\'' | '"')) = line[..i].chars().next_back()
+                && let Some(after) = value.strip_prefix(quote)
+                && (after.is_empty()
+                    || after.starts_with(char::is_whitespace)
+                    || matches!(after, "." | "," | ";" | ")"))
+            {
+                continue;
+            }
+            if value.is_empty() || matches!(value, "," | ";" | ")" | ".") {
+                continue;
+            }
+            if name == "authorization" && (value == "bearer" || value == "header" || value.starts_with("header ")) {
+                continue;
+            }
+            return true;
+        }
+    }
+    line.match_indices("bearer").any(|(i, name)| {
+        let rest = &line[i + name.len()..];
+        if !rest.starts_with(char::is_whitespace) || line[..i].ends_with(char::is_alphanumeric) {
+            return false;
+        }
+        let Some(value) = rest.split_whitespace().next() else { return false };
+        if value == "token" {
+            let end = line.len() - rest.trim_start().len() + value.len();
+            return value_follows(line, i, end) || line[end..].trim_start().starts_with("eyj");
+        }
+        !matches!(value.trim_end_matches(['.', ',']), "authentication" | "scheme" | "token" | "tokens" | "header")
+    })
+}
+
+/// A trailing pipe, angle bracket or backslash is a continuation only when
+/// it directly follows a credential assignment or a command-line option.
+fn wrapped_key(line: &str) -> bool {
+    let Some((marker, prefix)) =
+        ["|-", ">-", "|", ">", "\\"].iter().find_map(|m| line.strip_suffix(m).map(|before| (*m, before)))
+    else {
+        return false;
+    };
+    let prefix = prefix.trim_end();
+    let assignment = prefix.strip_suffix([':', '=']);
+    let Some(name) = assignment.unwrap_or(prefix).split_whitespace().next_back() else { return false };
+    // Only a shell goes on after a bare option. A table row may end in one too.
+    if assignment.is_none() && !(name.starts_with("--") && marker == "\\") {
+        return false;
+    }
+    // PGPASSWORD= and the like.
+    if prefix.ends_with('=') && name.ends_with("password") {
+        return true;
+    }
+    // Keep environment prefixes and numbered keys such as OPENAI_API_KEY_2.
+    let name = name.trim_matches(['"', '\'']).trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    KEY_NAMES
+        .iter()
+        .chain(&["password", "authorization"])
+        .any(|key| name.strip_suffix(key).is_some_and(|before| before.is_empty() || before.ends_with(['_', '-'])))
+}
+
+/// Mask a credential-bearing line before clipping it for display. Keep the other
+/// lines, including their indentation. PEM blocks and wrapped assignments can span
+/// lines, so do not treat their contents as independent log messages.
+pub fn redact_worker_text(text: &str) -> Cow<'_, str> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut block = false;
+    let mut continuation = false;
+    let mut block_indent = None;
+    let mut offset = 0;
+    for part in lower.split_inclusive('\n') {
+        let line = part.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_end();
+        let begin = line.contains("-----begin ");
+        let indent = line.len() - line.trim_start().len();
+        // Only an actual header opens a folded value. A quoted name in prose
+        // must not hide the example below it.
+        let header = trimmed.match_indices("authorization").find_map(|(i, name)| {
+            let value = trimmed[i + name.len()..].trim_start().strip_prefix(':')?.trim_start();
+            if let Some(quote @ ('`' | '\'' | '"')) = trimmed[..i].chars().next_back()
+                && value.starts_with(quote)
+            {
+                return None;
+            }
+            Some(value)
+        });
+        let folded_bearer = header == Some("bearer") && offset + part.len() < text.len();
+        let wrapped = header.is_none() && wrapped_key(trimmed);
+        let next = wrapped
+            || trimmed.strip_suffix('=').is_some_and(|name| name.trim_end().ends_with("password"))
+            || (trimmed.ends_with(['=', ':']) && KEY_NAMES.iter().any(|name| trimmed.contains(name)));
+        // Keep the original indentation through all continuation lines. A
+        // sibling header or a return to the surrounding code ends the block.
+        let indented = block_indent.is_some_and(|base| indent > base);
+        if !indented && !trimmed.is_empty() {
+            block_indent = (header.is_some() || wrapped).then_some(indent);
+        }
+        if block || begin || continuation || indented || folded_bearer || credential_line(line) {
+            out.push_str(&text[copied..offset]);
+            out.push_str(GONE);
+            copied = offset + line.len();
+        }
+        block = (block || begin) && !line.contains("-----end ");
+        continuation = next || (continuation && trimmed.is_empty());
+        offset += part.len();
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
 }
 
 /// A text of the job file as the window may draw it: one line, no control characters, at most

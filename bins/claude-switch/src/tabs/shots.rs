@@ -223,7 +223,7 @@ fn tab_activity_repaint_matches_the_full_draw_below_the_title_bar() {
 #[test]
 fn tab_activity_mapping() {
     let mut tabs = samples();
-    assert_eq!(Icon::of(WORKERS, None), Icon::Terminal);
+
     assert_eq!(Icon::of(SESSIONS, None), Icon::Sessions);
     let tab = &mut tabs.list[0];
     assert_eq!(Icon::of(tab.id, Some(tab)), Icon::Native);

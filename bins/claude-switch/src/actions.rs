@@ -172,6 +172,7 @@ const MEANING_ASK: u32 = 241;
 pub const NEW_CODEX: u32 = 252;
 /// "New native agent tab…", in the main menu and the palette, marked experimental (`native_chat_tab`).
 pub const NEW_NATIVE: u32 = 258;
+const OTHER_JOBS: u32 = 259;
 pub const FIND_TERMINAL: u32 = 243;
 pub const SPLIT_RIGHT: u32 = 244;
 pub const SPLIT_DOWN: u32 = 245;
@@ -257,6 +258,7 @@ pub const COMMANDS: &[Command] = &[
     Command::new(MEANING_INDEX, "session.meaning_index", "Summarize sessions for search by meaning…"),
     Command::new(MEANING_ASK, "session.meaning_ask", "Ask about past sessions…"),
     Command::new(ACCOUNTS, "app.accounts", "Accounts…"),
+    Command::new(OTHER_JOBS, "view.other_jobs", "Agents › Other jobs"),
     Command::new(SETTINGS, "app.settings", "Settings…"),
     Command::new(ABOUT, "app.about", "About"),
     Command::new(WELCOME, "app.welcome", "Welcome…"),
@@ -310,7 +312,7 @@ impl AppState {
     }
 
     pub fn command(&mut self, now: Instant, id: u32, anchor: Option<Rect>) {
-        // On the Workers tab the selected session is hidden: its commands (F2, Ctrl+D, the
+        // On the worker view the selected session is hidden: its commands (F2, Ctrl+D, the
         // palette's) do not act on it unseen.
         if self.tabs.workers_shown() && on_selected_session(id) {
             return;
@@ -342,6 +344,7 @@ impl AppState {
             }
             REFRESH => self.refresh(now),
             ACCOUNTS => self.dialog = Some(dialogs::accounts(self, now)),
+            OTHER_JOBS => self.open_other_jobs(),
             SETTINGS => self.dialog = Some(dialogs::settings(self, None)),
             ABOUT => self.dialog = Some(Dialog::About),
             WELCOME => self.open_welcome(),
@@ -2036,6 +2039,7 @@ impl AppState {
             Item::new(NEW_NATIVE, "New native agent tab…").text_hint("experimental"),
         ];
         items.extend([
+            Item::new(OTHER_JOBS, "Agents › Other jobs"),
             Item::new(ACCOUNTS, "Accounts…"),
             Item::new(SETTINGS, "Settings…"),
             Item::new(crate::import_dialog::COMMAND, crate::import_dialog::LABEL),

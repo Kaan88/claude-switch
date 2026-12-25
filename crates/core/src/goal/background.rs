@@ -305,6 +305,7 @@ mod tests {
             dir: Default::default(),
             state,
             session: None,
+            reply: None,
             review: None,
             owner_gone,
             started_ms: 1_000,
