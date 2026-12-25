@@ -1015,9 +1015,21 @@ pub fn get_usage(usage: &Value) -> Usage {
             _ => None,
         });
 
+    // `completion_tokens` includes the thinking. Where a service's own total says that it does
+    // not, it is added, as `google.rs` does.
+    let reasoning_tokens = usage["completion_tokens_details"]["reasoning_tokens"].as_i64();
+    let output_tokens = match (input_tokens, output_tokens, reasoning_tokens, total_tokens) {
+        (Some(input), Some(output), Some(reasoning), Some(total))
+            if reasoning > 0 && input.checked_add(output).and_then(|n| n.checked_add(reasoning)) == Some(total) =>
+        {
+            Some(output + reasoning)
+        }
+        _ => output_tokens,
+    };
+
     Usage::new(input_tokens, output_tokens, total_tokens)
         .with_cache_tokens(cache_read_input_tokens, cache_write_input_tokens)
-        .with_reasoning_tokens(usage["completion_tokens_details"]["reasoning_tokens"].as_i64())
+        .with_reasoning_tokens(reasoning_tokens)
 }
 
 pub fn get_cost(usage: &Value) -> Option<f64> {

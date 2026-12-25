@@ -49,6 +49,7 @@ fn model(id: &str) -> NativeModel {
         window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     }
 }
@@ -63,6 +64,7 @@ fn endpoint(name: &str, url: &str) -> Endpoint {
         chatgpt: false,
         models: vec![model("sonnet"), model("other")],
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     }
 }

@@ -105,7 +105,15 @@ pub(super) fn window(preset: &Preset, model: &str) -> Option<u64> {
 /// What Settings keeps of a model named `id`.
 pub(crate) fn listed(preset: &Preset, id: String) -> Listed {
     let window = window(preset, &id);
-    Listed { window, live_window: false, efforts: efforts(preset, &id), image_input: None, default_effort: None, id }
+    Listed {
+        window,
+        live_window: false,
+        efforts: efforts(preset, &id),
+        image_input: None,
+        default_effort: None,
+        gateway_provider: None,
+        id,
+    }
 }
 
 /// The provider's models, newest first where dates are known: its own list (text models that can
@@ -176,9 +184,9 @@ pub(crate) async fn list(
     for id in names {
         if !id.is_empty() && !out.iter().any(|l| l.id == id) {
             let mut item = listed(preset, id);
-            item.image_input = models
-                .and_then(|entries| entries.iter().find(|m| m["id"] == item.id))
-                .and_then(crate::probe::image_input);
+            let entry = models.and_then(|entries| entries.iter().find(|m| m["id"] == item.id));
+            item.image_input = entry.and_then(crate::probe::image_input);
+            item.gateway_provider = entry.and_then(crate::probe::gateway_provider);
             out.push(item);
         }
     }
@@ -189,6 +197,7 @@ pub(crate) async fn list(
         out.sort_by_cached_key(|l| (place(&l.id), std::cmp::Reverse(date(&l.id)), l.id.clone()));
     }
     let mut first = Vec::new();
+    let mut kept = Vec::new();
     for name in named {
         if first.len() == ASKED {
             break;
@@ -198,7 +207,15 @@ pub(crate) async fn list(
         }
         first.push(match out.iter().position(|l| l.id == *name) {
             Some(i) => out.remove(i),
-            None => listed(preset, name.clone()),
+            None => {
+                let mut item = listed(preset, name.clone());
+                match models.and_then(|entries| entries.iter().find(|m| m["id"] == item.id)) {
+                    // Listed, but not among the models recommended above.
+                    Some(entry) => item.gateway_provider = crate::probe::gateway_provider(entry),
+                    None => kept.push(name.clone()),
+                }
+                item
+            }
         });
     }
     first.append(&mut out);
@@ -248,5 +265,5 @@ pub(crate) async fn list(
             }
         }
     }
-    Ok(ModelRead { models: out, base_windows, fallback })
+    Ok(ModelRead { models: out, kept, base_windows, speed_tiers: Default::default(), fallback })
 }

@@ -1313,7 +1313,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
+    // A Mac's disk refuses names that are not UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn undo_distinguishes_folders_whose_names_look_the_same_after_lossy_conversion() {
         use std::os::unix::ffi::OsStrExt as _;

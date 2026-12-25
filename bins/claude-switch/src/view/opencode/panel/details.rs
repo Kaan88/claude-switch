@@ -1,8 +1,25 @@
 //! Join worker-owned shell identities to the exact call in the displayed
 //! transcript. A command string or a position in the rail is not an identity.
 use super::{ChildState, Model, PanelRequest, PanelSnapshot, SidePanel};
-use claude_switch_core::transcript::{BackgroundShell, ItemId, ItemKind, ShellKind, ShellStatus};
+use claude_switch_core::transcript::{BackgroundShell, ItemId, ItemKind, ShellKind, ShellStatus, timestamp_ms};
 use std::time::{Duration, Instant};
+
+/// The call that background work came from: the newest with its ID that is not younger than the
+/// work. Some providers use an ID again, so a later call is another one, also when the real one is
+/// not loaded.
+fn launch_call(model: &Model, call: &str, started: Option<i64>) -> Option<ItemId> {
+    let mut calls = model
+        .items
+        .iter()
+        .rev()
+        .filter(|(_, item)| matches!(&item.kind, ItemKind::Tool { id, .. } if id == call))
+        .map(|(&at, item)| (at, item.timestamp.as_deref().and_then(timestamp_ms)));
+    let Some(started) = started else {
+        let only = calls.next()?;
+        return calls.next().is_none().then_some(only.0);
+    };
+    calls.find(|(_, made)| made.is_some_and(|made| made <= started)).map(|(at, _)| at)
+}
 
 impl SidePanel {
     pub(in crate::view::opencode) fn sync_shells(&mut self, model: &mut Model, panels: &PanelSnapshot) {
@@ -18,11 +35,7 @@ impl SidePanel {
             .iter()
             .filter_map(|s| {
                 let call = panels.work.calls.get(&s.id).filter(|c| !c.is_empty())?;
-                let tool = model
-                    .items
-                    .iter()
-                    .rev()
-                    .find_map(|(&at, item)| matches!(&item.kind,ItemKind::Tool{id,..} if id==call).then_some(at))?;
+                let tool = launch_call(model, call, s.started)?;
                 let status = match s.state {
                     ChildState::Running | ChildState::Waiting => ShellStatus::Running,
                     ChildState::Stopped => ShellStatus::Killed,

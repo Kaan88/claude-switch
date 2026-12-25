@@ -100,17 +100,9 @@ Updated 2026-12-25. Read `DESIGN.md` first.
 - **Interface audit against Claude tabs**, using the original finding numbers:
   - **Wording:** the old examples now use native wording, refer to a real OpenCode helper, or are comments/internal
     names. No further user-facing instance is confirmed; do a final sweep before release.
-- **Gateway models in the picker** (left over from #186, closed 2026-12-25), not started. Show each model's provider (Claude, Codex
-  or Antigravity) beside its name, and leave out the gateway's five Claude aliases (`default`, `opus`, `sonnet`, `haiku`, `fable`),
-  while a saved choice of one still works. Picture support is in main (#240).
-- **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25), not started. Switch sends no
-  service tier today. To do:
-  - Find out from the signed-in model list, or from Codex's source, which models have a fast tier, how a request asks for it
-    and what it costs of the plan. Offer it only where the account has it.
-  - The models offered to the Task tool include the fast version, named as such and with what is known of its extra cost. The
-    agent picks it only when the user or an agent file asks for it.
-  - The subagent's card shows that it ran fast, also after a restart and a resume.
-  - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
+- **Try the fast GPT versions with the real ChatGPT sign-in** (owner's account). The real list names them (read once,
+  2026-12-25); the rest is tested with fakes only. Look whether a request with `service_tier` is accepted, whether the
+  answers come faster and what they take from the plan ("Fast and Ultrafast" in `NATIVE-CHATGPT-SIGNIN.md`).
 - **Remote mode: native tabs from the phone.** Resume in full (owner, 2026-12-25). R1 is in main (#201): read-only and
   off by default. First bring draft #213 (28d0d07) up to date: 1,024 commits behind at this check, with conflicts in
   `app/events.rs`, `remote/snapshot.rs`, `state/recovery.rs`, and `crates/agent/src/{session,store}.rs`.
@@ -158,13 +150,22 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
   A running worker job can be messaged through its bridge (`bridge::message`). The Other jobs button is gone from the side
   panels; the page stays in the main menu. Checked by unit tests and offscreen frames in both themes and a narrow window, and
   the message against a stand-in for the bridge. Not tried: a message to a real job, and the boxes in the running app.
+- Fast versions of the GPT models, for chats and subagents with the ChatGPT sign-in (owner, 2026-12-25). Offered where the sign-in's
+  list names them, sent as the real model with the list's tier, and shown on the subagent's card, also after a restart. Fakes cover
+  the list, the exact request, the picker, Task, saving, restart, fork, handover, a version that is gone and other endpoints.
+  Subagents and workflow agents of a fast chat run at normal speed unless the Task call, an agent file or a workflow step
+  names a version (owner). The real list was read once and names the tiers; no request at a tier was made with a real account.
+- Gateway models in the native picker show their backend. Floating Claude aliases are hidden unless
+  already selected. A fake model list covers the three labels, saved aliases and an unrelated
+  `opus`; settings tests cover old lists. No live gateway check.
 - **Native interface audit:** Context includes subagent costs at each model's rate and shows their share separately.
   It splits reported thinking tokens from the rest of the output (29).
   Hover shows goal rounds or what it waits for, usage-limit reset or continuation,
   and when a compaction or handover summary is being written (39, 40). Undo and Redo rebuild Tasks from the effective transcript
   (59; `native_chat.rs:3982,4438`). Details opens on Tasks first when there are tasks and keeps the
   page the user chose (60); background MCP calls are named MCP tasks in Shells. Loaded rows jump to the call and
-  still have their output and Stop controls (63). Failed MCP starts can be retried in Details or with `/mcp retry NAME` (64).
+  still have their output and Stop controls (63). Failed MCP starts and reconnects can be retried in Details or with
+  `/mcp retry NAME` (64).
 - **Larger native audit items:** run a command with `!` (52), send a queued message without stopping a movable command
   or Task or wait for a step that cannot move (57), and message an open running Task (61), all in #233 and its
   follow-ups in #250. Sessions rows offer topics and suggested names (72), Related links in Details (73), and

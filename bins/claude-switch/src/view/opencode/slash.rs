@@ -356,7 +356,8 @@ pub(super) struct SlashMenu {
     hover_arg: Option<(usize, usize)>,
     pressed: Option<usize>,
     pressed_star: Option<usize>,
-    pressed_arg: Option<(usize, usize)>,
+    /// What the held shortcut stands for: a refresh can put another one in its place.
+    pressed_arg: Option<(ClientAction, ArgValue)>,
     bounds: Rect,
     row_hits: Vec<(Rect, usize)>,
     star_hits: Vec<(Rect, usize)>,
@@ -448,6 +449,10 @@ impl SlashMenu {
 
     fn hit_arg(&self, x: f32, y: f32) -> Option<(usize, usize)> {
         self.arg_hits.iter().rev().find(|(r, _, _, _, _)| r.contains(x, y)).map(|(_, n, k, _, _)| (*n, *k))
+    }
+
+    fn arg_at(&self, x: f32, y: f32) -> Option<(ClientAction, ArgValue)> {
+        self.arg_hits.iter().rev().find(|(r, ..)| r.contains(x, y)).map(|(.., action, value)| (*action, value.clone()))
     }
 
     fn step(&mut self, len: usize, down: bool) {
@@ -629,7 +634,7 @@ impl SlashMenu {
             return SlashOutcome::Redraw;
         }
         if button == Button::Left {
-            if let Some(arg) = self.hit_arg(x, y) {
+            if let Some(arg) = self.arg_at(x, y) {
                 self.pressed_arg = Some(arg);
                 self.pressed_star = None;
                 self.pressed = None;
@@ -666,12 +671,9 @@ impl SlashMenu {
         if !self.open {
             return SlashOutcome::Unused;
         }
-        if let Some((rn, rk)) = self.pressed_arg.take() {
-            if button == Button::Left
-                && self.hit_arg(x, y) == Some((rn, rk))
-                && let Some((_, _, _, action, value)) =
-                    self.arg_hits.iter().find(|(_, n, k, _, _)| *n == rn && *k == rk).cloned()
-            {
+        if let Some(pressed) = self.pressed_arg.take() {
+            if button == Button::Left && self.arg_at(x, y).as_ref() == Some(&pressed) {
+                let (action, value) = pressed;
                 self.close();
                 return SlashOutcome::Dispatch(match value {
                     ArgValue::Text(arg) => client_dispatch(action, Some(arg)),
@@ -873,21 +875,13 @@ fn native_arg_choices(action: ClientAction, status: &Status, sandbox_available: 
             .map(|v| (v.clone(), ArgValue::Text(v.clone())))
             .collect(),
         ClientAction::Model => {
-            let short_of = |m: &crate::opencode_chat::types::ModelInfo| {
-                let raw = if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() };
-                if raw.starts_with("claude-") || raw.starts_with("Demo ") {
-                    crate::view::chat::composer::compact_model(raw)
-                } else {
-                    raw.to_owned()
-                }
-            };
-            status
-                .models
-                .iter()
+            let short_of =
+                |m: &crate::opencode_chat::types::ModelInfo| super::composer::short_model_name(&m.id, &m.name);
+            super::composer::picker_models(status)
                 .take(4)
                 .map(|m| {
                     let short = short_of(m);
-                    let duplicate = status.models.iter().any(|other| {
+                    let duplicate = super::composer::picker_models(status).any(|other| {
                         other.provider != m.provider
                             && (other.id.eq_ignore_ascii_case(&m.id) || short_of(other).eq_ignore_ascii_case(&short))
                     });
@@ -943,6 +937,38 @@ fn client_dispatch(action: ClientAction, arg: Option<String>) -> SlashDispatch {
         ClientAction::Agent => SlashDispatch::OpenAgentPicker,
         ClientAction::Sessions => SlashDispatch::OpenSessions,
         ClientAction::Terminal => SlashDispatch::OpenTerminal,
+    }
+}
+
+#[cfg(test)]
+mod model_choice_tests {
+    use super::*;
+    use crate::opencode_chat::types::ModelInfo;
+
+    #[test]
+    fn a_shortened_name_keeps_its_whole_version_and_its_backend() {
+        let model = |id: &str, name: &str| ModelInfo {
+            note: None,
+            provider: "gw".into(),
+            id: id.into(),
+            name: name.into(),
+            variants: Vec::new(),
+            default_variant: None,
+            hidden_alias: false,
+            images: None,
+        };
+        let status = Status {
+            models: vec![
+                model("claude-opus-5-5", "claude-opus-5-5 · Claude"),
+                model("claude-opus-5-1", "claude-opus-5-1 · Antigravity"),
+                model("named-gpt", "named-gpt · Codex"),
+                model("claude-sonnet-5-5", "claude-sonnet-5-5"),
+            ],
+            ..Status::default()
+        };
+        let labels: Vec<_> =
+            native_arg_choices(ClientAction::Model, &status, false).into_iter().map(|(label, _)| label).collect();
+        assert_eq!(labels, ["Opus 5.5 · Claude", "Opus 5.1 · Antigravity", "named-gpt · Codex", "Sonnet 5.5"]);
     }
 }
 

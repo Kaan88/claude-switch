@@ -668,6 +668,8 @@ mod tests {
                 id: "a".into(),
                 name: "A".into(),
                 variants: vec![],
+                hidden_alias: false,
+                note: None,
                 default_variant: None,
                 images: Some(false),
             }],

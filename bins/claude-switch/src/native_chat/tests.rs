@@ -81,6 +81,8 @@ fn a_native_tab_receives_picture_support_from_its_model_lookup() {
             id: "claude-sonnet-4-5".into(),
             name: "Claude Sonnet".into(),
             variants: vec![],
+            hidden_alias: false,
+            note: None,
             default_variant: None,
             images: None,
         },

@@ -56,6 +56,7 @@ fn a_model_the_catalogue_knows_gets_its_window() {
             live_window: false,
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None
         }
     );
@@ -127,6 +128,7 @@ fn a_window_the_endpoint_gives_wins() {
             live_window: true,
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None
         }
     );
@@ -138,6 +140,7 @@ fn a_window_the_endpoint_gives_wins() {
             live_window: true,
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None
         }
     );

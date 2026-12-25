@@ -357,6 +357,9 @@ impl AppState {
         pane.ui.set_awaiting(super::question::awaited(&chat.question, &pane.model).filter(|_| asking));
         pane.ui.set_diff_colours(diff);
         pane.ui.set_terminal_colours(scheme);
+        if std::mem::take(&mut pane.chat.just_sent) {
+            pane.ui.sent();
+        }
         pane.ui.draw(p, pal, l.conversation, &mut pane.model, transcript_mouse, now, motion);
         let caret = self.chat_find_caret;
         self.draw_chat_find_bar(p, l.conversation, caret);

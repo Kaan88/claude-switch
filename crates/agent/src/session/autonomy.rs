@@ -182,6 +182,7 @@ impl Review {
             return Err("Choose a reviewer on the tab’s endpoint.".into());
         }
         own.model.clone_from(&config.model);
+        own = own.standard_speed();
         own.effort = config.effort;
         let mut data: serde_json::Value =
             serde_json::from_str(prompt).unwrap_or_else(|_| serde_json::Value::String(prompt.into()));

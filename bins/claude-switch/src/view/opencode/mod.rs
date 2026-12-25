@@ -1490,6 +1490,9 @@ impl OpenCodePane {
             self.draw_welcome(p, pal, welcome_rect);
         } else if conv_rect.h > 0.0 {
             self.ui.set_empty_line(self.empty_conversation_line());
+            if std::mem::take(&mut self.child_box.just_sent) {
+                self.ui.sent();
+            }
             self.ui.draw(p, pal, conv_rect, &mut self.model, bg_mouse, now, motion);
             self.painted_ids = self.message_ids.clone();
             self.flush_earlier();
@@ -1738,9 +1741,9 @@ impl OpenCodePane {
                 .iter()
                 .find(|m| m.provider == cur.provider && m.id == cur.id)
                 .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
-                .unwrap_or(cur.id.as_str());
+                .map_or_else(|| claude_switch_core::config::shown_model(&cur.id), Into::into);
             facts.push_str("  ·  ");
-            facts.push_str(model_name);
+            facts.push_str(&model_name);
             if let Some(v) = &cur.variant
                 && !v.is_empty()
             {
@@ -2664,6 +2667,9 @@ impl OpenCodePane {
         // pending picker choice cannot claim it as a new user submission.
         let pending = !matches!(kind, StagedOpKind::Handover { separate: true, .. });
         let destination = self.port.native_target(pending).map(Box::new);
+        if !matches!(kind, StagedOpKind::Handover { .. }) {
+            self.ui.sent();
+        }
         self.pending_ops.push(StagedOp { destination, checkpoint_gen: None, stopped: false, kind });
         self.tell_submissions();
         if !self.defer_checkpoint {
@@ -3180,6 +3186,7 @@ impl OpenCodePane {
                     return PaneEvent::Redraw;
                 }
                 if self.port.send(Command::SendNow { id: id.clone() }) {
+                    self.ui.sent();
                     if stops {
                         self.stop_submissions();
                     }
@@ -4495,6 +4502,8 @@ fn picker_models_equal(
                 && x.name == y.name
                 && x.variants == y.variants
                 && x.default_variant == y.default_variant
+                && x.hidden_alias == y.hidden_alias
+                && x.note == y.note
         })
 }
 

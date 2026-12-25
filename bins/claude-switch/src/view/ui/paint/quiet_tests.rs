@@ -84,7 +84,7 @@ pub(super) fn paint(ui: &mut Ui, model: &mut Model, pal: &Palette, shot: &str) -
     bmp
 }
 
-fn pixels(bmp: &Bitmap, r: Rect) -> Vec<[u8; 3]> {
+pub(super) fn pixels(bmp: &Bitmap, r: Rect) -> Vec<[u8; 3]> {
     let mut out = Vec::new();
     for y in r.y.max(0.0) as u32..(r.bottom() as u32).min(bmp.height) {
         for x in r.x.max(0.0) as u32..(r.right() as u32).min(bmp.width) {
@@ -99,7 +99,7 @@ fn near(a: [u8; 3], b: [u8; 3]) -> bool {
     a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 12)
 }
 
-fn distance(a: [u8; 3], b: [u8; 3]) -> u32 {
+pub(super) fn distance(a: [u8; 3], b: [u8; 3]) -> u32 {
     a.iter().zip(b).map(|(x, y)| u32::from(x.abs_diff(y))).sum()
 }
 

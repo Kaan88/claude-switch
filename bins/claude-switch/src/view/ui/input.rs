@@ -71,6 +71,32 @@ impl Ui {
         }
     }
 
+    /// `row` was opened or closed. What is on screen stays where it is, also at the end, which
+    /// the view follows again once the reader is there (`layout`).
+    pub(super) fn folded(&mut self, row: Id) {
+        self.cache = None;
+        self.motion.cancel_follow();
+        self.follow.pause();
+        self.refollow = Some(row);
+    }
+
+    /// A click opened or closed `row`.
+    fn folded_by_click(&mut self, row: Id) {
+        self.fold_paused |= self.follow.active();
+        self.folded(row);
+    }
+
+    /// The user sent a message: it and its answer come at the end. Shows that again when only a
+    /// click on a row stopped following it. Who scrolled back stays there.
+    pub(in crate::view) fn sent(&mut self) {
+        if std::mem::take(&mut self.fold_paused) {
+            self.motion.cancel_follow();
+            self.tool_jump = None;
+            self.refollow = None;
+            self.follow.latest();
+        }
+    }
+
     fn scroll_press(&mut self, x: f32, y: f32) -> bool {
         let Some(surface) = self.scroll_surface(x, y) else { return false };
         let offset = match surface {
@@ -386,13 +412,14 @@ impl Ui {
                 if !self.expanded.remove(&id) {
                     self.expanded.insert(id);
                 }
-                self.cache = None;
+                self.folded_by_click(Id::Group(id));
             }
             Action::Tool(id) => {
                 if !self.tool_expanded.remove(&id) {
                     self.tool_expanded.insert(id);
                 }
-                self.cache = None;
+                self.find_leaves_open(id);
+                self.folded_by_click(Id::Tool(id));
             }
             Action::Agent(id) if m.native_children.is_some() => return Release::ViewChild(Some(id)),
             Action::Back if m.native_children.is_some() => return Release::ViewChild(None),
@@ -548,6 +575,7 @@ impl Ui {
         self.rows.clear();
         self.cache = None;
         self.offset = 0.0;
+        self.fold_paused = false;
         self.follow.latest();
     }
 

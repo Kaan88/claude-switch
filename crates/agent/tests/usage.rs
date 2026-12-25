@@ -214,3 +214,28 @@ fn a_turn_resumed_after_reopening_still_shares_the_turns_sum_over_its_calls() {
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
 }
+/// Some services count thinking outside `completion_tokens`. Only their own total says so: then it
+/// is output too, as everywhere else.
+#[test]
+fn thinking_reported_beside_completion_tokens_is_part_of_the_output() {
+    let read = |completion: i64, total: Option<i64>| {
+        let mut usage = serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": completion,
+            "completion_tokens_details": {"reasoning_tokens": 40}
+        });
+        if let Some(total) = total {
+            usage["total_tokens"] = total.into();
+        }
+        let usage = oi_kit_provider_types::formats::openai::get_usage(&usage);
+        assert_eq!(usage.reasoning_tokens, Some(40));
+        (usage.output_tokens, usage.total_tokens)
+    };
+    assert_eq!(read(0, Some(140)), (Some(40), Some(140)));
+    assert_eq!(read(10, Some(150)), (Some(50), Some(150)));
+    // OpenAI's own form: already in `completion_tokens`.
+    assert_eq!(read(50, Some(150)), (Some(50), Some(150)));
+    assert_eq!(read(50, None), (Some(50), Some(150)));
+    // A total that fits neither says nothing.
+    assert_eq!(read(10, Some(999)), (Some(10), Some(999)));
+}

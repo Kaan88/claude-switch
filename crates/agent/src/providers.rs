@@ -416,6 +416,8 @@ pub fn model_window(
     endpoint: &claude_switch_core::config::Endpoint,
     model: &str,
 ) -> Option<u64> {
+    // A faster version is the same model.
+    let model = endpoint.base_of(model);
     let catalogue = match (&endpoint.provider, endpoint.format) {
         (Some(p), _) => &p.id,
         (None, claude_switch_core::config::NativeFormat::Anthropic) => "anthropic",
@@ -441,14 +443,16 @@ pub fn other_model_windows(
         .into_iter()
         .flat_map(|cfg| &cfg.unlisted_windows)
         .filter(|w| w.endpoint_identity == identity)
-        .map(|w| &w.model);
+        .map(|w| w.model.clone());
+    let versions = endpoint.versions().into_iter().map(|v| v.id);
     endpoint
         .models
         .iter()
-        .map(|m| &m.id)
+        .map(|m| m.id.clone())
+        .chain(versions)
         .chain(unlisted)
         .filter(|id| *id != model)
-        .filter_map(|id| Some((id.clone(), model_window(settings, endpoint, id)?)))
+        .filter_map(|id| Some((id.clone(), model_window(settings, endpoint, &id)?)))
         .collect()
 }
 
@@ -463,6 +467,7 @@ pub fn listed(id: &str, model: &str) -> crate::probe::Listed {
             live_window: false,
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         },
     }

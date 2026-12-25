@@ -171,11 +171,13 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
         provider: None,
         chatgpt: false,
         cold_minutes: None,
+        speed_tiers: Default::default(),
         models: vec![NativeModel {
             id: "sonnet".into(),
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
     }];

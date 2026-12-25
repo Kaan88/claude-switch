@@ -3,8 +3,8 @@
 //! A selection runs from an anchor to a focus, each a row and a byte in that row's shown text,
 //! so it can cross messages. Rows are named by their stable [`Id`], so a selection survives the
 //! relayout that appends a message. Copy joins the selected part of each row with a blank line.
-//! The right-click menu offers Copy and Select all and, over a message, Copy message (its Markdown
-//! source); over a typed prompt in a Chat tab, Rewind to here…
+//! The right-click menu offers Copy and Select all and, over a message or a compaction's summary
+//! (closed too), Copy message (its Markdown source); over a typed prompt in a Chat tab, Rewind to here…
 //! (`chat::question::rewind`). With a selection it offers Quote reply too (`view::quote`), greyed
 //! where no message box can take it. Code blocks carry their own Copy button (`paint`).
 
@@ -204,7 +204,8 @@ impl Ui {
         let yy = y - self.body.y + self.offset;
         let row = self.rows.iter().find(|r| yy >= r.top && yy < r.top + r.h)?;
         let frame = Rect::new(self.body.x + row.geo.x, 0.0, row.geo.w, 1.0);
-        (matches!(row.id, Id::Message(_)) && row.body.is_some() && x >= frame.x && x < frame.right()).then_some(row)
+        let message = matches!(row.id, Id::Message(_)) && row.body.is_some() || row.summary.is_some();
+        (message && x >= frame.x && x < frame.right()).then_some(row)
     }
 
     /// A right press at `(x, y)`: the menu's items, or `None` outside the conversation. Quote

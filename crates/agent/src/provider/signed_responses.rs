@@ -29,7 +29,7 @@ use rmcp::model::Tool;
 use serde_json::{Value, json};
 
 use crate::chatgpt::{Reservation, Signed, UsageSample};
-use crate::config::{Config, Secret};
+use crate::config::{Config, Secret, Versions, not_listed};
 use crate::panics::Mutex;
 
 const SESSION_HEADERS: [&str; 3] = ["session-id", "thread-id", "x-client-request-id"];
@@ -46,6 +46,10 @@ pub(super) struct Responses {
     turn: Arc<TurnRouting>,
     use_instructions: AtomicBool,
     refused_reasoning: Arc<RefusedReasoning>,
+    /// The faster version this client is for, asked for only while the list names it.
+    version: Option<(String, Versions)>,
+    /// What to do when it is not.
+    without_version: &'static str,
     /// The session's request guard, asked before every request this transport sends itself.
     guard: Option<Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>>,
 }
@@ -119,6 +123,12 @@ impl Responses {
             turn,
             use_instructions: AtomicBool::new(false),
             refused_reasoning: config.refused_reasoning.clone().unwrap_or_default(),
+            version: config.split_version(&config.model).map(|_| (config.model.clone(), config.versions.clone())),
+            without_version: if config.child {
+                crate::subagents::NEW_SUBAGENT
+            } else {
+                "Choose another model to go on."
+            },
             guard: super::guard(config),
         })
     }
@@ -323,6 +333,15 @@ impl Provider for Responses {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
+        // Neither the real model at its usual speed nor a tier the list does not name is sent in
+        // the place of what the user chose.
+        if let Some((id, versions)) = &self.version
+            && model.request_params.as_ref().is_some_and(|params| params.contains_key(super::SERVICE_TIER))
+            && !versions.offers(id)
+        {
+            let name = claude_switch_core::config::shown_model(id);
+            return Err(ProviderError::InvalidValue(format!("{} {}", not_listed(&name), self.without_version)));
+        }
         let history = super::responses_history(messages, self.get_name());
         // A sign-in is never the gateway, whose runs alone know a call by its id.
         let messages = if self.signed.is_some() {
