@@ -2745,7 +2745,8 @@ impl Session {
     /// Sets how many subagents may run at once (1 to 16); gives what was set.
     pub fn set_subagent_limit(&self, n: usize) -> usize {
         let Some(s) = &self.inner.subagents else { return 0 };
-        if self.inner.file.as_ref().is_some_and(|file| file.is_read_only()) {
+        let state = self.inner.state.lock().unwrap();
+        if state.closed || state.suspended() || self.inner.file.as_ref().is_some_and(|file| file.is_read_only()) {
             return s.limit();
         }
         let limit = s.set_limit(n);
@@ -3139,8 +3140,15 @@ impl Session {
     }
 
     pub fn send_if_idle(&self, prompt: impl Into<Prompt>) -> bool {
-        let id = format!("msg_{}", uuid::Uuid::new_v4());
-        let mut prompt = prompt.into();
+        self.automatic_prompt(format!("msg_{}", uuid::Uuid::new_v4()), prompt.into())
+    }
+
+    /// Give a returned tab message a distinct identity so the recipient can recover it.
+    pub fn send_from_tab_if_idle(&self, text: String) -> bool {
+        self.automatic_prompt(format!("tab-message-{}", uuid::Uuid::new_v4()), text.into())
+    }
+
+    fn automatic_prompt(&self, id: String, mut prompt: Prompt) -> bool {
         prompt.text = self.mask_text(&prompt.text);
         let submission = Submission { id, prompt, own: false, pastes: Vec::new(), after_goal: None, tells: Vec::new() };
         self.submit_inner(submission, None, When::Idle).is_ok_and(Option::unwrap_or_default)
@@ -3830,6 +3838,12 @@ impl Session {
     /// The events since the last call.
     pub fn drain(&self) -> Vec<Event> {
         self.drain_turns().into_iter().map(|p| p.0).collect()
+    }
+
+    /// Take the end and state together, under the same lock as turns().
+    pub(crate) fn drain_child(&self) -> (Vec<Event>, bool) {
+        let state = self.inner.state.lock().unwrap();
+        (self.drain(), !state.running && state.asking.is_empty())
     }
 
     pub fn drain_turns(&self) -> Vec<(Event, Option<TurnLoss>)> {
