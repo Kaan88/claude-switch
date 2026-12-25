@@ -581,17 +581,15 @@ fn copy_delete_keeps_marks_and_original_when_original_changed_before_lock() {
 #[test]
 fn a_full_bin_keeps_a_copied_original_with_its_marks_and_is_no_reason_to_ask_about_a_permanent_delete() {
     let mut r = real("full-bin");
-    let turn = |id: &str| {
-        format!(
-            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{id}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
-        )
-    };
-    put(&r.transcript, &turn(ID));
+    // Reach the space check with a verified fork, including the source's saved agent output.
+    let (source, copied) = crate::testing::recorded_fork(ID, NEW);
+    put(&r.transcript, &source);
     r.st.recycle = Arc::new(FolderBin::new(r.root.join("bin"), r.root.clone()).with_limit(Ok(1)));
     let original = r.st.sessions[0].clone();
     r.st.delete_after_copy(&original, NEW, "main", None);
     let copy = r.st.copy_deletes[0].copy_file.clone();
-    put(&copy, &turn(NEW));
+    put(&copy, &copied);
+    put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
     assert!(r.st.check_copy_deletes(Instant::now()));
     r.kept();
     assert!(r.info().1.contains("has no room"), "{:?}", r.info());
