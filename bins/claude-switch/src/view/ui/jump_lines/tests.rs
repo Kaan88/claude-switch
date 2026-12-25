@@ -292,3 +292,19 @@ fn with_many_marks_each_point_is_in_one_box_so_tooltip_and_click_agree() {
         }
     }
 }
+
+#[test]
+fn jump_preview_includes_more_than_the_first_line_and_counts_pictures() {
+    let mut m = conversation(6);
+    let id = ItemId { offset: 500, block: 0 };
+    if let ItemKind::Prompt { pictures, .. } = &mut m.items.get_mut(&id).unwrap().kind {
+        pictures.push(claude_switch_core::transcript::Picture::inline("image/png", vec![1]));
+    }
+    let mut view = View::new(420.);
+    view.draw(&mut m, (-1., -1.));
+    let point = view.ui.jump_mark_points()[2];
+    view.draw(&mut m, point);
+    let preview = view.ui.jump_tip_at(point.0, point.1).unwrap().0;
+    assert!(preview.contains("its second line") && preview.contains("1 picture"), "{preview}");
+    assert_eq!(view.ui.jump_mark_points()[2], point);
+}
