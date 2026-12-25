@@ -208,22 +208,32 @@ struct RecordedCost {
     /// Recorded without the window, which adds it to what it shows ([`History::take_unshown_cost`]).
     unshown: u64,
     estimated: bool,
-    /// True once any legacy assistant usage record has been seen (even if unpriced).
-    had_legacy: bool,
+    /// At least one recorded model call had no price.
+    incomplete: bool,
     /// Assistant usage records written before `native_cost_tracked` was stored.
     legacy: Vec<(String, crate::Usage)>,
 }
 
 impl RecordedCost {
     fn total(&self) -> (u64, Option<bool>) {
-        let estimated = if self.estimated {
-            Some(true)
-        } else if self.had_legacy {
+        let estimated = if self.incomplete {
             Some(false)
+        } else if self.estimated {
+            Some(true)
         } else {
             None
         };
         (self.nanos, estimated)
+    }
+
+    fn note(&mut self, nanos: Option<u64>) {
+        match nanos {
+            Some(nanos) => {
+                self.nanos = self.nanos.saturating_add(nanos);
+                self.estimated = true;
+            }
+            None => self.incomplete = true,
+        }
     }
 }
 
@@ -1500,13 +1510,10 @@ impl History {
         if cost.legacy.is_empty() {
             return;
         }
-        cost.had_legacy = true;
         let legacy = std::mem::take(&mut cost.legacy);
         for (model, usage) in legacy {
-            if let Some(usd) = crate::probe::estimate_cost(fallback_catalogue, &model, &usage) {
-                cost.nanos = cost.nanos.saturating_add((usd * 1e9).round() as u64);
-                cost.estimated = true;
-            }
+            let price = crate::probe::estimate_cost(fallback_catalogue, &model, &usage);
+            cost.note(price.map(|usd| (usd * 1e9).round() as u64));
         }
     }
 
@@ -1961,15 +1968,14 @@ impl History {
         });
         let record = self.record(message, usage, &uuid, first.as_deref().or(state.parent.as_deref()));
         let recorded_nanos = record["native_cost_nanos"].as_u64();
+        let tracked = record["native_cost_tracked"] == true;
         self.write_prefixed(&mut state, prefix, record, message.is_compaction_summary())?;
         state.parent = Some(uuid);
         if let Some(id) = submission_id(message) {
             state.submissions.insert(id.to_owned());
         }
-        if let Some(nanos) = recorded_nanos {
-            let mut cost = self.cost.lock().unwrap();
-            cost.nanos = cost.nanos.saturating_add(nanos);
-            cost.estimated = true;
+        if tracked {
+            self.cost.lock().unwrap().note(recorded_nanos);
         }
         self.write_children(&mut state);
         self.write_plan(&mut state);
@@ -2571,11 +2577,9 @@ fn read<R: Read + Seek>(
                 counted.push(has_count);
                 conversation.push(m);
                 if record["type"] == "assistant" {
-                    if let Some(nanos) = record["native_cost_nanos"].as_u64() {
-                        cost.nanos = cost.nanos.saturating_add(nanos);
-                        cost.estimated = true;
-                    } else if record["native_cost_tracked"].as_bool() != Some(true)
-                        && let Some(parsed) = parse_claude_usage(usage)
+                    if record["native_cost_nanos"].is_u64() || record["native_cost_tracked"] == true {
+                        cost.note(record["native_cost_nanos"].as_u64());
+                    } else if let Some(parsed) = parse_claude_usage(usage)
                         && let Some(model) = record["message"]["model"].as_str()
                     {
                         cost.legacy.push((model.to_owned(), parsed));
