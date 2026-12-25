@@ -2833,6 +2833,9 @@ Continue.",
         assert!(r.chat().handover_read.is_some(), "armed only by the submitted first message");
         Real::transcript_at(&r.root.clone(), NEW);
         r.tab().apply_live_identity(Some(NEW));
+        // Drain the initial file reset so it cannot erase the staged prompt
+        // and pending Read between moving the highlight and pressing Enter.
+        catch_up(&mut r.st, r.id);
         let pane = r.tab().pane.as_mut().unwrap();
         pane.model.items.insert(
             ItemId { offset: 1, block: 0 },
