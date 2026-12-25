@@ -402,7 +402,7 @@ fn unsaved_keys(st: &AppState) -> Option<String> {
     if !refused.is_empty() {
         let key = if refused.len() == 1 { "key" } else { "keys" };
         say.push(format!("Not saved: the {key} of {}.", refused.join(", ")));
-        todo.push(format!("Save the {key} again in Settings › Native agent"));
+        todo.push(format!("Save the {key} again in Settings › Native tabs › Models"));
     }
     if !saving.is_empty() {
         let (key, are) = if saving.len() == 1 { ("key", "is") } else { ("keys", "are") };
