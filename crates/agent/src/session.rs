@@ -1512,13 +1512,14 @@ impl Session {
             let conversation = store.snapshot();
             undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
+        let images = Arc::new(AtomicBool::new(config.supports_pictures()));
         let scope = config
             .capture_scope
             .get_or_insert_with(|| crate::tools::capture_space::session_scope(file.as_deref().map(History::path)));
         let mut cx = cx
             .with_session_id(id.clone(), config.child)
             .with_capture_scope(scope)
-            .with_read_images(config.supports_pictures())
+            .with_read_images(images.clone())
             .with_undo(undo.clone())
             .with_session_approvals(config.session_approvals.get_or_insert_with(Default::default).clone())
             .with_wake(config.wake)
@@ -1693,7 +1694,9 @@ impl Session {
             config,
             cwd_id,
             keys: Mutex::new(crate::session::keys::Keys {
-                capture: client.clone().map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone()))),
+                capture: client
+                    .clone()
+                    .map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone(), images.clone()))),
                 client,
                 ..Default::default()
             }),
@@ -3515,7 +3518,17 @@ impl Session {
 
     /// Whether the selected model can receive pictures.
     pub fn supports_images(&self) -> bool {
-        self.inner.client().is_ok_and(|client| client.model.supports_vision == Some(true))
+        self.inner.tools.context().read_images.load(Ordering::Acquire)
+    }
+
+    /// Refresh this endpoint's exact route reports for subsequent requests, including children.
+    pub fn set_model_images(&self, images: std::collections::HashMap<String, bool>) {
+        let config = &self.inner.config;
+        let supported = images.get(&config.model).copied().unwrap_or_else(|| config.catalogue_pictures());
+        self.inner.tools.context().read_images.store(supported, Ordering::Release);
+        if let Some(children) = &self.inner.subagents {
+            children.set_model_images(images);
+        }
     }
 
     /// The folder its tools run in.
@@ -3740,7 +3753,7 @@ impl Session {
             move || {
                 panics::point(&inner.id, "side");
                 let (config, capture) = inner.summary_client()?;
-                let model = capture.client.model.clone();
+                let model = capture.current_model(&capture.client.model);
                 Ok((config, model, inner.redactor()))
             },
             move || {

@@ -644,7 +644,7 @@ and their subagents. Requests already sent can finish.
 
 Each model’s explicit `capabilities.image_input.supported` value takes precedence over the
 catalogue for that endpoint. An absent value preserves the usual lookup. Read uses the child’s
-own model when a subagent opens an image. Reopen a tab after a change to a model’s input support.
+own model when a subagent opens an image. Refreshed reports apply to open tabs and their subagents on the same endpoint.
 
 ## Long conversations
 

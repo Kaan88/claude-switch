@@ -272,6 +272,10 @@ impl Config {
         if let Some(&supported) = self.model_images.get(&self.model) {
             return supported;
         }
+        self.catalogue_pictures()
+    }
+
+    pub(crate) fn catalogue_pictures(&self) -> bool {
         crate::probe::picture_support(
             self.catalogue_provider.as_deref().unwrap_or_else(|| self.catalogue()),
             &self.model,
