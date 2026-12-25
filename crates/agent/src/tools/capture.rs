@@ -2,6 +2,7 @@
 //! (packages/core/src/shell/capture.ts and tool-output.ts, MIT, copyright 2025 opencode).
 //! See tools/notice-assets/opencode-mit.txt.
 
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
@@ -205,7 +206,7 @@ impl LivePreview {
 #[derive(Default)]
 struct Unsaved {
     head: Vec<u8>,
-    tail: Vec<u8>,
+    tail: VecDeque<u8>,
     total: u64,
 }
 
@@ -213,9 +214,12 @@ impl Unsaved {
     fn push(&mut self, bytes: &[u8]) {
         let head = (BYTES / 2 - self.head.len()).min(bytes.len());
         self.head.extend_from_slice(&bytes[..head]);
-        self.tail.extend_from_slice(&bytes[head..]);
-        let trim = self.tail.len().saturating_sub(BYTES / 2);
+        // Evict before appending. Even a single large write occupies at most half a
+        // preview, and a small write never shifts the previous tail down in memory.
+        let last = &bytes[head.max(bytes.len().saturating_sub(BYTES / 2))..];
+        let trim = (self.tail.len() + last.len()).saturating_sub(BYTES / 2);
         self.tail.drain(..trim);
+        self.tail.extend(last);
         self.total += bytes.len() as u64;
     }
 
@@ -232,7 +236,7 @@ impl Unsaved {
         let head = self.head.len();
         let end = offset + len;
         bytes.extend_from_slice(&self.head[offset.min(head)..end.min(head)]);
-        bytes.extend_from_slice(&self.tail[offset.saturating_sub(head)..end.saturating_sub(head)]);
+        bytes.extend(self.tail.range(offset.saturating_sub(head)..end.saturating_sub(head)));
     }
 }
 
@@ -1079,6 +1083,28 @@ pub(super) fn private_file(path: &Path) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wrapped_shell_preview_keeps_both_ends_without_reserving_a_whole_burst() {
+        let input: Vec<u8> = (0..BYTES * 8 + 13).map(|i| (i % 251) as u8).collect();
+        let half = BYTES / 2;
+        let expected = [&input[..half], &input[input.len() - half..]].concat();
+        for chunk in [8192, 997, input.len()] {
+            let mut preview = Unsaved::default();
+            for part in input.chunks(chunk) {
+                preview.push(part);
+            }
+            assert_eq!(preview.len(), BYTES as u64);
+            assert_eq!(preview.total, input.len() as u64);
+            assert_eq!(preview.retained_offset(preview.total - 7), (BYTES - 7) as u64);
+            for span in [0..BYTES, half - 5..half + 10, half + 7..BYTES - 4, BYTES - 7..BYTES] {
+                let mut bytes = Vec::new();
+                preview.append_to(&mut bytes, span.start, span.len());
+                assert!(bytes == expected[span.clone()], "chunk {chunk}, range {span:?}");
+            }
+            assert!(preview.tail.capacity() <= BYTES, "chunk {chunk}, reserved {}", preview.tail.capacity());
+        }
+    }
 
     #[test]
     fn an_unusable_cache_uses_a_private_fallback() {
