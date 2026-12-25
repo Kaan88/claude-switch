@@ -4666,21 +4666,20 @@ impl ChatPane for OpenCodePane {
         let Some(run) = self.status.panels.workers.iter().find(|run| run.job == job && !run.call.is_empty()) else {
             return false;
         };
-        // The provider can reuse a tool id. Prefer the actual result that
-        // names this job, and never guess between two matching rows.
+        // A newer call can reuse the ID of an older launch outside the
+        // loaded page. Only the successful result identifies this job.
         let mut calls = self.model.items.iter().filter_map(|(&at, item)| {
-            let ItemKind::Tool { id, .. } = &item.kind else { return None };
+            let ItemKind::Tool { id, state: claude_switch_core::transcript::ToolState::Ok, .. } = &item.kind else {
+                return None;
+            };
             if id != &run.call {
                 return None;
             }
-            if let Some(result) = self.status.details.results.get(&at)
-                && !crate::opencode_chat::session::worker_runs::started_jobs(&result.text)
-                    .iter()
-                    .any(|(id, _)| id == job)
-            {
-                return None;
-            }
-            Some(at)
+            let result = self.status.details.results.get(&at)?;
+            crate::opencode_chat::session::worker_runs::started_jobs(&result.text)
+                .iter()
+                .any(|(id, _)| id == job)
+                .then_some(at)
         });
         let Some(at) = calls.next() else { return false };
         calls.next().is_none() && self.ui.jump_to_tool(&self.model, at)
