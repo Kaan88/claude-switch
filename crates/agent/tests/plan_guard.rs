@@ -70,10 +70,15 @@ fn plan_blocks_unoffered_calls_and_does_not_start_even_a_quiet_mcp_server() {
     assert!(session.children().is_empty() && session.workflows().is_empty() && session.shells().is_empty());
     assert!(!dir.path().join("proof").exists() && !dir.path().join("ran").exists());
     assert_eq!(std::fs::read_to_string(dir.path().join("notes")).unwrap(), "one");
+    // The request's tool list rejects these before the approval policy runs.
     for call in &calls {
+        let refusal = format!(
+            "Tool '{}' was not available in this request. Available tools: [Glob, Grep, PlanEdit, PlanRead, Read, SessionHistory].",
+            call.1
+        );
         assert!(
             events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true }
-            if id == call.0 && output.contains("Plan mode"))),
+            if id == call.0 && output == &refusal)),
             "missing refusal for {} in {events:?}",
             call.1
         );
