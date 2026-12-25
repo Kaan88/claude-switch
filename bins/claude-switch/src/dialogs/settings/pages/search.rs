@@ -115,6 +115,9 @@ impl Search {
             } else {
                 let rows = if name == super::super::CLAUDE_CODE {
                     super::super::claude_code::index_rows(st)
+                } else if name == super::super::HANDOVERS {
+                    // The live compaction point reads both account files. Only the label is indexed.
+                    super::super::handover_rows(st, Default::default())
                 } else if name == super::super::cc_advanced::ADVANCED {
                     super::super::cc_advanced::index_rows()
                 } else {

@@ -101,7 +101,7 @@ pub(in crate::dialogs::settings) fn index_rows(st: &AppState, name: &str) -> Vec
         PERMISSIONS => add(permissions(st), None),
         INSTRUCTIONS => add(instructions(st), None),
         TOOLS => {
-            add(tool_list(st, browser_row_cached(st)), None);
+            add(tool_list(st, browser_row(st)), None);
             add(search_rows(st, None), Some(SearchPanel::AddSearch));
             for (i, p) in st.config.native_agent.search.iter().take(SHOWN_SEARCH).enumerate() {
                 add(search_rows(st, Some(&p.name)), Some(SearchPanel::Search(i, p.name.clone())));

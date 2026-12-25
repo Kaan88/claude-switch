@@ -343,12 +343,8 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         }
     }
     next(st);
-    if accounts_loaded
-        && let Some(crate::dialogs::Dialog::Settings(mut page)) =
-            st.dialog.take_if(|d| matches!(d, crate::dialogs::Dialog::Settings(_)))
-    {
-        page.refresh_search(st);
-        st.dialog = Some(crate::dialogs::Dialog::Settings(page));
+    if accounts_loaded {
+        super::super::refresh_search(st);
     }
     // Also when a close waits: it may stop, with Settings still open.
     refresh(st);

@@ -42,6 +42,28 @@ pub(crate) use remote::refresh as refresh_remote_rows;
 
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
     native_page::refresh_after_save(st, before);
+    if st.config.native_agent.endpoints != before
+        && let Some(Dialog::Settings(page)) = &st.dialog
+    {
+        if page.category() != NATIVE_AGENT
+            && st
+                .config
+                .native_agent
+                .endpoints
+                .iter()
+                .any(|e| e.chatgpt && !before.iter().any(|old| old.chatgpt && old.name == e.name))
+        {
+            native_page::key_jobs::load_accounts(st);
+        }
+        refresh_search(st);
+    }
+}
+
+fn refresh_search(st: &mut AppState) {
+    if let Some(Dialog::Settings(mut page)) = st.dialog.take_if(|d| matches!(d, Dialog::Settings(_))) {
+        page.refresh_search(st);
+        st.dialog = Some(Dialog::Settings(page));
+    }
 }
 
 pub(crate) fn refresh_native_page(st: &mut AppState) {
@@ -372,6 +394,7 @@ pub(crate) fn is_native_settings_page(name: &str) -> bool {
 }
 
 pub(crate) fn settings_page(st: &mut AppState, category: Option<&str>) -> Dialog {
+    native_instructions::load(st);
     let category = category.or(st.settings_category);
     let index = pages().iter().position(|(name, _)| Some(*name) == category).unwrap_or(0);
     if !native_page::is_native(pages()[index].0) {
@@ -683,6 +706,10 @@ fn focus_texts(st: &AppState) -> Vec<Row> {
 }
 
 fn handovers(st: &AppState) -> Vec<Row> {
+    handover_rows(st, claude_points(st))
+}
+
+fn handover_rows(st: &AppState, (claude_point, claude_help): (String, String)) -> Vec<Row> {
     let saved = st.config.compact.default_agent.as_deref();
     let names = agent_names(st);
     let labels: Vec<String> = names
@@ -735,7 +762,6 @@ fn handovers(st: &AppState) -> Vec<Row> {
         HardPoint::Percent(p) => tokens_at(p),
         HardPoint::Claude => "Claude Code's own point.".to_owned(),
     };
-    let (claude_point, claude_help) = claude_points(st);
     let idle_choices = idle_token_choices(st);
     let idle_labels: Vec<String> =
         idle_choices.iter().map(|&t| format!("{} tokens", crate::auto_handover::tokens_label(t))).collect();
