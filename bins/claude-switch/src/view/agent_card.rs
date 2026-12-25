@@ -203,6 +203,12 @@ impl Card {
         Self { kind: Kind::Flow, title, detail, parts: None, status, start: run.start_ms }
     }
 
+    /// A native chat's workflow: the card of [`Self::flow`], with the engine's own word and reason
+    /// for where the run stands (it also knows paused, at its limit and interrupted).
+    pub(super) fn native_flow(run: &WorkflowRun, state: RunState, status: Status) -> Self {
+        Self { status, ..Self::flow(run, state) }
+    }
+
     /// Server-backed cards use an epoch timestamp directly.
     pub(super) fn from_session(
         title: String,

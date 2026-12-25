@@ -217,6 +217,132 @@ struct Child {
     run: Mutex<Run>,
     stop: AtomicBool,
     finished: tokio::sync::Notify,
+    /// A workflow's agent: what it has in place of the tab's instructions and tools.
+    lean: Option<LeanPart>,
+}
+
+struct LeanPart {
+    /// The Workflow call its run began with: whoever hears what it was declined hears it of that.
+    parent: String,
+    system: String,
+    tools: Vec<String>,
+    usage: UsageSink,
+    calls: Arc<LeanCalls>,
+    may_start: MayStart,
+    started: HasPlace,
+}
+
+/// The model calls a workflow's agent may make. Asked before each one, where nothing is sent yet
+/// ([`crate::config::CallGate`]), so that a limit holds to the call and not to about the call.
+struct LeanCalls {
+    max: u32,
+    goes_on: GoesOn,
+    /// The calls it was let make, and why it was let make no more.
+    made: Mutex<(u32, Option<String>)>,
+}
+
+impl LeanCalls {
+    /// `counted`: how many of its calls have given token counts. Every call it was let make has
+    /// ended when it asks for the next, so the others gave none.
+    fn admit(&self, counted: u32) -> Result<(), String> {
+        let mut made = self.made.lock().unwrap();
+        let why = if !(self.goes_on)(made.0.saturating_sub(counted)) {
+            "Its workflow ended before it was done.".to_owned()
+        } else if made.0 >= self.max {
+            format!("It was ended after {} model calls, its step's limit.", self.max)
+        } else {
+            made.0 += 1;
+            return Ok(());
+        };
+        made.1 = Some(why.clone());
+        Err(why)
+    }
+
+    fn barred(&self) -> Option<String> {
+        self.made.lock().unwrap().1.clone()
+    }
+}
+
+type UsageSink = Arc<dyn Fn(crate::Usage) + Send + Sync>;
+type GoesOn = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+type MayStart = Arc<dyn Fn() -> bool + Send + Sync>;
+type HasPlace = Arc<dyn Fn() + Send + Sync>;
+
+/// What a workflow gives for one of its agents ([`crate::workflows`]): a child with its own short
+/// instructions and only the tools its step names, in place of the tab's. It takes a place like
+/// any child, its questions reach the user the same way, and Stop, an undo and the tab's closing
+/// end it as they end any other.
+pub(crate) struct Lean {
+    /// A name of its own among the calls: the workflow's call and the agent's place in the plan.
+    pub call: String,
+    /// The Workflow call itself.
+    pub parent: String,
+    pub launch: Option<String>,
+    pub position: usize,
+    pub anchor: Option<String>,
+    pub title: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub system: String,
+    pub tools: Vec<String>,
+    pub prompt: String,
+    /// The model calls it may make before it is ended with what it has.
+    pub max_calls: u32,
+    /// Told the counts of each model call as it ends.
+    pub usage: UsageSink,
+    /// Asked before each of its model calls, with how many of its calls so far gave no token
+    /// counts. `false` once its workflow lets no agent call the model again (it reached a limit):
+    /// the call under way ends and counts, the next is not made.
+    pub goes_on: GoesOn,
+    /// Asked while it waits for a place. `false` while its workflow is paused: it takes no place
+    /// then, and [`Subagents::places_changed`] has it ask again.
+    pub may_start: MayStart,
+    /// Told when it has its place and runs.
+    pub started: HasPlace,
+}
+
+/// Why a workflow's agent did not start.
+pub(crate) enum NoStart {
+    /// The user's Stop holds automatic work, until their next message.
+    Stopped,
+    /// The session closes or is replaced.
+    Closing,
+    Why(String),
+}
+
+/// A workflow's agent that was started.
+pub(crate) struct LeanRun(Arc<Child>);
+
+impl LeanRun {
+    pub(crate) fn id(&self) -> &str {
+        &self.0.id
+    }
+
+    pub(crate) fn model(&self) -> &str {
+        &self.0.model
+    }
+
+    /// Its last message, or why there is none.
+    pub(crate) async fn wait(&self) -> Result<String, String> {
+        loop {
+            let finished = self.0.finished.notified();
+            if let Some(result) = self.0.run.lock().unwrap().result.clone() {
+                return result;
+            }
+            finished.await;
+        }
+    }
+
+    /// Whether it was told to stop: by its workflow, the user's Stop, an undo or the tab's closing.
+    pub(crate) fn stopped(&self) -> bool {
+        self.0.stop.load(Ordering::SeqCst)
+    }
+
+    /// How many of the model calls it made gave no token counts. For one that has ended.
+    pub(crate) fn uncounted_calls(&self) -> u32 {
+        let made = self.0.lean.as_ref().map_or(0, |lean| lean.calls.made.lock().unwrap().0);
+        made.saturating_sub(self.0.session.get().map_or(0, |s| s.counted_calls()))
+    }
 }
 
 struct Run {
@@ -228,6 +354,8 @@ struct Run {
 }
 
 const FAULT: &str = "The subagent ended because of an internal fault in Switch.";
+/// What stands for the last message of a child that ended without one.
+pub(crate) const NO_REPLY: &str = "(The subagent ended without a reply.)";
 
 /// One of the places for children that run at once; the next child takes it when this goes.
 struct Place<'a>(&'a Subagents);
@@ -289,6 +417,8 @@ pub struct Subagents {
     agents: Vec<AgentFile>,
     /// Live search provider inherited by newly spawned subagents.
     search: Mutex<Option<crate::tools::SearchProvider>>,
+    /// The session closes or is replaced: what ends now was not stopped by the user.
+    closing: AtomicBool,
 }
 
 fn now_ms() -> i64 {
@@ -334,7 +464,157 @@ impl Subagents {
             relay: OnceLock::new(),
             agents,
             search,
+            closing: AtomicBool::new(false),
         }
+    }
+
+    /// Whether the session closes or is replaced ([`Self::close_all`]).
+    pub(crate) fn is_closing(&self) -> bool {
+        self.closing.load(Ordering::SeqCst)
+    }
+
+    /// The models an agent may run on, the tab's own among them.
+    pub(crate) fn models(&self) -> &[String] {
+        &self.config.subagent_models
+    }
+
+    /// Why no automatic work starts now, where it does not: the user's Stop holds it until their
+    /// next message, or the turn's budget is spent.
+    pub(crate) fn not_now(&self) -> Option<String> {
+        let calls = self.config.calls.as_ref()?;
+        let why = calls.allowed().err()?;
+        Some(if calls.held_by_stop() {
+            "Stop holds automatic work until the user's next message.".to_owned()
+        } else {
+            why.to_owned()
+        })
+    }
+
+    /// What the parent keeps out of its files, kept out of `text` too.
+    pub(crate) fn masked(&self, text: &str) -> String {
+        self.used.held().text(text).into_owned()
+    }
+
+    /// The model and effort a workflow's agent runs with when its step asks for these, or why it
+    /// cannot: the same choice and the same words as a Task call's.
+    pub(crate) fn lean_model(
+        &self,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<(String, Option<Effort>), String> {
+        let models = &self.config.subagent_models;
+        let model = match model {
+            None => self.config.model.clone(),
+            Some(asked) => crate::agents::resolve_model(Some(asked), models).ok_or_else(|| {
+                format!("There is no model {asked} on this endpoint. These are: {}.", models.join(", "))
+            })?,
+        };
+        let Some(asked) = effort else { return Ok((model, None)) };
+        let levels = self.config.subagent_efforts.get(&model).map(Vec::as_slice).unwrap_or_default();
+        match Effort::from_wire(asked).filter(|e| levels.iter().any(|l| l == e.wire())) {
+            Some(level) => Ok((model, Some(level))),
+            None if levels.is_empty() => Err(format!("{model} has no effort levels to choose. Leave effort out.")),
+            None => Err(format!("{model} has no effort {asked}. It takes: {}.", levels.join(", "))),
+        }
+    }
+
+    /// Starts a workflow's agent. It waits for a place like a Task's child.
+    pub(crate) fn start_lean(self: &Arc<Self>, lean: Lean) -> Result<LeanRun, NoStart> {
+        let mut children = self.children.lock().unwrap();
+        if self.is_closing() {
+            return Err(NoStart::Closing);
+        }
+        if let Some(calls) = &self.config.calls
+            && let Err(why) = calls.allowed()
+        {
+            return Err(if calls.held_by_stop() { NoStart::Stopped } else { NoStart::Why(why.to_owned()) });
+        }
+        let (model, effort) = self.lean_model(lean.model.as_deref(), lean.effort.as_deref()).map_err(NoStart::Why)?;
+        let child = Arc::new(Child {
+            position: lean.position,
+            id: format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple()),
+            background: None,
+            call: lean.call,
+            launch: lean.launch,
+            kind: "workflow".into(),
+            title: lean.title,
+            model,
+            effort,
+            prompt: lean.prompt,
+            agent: None,
+            refused: None,
+            started_ms: now_ms(),
+            anchor: lean.anchor,
+            session: Arc::default(),
+            woke: Arc::default(),
+            run: Mutex::new(Run {
+                state: ChildState::Waiting,
+                ended_ms: None,
+                asks: Vec::new(),
+                result: None,
+                busy: None,
+            }),
+            stop: AtomicBool::new(false),
+            finished: tokio::sync::Notify::new(),
+            lean: Some(LeanPart {
+                parent: lean.parent,
+                system: lean.system,
+                tools: lean.tools,
+                usage: lean.usage,
+                calls: Arc::new(LeanCalls { max: lean.max_calls, goes_on: lean.goes_on, made: Mutex::default() }),
+                may_start: lean.may_start,
+                started: lean.started,
+            }),
+        });
+        children.push(child.clone());
+        let record = child.launch.clone().map(|launch| ChildRecord {
+            id: child.id.clone(),
+            launch,
+            call: child.call.clone(),
+            kind: child.kind.clone(),
+            title: child.title.clone(),
+            model: child.model.clone(),
+            started_ms: child.started_ms,
+            state: None,
+            ended_ms: None,
+            position: child.position,
+        });
+        self.calls.lock().unwrap().extend(record.clone());
+        drop(children);
+        self.launch(child.clone(), record);
+        self.changed();
+        Ok(LeanRun(child))
+    }
+
+    /// Ends one workflow agent, also while it waits for a place.
+    pub(crate) fn stop_lean(&self, run: &LeanRun) {
+        {
+            let _run = run.0.run.lock().unwrap();
+            run.0.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = run.0.session.get() {
+                s.stop();
+            }
+        }
+        self.place.notify_waiters();
+    }
+
+    /// Ends one workflow agent whose turn was undone: as [`Self::stop_lean`], and the background
+    /// work it started ends with it, as for a Task's child ([`Self::discard_from`]).
+    pub(crate) fn discard_lean(&self, run: &LeanRun) {
+        {
+            let _run = run.0.run.lock().unwrap();
+            run.0.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = run.0.session.get() {
+                s.discard_child();
+            }
+        }
+        self.place.notify_waiters();
+    }
+
+    /// What a waiting agent asks before it takes a place changed ([`Lean::may_start`]): its
+    /// workflow goes on after a pause.
+    pub(crate) fn places_changed(&self) {
+        self.place.notify_waiters();
     }
 
     pub(crate) fn set_search(&self, provider: Option<crate::tools::SearchProvider>) {
@@ -648,6 +928,7 @@ impl Subagents {
     /// Closes every retained child session (running and finished) using the same unified close
     /// sequence, ending any background shells or work owned by the children.
     pub fn close_all(&self, background: bool) {
+        self.closing.store(true, Ordering::SeqCst);
         for c in self.children.lock().unwrap().iter() {
             let _run = c.run.lock().unwrap();
             c.stop.store(true, Ordering::SeqCst);
@@ -823,6 +1104,7 @@ impl Subagents {
             }),
             stop: AtomicBool::new(false),
             finished: tokio::sync::Notify::new(),
+            lean: None,
         });
         children.push(child.clone());
         // One that cannot start has no conversation to open.
@@ -844,8 +1126,14 @@ impl Subagents {
             });
         self.calls.lock().unwrap().extend(record.clone());
         drop(children);
+        self.launch(child.clone(), record);
+        self.changed();
+        Ok(child)
+    }
+
+    /// Runs `child` to its end on the runtime, and records how it ended.
+    fn launch(self: &Arc<Self>, child: Arc<Child>, record: Option<ChildRecord>) {
         let this = self.clone();
-        let started = child.clone();
         crate::runtime::get().spawn(async move {
             if let Some(record) = &record {
                 this.write(record);
@@ -887,8 +1175,6 @@ impl Subagents {
             child.finished.notify_waiters();
             this.changed();
         });
-        self.changed();
-        Ok(started)
     }
 
     /// Waits for a place, runs the child to its end and gives its last message.
@@ -904,7 +1190,8 @@ impl Subagents {
             if child.stop.load(Ordering::SeqCst) {
                 return Err("The subagent was stopped before it started.".into());
             }
-            {
+            // A paused workflow's agent leaves the place to others until its run goes on.
+            if child.lean.as_ref().is_none_or(|lean| (lean.may_start)()) {
                 let mut running = self.running.lock().unwrap();
                 if *running < self.limit() {
                     *running += 1;
@@ -914,6 +1201,9 @@ impl Subagents {
             place.await;
         }
         let _place = Place(self);
+        if let Some(lean) = &child.lean {
+            (lean.started)();
+        }
         self.run_child(child).await
     }
 
@@ -958,6 +1248,12 @@ impl Subagents {
             config.context_window = self.window_for(&child.model);
             config.model = child.model.clone();
             config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
+            if let Some(lean) = &child.lean {
+                config.system_prompt.clone_from(&lean.system);
+                config.tools_only = Some(lean.tools.clone());
+                let calls = lean.calls.clone();
+                config.call_gate = Some(crate::config::CallGate(Arc::new(move |counted| calls.admit(counted))));
+            }
             if let Some(agent) = &child.agent {
                 config
                     .system_prompt
@@ -1020,6 +1316,11 @@ impl Subagents {
             let mut changed = !events.is_empty();
             for e in events {
                 match e {
+                    Event::Usage(usage) | Event::OtherUsage(usage) if child.lean.is_some() => {
+                        if let Some(lean) = &child.lean {
+                            (lean.usage)(usage);
+                        }
+                    }
                     Event::Ask { id, name, input } => {
                         let mut run = child.run.lock().unwrap();
                         if !run.asks.iter().any(|a| a.id == id) {
@@ -1034,7 +1335,8 @@ impl Subagents {
                     Event::Busy(wait) => child.run.lock().unwrap().busy = wait,
                     Event::Declined { id, name, input, .. } => {
                         if let Some(relay) = self.relay.get() {
-                            relay(Event::Declined { id, name, input, parent: Some(child.call.clone()) });
+                            let parent = child.lean.as_ref().map_or(&child.call, |lean| &lean.parent).clone();
+                            relay(Event::Declined { id, name, input, parent: Some(parent) });
                         }
                     }
                     Event::Retry(r) => {
@@ -1051,16 +1353,19 @@ impl Subagents {
             // The child has one prompt and cannot wake from background work. Its Idle event
             // completes that prompt, including when a separate pane is reading the session.
             if let Some(end) = end {
-                return match end {
-                    End::Done => Ok(last_answer(session)),
-                    End::Stopped => Err("The subagent was stopped.".into()),
-                    End::TurnLimit => Err(format!(
+                // A workflow's agent that was let make no further model call.
+                let barred = child.lean.as_ref().and_then(|lean| lean.calls.barred());
+                return match (end, barred) {
+                    (End::Done, _) => Ok(last_answer(session)),
+                    (End::Stopped, _) => Err("The subagent was stopped.".into()),
+                    (End::TurnLimit, Some(why)) => Err(format!("{why} What it had: {}", last_answer(session))),
+                    (End::TurnLimit, None) => Err(format!(
                         "{} {}. What it had: {}",
                         crate::session::RESERVED,
                         session.budget_notice(),
                         last_answer(session)
                     )),
-                    End::Failed { message, .. } => Err(format!("The subagent failed: {message}")),
+                    (End::Failed { message, .. }, _) => Err(format!("The subagent failed: {message}")),
                 };
             }
             if session.is_closed() && !session.is_running() {
@@ -1093,7 +1398,7 @@ fn last_answer(session: &Session) -> String {
         })
         .collect();
     let text = text.join("\n\n");
-    if text.trim().is_empty() { "(The subagent ended without a reply.)".into() } else { text }
+    if text.trim().is_empty() { NO_REPLY.into() } else { text }
 }
 
 /// The Task calls of the newest assistant message: their ids and inputs.
