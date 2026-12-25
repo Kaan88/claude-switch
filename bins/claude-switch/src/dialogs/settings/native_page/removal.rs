@@ -127,8 +127,15 @@ pub(super) fn finish_key_removals(st: &mut AppState) {
         if is_search {
             st.search_key_gone(&key);
         }
-        if keyed {
-            remove_key(st, &key);
+        if keyed && !remove_key(st, &key) {
+            // The durable removal journal did not accept this entry. Retry on the
+            // next save, after checking again whether a provider owns the key.
+            let pending = if is_search {
+                &mut st.native_page.pending_search_keys
+            } else {
+                &mut st.native_page.pending_endpoint_keys
+            };
+            pending.push((key, keyed));
         }
     }
     // The open tabs lost the provider when Remove was pressed, and it is still in the settings.
