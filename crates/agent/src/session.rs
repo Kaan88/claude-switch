@@ -968,7 +968,37 @@ impl Budget {
         Ok(())
     }
 
-    pub(crate) fn usage(&self, usage: &ProviderUsage) {
+    /// Before a request of the summary writer. A workflow's agent asks its run first, as before a
+    /// call of its own: a summary is a model call too, and a run at its limit makes none.
+    pub(crate) fn summary_call(&self) -> Result<(), String> {
+        let Some(gate) = &self.gate else { return Ok(()) };
+        gate.0.aside(self.events.counted_calls.load(Ordering::Relaxed))
+    }
+
+    /// The same before the turn's own summary, without which it cannot go on: a refusal ends the
+    /// turn as a refused call of its own does.
+    pub(crate) fn summarizing(&self) -> anyhow::Result<()> {
+        if let Err(why) = self.summary_call() {
+            self.denied.store(true, Ordering::Release);
+            anyhow::bail!(why);
+        }
+        Ok(())
+    }
+
+    /// What a request of the summary writer used. `sent` works out its size in tokens: a workflow's
+    /// agent is taken that much for one that gave no counts.
+    pub(crate) fn usage(&self, usage: &ProviderUsage, sent: impl FnOnce() -> u64) {
+        if let Some(gate) = &self.gate
+            && !event::counted(usage)
+        {
+            gate.0.aside_uncounted(sent());
+        }
+        self.rejected(usage);
+    }
+
+    /// What a call of the conversation used whose answer is not kept (its request was too large).
+    /// A workflow's run has it among the agent's own calls already.
+    pub(crate) fn rejected(&self, usage: &ProviderUsage) {
         self.events.push([Event::OtherUsage(Usage::from_provider(usage, 1))]);
     }
 

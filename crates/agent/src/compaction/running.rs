@@ -250,6 +250,8 @@ impl Running {
             if cancel.is_cancelled() {
                 return Err("Stopped.".into());
             }
+            // Every request of the writer is a model call: a workflow's agent asks its run first.
+            budget.summary_call()?;
             if background { budget.background_call() } else { Ok(()) }
         })
     }
@@ -322,6 +324,7 @@ impl Running {
         let parts_started = Arc::new(AtomicBool::new(false));
         for attempt in 0..attempts {
             self.budget.check()?;
+            self.budget.summarizing()?;
             if attempt > 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
@@ -578,7 +581,7 @@ impl Inference<Loaded, Effect> for Running {
                         && self.overflow_recoveries.fetch_add(1, Ordering::AcqRel) < 2
                     {
                         if let Some(u) = usage {
-                            self.budget.usage(&u);
+                            self.budget.rejected(&u);
                         }
                         let rejected = size.max(sent);
                         let lowered = super::overflow::names_context_window(m.error_kind(), &err_text)

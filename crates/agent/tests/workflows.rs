@@ -1634,6 +1634,96 @@ fn a_long_agent_without_counts_is_taken_for_what_each_call_adds() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A chat whose agents on haiku are summarised by the session's own writer once their conversation
+/// takes 16,000 tokens, half of their window. The chat itself has room.
+fn summarised_agents(config: &mut Config) {
+    use claude_switch_core::compact::{HardPoint, Preferences};
+    config.subagent_windows.insert("haiku".into(), 32_000);
+    let prefs = Preferences { auto_point: HardPoint::Percent(50), ..Default::default() };
+    config.compaction = Some(claude_switch_agent::compaction::Policy::local(prefs));
+}
+
+/// A run of one agent on haiku whose prompt alone takes 18,000 tokens: after its first tool call
+/// a summary is due. The endpoint counts nothing. The agent reads a file, and then replies.
+fn summarised_run(dir: &Path, tokens: Option<u64>) -> FakeModel {
+    std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+    let prompt = format!("Read the notes. {}", heavy(18_000));
+    let mut plan = json!({"steps": [
+        {"id": "read", "agent": {"prompt": prompt, "model": "haiku", "tools": ["Read"], "max_calls": 6}}
+    ]});
+    if let Some(tokens) = tokens {
+        plan["budget"] = json!({"tokens": tokens});
+    }
+    let chat = Mutex::new(VecDeque::from([workflow("w1", json!({"plan": plan})), say("Done.")]));
+    let calls = Mutex::new(0);
+    FakeModel::start_dynamic(move |request| {
+        let body = request.json();
+        if is_summary(&body) {
+            let summary = json!({"findings": "The notes were read."}).to_string();
+            return fake::anthropic_turn(&[&summary], &[], Tokens::default());
+        }
+        if !is_agent(&body) {
+            return chat.lock().unwrap().pop_front().unwrap_or_else(|| say("Nothing more."));
+        }
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path": "a.rs"}))], Tokens::default())
+        } else {
+            say("The notes are read.")
+        }
+    })
+}
+
+/// A request of the summary writer.
+fn is_summary(body: &Value) -> bool {
+    asked(body).contains("Write a checkpoint")
+}
+
+#[test]
+fn an_agents_summary_asks_its_run_first() {
+    let dir = scratch("summary-limit");
+    // The step is sized within the limit, at four characters a token. The request itself takes
+    // more: the run is over its limit once the agent's first call is counted.
+    let model = summarised_run(&dir, Some(12_000));
+    let (s, wake) = open_saved(&model, &dir, summarised_agents);
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    assert!(is_error && text.contains("ended at a limit"), "{text}");
+    assert_eq!(s.workflows()[0].state, FlowState::Limit, "{text}");
+    // The summary that is due is a model call like the agent's own: the run is asked before it,
+    // counts what the agent has sent, and lets it make none.
+    let made: Vec<Value> = model.model_requests().iter().map(|r| r.json()).filter(is_agent).collect();
+    assert!(!made.iter().any(is_summary), "a run at its limit paid for a summary");
+    assert_eq!(made.len(), 1);
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agents_summary_without_counts_is_taken_for_its_size() {
+    let dir = scratch("summary-size");
+    let model = summarised_run(&dir, None);
+    let (s, wake) = open_saved(&model, &dir, summarised_agents);
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    assert!(!is_error && text.contains("The notes are read."), "{text}");
+    let made: Vec<Value> = model.model_requests().iter().map(|r| r.json()).filter(is_agent).collect();
+    assert_eq!(made.iter().filter(|r| is_summary(r)).count(), 1, "{} requests", made.len());
+    // Three requests went out without counts: the agent's first, the summary's, which carries the
+    // conversation again, and the first after the summary, whose start is new. Each counts whole.
+    let sent: u64 = made.iter().map(heavy_in).sum();
+    let flow = s.workflows().remove(0);
+    assert!(sent >= 36_000, "the prompt went out twice: {sent}");
+    assert!(flow.spent >= sent, "{} tokens counted of {sent} sent", flow.spent);
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn undoing_the_turn_a_run_went_on_in_ends_what_its_finished_agents_left_running() {
     let dir = scratch("undo-finished");
