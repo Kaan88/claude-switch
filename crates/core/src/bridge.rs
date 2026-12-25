@@ -362,7 +362,9 @@ fn finished_reply(text: &str, state: &State) -> Option<String> {
     Some(if sensitive_text(&clean) { GONE.into() } else { clean })
 }
 
-fn sensitive_text(text: &str) -> bool {
+/// Does this worker field look like it contains credentials, even when the worker's
+/// keys are unknown to Switch? Check the whole field before taking a display preview.
+pub fn sensitive_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let sensitive = ["authorization:", "bearer ", "password=", "github_pat_", "ghp_", "gho_", "-----begin "];
     // A finding may be about these: naming one gives nothing away.
