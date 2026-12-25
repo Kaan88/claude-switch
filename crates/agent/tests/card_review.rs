@@ -66,7 +66,7 @@ fn only_a_fresh_card_on_the_chosen_endpoint_sends_bounded_facts() {
     assert!(session.is_asking());
     let sent = model.model_requests()[1].json();
     assert_eq!(sent["model"], "small");
-    assert_eq!(sent["max_tokens"], 16);
+    assert_eq!(sent["max_tokens"], 2048);
     assert!(sent["tools"].is_null() || sent["tools"] == json!([]));
     for private in ["private-command", "private-prompt", "fixture-credential"] {
         assert!(!sent.to_string().contains(private));
@@ -161,4 +161,20 @@ fn a_workflow_review_cannot_answer_the_child_or_spend_its_step_calls() {
     wait_for(|| model.model_requests().len() == 5 && !parent.has_active_children());
     assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "made");
     parent.close();
+}
+
+#[test]
+fn a_timed_out_review_counts_toward_estimated_cost_without_answering_the_card() {
+    let (_release, gate) = mpsc::channel();
+    let reply = Reply::Gate(gate, Box::new(fake::anthropic_turn(&["ALLOW"], &[], Tokens::default())));
+    let (model, session) = waiting(reply, 100);
+    let reviewer = "claude-sonnet-4-5";
+    session.rules().write().unwrap().card_reviewer = Some(("endpoint".into(), reviewer.into()));
+    let start = Instant::now();
+    assert_eq!(session.review_card("card", reviewer, facts()), None);
+    assert!(start.elapsed() >= Duration::from_secs(10));
+    assert_eq!(model.model_requests().len(), 2);
+    assert!(session.is_asking());
+    assert!(session.take_review_cost_nanos() > 0);
+    assert_eq!(session.take_review_cost_nanos(), 0);
 }

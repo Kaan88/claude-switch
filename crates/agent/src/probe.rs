@@ -375,3 +375,31 @@ mod cost_tests {
         assert!(averaged > separate, "{averaged} against {separate}");
     }
 }
+
+#[cfg(test)]
+#[test]
+fn a_signed_in_card_review_omits_the_output_cap() {
+    use crate::chatgpt::{Grant, PLAN_SCOPE, Signed};
+    use crate::fake::{self, FakeModel, Tokens};
+    let server = FakeModel::start(vec![fake::responses_turn(&["ALLOW"], &[], Tokens::default())]);
+    let mut config = Config::new(crate::Format::Responses, &server.url, crate::Secret::new("fixture"), "gpt-5");
+    config.signed = Some(Signed::new(
+        Grant {
+            client_id: "fixture".into(),
+            access: "fixture-access".into(),
+            refresh: "fixture-refresh".into(),
+            id_token: None,
+            expires_at: i64::MAX,
+            scope: PLAN_SCOPE.into(),
+            email: None,
+        },
+        format!("{}/oauth/token", server.url),
+        |_| {},
+    ));
+    let result = card_verdict(&config, "Review", "{}", || true);
+    let sent = server.model_requests()[0].json();
+    for key in ["max_output_tokens", "max_tokens", "max_completion_tokens"] {
+        assert!(sent.get(key).is_none(), "unexpected {key}");
+    }
+    assert_eq!(result.unwrap().0, "ALLOW");
+}
