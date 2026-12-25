@@ -107,7 +107,7 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
 - **Gateway models.** The native model picker shows **Claude**, **Codex**, or **Antigravity**
   beside each route that the gateway identifies. Its floating Claude aliases (`default`, `opus`,
   `sonnet`, `haiku`, `fable`) are hidden unless already selected in the tab. Saved choices still
-  work. Other endpoints keep their names and lists. Older model lists still show without backend
+  work. `/model haiku` skips a hidden alias; `/model <endpoint>/haiku` still picks it. Other endpoints keep their names and lists. Older model lists still show without backend
   labels; use **Settings › Native tabs › Models › Read models** on that endpoint to refresh them.
 - **Context windows.** Settings shows the size in use. A size you type takes precedence. Switch
   remembers the last size the endpoint reported for that exact name even while you have an override.

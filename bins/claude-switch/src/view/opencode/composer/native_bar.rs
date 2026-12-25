@@ -128,7 +128,7 @@ pub(super) fn native_model_label(status: &Status, separate_effort: bool) -> Stri
         match (cur.variant.as_deref().filter(|v| !v.is_empty()), default_effort(status)) {
             (Some(v), _) => format!("{base} · {v} ▾"),
             (None, Some(v)) => format!("{base} · {v} (default) ▾"),
-            (None, None) => format!("{base} ▾"),
+            (None, None) => format!("{base}{backend} ▾"),
         }
     }
 }
@@ -592,6 +592,7 @@ mod tests {
                 images: None,
             }];
             assert_eq!(native_model_label(&status, true), label);
+            assert_eq!(native_model_label(&status, false), label, "no effort takes its place");
         }
         status.model.as_mut().unwrap().variant = Some("high".into());
         assert_eq!(native_model_label(&status, false), "named-gpt · high ▾");
