@@ -1544,6 +1544,14 @@ mod git_launch_tests {
     }
 
     #[test]
+    fn preparing_the_grant_does_not_repeat_the_repository_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        // Approval already inspected the project. Only the final launch gate needs a new scan.
+        let (cx, grant, input) = crate::sandbox::scan::without_looks(|| approved(dir.path(), false));
+        assert!(cx.recheck_git(&grant, &input).is_ok());
+    }
+
+    #[test]
     fn a_repository_planted_during_preparation_stops_git_at_launch() {
         let dir = tempfile::tempdir().unwrap();
         let (cx, grant, input) = approved(dir.path(), false);
