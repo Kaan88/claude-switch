@@ -180,6 +180,8 @@ impl ChildRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChildInfo {
     pub id: String,
+    /// A live workflow controls this child, even before its step has published the child ID.
+    pub workflow_managed: bool,
     /// The Task call that started it.
     pub call: String,
     pub kind: String,
@@ -886,6 +888,7 @@ impl Subagents {
             list.retain(|old| old.id != c.id);
             list.push(ChildInfo {
                 id: c.id.clone(),
+                workflow_managed: false,
                 call: c.call.clone(),
                 kind: c.kind.clone(),
                 title: c.title.clone(),
@@ -902,6 +905,7 @@ impl Subagents {
             let run = c.run.lock().unwrap();
             ChildInfo {
                 id: c.id.clone(),
+                workflow_managed: c.lean.is_some(),
                 call: c.call.clone(),
                 kind: c.kind.clone(),
                 title: c.title.clone(),

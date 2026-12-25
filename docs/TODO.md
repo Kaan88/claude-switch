@@ -72,12 +72,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   Remove worked). Cause not found and not reproduced. To look at: Remove returns early when the saved key entry cannot be cleared
   (`native_page.rs`, `REMOVE` and `remove_own_key`), and whether a refused or older settings save, another window or a model
   refresh can write the endpoint back. A Remove that fails has to say so.
-- **The `/subagents` limit is lost when a chat is closed** (native tabs; owner, 2026-12-24). To see it: set `/subagents 10`,
-  close the chat and open it again: the limit is 4. Cause: only the command calls `set_subagent_limit` (`native_chat.rs`), and
-  every session starts at `DEFAULT_LIMIT` (`crates/agent/src/subagents.rs`). To do:
-  - Save the limit with the chat and restore it on reopening, before any subagent starts.
-  - Add a setting for the default in new chats.
-  - Test: set 10, close, reopen, still 10.
 
 ### Asked for by the owner
 
@@ -113,18 +107,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   started alone. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what applies to Claude
   tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
   search, rules, MCP servers, instructions, skills, waits).
-
-- **Steer a native tab without cutting off its work** (owner, 2026-12-23: "if possible, non distruptive steering support").
-  A message sent during a turn already reaches the model between two steps. While a long tool runs it waits for that tool,
-  and the only way past it, "Stop and send now", ends the tool: the owner's question cut off a trial of several minutes, whose
-  result came back as "Tool call was interrupted before completing". To do:
-  - Offer "Send without stopping" on a waiting message, before "Stop and send now". It moves the running command to the
-    background, as a command that reaches its timeout is moved already. The model gets that as the call's result, reads
-    the message in the next step and is told when the command ends. Claude Code does the same (Ctrl+X Ctrl+S).
-  - Do the same for a subagent the turn waits for. A call that cannot go to the background keeps running, and the
-    button says that the message waits for it.
-  - Say on "Stop and send now" what it will end.
-  - Test: the command finishes, its result arrives once, and the message arrives once and in order.
 
 - **Jump lines: animate on hover and show a glimpse of the message** (owner, 2026-12-23, for later). The marks at the right
   edge of a chat, one per message of the user's (`view/ui/jump_lines.rs`). To do:
