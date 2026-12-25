@@ -414,6 +414,8 @@ impl AgentSeen {
 }
 
 pub struct Model {
+    native_details: std::sync::Arc<claude_switch_core::transcript::Details>,
+    output_revision: u64,
     pub(super) awaiting_monitors: bool,
     pub(super) running: RunningCounts,
     pub items: BTreeMap<ItemId, Item>,
@@ -627,6 +629,8 @@ impl Model {
             replaced: Default::default(),
             outputs: Default::default(),
             output_list: Vec::new(),
+            native_details: Default::default(),
+            output_revision: u64::MAX,
             shells: Vec::new(),
             root_shells: Vec::new(),
             mcp_tasks: Vec::new(),
@@ -806,6 +810,8 @@ impl Model {
                 Event::Markdown(..) => continue,
                 Event::Files(view, files) if self.links.as_ref().is_some_and(|l| l.view == view) => {
                     self.take_files(files);
+                    self.output_revision = u64::MAX;
+                    self.native_details(&self.native_details.clone());
                     self.revision += 1;
                 }
                 Event::Files(..) => continue,
@@ -833,6 +839,26 @@ impl Model {
         }
         changed
     }
+    pub(super) fn native_details(&mut self, details: &std::sync::Arc<claude_switch_core::transcript::Details>) {
+        if !self.in_memory
+            || self.output_revision == self.revision && std::sync::Arc::ptr_eq(details, &self.native_details)
+        {
+            return;
+        }
+        self.native_details = details.clone();
+        self.tasks.clone_from(&details.tasks);
+        self.outputs = self
+            .items
+            .iter()
+            .filter_map(|(&id, item)| {
+                let outputs = outputs::collect(id, item, details.results.get(&id), self.files.get(&id));
+                (!outputs.is_empty()).then_some((id, outputs))
+            })
+            .collect();
+        self.output_list = outputs::latest(&self.outputs);
+        self.output_revision = self.revision;
+    }
+
     fn take_files(&mut self, changed: Vec<(ItemId, Files)>) {
         for (id, files) in changed {
             if files.is_empty() {
@@ -1073,9 +1099,7 @@ impl Model {
             return None;
         }
         match &self.items.get(&id)?.kind {
-            ItemKind::Prompt { uuid: Some(uuid), synthetic: false, queued: false, .. } if !uuid.is_empty() => {
-                Some(uuid)
-            }
+            ItemKind::Prompt { uuid: Some(uuid), synthetic: false, .. } if !uuid.is_empty() => Some(uuid),
             ItemKind::Assistant { thought: false, .. } => {
                 let message = self.native_message_ids.get(&id)?;
                 let fallback = message.strip_prefix("native-").is_some_and(|n| n.parse::<u64>().is_ok());
@@ -1137,6 +1161,8 @@ impl Model {
             replaced: Default::default(),
             outputs: Default::default(),
             output_list: Vec::new(),
+            native_details: Default::default(),
+            output_revision: u64::MAX,
             shells: Vec::new(),
             root_shells: Vec::new(),
             mcp_tasks: Vec::new(),

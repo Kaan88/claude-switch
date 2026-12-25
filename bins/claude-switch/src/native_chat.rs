@@ -38,6 +38,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 mod cards;
+mod decoder;
 mod notices;
 
 use notices::Notice;
@@ -736,12 +737,11 @@ struct Inner {
     /// The tool calls shown as running, newest first: read from the items at each whole build,
     /// not looked for again at every drain.
     running: Vec<Step>,
+    pictures: decoder::Pictures,
     /// Updates that go out before the next items and status (text put back).
     early: Vec<Update>,
     context_window: Option<u64>,
     meter: Arc<Meter>,
-    /// Prompts' pictures as the pane shows them, decoded once by message identity.
-    pictures: BTreeMap<String, Vec<claude_switch_core::transcript::Picture>>,
     /// The questions of each call shown as a form, by call id.
     forms: std::collections::HashMap<AskKey, Vec<Question>>,
     /// Active refusal cards whose "Always" saves an outside-sandbox prefix rule (C2), by
@@ -1063,6 +1063,7 @@ impl NativePort {
             kept: live::Kept::default(),
             live: Vec::new(),
             running: Vec::new(),
+            pictures: Default::default(),
             forms: Default::default(),
             outside_asks: Default::default(),
             ask_calls: Default::default(),
@@ -1072,7 +1073,6 @@ impl NativePort {
             rules_before: Mutex::default(),
             rules_version,
             ask_revision: 0,
-            pictures: BTreeMap::new(),
             early: Vec::new(),
             context_window,
             meter,
@@ -2181,6 +2181,12 @@ impl Inner {
     fn command(&mut self, command: Command) {
         let handover = matches!(&command, Command::Handover { .. });
         match command {
+            Command::Panel(request) => {
+                self.status.panels.apply_request(&self.session, request);
+                self.status_changed = true;
+                self.shells();
+                self.children();
+            }
             Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
                 self.ack(operation);
                 if self.status.outgoing.iter().any(|o| o.id == id) {
@@ -3792,6 +3798,7 @@ impl Inner {
     /// started ("started job_… on worker …" in its answer), before a staged undo. The pane reads
     /// each job's state file (roadmap M4 A5).
     fn worker_runs(&mut self, shown: &[claude_switch_agent::shown::Shown], undone: Option<usize>) {
+        self.worker_dirs();
         let runs = worker_runs_of(shown, undone);
         let same = runs.len() == self.status.panels.workers.len()
             && runs.iter().zip(&self.status.panels.workers).all(|(a, b)| a.job == b.job && a.call == b.call);
@@ -3801,8 +3808,17 @@ impl Inner {
         }
     }
 
+    fn worker_dirs(&mut self) {
+        let dirs = self.session.worker_state_dirs();
+        if dirs != self.status.worker_dirs {
+            self.status.worker_dirs = dirs;
+            self.status_changed = true;
+        }
+    }
+
     /// The MCP panel: the tab's servers as they stand, then the folder's that wait for `/mcp allow`.
     fn mcp_panel(&mut self) {
+        self.worker_dirs();
         use claude_switch_agent::mcp::ServerState;
         let mut rows: Vec<McpServer> = self
             .session
@@ -3968,7 +3984,6 @@ impl Inner {
         if !first && self.child_built.as_ref().is_some_and(|(_, v)| *v == version) {
             return None;
         }
-        let mut items = BTreeMap::new();
         let mut message_ids = BTreeMap::new();
         let (shown, running) = match &child {
             Some(child) => (Ok(child.shown()), child.is_running() || child.is_asking()),
@@ -3988,10 +4003,17 @@ impl Inner {
         // One read from its file never changes: asked for again only while it is being read.
         let version = if self.past_child.is_some() && child.is_none() { 0 } else { version };
         self.child_built = Some((id, version));
+        let mut items = self.decoded(decoder::Conversation::decode(
+            shown.as_deref().unwrap_or_default(),
+            running,
+            0,
+            0,
+            None,
+            &mut Default::default(),
+        ));
         for s in shown.as_deref().unwrap_or_default() {
             let id = ItemId { offset: s.message as u64, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
-            items.insert(id, item(s, running));
         }
         if let Err(why) = &shown {
             let text = format!("The subagent's conversation could not be opened: {why}.");
@@ -4004,7 +4026,6 @@ impl Inner {
             items.insert(ItemId { offset: 0, block: 0 }, Item { timestamp: None, kind });
         }
         let message_ids = Arc::new(message_ids);
-        self.running = running_steps(&items);
         if first {
             self.items = items.clone();
             self.kept.away();
@@ -4034,6 +4055,7 @@ impl Inner {
     /// The Shells panel: the session's background shells, as they stand.
     fn shells(&mut self) {
         let all = self.session.shells();
+        self.status.panels.record_shell_calls(&all);
         let running = all.iter().any(|s| s.ended.is_none() && s.is_call);
         self.meter.jobs.store(running, std::sync::atomic::Ordering::Relaxed);
         let shells: Vec<Shell> = all
@@ -4121,7 +4143,6 @@ impl Inner {
             self.status.has_earlier = has_earlier;
             self.status_changed = true;
         }
-        let mut items = BTreeMap::new();
         let mut message_ids = BTreeMap::new();
         let mut known = std::collections::HashSet::new();
         let mut next = 0;
@@ -4135,24 +4156,6 @@ impl Inner {
             }
             let id = ItemId { offset: s.message as u64 + 1, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
-            let mut item = item(s, running);
-            if !s.pictures.is_empty()
-                && let ItemKind::Prompt { pictures, .. } = &mut item.kind
-            {
-                let decode = || {
-                    s.pictures
-                        .iter()
-                        .filter_map(|(media, data)| {
-                            Some(claude_switch_core::transcript::Picture::inline(media, STANDARD.decode(data).ok()?))
-                        })
-                        .collect()
-                };
-                *pictures = match &s.message_id {
-                    Some(id) => self.pictures.entry(id.clone()).or_insert_with(decode).clone(),
-                    None => decode(),
-                };
-            }
-            items.insert(id, item);
         }
         self.pictures.retain(|id, _| known.contains(id));
         // Live and unsaved blocks may share an offset with a stored prompt.
@@ -4173,18 +4176,9 @@ impl Inner {
             self.status.native_answers = Arc::new(answers);
             self.status_changed = true;
         }
+        let decoded = decoder::Conversation::decode(&shown, running, 1, cutoff, undone, &mut self.pictures);
+        let mut items = self.decoded(decoded);
         let stored = message_ids.clone();
-        // The task list is the newest TodoWrite call's (its input, as Claude Code's).
-        let todos = shown.iter().rev().find_map(|s| match &s.kind {
-            ShownKind::Tool { name, input, .. } if name == "TodoWrite" => Some(todo_items(input)),
-            _ => None,
-        });
-        if let Some(todos) = todos
-            && todos != self.status.panels.todos
-        {
-            self.status.panels.todos = todos;
-            self.status_changed = true;
-        }
         // Streamed pieces of messages the stored conversation does not have yet.
         self.live.retain(|(m, _, _)| !known.contains(m));
         for (k, (message, text, thought)) in self.live.iter().enumerate() {
@@ -4238,7 +4232,6 @@ impl Inner {
                 self.status_changed = true;
             }
         }
-        self.running = running_steps(&items);
         if session != self.status.session {
             self.status.session = session;
             self.status_changed = true;
@@ -4270,21 +4263,6 @@ impl Inner {
             remove,
         })
     }
-}
-
-/// The tool calls shown as running, newest first, at most four: what the working line shows.
-fn running_steps(items: &BTreeMap<ItemId, Item>) -> Vec<Step> {
-    items
-        .values()
-        .rev()
-        .filter_map(|item| match &item.kind {
-            ItemKind::Tool { name, summary, state: ToolState::Running, .. } => {
-                Some(Step { kind: StepKind::Tool(name.clone()), title: summary.clone(), started: None })
-            }
-            _ => None,
-        })
-        .take(4)
-        .collect()
 }
 
 /// The pane's view of a staged undo: its prompt and what it did to each file.
@@ -4385,102 +4363,6 @@ fn form_ask(key: AskKey, questions: &[Question]) -> FormAsk {
         description: String::new(),
         fields: (n > 0).then_some(fields),
     }
-}
-
-/// A TodoWrite call's list as the Tasks panel's items.
-fn todo_items(input: &serde_json::Value) -> Vec<TodoItem> {
-    input["todos"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .take(100)
-        .filter_map(|t| {
-            let content = t["content"].as_str().filter(|c| !c.trim().is_empty())?.to_owned();
-            let status = match t["status"].as_str()? {
-                "pending" => TodoStatus::Pending,
-                "in_progress" => TodoStatus::InProgress,
-                "completed" => TodoStatus::Completed,
-                _ => return None,
-            };
-            Some(TodoItem { content, status })
-        })
-        .collect()
-}
-
-/// One shown piece as the pane's item. Tool names and inputs are Claude Code's, so the pane's
-/// cards draw them; Read, Grep and Glob show their output in a box, as OpenCode's do.
-fn item(s: &Shown, running: bool) -> Item {
-    let timestamp = (s.created > 0).then(|| claude_switch_agent::history::timestamp(s.created));
-    let kind = match &s.kind {
-        ShownKind::Prompt(text) => ItemKind::Prompt {
-            text: text.clone(),
-            // Undo goes to a prompt by its message id.
-            uuid: s.message_id.clone(),
-            pastes: s.pastes.clone(),
-            pictures: Vec::new(),
-            synthetic: false,
-            queued: false,
-        },
-        ShownKind::Answer(text) => ItemKind::Assistant { markdown: text.clone(), thought: false },
-        ShownKind::Thought(text) => ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() },
-        // Switch's own limit, not the provider's error.
-        ShownKind::Error(text) if claude_switch_agent::is_limit(text) => {
-            ItemKind::Notice { kind: NoticeKind::Info, text: TURN_LIMIT.to_owned() }
-        }
-        ShownKind::Error(text) => ItemKind::Notice { kind: NoticeKind::ApiError, text: text.clone() },
-        ShownKind::Background(text) => ItemKind::Notice { kind: NoticeKind::TaskNotification, text: text.clone() },
-        ShownKind::Compacted(text) => ItemKind::Notice { kind: NoticeKind::Compaction, text: text.clone() },
-        ShownKind::Tool { id, name, input, result, exit_code } => {
-            let summary = claude_switch_core::transcript::tool_summary(name, input);
-            let lines =
-                |text: &str| -> Vec<String> { text.lines().take(10).map(|l| l.chars().take(180).collect()).collect() };
-            let card = match (ToolCard::from_input(name, input), result) {
-                (Some(ToolCard::Shell { command, .. }), Some((output, _))) => {
-                    Some(ToolCard::Shell { command, result: lines(output) })
-                }
-                (Some(card), _) => Some(card),
-                (None, Some((output, _))) if !output.is_empty() => {
-                    Some(ToolCard::Shell { command: summary.clone(), result: lines(output) })
-                }
-                (None, _) => None,
-            };
-            let state = match result {
-                Some((_, true)) => exit_code.map_or(ToolState::Failed, ToolState::Exit),
-                Some((_, false)) => ToolState::Ok,
-                // A call with no result once the turn is over was stopped or refused.
-                None if running => ToolState::Running,
-                None => ToolState::Failed,
-            };
-            ItemKind::Tool {
-                id: id.clone(),
-                // A call with a subagent to open is the pane's agent row, as Claude Code's Agent call.
-                name: if s.subagent.is_some() { "Agent".into() } else { name.clone() },
-                file_path: claude_switch_core::transcript::tool_path(name, input)
-                    .filter(|p| p.len() <= 4096)
-                    .map(str::to_owned),
-                summary,
-                state,
-                duration_ms: None,
-                pictures: Vec::new(),
-                subagent: s.subagent.clone(),
-                card,
-                denial: result
-                    .as_ref()
-                    .filter(|(_, failed)| *failed && exit_code.is_none())
-                    .and_then(|(text, _)| claude_switch_agent::was_unanswered(text))
-                    .map(|question| {
-                        let reason = if question { "The agent chose by itself." } else { "The call was not made." };
-                        Box::new(claude_switch_core::transcript::Denial {
-                            kind: claude_switch_core::transcript::DenialKind::Unanswered,
-                            before_run: Some(true),
-                            reason: reason.into(),
-                            rule_source: None,
-                        })
-                    }),
-            }
-        }
-    };
-    Item { timestamp, kind }
 }
 
 fn comma_u64(n: u64) -> String {

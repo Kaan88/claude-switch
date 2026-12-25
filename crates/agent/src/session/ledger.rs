@@ -231,6 +231,7 @@ fn each_ending_in_the_provider_request_once() {
                                 prompt: "retry".repeat(4096).into(),
                                 own: true,
                                 pastes: Vec::new(),
+                                queued: false,
                                 after_goal: None,
                                 tells: Vec::new(),
                             }))));
@@ -255,6 +256,7 @@ fn each_ending_in_the_provider_request_once() {
                             prompt: "automatic".into(),
                             own: false,
                             pastes: Vec::new(),
+                            queued: false,
                             after_goal: None,
                             tells: Vec::new(),
                         }))));

@@ -7,10 +7,20 @@ use rmcp::model::Role;
 
 pub(crate) const EXIT_CODE: &str = "switch/exitCode";
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Trace {
+    pub queued: bool,
+    pub interrupted: bool,
+    pub refused: bool,
+    pub ended: Option<i64>,
+    pub patch: serde_json::Value,
+}
+
 /// One shown piece of the conversation. `message` is its message's place in the conversation and
 /// `block` its place in that message, so the pair stays the same while the message grows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Shown {
+    pub trace: Trace,
     pub message: usize,
     pub block: usize,
     /// The message's id, when it has one.
@@ -55,8 +65,14 @@ pub fn shown(conversation: &Conversation) -> Vec<Shown> {
 
 pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures: bool) -> Vec<Shown> {
     let mut results = std::collections::HashMap::new();
+    let mut refused = std::collections::HashSet::new();
     let mut calls = std::collections::HashMap::new();
     for (i, message) in conversation.messages().iter().enumerate() {
+        if let Some(id) = message.metadata.operation_note("native", "refused").and_then(|v| v.as_str())
+            && let Some(&request) = calls.get(id)
+        {
+            refused.insert((request, id));
+        }
         for content in &message.content {
             if let MessageContent::ToolRequest(r) = content {
                 calls.insert(r.id.as_str(), i);
@@ -82,14 +98,48 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                     .ok()
                     .and_then(|r| r.meta.as_ref()?.0.get(EXIT_CODE)?.as_i64())
                     .and_then(|n| i32::try_from(n).ok());
-                results.insert((request, r.id.as_str()), (result, code));
+                let response = r.tool_result.as_ref().ok();
+                let pictures = response
+                    .into_iter()
+                    .flat_map(|r| &r.content)
+                    .filter_map(|c| c.as_image())
+                    .filter(|_| include_pictures)
+                    .map(|i| (i.mime_type.clone(), i.data.clone()))
+                    .collect::<Vec<_>>();
+                let patch = response
+                    .and_then(|r| r.meta.as_ref()?.0.get("switch/structuredPatch"))
+                    .cloned()
+                    .unwrap_or_default();
+                let trace = Trace {
+                    ended: Some(message.created),
+                    refused: refused.contains(&(request, r.id.as_str())),
+                    patch,
+                    ..Default::default()
+                };
+                results.insert((request, r.id.as_str()), (result, code, trace, pictures));
             }
         }
     }
     let mut out = Vec::new();
     for (i, message) in conversation.messages().iter().enumerate() {
+        if message.metadata.operation_note("native", "interrupted").is_some() {
+            out.push(Shown {
+                trace: Trace { interrupted: true, ..Default::default() },
+                message: i,
+                block: 0,
+                message_id: message.id.clone(),
+                inherited: crate::history::inherited(message),
+                created: message.created,
+                kind: ShownKind::Background("Interrupted".into()),
+                pictures: Vec::new(),
+                pastes: Vec::new(),
+                subagent: None,
+            });
+            continue;
+        }
         if message.is_compaction_summary() {
             out.push(Shown {
+                trace: Trace::default(),
                 message: i,
                 block: 0,
                 message_id: message.id.clone(),
@@ -108,6 +158,7 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
         if crate::news::is_news(message) {
             let endings = crate::news::shown(message).unwrap_or_default();
             out.extend(endings.into_iter().enumerate().map(|(block, text)| Shown {
+                trace: Trace::default(),
                 message: i,
                 block,
                 message_id: message.id.clone(),
@@ -143,6 +194,10 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                 let pastes = crate::history::pastes(message, &prompt_text);
                 let kind = ShownKind::Prompt(prompt_text);
                 out.push(Shown {
+                    trace: Trace {
+                        queued: message.metadata.steer || message.metadata.operation_note("native", "queued").is_some(),
+                        ..Default::default()
+                    },
                     message: i,
                     block: j,
                     message_id: message.id.clone(),
@@ -156,6 +211,8 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
             }
         }
         for (j, content) in message.content.iter().enumerate() {
+            let mut trace = Trace::default();
+            let mut pictures = Vec::new();
             let kind = match content {
                 MessageContent::Text(t) if message.role == Role::Assistant && !t.text.is_empty() => {
                     ShownKind::Answer(t.text.clone())
@@ -169,7 +226,14 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                         ),
                         Err(e) => (String::new(), serde_json::Value::String(e.to_string())),
                     };
-                    let (result, code) = results.get(&(i, r.id.as_str())).cloned().unzip();
+                    let (result, code) = results
+                        .remove(&(i, r.id.as_str()))
+                        .map(|(result, code, t, p)| {
+                            trace = t;
+                            pictures = p;
+                            (result, code)
+                        })
+                        .unzip();
                     let exit_code = if name == crate::tools::bash::NAME { code.flatten() } else { None };
                     ShownKind::Tool { id: r.id.clone(), name, input, result, exit_code }
                 }
@@ -177,13 +241,14 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                 _ => continue,
             };
             out.push(Shown {
+                trace,
                 message: i,
                 block: j,
                 message_id: message.id.clone(),
                 inherited: crate::history::inherited(message),
                 created: message.created,
                 kind,
-                pictures: Vec::new(),
+                pictures,
                 pastes: Vec::new(),
                 subagent: None,
             });

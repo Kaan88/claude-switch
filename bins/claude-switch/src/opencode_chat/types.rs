@@ -735,6 +735,8 @@ pub struct RetryStatus {
 /// Everything the pane shows beside the conversation. Sent whole when any of it changes.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Status {
+    pub worker_dirs: Vec<std::path::PathBuf>,
+    pub details: std::sync::Arc<claude_switch_core::transcript::Details>,
     /// A native chat: whether the agent may start workflows by itself. `None` elsewhere, where
     /// the effort menu has no such choice.
     pub(crate) native_workflows: Option<bool>,
@@ -884,6 +886,7 @@ pub enum Update {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    Panel(crate::opencode_chat::panels::PanelRequest),
     ViewChild(Option<String>),
     /// Pauses, resumes or stops the workflow `id` of a native chat.
     Workflow {
