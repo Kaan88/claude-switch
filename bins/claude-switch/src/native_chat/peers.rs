@@ -2,7 +2,7 @@
 //! Only the composer can post. No agent tool or completion sends a reply.
 use super::{Inner, Meter};
 use std::collections::BTreeMap;
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 
 #[derive(Default)]
 pub(crate) struct Peers {

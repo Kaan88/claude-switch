@@ -2403,7 +2403,7 @@ impl Inner {
                 if name.eq_ignore_ascii_case("tell") =>
             {
                 self.ack(operation);
-                self.tell(text);
+                self.tell(&text);
             }
             Command::Slash { operation, id, name, text, .. }
             | Command::NativeSlash { operation, id, name, text, .. }
