@@ -80,7 +80,11 @@ impl ClientCache {
     ) -> Result<reqwest::Client, String> {
         let mut slot = self.0.lock().unwrap();
         let now = clock();
-        if let Some((_, client)) = slot.as_ref() {
+        // Proxy discovery runs when reqwest builds the client. Expire from construction,
+        // even under continuous traffic. Existing fetches retain their own cheap clone.
+        if let Some((built, client)) = slot.as_ref()
+            && now.duration_since(*built) < Duration::from_secs(60)
+        {
             return Ok(client.clone());
         }
         let client = build()?;
