@@ -1640,6 +1640,13 @@ impl History {
         {
             let redactor = self.redactor.held();
             redactor.json(&mut record);
+            // A key learned while a plan waited for the writer can expand its text.
+            // Never acknowledge a revision that replay would skip.
+            if record["type"] == PLAN_TYPE
+                && record["plan"]["text"].as_str().is_some_and(|text| text.len() > crate::plan::MAX_BYTES)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Masked plan exceeds 64 KiB"));
+            }
             if let Some(first) = &mut prefix {
                 redactor.json(first);
                 serde_json::to_writer(&mut line, first).map_err(io::Error::other)?;
