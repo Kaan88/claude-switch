@@ -351,21 +351,20 @@ fn logout_with(roots: &Roots, name: &str, revoke: impl FnOnce(&Stored) -> bool) 
     let slot = slot(name);
     let mut live = slot.write().unwrap();
     let mut accounts = login_accounts(roots, name)?;
+    // Even when another window already cleared the store, end the account in
+    // this process. Existing tabs can still hold a clone of the grant.
+    let latest = live.grant.take().map(|s| claude_switch_agent::runtime::get().block_on(s.end_with_grant()));
     if accounts.damaged {
-        if let Some(s) = live.grant.take() {
-            let _ = claude_switch_agent::runtime::get().block_on(s.end_with_grant());
-        }
         secret::remove_long(roots, &chatgpt_secret(name)).map_err(|_| "The ChatGPT sign-in could not be removed.")?;
         live.signed_out.store(true, Ordering::Relaxed);
         return Ok(false);
     }
     let Some(mut stored) = accounts.active.take() else {
-        live.grant.take();
         live.signed_out.store(true, Ordering::Relaxed);
         return Ok(true);
     };
-    if let Some(s) = live.grant.take() {
-        stored.grant = claude_switch_agent::runtime::get().block_on(s.end_with_grant());
+    if let Some(grant) = latest {
+        stored.grant = grant;
     }
     let confirmed = revoke(&stored);
     accounts.save(roots, name)?;
@@ -473,6 +472,20 @@ pub(crate) mod tests {
         .unwrap();
         assert!(signed_out(&e.name));
         secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+    }
+
+    #[test]
+    fn signing_out_after_another_window_still_ends_open_tabs_grant() {
+        let scratch = crate::testing::Scratch::created("cs-login-other");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let e = Endpoint { name: keys.endpoint("other"), chatgpt: true, ..Default::default() };
+        save_account(&roots, &e.name);
+        let grant = signed(&crate::source::Source::Real(roots.clone()), &e).unwrap();
+        secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+        logout_with(&roots, &e.name, |_| panic!("already signed out")).unwrap();
+        assert!(grant.is_ended());
     }
 
     #[test]
