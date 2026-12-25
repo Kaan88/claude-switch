@@ -313,10 +313,11 @@ fn load_search_keys(source: &crate::source::Source, agent: &claude_switch_core::
         .search
         .iter()
         .filter(|p| p.kind != claude_switch_core::config::SearchKind::SearXng)
-        .map(|p| {
+        .filter_map(|p| {
             let name = claude_switch_core::config::search_secret(&p.name);
-            let key = claude_switch_core::secret::read_unbound(roots, &name).ok().flatten();
-            (name, key.map(claude_switch_agent::Secret::new))
+            // Cache a confirmed absence. Leave a locked or unreadable entry for the next open.
+            let key = claude_switch_core::secret::read_unbound(roots, &name).ok()?;
+            Some((name, key.map(claude_switch_agent::Secret::new)))
         })
         .collect()
 }
@@ -857,9 +858,9 @@ impl AppState {
         (specs, waiting)
     }
 
-    fn search_providers_cached(&mut self) -> SearchProviders {
+    fn start_search_key_read(&mut self) {
         if self.config.native_agent.search.is_empty() {
-            return (None, Vec::new());
+            return;
         }
         let keys = self.search_key_cache.get_or_insert_default();
         // Direct opens and handovers bypass the regular opening worker. Read missing
@@ -877,6 +878,12 @@ impl AppState {
             let wake = self.opencode_chat_wake();
             self.search_key_job = Job::start(move || wake(), move |_, _| load_search_keys(&source, &agent)).ok();
         }
+    }
+
+    fn search_providers_cached(&mut self) -> SearchProviders {
+        if self.config.native_agent.search.is_empty() {
+            return (None, Vec::new());
+        }
         search_providers(&self.config.native_agent, self.search_key_cache.get_or_insert_default())
     }
 
@@ -886,7 +893,8 @@ impl AppState {
         for (name, key) in keys {
             cache.entry(name).or_insert(key);
         }
-        self.sync_native_search();
+        // Publishing the result must never start another read on a failed store.
+        self.publish_cached_search();
     }
 
     fn take_search_keys(&mut self) {
@@ -941,6 +949,11 @@ impl AppState {
         if self.native_lives.is_empty() {
             return;
         }
+        self.start_search_key_read();
+        self.publish_cached_search();
+    }
+
+    fn publish_cached_search(&mut self) {
         let search = self.search_providers_cached();
         let mut woke = false;
         for live in self.native_lives.values() {
@@ -4521,6 +4534,7 @@ impl AppState {
         self.import_native_mcp();
         let (mcp_servers, waiting) = self.native_mcp_for(folder);
         config.mcp_servers = mcp_servers;
+        self.start_search_key_read();
         (config.search, config.search_more) = self.search_providers_cached();
         let wake = self.opencode_chat_wake();
         let opened =
