@@ -659,6 +659,14 @@ mod tests {
         }
     }
 
+    #[cfg(not(windows))]
+    #[test]
+    fn a_clean_worktree_explains_the_platform_limit() {
+        let why = worktree_item(&wt("clean", 0, Some(true), 0)).removal.unwrap_err();
+        assert!(why.contains("only on Windows"), "{why}");
+        assert!(!why.contains("cannot safely"));
+    }
+
     #[test]
     fn groups_are_ordered_largest_first_and_items_by_size_then_safety() {
         let mut busy_wt = wt("busy-big", 500_000_000, Some(true), 0);

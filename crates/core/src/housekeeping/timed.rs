@@ -132,3 +132,7 @@ fn ended(child: &Child) -> bool {
     // SAFETY: the child's handle is live.
     unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(child.as_raw_handle(), 0) == 0 }
 }
+
+pub(super) fn output_checked(command: &mut Command, limit: Duration, _cancelled: &dyn Fn() -> bool) -> io::Result<Output> {
+    output(command,limit)
+}
