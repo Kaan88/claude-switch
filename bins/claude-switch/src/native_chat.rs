@@ -263,7 +263,7 @@ impl Meter {
     pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
         use std::sync::atomic::Ordering;
         let Self {
-            restore_plan: _,       // handled before replacement
+            restore_plan,          // retry a failed plan decision in the same session
             peers: _,              // consent ends with this pair of live tabs
             limit,                 // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
             goal, // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
@@ -361,6 +361,9 @@ impl Meter {
             session_only.lock().unwrap().clear();
         }
 
+        if !matches!(kind, ReplaceKind::Clear | ReplaceKind::Handover) {
+            next.restore_plan.store(restore_plan.swap(false, Ordering::AcqRel), Ordering::Release);
+        }
         match kind {
             ReplaceKind::ModelSwitch { reviewer } => {
                 if let Some(mut g) = goal.lock().unwrap().take() {

@@ -5721,10 +5721,17 @@ impl AppState {
         let rejected: Vec<_> = self
             .native_lives
             .iter()
-            .filter_map(|(&id, live)| live.meter.restore_plan.swap(false, Ordering::AcqRel).then_some(id))
+            .filter_map(|(&id, live)| live.meter.restore_plan.load(Ordering::Acquire).then_some(id))
             .collect();
         for id in rejected {
-            self.set_native_mode(id, NativeMode::Plan);
+            if self.native_session(id).is_some_and(|s| s.can_change_plan_mode()) && !self.native_goal_active(id) {
+                self.set_native_mode(id, NativeMode::Plan);
+                if let Some(live) = self.native_lives.get(&id)
+                    && live.rules.read().unwrap().plan
+                {
+                    live.meter.restore_plan.store(false, Ordering::Release);
+                }
+            }
         }
         self.keep_native_always();
         self.switch_native_models();
