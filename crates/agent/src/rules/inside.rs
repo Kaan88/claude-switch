@@ -122,6 +122,12 @@ impl Rules {
         let project = path_policy::resolve_path(Path::new(""), cwd);
         let mut roots = vec![project.clone()];
         roots.extend(self.auto_writable.iter().filter(|p| crate::sandbox::unchanged_extra(p)).cloned());
+        // Plain, absolute rm operands may name sandbox scratch files. Do not expand
+        // the scope of forced deletes, relative paths or a compound command.
+        if shell == Shell::Bash && all.len() == 1 && command.words[1..].iter().all(|word| Path::new(word).is_absolute())
+        {
+            roots.extend(crate::sandbox::Sandbox::for_folder(cwd, false).writable.into_iter().skip(1));
+        }
         targets.iter().all(|target| {
             let Some(target) = place(folder, target).filter(|_| relative || Path::new(target).is_absolute()) else {
                 return false;
@@ -192,7 +198,9 @@ fn joined_lists(script: &str) -> String {
 
 fn needs_check(shell: Shell, command: &AnalyzedCommand) -> bool {
     command_safety::script::is_dangerous(shell, command)
-        || super::is_deletion(&command.words)
+        // The saved-rule policy also recognises build targets and package subcommands.
+        // Here we need only direct removals whose operands we know how to inspect.
+        || targets(shell, &command.words).is_some()
         || (command.words.first().is_some_and(|w| program_name(w) == "find")
             && command.words.iter().any(|w| w == "-delete"))
 }
