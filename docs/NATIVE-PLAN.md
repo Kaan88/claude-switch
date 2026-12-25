@@ -1,0 +1,38 @@
+# Plan mode in native chats
+
+Choose **Plan** while the chat is idle. Switch keeps one editable document for this
+chat. The agent may inspect local files under the usual read permissions. It can
+read or revise the document but cannot execute its steps until you accept it.
+
+## States and decisions
+
+* Entering Plan requires an idle tab with no pending approval, background process,
+  workflow or child. A busy tab keeps its current mode. A restored planning chat
+  stays read-only until you make a choice.
+* In Plan, ask for a proposal and edit the document in the window. Each save
+  advances a revision. The agent reads the current document with PlanRead.
+  PlanEdit names the revision, a unique passage and its replacement. An empty
+  passage creates a new document only when the document is empty. A stale edit
+  leaves both versions available to their authors for review.
+* Reject sends your reason back to the agent in Plan. Accept names the mode for
+  execution and applies only to the saved revision you reviewed. It starts a new
+  turn with that text under the chosen permissions. Leaving without accepting
+  never starts execution. No automatic wake supplies consent.
+
+## Enforcement
+
+The engine filters advertised tools and checks again at approval and dispatch.
+Only local read and search tools, conversation lookup and the two plan operations
+are eligible. Normal read restrictions still apply. Shell commands, file edits,
+MCP, subagents, workflows and external requests through tools stay unavailable.
+An old grant or a tool request restored from history cannot override Plan.
+
+## Storage and compatibility
+
+A native-plan journal record contains the session ID and a revisioned document.
+The newest valid record wins, independent of the conversation boundary used by
+Undo and compaction. The single writer masks keys and saves on a worker. A failed
+save prevents acceptance. A model change and a restart load the same document.
+Older builds skip the unfamiliar record and show the ordinary conversation.
+They cannot enforce Plan or display the shared document. Finish reviewing in a
+version that supports Plan before switching versions.
