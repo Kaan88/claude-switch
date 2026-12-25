@@ -2046,15 +2046,16 @@ impl Session {
         confirmed(self.staged().as_ref())?;
         let reservation = Reverting::begin(&self.inner, state);
         let left = self.inner.undo.redo(restore_files);
-        if left.is_ok()
-            && let Some(children) = &self.inner.subagents
-        {
-            children.bring_back();
-            if let Some(workflows) = &self.inner.workflows {
-                workflows.bring_back();
+        if left.is_ok() {
+            if let Some(children) = &self.inner.subagents {
+                children.bring_back();
+                if let Some(workflows) = &self.inner.workflows {
+                    workflows.bring_back();
+                }
             }
+            // Else the turns are still undone, and what their agents start late with them.
+            self.inner.tools.context().shells.clear_undone_launches();
         }
-        self.inner.tools.context().shells.clear_undone_launches();
         drop(reservation);
         // News waited while the undo was staged.
         self.inner.wake_soon();
@@ -5666,6 +5667,29 @@ mod tests {
         assert!(!inner.has_news());
         assert!(!session.will_wake_for_news());
         assert_eq!(checks.load(Ordering::Relaxed), before + 1);
+    }
+
+    /// What the undone turn's agents list late is refused as long as the turn is undone.
+    #[test]
+    fn a_failed_redo_leaves_the_turn_undone_for_its_late_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+        let config = config_in(dir.path(), &model);
+        let s = Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap();
+        let id = s.send("Start");
+        assert_eq!(turn_end(&s), End::Done);
+        s.stage_undo(&id, false).unwrap();
+        let undone = || s.inner.tools.context().shells.turn_is_undone(&id);
+        assert!(undone());
+        // A folder in the plan's place: it cannot be removed as a file.
+        let plan = crate::undo::Undo::dir(&s.inner.undo).join("staged.json");
+        std::fs::remove_file(&plan).unwrap();
+        std::fs::create_dir(&plan).unwrap();
+        s.redo(false).unwrap_err();
+        assert!(s.staged().is_some() && undone());
+        std::fs::remove_dir(&plan).unwrap();
+        s.redo(false).unwrap();
+        assert!(s.staged().is_none() && !undone());
     }
 
     #[test]
