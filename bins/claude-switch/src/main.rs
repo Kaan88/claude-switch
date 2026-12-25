@@ -10,6 +10,8 @@
 //! first two seconds after the start and each further one two seconds later (`\r`, `\n`, `\t`,
 //! `\e`, `\\` and `\xHH` are read as those characters); `--sessions-tab` then shows the list.
 
+// As in the agent crate: its nested types go deeper than the default when checked for threads.
+#![recursion_limit = "256"]
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod account_copy;

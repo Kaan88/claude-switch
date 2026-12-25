@@ -1,12 +1,12 @@
 //! The order of the Agents and Shells cards: what runs or waits first, newest first, then what
-//! ended, newest first. Subagents and worker jobs are one list. The reader's place is kept when
-//! something new starts above it.
+//! ended, newest first. Subagents, workflows and worker jobs are one list. The reader's place is
+//! kept when something new starts above it.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::opencode_chat::panels::PanelSnapshot;
+use crate::opencode_chat::panels::{Child, PanelSnapshot};
 
 use super::RailRow;
 
@@ -14,6 +14,8 @@ use super::RailRow;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum Key {
     Child(String),
+    /// A native chat's workflow, by its id.
+    Flow(String),
     Worker(String),
     Shell(String),
 }
@@ -30,6 +32,7 @@ impl Entry {
     pub fn row(&self) -> RailRow {
         match self.key {
             Key::Child(_) => RailRow::Child(self.index),
+            Key::Flow(_) => RailRow::Flow(self.index),
             Key::Worker(_) => RailRow::Worker(self.index),
             Key::Shell(..) => RailRow::Shell(self.index),
         }
@@ -42,6 +45,20 @@ pub(super) struct Order {
     seen: HashMap<Key, i64>,
 }
 
+/// The subagents with a card of their own, each with its place in `panels.children`. A workflow's
+/// agents stand in the rows of its card, so they are not listed a second time.
+pub(super) fn own_cards(panels: &PanelSnapshot) -> impl Iterator<Item = (usize, &Child)> {
+    let in_flows: HashSet<&str> = panels
+        .flows
+        .iter()
+        .flat_map(|f| &f.run.phases)
+        .flat_map(|phase| &phase.agents)
+        .filter(|a| a.has_transcript)
+        .map(|a| a.id.as_str())
+        .collect();
+    panels.children.iter().enumerate().filter(move |(_, c)| !in_flows.contains(c.id.as_str()))
+}
+
 impl Order {
     pub fn agents_revision(panels: &PanelSnapshot) -> u64 {
         let mut hash = DefaultHasher::new();
@@ -52,6 +69,10 @@ impl Order {
         panels.workers.len().hash(&mut hash);
         for w in &panels.workers {
             (&w.job, w.live(), w.started, w.started_ms(), w.ended_ms()).hash(&mut hash);
+        }
+        // An open workflow's rows hold what its steps and agents say, so all of it counts.
+        if !panels.flows.is_empty() {
+            format!("{:?}", panels.flows).hash(&mut hash);
         }
         hash.finish()
     }
@@ -66,7 +87,7 @@ impl Order {
     }
     /// The Agents tab: subagents and worker jobs as one list.
     pub fn agents(&mut self, panels: &PanelSnapshot, now: i64) -> Vec<Entry> {
-        let children = panels.children.iter().enumerate().map(|(index, c)| {
+        let children = own_cards(panels).map(|(index, c)| {
             let key = Key::Child(c.id.clone());
             (Entry { key, active: c.state.active(), index }, (c.started > 0).then_some(c.started), c.ended)
         });
@@ -79,7 +100,11 @@ impl Order {
                 w.ended_ms(),
             )
         });
-        self.sorted(children.chain(workers).collect(), now)
+        let flows = panels.flows.iter().enumerate().map(|(index, f)| {
+            let key = Key::Flow(f.run.run_id.clone());
+            (Entry { key, active: f.state.active(), index }, f.run.start_ms.filter(|&t| t > 0), f.run.end_ms)
+        });
+        self.sorted(children.chain(flows).chain(workers).collect(), now)
     }
 
     pub fn shells(&mut self, panels: &PanelSnapshot, now: i64) -> Vec<Entry> {
@@ -159,7 +184,7 @@ mod tests {
     fn names(list: &[Entry]) -> Vec<&str> {
         list.iter()
             .map(|e| match &e.key {
-                Key::Child(s) | Key::Worker(s) | Key::Shell(s) => s.as_str(),
+                Key::Child(s) | Key::Flow(s) | Key::Worker(s) | Key::Shell(s) => s.as_str(),
             })
             .collect()
     }
