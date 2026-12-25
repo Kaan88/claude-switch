@@ -1,0 +1,362 @@
+//! Native Settings navigation. Keep an endpoint's stable slot while a detail page is open:
+//! removing an earlier connection in a different window must never retarget an edit.
+use super::*;
+use mdshared_ui::settings::{FieldSuffix, Form, RowControls};
+
+pub(in super::super) const PERMISSIONS: &str = "Native permissions";
+pub(in super::super) const TOOLS: &str = "Native tools";
+pub(in super::super) const INSTRUCTIONS: &str = "Native instructions";
+
+pub(super) const OPEN_PROVIDER: u32 = 19;
+const OPEN_SEARCH: u32 = 7;
+pub(super) const BACK: u32 = 15800;
+pub(super) const NEW_PROVIDER: u32 = 15801;
+pub(super) const SEARCH: u32 = 15802;
+pub(super) const SERVER: u32 = 15803;
+const MODELS_NOTE: u32 = 15804;
+const PERMISSIONS_NOTE: u32 = 15805;
+const TOOLS_NOTE: u32 = 15806;
+
+pub(super) fn owns_navigation(id: u32) -> bool {
+    (BACK..=TOOLS_NOTE).contains(&id)
+}
+
+#[derive(Default, Clone, PartialEq)]
+pub(super) enum Panel {
+    #[default]
+    List,
+    AddProvider,
+    Provider(usize),
+    AddSearch,
+    Search(String),
+    AddServer,
+}
+
+pub(in super::super) fn is_native(name: &str) -> bool {
+    matches!(name, NATIVE_AGENT | PERMISSIONS | TOOLS | INSTRUCTIONS)
+}
+
+fn endpoints(st: &AppState) -> impl Iterator<Item = (usize, &Endpoint)> {
+    st.config
+        .native_agent
+        .endpoints
+        .iter()
+        .take(SHOWN_ENDPOINTS)
+        .filter_map(|e| Some((*st.native_page.endpoint_slots.get(&e.name)?, e)))
+}
+
+pub(in super::super) fn title(st: &AppState, name: &str) -> String {
+    match (name, &st.native_page.panel) {
+        (NATIVE_AGENT, Panel::AddProvider) => "Models  ›  Add provider".into(),
+        (NATIVE_AGENT, Panel::Provider(i)) => endpoints(st)
+            .find(|(slot, _)| slot == i)
+            .map_or_else(|| "Models of native tabs".into(), |(_, e)| format!("Models  ›  {}", e.name)),
+        (NATIVE_AGENT, _) => "Models of native tabs".into(),
+        (PERMISSIONS, _) => "Permissions of native tabs".into(),
+        (TOOLS, Panel::AddSearch) => "Tools  ›  Add search".into(),
+        (TOOLS, Panel::Search(name)) => format!("Tools  ›  {name}"),
+        (TOOLS, Panel::AddServer) => "Tools  ›  Add server".into(),
+        (TOOLS, _) => "Tools of native tabs".into(),
+        (INSTRUCTIONS, _) => "Instructions of native tabs".into(),
+        _ => name.into(),
+    }
+}
+
+/// Only static descriptions enter search. Building live detail forms here would both index
+/// private rule labels and change which model an unfinished context-window edit belongs to.
+pub(in super::super) fn index_rows(_st: &AppState, name: &str) -> Vec<Row> {
+    let labels: &[&str] = match name {
+        NATIVE_AGENT => &[
+            "Models and context windows",
+            "Add provider, ChatGPT plan or gateway",
+            "Format, address and API key",
+            "Test connection and read models",
+            "Cold wait after idle time",
+            "Goal reviewer",
+        ],
+        PERMISSIONS => &[
+            "Always allowed rules",
+            "Sandbox and network access",
+            "Extra writable folders",
+            "Always run outside the sandbox",
+        ],
+        TOOLS => &["Browser, Chrome and Firefox", "Web search providers", "MCP servers and project permissions"],
+        INSTRUCTIONS => &["Global instructions file", "Skills"],
+        _ => &[],
+    };
+    labels.iter().map(|s| Row::header(*s)).collect()
+}
+
+pub(in super::super) fn rows(st: &AppState) -> Vec<Row> {
+    match st.native_page.panel {
+        Panel::Provider(i) => {
+            if let Some((_, e)) = endpoints(st).find(|(slot, _)| *slot == i) {
+                return endpoint_rows(st, i, e);
+            }
+        }
+        Panel::AddProvider => return native_providers::add_rows(st),
+        _ => {}
+    }
+    let mut rows = vec![
+        Row::toggle(MODELS_NOTE, "Where native tabs get their models.", false),
+        Row::action(NEW_PROVIDER, "A service, your ChatGPT plan or your own gateway", "Add provider…"),
+        Row::header(format!("Your providers ({})", st.config.native_agent.endpoints.len())),
+    ];
+    rows.extend(endpoints(st).map(|(i, e)| Row::action(id(i, OPEN_PROVIDER), e.name.clone(), "Open")));
+    rows.push(Row::header("Goals"));
+    rows.push(reviewer_row(st));
+    rows
+}
+
+pub(in super::super) fn permissions(st: &AppState) -> Vec<Row> {
+    let offered = auto_mode_offered();
+    let mut rows = vec![Row::toggle(PERMISSIONS_NOTE, "Choose a permission mode in each tab’s menu.", false)];
+    rows.extend(rule_rows(st, offered));
+    rows.extend(auto_mode_rows(st, offered));
+    rows
+}
+
+pub(in super::super) fn instructions(st: &AppState) -> Vec<Row> {
+    native_instructions::rows(st)
+}
+
+fn search_id(i: usize) -> u32 {
+    SEARCH_FIRST + i as u32 * SEARCH_STRIDE + OPEN_SEARCH
+}
+
+pub(in super::super) fn tools(st: &AppState) -> Vec<Row> {
+    match &st.native_page.panel {
+        Panel::Search(name) => return search_rows(st, Some(name)),
+        Panel::AddSearch => return search_rows(st, None),
+        Panel::AddServer => return add_mcp_rows(st),
+        _ => {}
+    }
+    let agent = &st.config.native_agent;
+    let mut rows = vec![
+        Row::toggle(TOOLS_NOTE, "Extra tools for native tabs.", false),
+        Row::header("Browser"),
+        browser_row(st),
+        Row::header(format!("Web search ({})", agent.search.len())),
+    ];
+    rows.extend(
+        agent
+            .search
+            .iter()
+            .take(SHOWN_SEARCH)
+            .enumerate()
+            .map(|(i, p)| Row::action(search_id(i), p.name.clone(), "Open")),
+    );
+    rows.push(Row::action(SEARCH, "WebSearch for native tabs", "Add search…"));
+    for r in mcp_rows(st) {
+        if r.id() == Some(IMPORT_MCP) {
+            rows.push(Row::action(SERVER, "Local MCP server", "Add server…"));
+        }
+        rows.push(r);
+    }
+    rows
+}
+
+pub(super) fn section(st: &AppState, name: &str) -> Vec<Row> {
+    match name {
+        TOOLS => tools(st),
+        PERMISSIONS => permissions(st),
+        INSTRUCTIONS => instructions(st),
+        _ => rows(st),
+    }
+}
+
+fn provider_description(st: &AppState, e: &Endpoint) -> String {
+    let source = if e.chatgpt {
+        match st.native_page.signed_in.get(&e.name) {
+            Some(Ok(_)) => "Signed in".into(),
+            Some(Err(_)) => "Could not check account".into(),
+            None => "Not signed in".into(),
+        }
+    } else {
+        let format = FORMATS[format_index(e.format)];
+        reqwest::Url::parse(&e.base_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|s| format!("{format} · {s}")))
+            .unwrap_or_else(|| format.into())
+    };
+    match e.models.len() {
+        0 => format!("{source} · No models"),
+        1 => format!("{source} · 1 model"),
+        n => format!("{source} · {n} models"),
+    }
+}
+
+pub(in super::super) fn mark(st: &AppState, name: &str, form: &mut Form) {
+    form.set_footer_action(None);
+    match (name, &st.native_page.panel) {
+        (NATIVE_AGENT, Panel::Provider(_) | Panel::AddProvider) => {
+            native_providers::mark(form);
+            form.set_footer_action(Some((BACK, "‹ All providers".into())));
+            if let Panel::Provider(i) = st.native_page.panel {
+                form.show_as_note(id(i, SAVE_KEY));
+                form.show_with_suffix(id(i, KEY), FieldSuffix::new().button("Save"));
+                form.show_with_suffix(id(i, native_providers::TYPED), FieldSuffix::new().button("Use"));
+            }
+        }
+        (NATIVE_AGENT, _) => {
+            form.show_as_note(MODELS_NOTE);
+            for (i, e) in endpoints(st) {
+                let row = id(i, OPEN_PROVIDER);
+                form.describe_action(row, provider_description(st, e));
+                let controls = RowControls::new().button("Open").more(&["Models", "Remove…"]);
+                form.show_with_controls(row, if e.chatgpt { controls.pill("ChatGPT plan") } else { controls });
+            }
+        }
+        (TOOLS, Panel::AddSearch | Panel::Search(_) | Panel::AddServer) => {
+            form.set_footer_action(Some((BACK, "‹ All tools".into())));
+        }
+        (TOOLS, _) => mark_tools(st, form),
+        (PERMISSIONS, _) => {
+            form.show_as_note(PERMISSIONS_NOTE);
+            let agent = &st.config.native_agent;
+            for (i, r) in agent.rules.iter().take(SHOWN_RULES).enumerate() {
+                form.describe_action(RULE + i as u32, rule_location(r));
+            }
+            for (i, r) in agent.outside_sandbox_rules.iter().take(SHOWN_OUTSIDE_RULES).enumerate() {
+                form.describe_action(
+                    OUTSIDE_RULE + i as u32,
+                    r.folder.as_ref().map_or_else(|| "In every folder".to_owned(), |f| format!("In {f}")),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn mark_tools(st: &AppState, form: &mut Form) {
+    form.show_as_note(TOOLS_NOTE);
+    let agent = &st.config.native_agent;
+    for (i, p) in agent.search.iter().take(SHOWN_SEARCH).enumerate() {
+        let row = search_id(i);
+        form.describe_action(row, p.kind.label());
+        let controls = RowControls::new().button("Open").more(&["Make default", "Remove…"]);
+        form.show_with_controls(
+            row,
+            if agent.search_provider().is_some_and(|s| s.name == p.name) { controls.pill("In use") } else { controls },
+        );
+    }
+    for (i, server) in agent.mcp.iter().take(SHOWN_MCP).enumerate() {
+        let row = mcp_id(i, MCP_ON);
+        let (state, action) = if server.enabled { ("On", "Turn off") } else { ("Off", "Turn on") };
+        form.describe_action(row, "Local server");
+        form.show_with_controls(row, RowControls::new().pill(state).button(action).more(&["Remove"]));
+    }
+    for (i, a) in agent.mcp_allowed.iter().take(SHOWN_ALLOWED).enumerate() {
+        form.describe_action(ALLOWED + i as u32, format!("In {}", a.folder));
+    }
+}
+
+fn navigate(st: &mut AppState, panel: Panel, focus: Option<u32>) {
+    st.flush_native_window_edits();
+    let Some(Dialog::Settings(settings)) = &st.dialog else { return };
+    let name = settings.category();
+    if !is_native(name) {
+        return;
+    }
+    st.native_page.panel = panel;
+    st.native_page.shown_models.borrow_mut().clear();
+    let mut form = Form::new(title(st, name), section(st, name)).single_page().undo(true);
+    mark(st, name, &mut form);
+    if let Some(row) = focus {
+        form.focus_row(row);
+    }
+    if let Some(Dialog::Settings(settings)) = &mut st.dialog {
+        settings.form = form;
+    }
+}
+
+pub(super) fn return_if_removed(st: &mut AppState, name: &str) -> bool {
+    let gone = match (name, &st.native_page.panel) {
+        (NATIVE_AGENT, Panel::Provider(i)) => !endpoints(st).any(|(slot, _)| slot == *i),
+        (TOOLS, Panel::Search(name)) => !st.config.native_agent.search.iter().any(|s| s.name == *name),
+        _ => false,
+    };
+    if gone {
+        navigate(st, Panel::List, None);
+    }
+    gone
+}
+
+pub(super) fn route(st: &mut AppState, row: u32, value: Option<Value>) -> Option<(u32, Option<Value>)> {
+    if value.is_some() {
+        return Some((row, value));
+    }
+    let item = match &mut st.dialog {
+        Some(Dialog::Settings(s)) => s.form.take_control_press().filter(|p| p.id == row).and_then(|p| p.item),
+        _ => None,
+    };
+    match row {
+        BACK => navigate(st, Panel::List, None),
+        NEW_PROVIDER => navigate(st, Panel::AddProvider, None),
+        SEARCH => navigate(st, Panel::AddSearch, None),
+        SERVER => navigate(st, Panel::AddServer, None),
+        _ if (SEARCH_FIRST..NEW_SEARCH_NAME).contains(&row) && (row - SEARCH_FIRST) % SEARCH_STRIDE == OPEN_SEARCH => {
+            let i = ((row - SEARCH_FIRST) / SEARCH_STRIDE) as usize;
+            let p = st.config.native_agent.search.get(i)?;
+            if item == Some(0) {
+                return Some((row - OPEN_SEARCH + S_DEFAULT, Some(Value::Bool(true))));
+            }
+            navigate(st, Panel::Search(p.name.clone()), item.map(|_| row - OPEN_SEARCH + S_REMOVE));
+        }
+        _ if (MCP_FIRST..NEW_MCP_NAME).contains(&row) && (row - MCP_FIRST) % MCP_STRIDE == MCP_ON => {
+            let i = ((row - MCP_FIRST) / MCP_STRIDE) as usize;
+            if item == Some(0) {
+                return Some((mcp_id(i, MCP_REMOVE), None));
+            }
+            let server = st.config.native_agent.mcp.get(i)?;
+            return Some((row, Some(Value::Bool(!server.enabled))));
+        }
+        _ => match part(row) {
+            Some((i, OPEN_PROVIDER)) => {
+                if endpoints(st).any(|(slot, _)| slot == i) {
+                    navigate(st, Panel::Provider(i), item.map(|k| id(i, if k == 0 { READ_MODELS } else { REMOVE })));
+                }
+            }
+            Some((i, KEY)) => return Some((id(i, SAVE_KEY), None)),
+            Some((i, native_providers::TYPED)) => return Some((id(i, native_providers::USE_TYPED), None)),
+            _ => return Some((row, value)),
+        },
+    }
+    None
+}
+
+pub(super) fn after_action(st: &mut AppState, row: u32, before: &[Endpoint]) {
+    let agent = &st.config.native_agent;
+    match row {
+        ADD | ADD_CHATGPT if agent.endpoints.len() > before.len() => {
+            sync_endpoint_rows(st);
+            let slot = endpoints(st).last().map(|(i, _)| i);
+            if let Some(slot) = slot {
+                navigate(st, Panel::Provider(slot), None);
+            }
+        }
+        ADD_SEARCH if st.native_page.new_search_name.is_empty() => navigate(st, Panel::List, None),
+        ADD_MCP if st.native_page.mcp_note.is_none() => navigate(st, Panel::List, None),
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+pub(in super::super) fn show_provider(st: &mut AppState, index: usize) {
+    sync_endpoint_rows(st);
+    st.native_page.panel =
+        Panel::Provider(st.native_page.endpoint_slots[&st.config.native_agent.endpoints[index].name]);
+}
+
+#[cfg(test)]
+pub(in super::super) fn show_add(st: &mut AppState) {
+    st.native_page.panel = Panel::AddProvider;
+}
+
+pub(in super::super) fn is_note(row: u32) -> bool {
+    matches!(row, MODELS_NOTE | TOOLS_NOTE | PERMISSIONS_NOTE) || matches!(part(row), Some((_, SAVE_KEY)))
+}
+
+pub(in super::super) fn reset_panel(st: &mut AppState) {
+    st.native_page.panel = Panel::List;
+}
