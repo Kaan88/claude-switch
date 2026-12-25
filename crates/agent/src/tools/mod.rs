@@ -1523,6 +1523,20 @@ mod search_tests {
     }
 
     #[test]
+    fn an_unkeyed_search_waiting_for_approval_stays_with_the_offered_server() {
+        let (primary, _) = providers();
+        let tools = Tools::reading(Arc::new(Context::new(std::env::temp_dir()))).with_search(Some(primary.clone()));
+        let (original, _) = tools.search_handler("before", search::NAME).unwrap();
+        tools.bind_and_check_quiet("waiting", search::NAME, None);
+        let next = SearchProvider { base_url: "http://127.0.0.1:10".into(), ..primary };
+        assert!(tools.set_search(Some(next), &[]));
+        let (bound, _) = tools.search_handler("waiting", search::NAME).unwrap();
+        let (current, _) = tools.search_handler("later", search::NAME).unwrap();
+        assert!(Arc::ptr_eq(&original, &bound));
+        assert!(!Arc::ptr_eq(&original, &current));
+    }
+
+    #[test]
     fn removing_a_fallback_revokes_both_waiting_and_stale_search_calls() {
         let tools = Tools::reading(Arc::new(Context::new(std::env::temp_dir())));
         let (primary, brave) = providers();
