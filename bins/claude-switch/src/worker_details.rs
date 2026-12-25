@@ -448,11 +448,17 @@ impl WorkerDetails {
             .unwrap_or_default();
     }
 
-    fn selected_job(&self) -> Option<&BridgeJob> {
-        let id = self.selected.as_deref()?;
+    fn matching_jobs(&self) -> impl Iterator<Item = &BridgeJob> {
+        let id = self.selected.as_deref();
         let dir = self.selected_dir.as_deref();
-        let mut matches =
-            self.all.iter().filter(|j| j.id == id && dir.is_none_or(|d| bridge::folders::same_dir(&j.dir, d)));
+        self.all
+            .iter()
+            .filter(move |j| Some(j.id.as_str()) == id && dir.is_none_or(|d| bridge::folders::same_dir(&j.dir, d)))
+    }
+
+    fn selected_job(&self) -> Option<&BridgeJob> {
+        self.selected.as_ref()?;
+        let mut matches = self.matching_jobs();
         let job = matches.next()?;
         matches.next().is_none().then_some(job)
     }
@@ -615,25 +621,32 @@ impl WorkerDetails {
     }
 
     fn unavailable_message(&self) -> Option<&'static str> {
-        if self.selected_job().is_some() {
-            return None;
+        let mut matches = self.matching_jobs();
+        if matches.next().is_some() {
+            if matches.next().is_some() {
+                return Some("Multiple worker folders contain this job ID.");
+            }
+            // Only report a failed read after a scan found the job. Never display
+            // the underlying error, which could itself contain sensitive text.
+            return self
+                .output_masks
+                .is_none()
+                .then_some("Output hidden because Switch could not read Settings or a saved key.");
         }
-        let text = if self.error.is_some() {
-            "Could not read worker jobs."
+        if !self.available() {
+            Some("Waiting for the worker folder…")
+        } else if self.error.is_some() {
+            Some("Could not read worker jobs.")
         } else if self.asked_is_gone() {
-            "This job’s output is no longer kept."
-        } else if self.scanned {
-            "Job unavailable."
+            Some("This job’s output is no longer kept.")
         } else {
-            ""
-        };
-        let text = if !self.available() { "Waiting for the worker folder…" } else { text };
-        Some(text)
+            self.scanned.then_some("Job unavailable.")
+        }
     }
 
     /// Whether the job asked for is not among the jobs read (only once they were read).
     fn asked_is_gone(&self) -> bool {
-        self.scanned && self.asked.is_some() && self.asked == self.selected && self.selected_job().is_none()
+        self.scanned && self.asked.is_some() && self.asked == self.selected && self.matching_jobs().next().is_none()
     }
 
     #[cfg(test)]
@@ -1158,7 +1171,16 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect, i
     st.workers.details_area = area;
     let Some(job) = st.workers.selected_job().cloned() else {
         let text = st.workers.unavailable_message().unwrap_or_default();
-        p.text_center(Face::Ui, 13.0, Rect::new(area.x, area.y + 40.0, area.w, 24.0), text, pal.muted);
+        p.paragraph_wrapped(
+            Face::Ui,
+            13.0,
+            area.x + PAD,
+            area.y + 40.,
+            (area.w - 2. * PAD).max(40.),
+            text,
+            pal.muted,
+            Wrap::Words,
+        );
         if let Some(o) = &mut st.workers.output {
             o.area = Rect::default();
         }
@@ -1307,6 +1329,8 @@ fn output_section(
     let region = Rect::new(x, y, w, rest.max((area.h - 60.0).min(240.0)).max(0.0));
     if let Some(output) = st.workers.output.as_mut().filter(|o| o.id == job.id && o.dir == job.dir) {
         draw_output(p, pal, region, area, output);
+    } else if let Some(message) = st.workers.unavailable_message() {
+        p.paragraph_wrapped(Face::Ui, 13., x, y, w, message, pal.warn, Wrap::Words);
     }
     region.bottom()
 }
