@@ -85,9 +85,8 @@ pub struct Shells {
     undone_launches: Mutex<std::collections::HashSet<String>>,
     list: Mutex<Vec<Arc<Background>>>,
     next: AtomicU64,
-    /// A press reaches every foreground wait of this step. A later wait subscribes at the
-    /// current version, so it cannot inherit a press intended for a previous command.
-    foreground: watch::Sender<()>,
+    /// Serial tool calls in one assistant message share a single move request.
+    foreground: Mutex<ForegroundStep>,
     /// Told when something starts or ends.
     notify: Mutex<Option<Notify>>,
     /// Tests: how late a new command's output collector starts to read.
@@ -1353,16 +1352,22 @@ pub(crate) fn spawn(
     Ok(shell)
 }
 
+#[derive(Default)]
+struct ForegroundStep {
+    launch: Option<String>,
+    moved: watch::Sender<bool>,
+}
+
 /// Only a live foreground wait can be moved. Dropping the future (Stop, close or a panic)
 /// also removes the offer from the pane.
 pub(crate) struct Foreground<'a> {
     shells: &'a Shells,
-    signal: Option<watch::Receiver<()>>,
+    signal: Option<watch::Receiver<bool>>,
 }
 
 impl Foreground<'_> {
     pub(crate) async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
-        self.signal.as_mut().unwrap().changed().await
+        self.signal.as_mut().unwrap().wait_for(|moved| *moved).await.map(|_| ())
     }
 }
 
@@ -1374,18 +1379,35 @@ impl Drop for Foreground<'_> {
 }
 
 impl Shells {
-    pub(crate) fn foreground(&self) -> Foreground<'_> {
-        let wait = Foreground { shells: self, signal: Some(self.foreground.subscribe()) };
+    pub(crate) fn foreground(
+        &self,
+        conversation: Option<&oi_kit_provider_types::conversation::Conversation>,
+    ) -> Foreground<'_> {
+        // The local launch stamp is fresh even if a provider reuses its message ID.
+        let launch = conversation
+            .and_then(|c| c.messages().iter().rfind(|m| m.role == rmcp::model::Role::Assistant))
+            .and_then(crate::news::launch);
+        let mut step = self.foreground.held();
+        if launch.is_none() || step.launch != launch {
+            *step = ForegroundStep { launch, ..Default::default() };
+        }
+        let wait = Foreground { shells: self, signal: Some(step.moved.subscribe()) };
+        drop(step);
         self.notify();
         wait
     }
 
     pub(crate) fn can_move_foreground(&self) -> bool {
-        self.foreground.receiver_count() > 0
+        let step = self.foreground.held();
+        step.moved.receiver_count() > 0 && !*step.moved.borrow()
     }
 
     pub(crate) fn move_foreground(&self) -> bool {
-        self.foreground.send(()).is_ok()
+        let step = self.foreground.held();
+        if *step.moved.borrow() {
+            return false;
+        }
+        step.moved.send(true).is_ok()
     }
 
     pub fn set_notify(&self, notify: Notify) {

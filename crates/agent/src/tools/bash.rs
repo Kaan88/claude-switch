@@ -234,7 +234,7 @@ pub(crate) async fn run_in_step(
     // Ends the command when this future is dropped (the turn was stopped).
     let mut end_on_drop = EndOnDrop(Some(shell.clone()));
     let wake = cx.wake && !local_command;
-    let mut foreground = wake.then(|| cx.shells.foreground());
+    let mut foreground = wake.then(|| cx.shells.foreground(step.and_then(|s| s.conversation())));
     let (in_time, waited) = match &mut foreground {
         Some(wait) => tokio::select! {
             biased;

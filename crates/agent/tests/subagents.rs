@@ -2145,7 +2145,7 @@ fn a_child_message_that_needs_permission_keeps_the_slot() {
             &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
             Tokens::default(),
         ),
-        Reply::Gate(gate, Box::new(fake::anthropic_turn(&["one"], &[], Tokens::default()))),
+        Reply::Gate(gate, Box::new(fake::anthropic_turn(&["first complete reply"], &[], Tokens::default()))),
         fake::anthropic_turn(&[], &[Call("ask", "Bash", json!({"command":"echo hello"}))], Tokens::default()),
         fake::anthropic_turn(&["second reply"], &[], Tokens::default()),
         fake::anthropic_turn(&["done"], &[], Tokens::default()),
@@ -2161,6 +2161,7 @@ fn a_child_message_that_needs_permission_keeps_the_slot() {
     s.answer_child(&id, "ask", Answer::Once);
     until(&s, &wake, "idle", idle);
     assert!(model.model_requests()[4].json()["messages"].to_string().contains("second reply"));
+    assert!(model.model_requests()[4].json()["messages"].to_string().contains("first complete reply"));
 }
 
 #[test]
@@ -2227,4 +2228,67 @@ fn task_cannot_resume_a_finished_workflow_agent() {
         if id == "resume" && output.contains("Unknown subagent ID"))));
     assert_eq!(s.children(), agents);
     assert_eq!(model.model_requests().len(), 5);
+}
+
+#[test]
+fn unread_message_preserves_the_child_exit_reason() {
+    for stopped in [false, true] {
+        let (release, gate) = mpsc::channel();
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
+                Tokens::default(),
+            ),
+            Reply::Gate(gate, Box::new(fake::error(true, 401, "authentication_error", "invalid key"))),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        let (s, wake) = open(&model, if stopped { "miss-stop" } else { "miss-fail" });
+        s.send("go");
+        until(&s, &wake, "child started", |_, _| model.model_requests().len() == 2);
+        let id = s.children()[0].id.clone();
+        assert!(s.message_child(&id, "queued-note"));
+        if stopped {
+            assert!(s.stop_child(&id));
+        } else {
+            release.send(()).unwrap();
+        }
+        let events = until(&s, &wake, "end reported", idle);
+        let reason = if stopped { "was stopped" } else { "failed" };
+        assert!(
+            events.iter().any(|e| matches!(e, Event::ToolResult {id, output, is_error:true}
+            if id == "t" && output.contains(reason) && output.contains("before reading a queued message"))),
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
+fn one_press_moves_all_tasks_of_this_step_only() {
+    let (_a, a) = mpsc::channel();
+    let (_b, b) = mpsc::channel();
+    let (next, c) = mpsc::channel();
+    let task = |id| Call(id, "Task", json!({"description":id,"prompt":id}));
+    let held = |gate| Reply::Gate(gate, Box::new(fake::anthropic_turn(&["result"], &[], Tokens::default())));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[task("first"), task("second")], Tokens::default()),
+        held(a),
+        held(b),
+        fake::anthropic_turn(&[], &[task("next")], Tokens::default()),
+        held(c),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "move-step");
+    s.send("go");
+    until(&s, &wake, "both children started", |_, s| s.can_move_foreground() && model.model_requests().len() == 3);
+    let queued = s.send("change course");
+    assert!(s.move_foreground(&queued));
+    until(&s, &wake, "next foreground step", |_, s| s.can_move_foreground() && model.model_requests().len() == 5);
+    let request = model.model_requests()[3].json()["messages"].to_string();
+    assert_eq!(request.matches("Subagent ID:").count(), 2);
+    assert!(request.contains("change course"));
+    next.send(()).unwrap();
+    until(&s, &wake, "next answer", idle);
+    assert_eq!(s.children().iter().filter(|c| c.state == ChildState::Running).count(), 2);
+    s.stop();
 }
