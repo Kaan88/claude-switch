@@ -301,6 +301,21 @@ fn reviewers(st: &AppState) -> Vec<(String, String)> {
     crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None)
 }
 
+fn reviewer_choices(st: &AppState, models: &[(String, String)]) -> (Vec<String>, usize) {
+    let mut labels = vec!["Tab’s model".to_owned()];
+    labels.extend(models.iter().map(|(e, m)| format!("{e} · {m}")));
+    let selected = st.config.native_agent.goal_reviewer.as_ref().map_or(0, |r| {
+        models.iter().position(|x| x == r).map_or_else(
+            || {
+                labels.push(format!("{} · {} (unavailable)", r.0, r.1));
+                labels.len() - 1
+            },
+            |i| i + 1,
+        )
+    });
+    (labels, selected)
+}
+
 /// Whether auto mode is offered on this build at all (not locked behind Windows rollout approval).
 /// A machine where the sandbox check has not run yet or failed still counts as offered.
 pub(super) fn auto_mode_offered() -> bool {
@@ -321,20 +336,8 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
 pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let page = &st.native_page;
     let models = reviewers(st);
-    let labels: Vec<_> = models.iter().map(|(e, m)| format!("{e} · {m}")).collect();
-    let mut names = vec!["Tab’s model"];
-    names.extend(labels.iter().map(String::as_str));
-    let saved = st.config.native_agent.goal_reviewer.as_ref();
-    let unavailable = saved.map(|(e, m)| format!("{e} · {m} (unavailable)"));
-    let selected = saved.map_or(0, |r| {
-        models.iter().position(|x| x == r).map_or_else(
-            || {
-                names.push(unavailable.as_deref().unwrap_or("Unavailable"));
-                names.len() - 1
-            },
-            |i| i + 1,
-        )
-    });
+    let (labels, selected) = reviewer_choices(st, &models);
+    let names: Vec<_> = labels.iter().map(String::as_str).collect();
     let mut rows = Vec::new();
     for e in st.config.native_agent.endpoints.iter().take(SHOWN_ENDPOINTS) {
         let Some(&i) = page.endpoint_slots.get(&e.name) else { continue };
@@ -1227,10 +1230,15 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (ADD, None) => add(st),
         (ADD_CHATGPT, None) => add_chatgpt(st),
         (GOAL_REVIEWER, Some(Value::Choice(c))) => {
+            let models = reviewers(st);
+            if super::choices_changed(st, GOAL_REVIEWER, &reviewer_choices(st, &models).0) {
+                refresh(st);
+                return;
+            }
             st.config.native_agent.goal_reviewer = if c == 0 {
                 None
             } else {
-                let Some(r) = reviewers(st).get(c - 1).cloned() else { return };
+                let Some(r) = models.get(c - 1).cloned() else { return };
                 Some(r)
             };
             save(st);
