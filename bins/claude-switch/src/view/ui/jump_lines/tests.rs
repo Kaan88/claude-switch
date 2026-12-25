@@ -353,4 +353,10 @@ fn hovered_marks_keep_growing_as_an_answer_streams_and_earlier_messages_arrive()
     assert_eq!(v.ui.jump.marks[0].growth, 0.);
     assert_eq!(v.ui.jump.marks[1].id.offset, 100);
     assert_eq!(v.ui.jump.marks[1].growth, previous);
+
+    // Another transcript can reuse the same offsets.
+    m.generation += 1;
+    v.ui.motion.begin(now, true, &m, 0, None);
+    v.ui.draw(&mut Painter::new(&mut bmp, &mut v.gfx, 1.), &mdshared_ui::theme::DARK, v.area, &mut m, point, now, true);
+    assert!(v.ui.jump.marks.iter().all(|mark| mark.growth == 0.));
 }
