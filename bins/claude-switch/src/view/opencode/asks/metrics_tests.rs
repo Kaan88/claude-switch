@@ -43,4 +43,12 @@ fn preview_wraps_once_per_card_width_and_scale() {
     assert_eq!(frame(&card, 620., 1.25), 4);
     card.key.revision += 1;
     assert_eq!(frame(&card, 620., 1.25), 5);
+    let required_end = |asks: &Asks| asks.well_cache.borrow().as_ref().unwrap().metrics.resource_end;
+    let path_end = required_end(&asks);
+    card.action = "mcp__server__write".into();
+    asks.set(&[Ask::Permission(card)]);
+    let mut bmp = Bitmap::new(1000, 900);
+    let mut gfx = Gfx::new();
+    asks.heights(620., &mut Painter::new(&mut bmp, &mut gfx, 1.25));
+    assert!(required_end(&asks) > path_end);
 }
