@@ -1547,6 +1547,51 @@ mod search_tests {
     }
 
     #[test]
+    fn removing_the_key_during_a_request_prevents_either_fallback() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        for tool in [search::NAME, research::NAME] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (mut primary, mut brave) = providers();
+            primary.base_url = url.clone();
+            brave.base_url = url;
+            let tools = Tools::reading(Arc::new(Context::new(std::env::temp_dir())));
+            tools.set_search(Some(primary.clone()), &[brave]);
+            let (handler, _) = tools.search_handler("pending", tool).unwrap();
+            let cx = tools.cx.clone();
+            let task = std::thread::spawn(move || {
+                let input = serde_json::json!({"query":"rust"});
+                handler.call(&cx, input.as_object().unwrap())
+            });
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut requests = 0;
+            while !task.is_finished() {
+                assert!(Instant::now() < until, "{tool} timed out");
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                requests += 1;
+                tools.set_search(Some(primary.clone()), &[]);
+                stream
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+            let result = task.join().unwrap();
+            assert_eq!(requests, 1, "{tool}: {result:?}");
+            assert!(result.unwrap_err().contains("settings changed"));
+        }
+    }
+
+    #[test]
     fn an_unkeyed_search_waiting_for_approval_stays_with_the_offered_server() {
         let (primary, _) = providers();
         let tools = Tools::reading(Arc::new(Context::new(std::env::temp_dir()))).with_search(Some(primary.clone()));
