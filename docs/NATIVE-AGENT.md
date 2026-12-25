@@ -902,6 +902,10 @@ The Context panel splits out thinking tokens when the provider reports them. The
 part of the output used for pricing and context size. The panel includes reported outside writer
 tokens and costs in the totals. It shows
 **not counted** when a writer gives no counts. Summary requests do not fill the tab's window.
+The total includes what each subagent spent at its own model's price, separately listed under
+**Subagents**. Their tokens do not fill the parent tab's window. Unknown prices keep the total
+incomplete. Undo does not refund calls already made; a branch keeps charges from the copied part.
+Older chats can recover charges from their saved child journals, but not costs that were never saved.
 
 When the context passes the handover point in Settings › Handovers, the tab is compacted (hand over
 automatically), asked (ask) or left alone (off). **Where it continues** there is for Claude tabs only:

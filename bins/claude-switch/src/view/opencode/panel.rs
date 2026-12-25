@@ -1590,14 +1590,24 @@ impl SidePanel {
                 let h = p.paragraph_height(Face::Ui, 11., text_w, note) + 6.;
                 out.push(h, RailRow::MutedNote(note.clone()));
             }
-            let estimate = ctx.side_cost_nanos.map(|_| true).or(ctx.estimated);
-            let cost_val = match estimate {
-                Some(false) => "unknown".to_owned(),
-                Some(true) => format!("~{} (estimate)", format_usd(ctx.total_cost_usd())),
-                None if ctx.descendant_cost_nanos > 0 => format!("{} (+sub)", format_usd(ctx.total_cost_usd())),
-                None => format_usd(ctx.total_cost_usd()),
+            let usd = ctx.total_cost_usd();
+            let cost_val = match ctx.estimated.or(ctx.side_cost_nanos.map(|_| true)) {
+                Some(false) if usd > 0. => format!("~{} (incomplete)", format_usd(usd)),
+                Some(false) => "unknown (incomplete)".to_owned(),
+                Some(true) => format!("~{} (estimate)", format_usd(usd)),
+                None => format_usd(usd),
             };
             out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Cost"), value: cost_val, tone: StatTone::Normal });
+            if ctx.descendant_count > 0 {
+                out.push(
+                    ROW_H,
+                    RailRow::Stat {
+                        label: Cow::Borrowed("Subagents"),
+                        value: format!("~{} (known)", format_usd(ctx.descendant_cost_nanos as f64 / 1e9)),
+                        tone: StatTone::Muted,
+                    },
+                );
+            }
             if ctx.side_tokens > 0 {
                 out.push(
                     ROW_H,
@@ -1648,7 +1658,7 @@ impl SidePanel {
             }
         }
 
-        // 2. MCP servers (status only; loading, empty, failed, needs-auth all visible)
+        // 2. MCP server statuses and retry for failed native servers
         let mcp_note = match &panels.mcp {
             McpLoadState::Loading => "…".to_owned(),
             McpLoadState::Ready(list) => {

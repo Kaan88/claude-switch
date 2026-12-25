@@ -5,6 +5,7 @@
 - Native Details opens on Tasks first when there are tasks and keeps the page you choose. In Shells, background MCP calls are labeled **MCP task**; click a loaded call's name to jump to it.
 - Native tab tooltips say when a compaction or handover summary is being written.
 - Retry a failed native MCP server from Details or with `/mcp retry NAME`.
+- Native Context includes subagent spend at each agent's model price and shows their share separately. An unknown price leaves the total incomplete.
 - Native Context shows thinking tokens when the provider reports them, without counting them twice.
 
 - An “always allow” rule removed in another Switch window now stops applying in open native tabs. If native Settings is open, this happens when you close it or save a change.

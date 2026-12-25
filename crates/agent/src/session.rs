@@ -1135,7 +1135,7 @@ impl OpeningContext {
 }
 
 impl Observer for Events {
-    fn usage(&self, usage: &ProviderUsage) -> Option<u64> {
+    fn usage(&self, usage: &ProviderUsage) -> Option<(u64, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
         self.parts.answered();
         // An endpoint that sends no usage still gets an empty record from oi-kit: not a count.
@@ -1154,7 +1154,7 @@ impl Observer for Events {
         // these calls (their average when the gateway summed them).
         self.usage.measure(&mut usage);
         self.push([Event::Usage(usage)]);
-        Some(self.usage.used())
+        Some((self.usage.used(), usage.calls))
     }
 
     fn steered(&self, message: &Message) {
@@ -1505,6 +1505,7 @@ impl Session {
         if let Some(s) = &self.inner.subagents {
             s.set_limit(file.opening_limit.lock().unwrap().unwrap_or(crate::subagents::DEFAULT_LIMIT));
             let records = std::mem::take(&mut *file.children.lock().unwrap());
+            *s.costs.lock().unwrap() = file.read_child_costs(&records, self.catalogue());
             s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref());
             if let Some(w) = &self.inner.workflows {
                 w.restore(&conversation, self.inner.undo.staged_message_id().as_deref());
@@ -1769,6 +1770,7 @@ impl Session {
             s.set_relay(Arc::new(move |e| relayed.push([e])));
             if let Some(file) = &file {
                 let records = std::mem::take(&mut *file.children.lock().unwrap());
+                *s.costs.lock().unwrap() = file.read_child_costs(&records, config.catalogue());
                 if !records.is_empty() {
                     s.restore(records, &store.snapshot(), undo.staged_message_id().as_deref());
                 }
@@ -2987,17 +2989,35 @@ impl Session {
         self.inner.file.as_ref().map_or((0, None), |f| f.opening_cost(self.catalogue()))
     }
 
-    /// Adds extra estimated cost (writer, goal reviewer, subagent, side question, suggestions) to
+    /// Already-spent subagent charges, from their own models and histories, never context tokens.
+    pub fn child_cost(&self) -> crate::history::ChildCost {
+        self.inner.subagents.as_ref().map_or_else(Default::default, |s| s.costs.lock().unwrap().total())
+    }
+
+    pub(crate) fn record_child_extra(&self, nanos: Option<u64>) -> bool {
+        self.inner.file.as_ref().is_none_or(|f| f.record_child_extra(nanos).is_ok())
+    }
+
+    /// Adds extra estimated cost (writer, goal reviewer, side question, suggestions) to
     /// the session's journal so it survives model changes and reopens. Written on a worker; when
     /// that fails the session wakes its window, and [`Self::take_lost_cost`] says so.
     pub fn queue_cost_nanos(&self, nanos: u64) {
+        self.queue_model_cost(Some(nanos));
+    }
+
+    pub fn queue_model_cost(&self, price: Option<u64>) {
         if let Some(file) = &self.inner.file {
             let inner = Arc::downgrade(&self.inner);
-            file.queue_cost(nanos, move || {
+            let failed = move || {
                 if let Some(inner) = inner.upgrade() {
                     inner.events.wake();
                 }
-            });
+            };
+            if let Some(nanos) = price {
+                file.queue_cost(nanos, failed);
+            } else {
+                file.queue_model_cost(None, failed);
+            }
         }
     }
 
@@ -4407,6 +4427,9 @@ impl Session {
         let cx = self.inner.tools.context();
         cx.resume_on(anchor);
         if let Some((call, launch)) = child_call {
+            if let Some(file) = &self.inner.file {
+                file.set_cost_run(launch.clone(), call.clone());
+            }
             cx.set_child_call(call, launch);
         }
     }

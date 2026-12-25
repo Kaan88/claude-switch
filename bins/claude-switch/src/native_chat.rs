@@ -1013,9 +1013,7 @@ impl NativePort {
                 ctx.descendant_cost_nanos = cost.descendant_cost_nanos;
                 ctx.descendant_count = cost.descendant_count;
             }
-            if ctx.estimated.is_none() || cost.estimated == Some(true) {
-                ctx.estimated = cost.estimated;
-            }
+            ctx.estimated = merge_cost_estimates(ctx.estimated, cost.estimated);
             if cost.writer != Default::default() {
                 ctx.writer = cost.writer;
             }
@@ -1094,12 +1092,14 @@ impl NativePort {
         status.panels.context.tokens = opened.tokens;
         status.panels.context.tokens_estimated = opened.estimated;
         status.panels.context.compacted_waiting = opened.compacted;
-        let (recorded_cost_nanos, recorded_estimated) = session.opening_cost();
-        if recorded_cost_nanos > 0 || recorded_estimated.is_some() {
-            status.panels.context.total_cost_nanos = recorded_cost_nanos;
-            status.panels.context.root_cost_nanos = recorded_cost_nanos;
-            status.panels.context.estimated = recorded_estimated;
-        }
+        let (root, estimate) = session.opening_cost();
+        let children = session.child_cost();
+        let context = &mut status.panels.context;
+        context.root_cost_nanos = root;
+        context.descendant_cost_nanos = children.nanos;
+        context.descendant_count = children.count;
+        context.total_cost_nanos = root.saturating_add(children.nanos);
+        context.estimated = merge_cost_estimates(estimate, children.estimated);
         let home = session.claude_home().map(Path::to_path_buf);
         let rules_version = session.rules().version();
         let mut inner = Inner {
@@ -1317,6 +1317,10 @@ impl Port for NativePort {
             .iter()
             .any(|o| o.id == id && matches!(o.state, SendState::Held | SendState::Draft | SendState::Failed(_)))
     }
+}
+
+fn merge_cost_estimates(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == Some(false) || b == Some(false) { Some(false) } else { a.or(b) }
 }
 
 impl Inner {
@@ -2211,6 +2215,19 @@ impl Inner {
 
     /// The Agents panel and the subagents' asks, as the session has them now.
     fn children(&mut self) {
+        let spend = self.session.child_cost();
+        let context = &mut self.status.panels.context;
+        let estimate = merge_cost_estimates(context.estimated, spend.estimated);
+        if spend.nanos > context.descendant_cost_nanos
+            || spend.count > context.descendant_count
+            || estimate != context.estimated
+        {
+            context.descendant_cost_nanos = context.descendant_cost_nanos.max(spend.nanos);
+            context.descendant_count = context.descendant_count.max(spend.count);
+            context.total_cost_nanos = context.root_cost_nanos.saturating_add(context.descendant_cost_nanos);
+            context.estimated = estimate;
+            self.status_changed = true;
+        }
         let list = self.session.children();
         let endpoint = self.status.model.as_ref().map(|m| m.provider.clone()).unwrap_or_default();
         let rows: Vec<Child> = list
@@ -3017,26 +3034,21 @@ impl Inner {
                 // An estimate from the catalogue's prices; unpriced calls or failed persistence
                 // mark the displayed total incomplete (`Some(false)`).
                 let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
-                let mut extra_cost = None;
-                match claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u) {
+                let quote = claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u);
+                match quote {
                     Some(usd) => {
                         let nanos = (usd * 1e9).round() as u64;
                         context.total_cost_nanos = context.total_cost_nanos.saturating_add(nanos);
-                        context.root_cost_nanos = context.total_cost_nanos;
+                        context.root_cost_nanos = context.root_cost_nanos.saturating_add(nanos);
                         if context.estimated.is_none() {
                             context.estimated = Some(true);
-                        }
-                        // Ordinary assistant turns already write their cost with the assistant
-                        // record; non-assistant usage (summaries, suggestions, rejected calls)
-                        // records its own.
-                        if matches!(e, Event::OtherUsage(_)) {
-                            extra_cost = Some(nanos);
                         }
                     }
                     None => context.estimated = Some(false),
                 }
-                if let Some(nanos) = extra_cost {
-                    self.record_extra_cost(nanos);
+                // Ordinary usage is priced and saved with its assistant record.
+                if matches!(e, Event::OtherUsage(_)) {
+                    self.session.queue_model_cost(quote.map(|usd| (usd * 1e9).round() as u64));
                 }
                 self.status_changed = true;
             }
