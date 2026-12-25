@@ -237,21 +237,23 @@ struct LeanPart {
 struct LeanCalls {
     max: u32,
     goes_on: GoesOn,
-    /// The calls it was let make, and why it was let make no more.
-    made: Mutex<(u32, Option<String>)>,
+    /// The calls it was let make, each by the size in tokens of the request it sent, and why it
+    /// was let make no more.
+    made: Mutex<(Vec<u64>, Option<String>)>,
 }
 
 impl LeanCalls {
     /// `counted`: how many of its calls have given token counts. Every call it was let make has
-    /// ended when it asks for the next, so the others gave none.
-    fn admit(&self, counted: u32) -> Result<(), String> {
+    /// ended when it asks for the next, so the others gave none. `size`: what the request of the
+    /// call it asks for takes.
+    fn admit(&self, counted: u32, size: u64) -> Result<(), String> {
         let mut made = self.made.lock().unwrap();
-        let why = if !(self.goes_on)(made.0.saturating_sub(counted)) {
+        let why = if !(self.goes_on)(uncounted(&made.0, counted)) {
             "Its workflow ended before it was done.".to_owned()
-        } else if made.0 >= self.max {
+        } else if made.0.len() >= self.max as usize {
             format!("It was ended after {} model calls, its step's limit.", self.max)
         } else {
-            made.0 += 1;
+            made.0.push(size);
             return Ok(());
         };
         made.1 = Some(why.clone());
@@ -263,8 +265,14 @@ impl LeanCalls {
     }
 }
 
+/// Of the calls `made`, those that gave no token counts when `counted` of them did: the newest,
+/// since counts that come late are one sum for the calls before them.
+fn uncounted(made: &[u64], counted: u32) -> &[u64] {
+    &made[made.len().min(counted as usize)..]
+}
+
 type UsageSink = Arc<dyn Fn(crate::Usage) + Send + Sync>;
-type GoesOn = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+type GoesOn = Arc<dyn Fn(&[u64]) -> bool + Send + Sync>;
 type MayStart = Arc<dyn Fn() -> bool + Send + Sync>;
 type HasPlace = Arc<dyn Fn() + Send + Sync>;
 
@@ -290,9 +298,10 @@ pub(crate) struct Lean {
     pub max_calls: u32,
     /// Told the counts of each model call as it ends.
     pub usage: UsageSink,
-    /// Asked before each of its model calls, with how many of its calls so far gave no token
-    /// counts. `false` once its workflow lets no agent call the model again (it reached a limit):
-    /// the call under way ends and counts, the next is not made.
+    /// Asked before each of its model calls, with its calls so far that gave no token counts:
+    /// for each the size in tokens of the request it sent, which grows with the agent's
+    /// conversation. `false` once its workflow lets no agent call the model again (it reached a
+    /// limit): the call under way ends and counts, the next is not made.
     pub goes_on: GoesOn,
     /// Asked while it waits for a place. `false` while its workflow is paused: it takes no place
     /// then, and [`Subagents::places_changed`] has it ask again.
@@ -338,10 +347,12 @@ impl LeanRun {
         self.0.stop.load(Ordering::SeqCst)
     }
 
-    /// How many of the model calls it made gave no token counts. For one that has ended.
-    pub(crate) fn uncounted_calls(&self) -> u32 {
-        let made = self.0.lean.as_ref().map_or(0, |lean| lean.calls.made.lock().unwrap().0);
-        made.saturating_sub(self.0.session.get().map_or(0, |s| s.counted_calls()))
+    /// The model calls it made that gave no token counts, each by the size in tokens of the
+    /// request it sent. For one that has ended.
+    pub(crate) fn uncounted_calls(&self) -> Vec<u64> {
+        let Some(lean) = &self.0.lean else { return Vec::new() };
+        let counted = self.0.session.get().map_or(0, |s| s.counted_calls());
+        uncounted(&lean.calls.made.lock().unwrap().0, counted).to_vec()
     }
 }
 
@@ -1253,7 +1264,8 @@ impl Subagents {
                 config.system_prompt.clone_from(&lean.system);
                 config.tools_only = Some(lean.tools.clone());
                 let calls = lean.calls.clone();
-                config.call_gate = Some(crate::config::CallGate(Arc::new(move |counted| calls.admit(counted))));
+                let admit = move |counted, size| calls.admit(counted, size);
+                config.call_gate = Some(crate::config::CallGate(Arc::new(admit)));
             }
             if let Some(agent) = &child.agent {
                 config

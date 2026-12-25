@@ -1550,3 +1550,41 @@ fn stopping_the_subagents_holds_a_run_as_stop_on_its_card_does() {
     assert_eq!(requests(&model).1.len(), 2);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn calls_that_give_no_counts_are_taken_for_the_whole_request_they_sent() {
+    let dir = scratch("no-counts-grow");
+    // Twelve files of about 12,000 characters: each call reads one more, and the agent's
+    // conversation grows by it.
+    for n in 1..=12 {
+        std::fs::write(dir.join(format!("big{n}.txt")), "lorem ipsum dolor sit amet consectetur\n".repeat(300))
+            .unwrap();
+    }
+    let plan = json!({"budget": {"tokens": 20_000}, "steps": [
+        {"id": "look", "agent": {"prompt": "Look around.", "tools": ["Read"], "max_calls": 12}}
+    ]});
+    // An endpoint that counts nothing.
+    let calls = Mutex::new(0);
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("Done.")], move |_| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        let (id, file) = (format!("read{calls}"), format!("big{calls}.txt"));
+        fake::anthropic_turn(&["Still looking."], &[Call(&id, "Read", json!({"file_path": file}))], Tokens::default())
+    });
+    let (s, wake) = open(&model, &dir, |_| {});
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    // Its first request is small and each one after it carries every file read so far. Taken for
+    // the first one's size, all twelve calls would fit the limit; taken for what each sent, the
+    // run is over it after a few.
+    assert!(is_error && text.contains("ended at a limit") && text.contains("counted by size"), "{text}");
+    let flow = s.workflows().remove(0);
+    assert_eq!(flow.state, FlowState::Limit, "{text}");
+    let (_, agents) = requests(&model);
+    assert!((3..=6).contains(&agents.len()), "{} calls were made", agents.len());
+    // What the limit counted is no less than what was sent, at four characters a token.
+    let sent: usize = agents.iter().map(|r| asked(r).len()).sum();
+    assert!(flow.spent >= sent as u64 / 4, "{} counted for {sent} characters sent", flow.spent);
+    let _ = std::fs::remove_dir_all(&dir);
+}

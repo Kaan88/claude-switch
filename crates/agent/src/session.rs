@@ -945,10 +945,16 @@ impl Budget {
         Ok(())
     }
 
-    fn calling(&self, who: Caller, gate: Option<&crate::config::CallGate>) -> anyhow::Result<()> {
+    /// `size` works out what the request about to be sent takes, in tokens; asked only for a gate.
+    fn calling(
+        &self,
+        who: Caller,
+        gate: Option<&crate::config::CallGate>,
+        size: &dyn Fn() -> u64,
+    ) -> anyhow::Result<()> {
         // A workflow's agent: its own limits first, so that a call they refuse is not counted.
         if let Some(gate) = gate
-            && let Err(why) = (gate.0)(self.events.counted_calls.load(Ordering::Relaxed))
+            && let Err(why) = (gate.0)(self.events.counted_calls.load(Ordering::Relaxed), size())
         {
             self.denied.store(true, Ordering::Release);
             anyhow::bail!(why);
@@ -4869,7 +4875,7 @@ impl Inner {
                         let budget = budget.clone();
                         let who = self.caller;
                         let gate = self.config.call_gate.clone();
-                        Box::new(move || budget.calling(who, gate.as_ref()))
+                        Box::new(move |size: &dyn Fn() -> u64| budget.calling(who, gate.as_ref(), size))
                     },
                 },
             ));

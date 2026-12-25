@@ -400,9 +400,10 @@ struct Inner {
     /// What the agent steps that run now were sized at and have used of it, by step: the part
     /// not used yet is not there for a step that starts beside them.
     reserved: HashMap<String, (u64, u64)>,
-    /// The model calls, by agent, that gave no token counts and were taken for an estimate, and
-    /// the tokens of `spent` that are such estimates.
-    guesses: HashMap<String, u32>,
+    /// The model calls, by agent, that gave no token counts, each with the estimate it was taken
+    /// for (the size of its request, and a reply), and the tokens of `spent` that are such
+    /// estimates.
+    guesses: HashMap<String, Vec<u64>>,
     guessed: u64,
     /// What the run under way is sized at: agents and tokens ([`Expected`]).
     expected: Option<(u32, u64)>,
@@ -692,23 +693,24 @@ impl Flow {
         }
     }
 
-    /// Takes `missing` of an agent's model calls, those that ended without token counts, for
-    /// `each` tokens: what was taken for it before is put right, up or down. Whether the run is
-    /// over its limit with that.
-    fn guess(&self, key: &str, missing: u32, each: u64) -> bool {
+    /// Takes an agent's model calls that ended without token counts for what they sent, `sent`
+    /// being the size of each one's request, and a reply each: what was taken for the agent
+    /// before is put right, up or down. Whether the run is over its limit with that.
+    fn guess(&self, key: &str, sent: &[u64]) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        let had = inner.guesses.get(key).copied().unwrap_or(0);
-        if missing >= had {
-            let more = u64::from(missing - had) * each;
-            (inner.spent, inner.guessed) = (inner.spent + more, inner.guessed + more);
+        let taken: Vec<u64> = sent.iter().map(|request| request + REPLY_TOKENS).collect();
+        let now: u64 = taken.iter().sum();
+        let had: u64 = inner.guesses.get(key).map_or(0, |had| had.iter().sum());
+        if now >= had {
+            (inner.spent, inner.guessed) = (inner.spent + (now - had), inner.guessed + (now - had));
         } else {
-            let less = u64::from(had - missing) * each;
+            let less = had - now;
             (inner.spent, inner.guessed) = (inner.spent.saturating_sub(less), inner.guessed.saturating_sub(less));
         }
-        if missing == 0 {
+        if taken.is_empty() {
             inner.guesses.remove(key);
         } else {
-            inner.guesses.insert(key.to_owned(), missing);
+            inner.guesses.insert(key.to_owned(), taken);
         }
         inner.spent > self.plan.budget.tokens
     }
@@ -1760,10 +1762,9 @@ impl Workflows {
         };
         // Counted before it runs: a run that is cut off has started it all the same.
         self.save(flow);
-        // What a model call of this agent is taken for when the endpoint gives no counts for it:
-        // what it sends at the least, and a reply. Else such calls would be free, and the limit
-        // would never act.
-        let each = (system.len() + tail.len()) as u64 / 4 + spec.tools.len() as u64 * TOOL_TOKENS + REPLY_TOKENS;
+        // A model call of this agent for which the endpoint gives no counts is taken for what it
+        // sent ([`Flow::guess`]): the size of its own request, which grows with every tool call's
+        // result, and a reply. Else such calls would be free, and the limit would never act.
         let usage = {
             let (this, flow, step, key) = (Arc::downgrade(self), flow.clone(), step.to_owned(), key.to_owned());
             Arc::new(move |used: Usage| {
@@ -1771,15 +1772,16 @@ impl Workflows {
                     let mut inner = flow.inner.lock().unwrap();
                     inner.usage = inner.usage.plus(used);
                     inner.spent += counted(&used);
-                    // Counts that come as one sum for several calls stand for what those were taken for.
-                    let had = inner.guesses.get(&key).copied().unwrap_or(0);
-                    let back = had.min(used.calls.saturating_sub(1));
-                    if back > 0 {
-                        let less = u64::from(back) * each;
-                        (inner.spent, inner.guessed) =
-                            (inner.spent.saturating_sub(less), inner.guessed.saturating_sub(less));
-                        inner.guesses.insert(key.clone(), had - back);
+                    // Counts that come as one sum for several calls stand for what those were taken
+                    // for: the newest of the agent's calls that had given none.
+                    let summed = used.calls.saturating_sub(1) as usize;
+                    let mut taken = inner.guesses.remove(&key).unwrap_or_default();
+                    let less: u64 = taken.drain(taken.len().saturating_sub(summed)..).sum();
+                    if !taken.is_empty() {
+                        inner.guesses.insert(key.clone(), taken);
                     }
+                    (inner.spent, inner.guessed) =
+                        (inner.spent.saturating_sub(less), inner.guessed.saturating_sub(less));
                     if let Some((_, of_it)) = inner.reserved.get_mut(&step) {
                         *of_it += counted(&used);
                     }
@@ -1818,12 +1820,12 @@ impl Workflows {
             usage,
             goes_on: {
                 let (this, flow, key) = (Arc::downgrade(self), flow.clone(), key.to_owned());
-                Arc::new(move |uncounted| {
+                Arc::new(move |uncounted: &[u64]| {
                     if flow.halted().is_some() {
                         return false;
                     }
                     // Its calls so far that gave no counts are counted now, before the next is sent.
-                    if !flow.guess(&key, uncounted, each) {
+                    if !flow.guess(&key, uncounted) {
                         return true;
                     }
                     if let Some(this) = this.upgrade() {
@@ -1891,7 +1893,7 @@ impl Workflows {
         match reply {
             Ok(text) => {
                 // Its last call too, where that gave no counts.
-                if flow.guess(key, run.uncounted_calls(), each) && flow.halted().is_none() {
+                if flow.guess(key, &run.uncounted_calls()) && flow.halted().is_none() {
                     self.halt(flow, Halt::Limit);
                 }
                 let out = steps::cut(text, REPLY_MAX);
