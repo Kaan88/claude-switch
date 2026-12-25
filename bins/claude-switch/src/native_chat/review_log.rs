@@ -128,9 +128,8 @@ fn summary(entries: &[Entry]) -> Vec<String> {
         format!("Agreed on {agreed} of {compared} comparisons. Disagreed on {}.", compared - agreed),
     ];
     for (name, [decline, allow]) in differences {
-        rows.push(format!(
-            "{name} — you allowed and reviewer declined {decline} times. You declined and reviewer allowed {allow} times."
-        ));
+        rows.push(format!("{name} — you allowed, reviewer declined ({decline})"));
+        rows.push(format!("{name} — you declined, reviewer allowed ({allow})"));
     }
     if !recent.is_empty() {
         rows.push("Recent disagreements, newest first".into());
@@ -159,6 +158,7 @@ mod tests {
         record(folder, "secret input", Some(true), true);
         refresh(folder);
         let rows = cached(folder);
+        assert!(rows.lines().all(|line| line.chars().count() <= 64), "{rows}");
         assert!(rows.contains("1 had no reviewer") && rows.contains("Agreed on 1 of 3"), "{rows}");
         assert!(
             rows.contains("reviewer would allow, you declined") && rows.contains("reviewer would decline, you allowed")
