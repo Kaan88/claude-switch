@@ -2811,3 +2811,80 @@ fn short_card_pages_through_every_required_path_above_a_long_preview() {
         assert!(asks.visible_hit(Hit::AllowOnce), "skipped a path with {rows} lines of context");
     }
 }
+
+fn review_long_call(action: &str, keyboard: bool, command_is_resource: bool) {
+    let now = Instant::now();
+    let ready = now + ARM_DELAY;
+    let area = Rect::new(0., 0., 640., 220.);
+    let Ask::Permission(mut card) = sample_permission(action, vec![]) else { unreachable!() };
+    card.action = action.into();
+    card.message = None;
+    let command = "echo ".repeat(400);
+    if command_is_resource {
+        card.resources = vec![command];
+        if action == "bash" {
+            card.preview = Arc::new(vec![r#""outside_sandbox": true"#.into()]);
+        }
+    } else {
+        card.resources.clear();
+        card.preview = Arc::new(vec![format!(r#""command": "{command}""#)]);
+    }
+    let mut asks = Asks { native: true, ..Default::default() };
+    asks.set(&[Ask::Permission(card)]);
+    paint_asks(&mut asks, area, now);
+    let lines = asks.well_cache.borrow().as_ref().unwrap().metrics.lines.clone();
+    assert!(lines.len() > 8);
+    let end = lines.last().unwrap().content.end;
+    assert!(!asks.visible_hit(Hit::AllowOnce));
+    if keyboard {
+        assert!(asks.enter_focus(true));
+    }
+    for _ in 0..60 {
+        if keyboard {
+            asks.key(&key(KeyName::PageDown), ready);
+        } else {
+            asks.wheel(area.cx(), area.cy(), -48.);
+        }
+        paint_asks(&mut asks, area, ready);
+        if asks.visible_hit(Hit::AllowOnce) {
+            assert!(asks.permission_review.resources.covers(end), "Yes before the last {action} argument was reviewed");
+            let yes = hit_rect(&asks, Hit::AllowOnce);
+            assert!(matches!(
+                click(&mut asks, yes, ready),
+                Some(AskEvent::Command(Command::Permission { decision: Decision::Once, .. }))
+            ));
+            return;
+        }
+    }
+    panic!("could not review the whole {action} call and reach Yes");
+}
+
+#[test]
+fn long_mcp_argument_requires_review_by_keyboard() {
+    review_long_call("mcp__server__run", true, false);
+}
+
+#[test]
+fn long_mcp_argument_requires_review_by_wheel() {
+    review_long_call("mcp__server__run", false, false);
+}
+
+#[test]
+fn bash_outside_sandbox_requires_review_by_keyboard() {
+    review_long_call("bash", true, true);
+}
+
+#[test]
+fn bash_outside_sandbox_requires_review_by_wheel() {
+    review_long_call("bash", false, true);
+}
+
+#[test]
+fn long_mcp_command_resource_requires_review_by_keyboard() {
+    review_long_call("mcp__server__run", true, true);
+}
+
+#[test]
+fn long_mcp_command_resource_requires_review_by_wheel() {
+    review_long_call("mcp__server__run", false, true);
+}

@@ -11,6 +11,12 @@ pub(super) fn details(name: &str, masked: &Value) -> (Vec<String>, Vec<String>) 
         "Glob" | "Grep" => "path",
         "WebFetch" => "url",
         "WebSearch" => "query",
+        // MCP schemas vary. Notifications and remote snapshots use the first
+        // resource, so retain the familiar command, path or address when present.
+        _ if name.starts_with(claude_switch_agent::mcp::PREFIX) => ["command", "file_path", "path", "url", "query"]
+            .into_iter()
+            .find(|key| args.get(*key).is_some_and(Value::is_string))
+            .unwrap_or(""),
         _ => "",
     };
     let resource = args.get(primary).and_then(Value::as_str).filter(|_| !primary.is_empty());

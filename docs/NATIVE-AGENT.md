@@ -590,7 +590,8 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   to see its subagent. Hover over a mark at the right to preview a message and its picture count.
   Reduced motion keeps the marks still. Permission cards show the proposed change or arguments
   before approval. You can approve a file change without scrolling through the whole preview.
-  You still need to review every listed resource. The choices still apply to the scope named on each native button.
+  You still need to review every listed resource. For other tools, including Bash and MCP, scroll
+  through all arguments before approving. The choices apply to the scope named on each native button.
 - Use **Rewind** to go back to a prompt. Choose **Branch** on a saved final answer to keep
   that answer in a separate conversation. Switch checks the journal position before branching.
   A streaming answer or a tool call cannot be used as a branch point.

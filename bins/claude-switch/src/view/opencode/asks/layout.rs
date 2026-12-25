@@ -288,12 +288,18 @@ pub(super) struct WellLine {
 
 #[cfg(test)]
 pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) -> (Vec<WellLine>, bool) {
-    let (lines, complete, _) = wrap_scope(resources, &[], width, p);
+    let (lines, complete, _) = wrap_scope(resources, &[], false, width, p);
     (lines, complete)
 }
 
-/// Wrap previews alongside the resources, but require review only through the last resource.
-fn wrap_scope(resources: &[String], preview: &[String], width: f32, p: &mut Painter) -> (Vec<WellLine>, bool, usize) {
+/// Every argument is part of the required scope except the preview of a file change.
+fn wrap_scope(
+    resources: &[String],
+    preview: &[String],
+    file_change: bool,
+    width: f32,
+    p: &mut Painter,
+) -> (Vec<WellLine>, bool, usize) {
     let mut resource_end = 0;
     let mut lines = Vec::new();
     let mut complete = width > 0.0;
@@ -316,7 +322,7 @@ fn wrap_scope(resources: &[String], preview: &[String], width: f32, p: &mut Pain
                 .map(|line| line.range)
                 .collect()
         });
-        let required = index < resources.len();
+        let required = !file_change || index < resources.len();
         complete &= !required || fitted;
         for (i, text) in wrapped.into_iter().enumerate() {
             complete &= !required || p.measure(Face::Mono, MONO_SIZE, &text) <= width;
@@ -348,6 +354,7 @@ pub(super) struct WellMetrics {
     pub overflow: bool,
     pub resource_count: usize,
     pub resource_end: usize,
+    /// Wrapped lines in the entire scrollable preview, including any leading resource.
     pub preview_count: usize,
 }
 
@@ -355,7 +362,9 @@ pub(super) fn measure_well(perm: &PermissionAsk, inner_w: f32, expanded: bool, p
     #[cfg(test)]
     super::metrics_tests::WRAPS.set(super::metrics_tests::WRAPS.get() + 1);
     let text_w = inner_w - 2.0 * WELL_PAD_X - 8.0 - p.px();
-    let (lines, complete, resource_end) = wrap_scope(&perm.resources, &perm.preview, text_w, p);
+    let file_change = matches!(perm.action.as_str(), "edit" | "write");
+    let (lines, complete, resource_end) = wrap_scope(&perm.resources, &perm.preview, file_change, text_w, p);
+    let preview_count = if perm.preview.is_empty() { 0 } else { lines.len() };
     let content_h = (lines.len().max(1) as f32) * WELL_LINE + 2.0 * WELL_PAD_Y;
     let max_h = if expanded { WELL_EXPANDED_H } else { WELL_COLLAPSED_H };
     let overflow = content_h > WELL_COLLAPSED_H + 0.5;
@@ -371,7 +380,7 @@ pub(super) fn measure_well(perm: &PermissionAsk, inner_w: f32, expanded: bool, p
         overflow,
         resource_count: perm.resources.len(),
         resource_end,
-        preview_count: perm.preview.len(),
+        preview_count,
     }
 }
 
@@ -761,4 +770,32 @@ pub(super) fn thumb_rect(track: Rect, view_h: f32, over: f32, scroll: f32) -> Op
     let frac = (scroll / over).clamp(0.0, 1.0);
     let y = track.y + (track.h - h) * frac;
     Some(Rect::new(track.x, y, track.w, h))
+}
+
+#[test]
+fn argument_bar_counts_wrapped_lines_instead_of_arguments() {
+    use crate::opencode_chat::types::AskKey;
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::Gfx;
+
+    let mut bmp = Bitmap::new(500, 300);
+    let mut gfx = Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.);
+    let card = PermissionAsk {
+        key: AskKey { session: "ses_1".into(), id: "call".into(), revision: 1 },
+        action: "mcp__server__run".into(),
+        resources: vec!["echo".into()],
+        preview: std::sync::Arc::new(vec![format!(r#""argument": "{}""#, "x".repeat(2000))]),
+        subagent: None,
+        save: vec![],
+        message: None,
+        native_scope: None,
+        for_session: false,
+        covers: Default::default(),
+        incomplete: false,
+    };
+    let well = measure_well(&card, 440., false, &mut painter);
+    assert!(well.overflow && well.lines.len() > 8);
+    assert_eq!(well.preview_count, well.lines.len());
+    assert_eq!(well.resource_end, well.lines.last().unwrap().content.end);
 }
