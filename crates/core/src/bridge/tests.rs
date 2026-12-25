@@ -1441,3 +1441,22 @@ fn only_finished_bridge_jobs_keep_a_bounded_multiline_reply() {
     let large = state("job_a_1", "done", json!({"reply":"ok","padding":"x".repeat(MAX_JOB_FILE)}));
     assert!(Job::parse("job_a_1", large.as_bytes(), Path::new("state"), 1).is_none());
 }
+
+#[test]
+fn worker_credentials_in_split_headers_and_shell_quotes_are_hidden() {
+    for credentials in [
+        "Authorization:  Bearer\n  opaque-secret",
+        "Authorization:\tBearer\n  x",
+        "Authorization : \t Bearer \n  y",
+        r#"export "password="hidden"#,
+        r#"export "password="z"#,
+        "export 'password='q",
+    ] {
+        let reply = format!("before\n{credentials}\nafter");
+        let safe = finished_reply(&reply, &State::Done).unwrap();
+        assert_eq!(safe, format!("before\n{}after", "[key removed]\n".repeat(credentials.lines().count())));
+    }
+    for docs in [r#"Look for "password=" in the logs"#, "Check 'Authorization:' syntax", "Use `password=` here"] {
+        assert_eq!(finished_reply(docs, &State::Done).as_deref(), Some(docs));
+    }
+}
