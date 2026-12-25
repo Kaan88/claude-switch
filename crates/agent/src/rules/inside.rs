@@ -124,7 +124,13 @@ impl Rules {
         roots.extend(self.auto_writable.iter().filter(|p| crate::sandbox::unchanged_extra(p)).cloned());
         // Plain, absolute rm operands may name sandbox scratch files. Do not expand
         // the scope of forced deletes, relative paths or a compound command.
-        if shell == Shell::Bash && all.len() == 1 && command.words[1..].iter().all(|word| Path::new(word).is_absolute())
+        if shell == Shell::Bash
+            && all.len() == 1
+            && program_name(&command.words[0]) == "rm"
+            && targets.iter().all(|word| Path::new(word).is_absolute())
+            && command.words[1..]
+                .iter()
+                .all(|word| matches!(word.as_str(), "-i" | "--") || Path::new(word).is_absolute())
         {
             roots.extend(crate::sandbox::Sandbox::for_folder(cwd, false).writable.into_iter().skip(1));
         }
@@ -198,9 +204,9 @@ fn joined_lists(script: &str) -> String {
 
 fn needs_check(shell: Shell, command: &AnalyzedCommand) -> bool {
     command_safety::script::is_dangerous(shell, command)
-        // The saved-rule policy also recognises build targets and package subcommands.
-        // Here we need only direct removals whose operands we know how to inspect.
-        || targets(shell, &command.words).is_some()
+        // A direct removal still needs checking when its particular options cannot
+        // be parsed. Package and build subcommands belong only to the saved-rule policy.
+        || command.words.first().is_some_and(|word| super::DELETERS.contains(&program_name(word).as_str()))
         || (command.words.first().is_some_and(|w| program_name(w) == "find")
             && command.words.iter().any(|w| w == "-delete"))
 }
@@ -233,14 +239,20 @@ fn targets(shell: Shell, words: &[String]) -> Option<Vec<String>> {
     let (program, args) = words.split_first()?;
     let mut out = Vec::new();
     if shell == Shell::Bash {
-        if program_name(program) != "rm" {
+        let program = program_name(program);
+        if !matches!(program.as_str(), "rm" | "rmdir") {
             return None;
         }
         let mut options = true;
         for word in args {
             match word.as_str() {
                 "--" if options => options = false,
-                _ if options && word.len() > 1 && word.starts_with('-') => {}
+                _ if options && word.len() > 1 && word.starts_with('-') => {
+                    // rmdir -p also removes ancestors not named by the operands.
+                    if program == "rmdir" {
+                        return None;
+                    }
+                }
                 _ => out.push(word.clone()),
             }
         }
