@@ -102,7 +102,7 @@ pub struct Context {
     pub wake: bool,
     /// Nobody is available to answer approval prompts (headless mode).
     pub unattended: bool,
-    read_images: bool,
+    pub(crate) read_images: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "fake")]
     pdf_test_worker: Option<&'static str>,
     #[cfg(test)]
@@ -191,7 +191,7 @@ impl Context {
             places: Vec::new(),
             wake: false,
             unattended: false,
-            read_images: false,
+            read_images: Arc::default(),
             #[cfg(feature = "fake")]
             pdf_test_worker: None,
             #[cfg(test)]
@@ -266,7 +266,7 @@ impl Context {
         self
     }
 
-    pub(crate) fn with_read_images(mut self, supported: bool) -> Context {
+    pub(crate) fn with_read_images(mut self, supported: Arc<std::sync::atomic::AtomicBool>) -> Context {
         self.read_images = supported;
         self
     }
