@@ -13,6 +13,7 @@ pub(crate) mod worktree;
 mod goals;
 mod limits;
 pub(crate) mod mode;
+mod names;
 pub use mode::NativeMode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -2253,6 +2254,7 @@ impl AppState {
                         file: PathBuf::new(),
                         cwd: effective_folder,
                         title: t.rename.clone().unwrap_or_else(|| shown_model(&native.model).into_owned()),
+                        named: false,
                         last_prompt: String::new(),
                         grouping: Default::default(),
                         turn_ended: true,
@@ -5744,7 +5746,7 @@ impl AppState {
 
     /// Native tab `id` goes on in a new session with the handover `summary` as its first message,
     /// written from the conversation as it was at `basis`.
-    fn continue_native_here(&mut self, id: u64, summary: Written, basis: u64) -> Result<(), String> {
+    fn continue_native_here(&mut self, id: u64, mut summary: Written, basis: u64) -> Result<(), String> {
         let old_live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
         if old_live.meter.is_selection_invalid() || self.bound_endpoint(old_live).is_err() {
             if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
@@ -5764,6 +5766,16 @@ impl AppState {
             .map(|s| self.title_of(s).to_owned())
             .or_else(|| tab.rename.clone())
             .unwrap_or_else(|| tab.label.clone());
+        // A name the user gave the chat goes on with it; else the summary's own is the new one's.
+        let named = tab
+            .rename
+            .clone()
+            .or_else(|| self.marks.name(&old_session_id).map(str::to_owned))
+            .or_else(|| self.native_session(id)?.user_title())
+            .map(|name| crate::compact_open::names::suggest(&name));
+        if named.is_some() {
+            summary.title = None;
+        }
         let same_tab_active_goal =
             self.native_goal_active(id).then(|| self.native_goal(id)).flatten().filter(|g| !g.is_empty());
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
@@ -5831,12 +5843,17 @@ impl AppState {
             return Err(why);
         }
         let dest_id = native.session.clone();
+        next.set_user_named(named.is_some());
+        let file = next.history_path();
         let submission_id = pane.handover_id();
         self.replace_native_tab(id, native, pane, live, crate::native_chat::ReplaceKind::Handover)?;
         if !self.marks_read_only {
             let _ = self.marks.set_handover_from(&dest_id, &old_title);
             let _ = self.marks.set_parent(&dest_id, &old_session_id);
             let _ = self.marks.set_handed_over_to(&old_session_id, &dest_id);
+            if let (Some(name), Some(file)) = (&named, &file) {
+                self.marks.rename(&dest_id, file, name);
+            }
             self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
             self.save_marks();
         }

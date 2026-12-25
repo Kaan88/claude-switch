@@ -663,6 +663,106 @@ fn an_explicit_rename_beats_the_live_title() {
     assert_eq!(crate::attention::tab_name(&app, app.tabs.get(id).unwrap()), "Mine");
 }
 
+/// A JSON tab knows what happened, so its notices say it, with the project and not Claude's title.
+#[test]
+fn a_json_tabs_notice_says_what_happened_and_where() {
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    let tree = std::path::Path::new("projects").join("garden").join(".claude").join("worktrees").join("beds");
+    tab(&mut app).cwd = Some(tree);
+    tab(&mut app).rename = None;
+    tab(&mut app).session = Some(SID.into());
+    fake.push(r#"{"type":"session_title_changed","title":"Live title"}"#);
+    let ask = |tool: &str| {
+        format!(
+            r#"{{"type":"control_request","request_id":"{tool}","request":{{"subtype":"can_use_tool","tool_name":"{tool}","input":{{}}}}}}"#
+        )
+    };
+    let end = |error: bool, reason: &str| {
+        format!(
+            r#"{{"type":"result","subtype":"success","is_error":{error},"terminal_reason":"{reason}","session_id":"{SID}","user_message_uuids":[]}}"#
+        )
+    };
+    for (line, what) in [
+        (ask("Bash"), "Needs permission"),
+        (ask("AskUserQuestion"), "Question"),
+        (end(false, "completed"), "Finished"),
+        (end(true, "completed"), "Failed"),
+        (end(true, "aborted_streaming"), "Stopped"),
+    ] {
+        fake.push(&line);
+        drain(&mut app);
+        let notice = app.notice(app.tabs.shown().unwrap());
+        assert_eq!(notice, (format!("{what} · garden"), "Waiting for you".into()));
+    }
+    let id = tab(&mut app).id;
+    tab(&mut app).rename = Some("Mine".into());
+    assert_eq!(app.notice(app.tabs.get(id).unwrap()).0, "Stopped · Mine");
+}
+
+/// The transcript has the error that ends a turn before the process says that it failed, or after:
+/// one notice, and it says so.
+#[test]
+fn a_json_turn_that_ended_in_an_error_is_failed_whichever_word_comes_first() {
+    use std::io::Write as _;
+    let (mut app, fake) = stream_app();
+    answer_initialize(&mut app, &fake);
+    tab(&mut app).cwd = Some(std::path::Path::new("projects").join("garden"));
+    tab(&mut app).rename = None;
+    tab(&mut app).session = Some(SID.into());
+    let scratch = crate::testing::Scratch::created("cs-json-failed-turn");
+    let file = scratch.join("s.jsonl");
+    let add = |record: serde_json::Value| {
+        let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&file).unwrap();
+        writeln!(out, "{record}").unwrap();
+    };
+    let result = |app: &mut AppState| {
+        fake.push(&format!(
+            r#"{{"type":"result","subtype":"success","is_error":true,"terminal_reason":"completed","session_id":"{SID}","user_message_uuids":[]}}"#
+        ));
+        let keep = !app.config.updates.claude_code;
+        let _ = super::drain(app.tabs.shown_mut().unwrap(), Instant::now(), true, false, &app.cc_update, keep);
+    };
+    let head = |app: &AppState| app.notice(app.tabs.shown().unwrap()).0;
+    for (n, record_first) in [true, false].into_iter().enumerate() {
+        add(serde_json::json!({"type":"user","message":{"role":"user","content":format!("Prompt {n}")}}));
+        assert!(!tab(&mut app).attention.poll_file(&file), "the turn runs");
+        if !record_first {
+            result(&mut app);
+        }
+        add(serde_json::json!({"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant",
+            "model":"<synthetic>","stop_reason":"stop_sequence",
+            "content":[{"type":"text","text":"API Error: 529 overloaded"}]}}));
+        assert!(tab(&mut app).attention.poll_file(&file), "{n}");
+        assert_eq!(head(&app), "Failed · garden", "{n}");
+        if record_first {
+            result(&mut app);
+        }
+        assert!(!tab(&mut app).attention.poll_file(&file), "said once");
+        assert_eq!(head(&app), "Failed · garden", "{n}");
+    }
+}
+
+/// What Chat could not read or answer says nothing about the turn: the head is the place alone.
+#[test]
+fn a_json_tabs_notice_without_a_state_is_headed_by_the_place() {
+    for line in [
+        r#"{"type":"control_request","request":{"subtype":"can_use_tool"}}"#,
+        r#"{"type":"control_request","request_id":"e1","request":{"subtype":"elicitation","mcp_server_name":"probe","message":"?"}}"#,
+    ] {
+        let (mut app, fake) = stream_app();
+        answer_initialize(&mut app, &fake);
+        tab(&mut app).cwd = Some(std::path::Path::new("projects").join("garden"));
+        tab(&mut app).rename = None;
+        tab(&mut app).session = Some(SID.into());
+        fake.push(r#"{"type":"session_title_changed","title":"Live title"}"#);
+        fake.push(line);
+        drain(&mut app);
+        assert!(tab(&mut app).attention.pending_signal(), "{line}");
+        assert_eq!(app.notice(app.tabs.shown().unwrap()).0, "garden", "{line}");
+    }
+}
+
 #[test]
 fn the_setting_off_or_the_demo_never_opens_a_stream_tab() {
     let mut app = super::super::tests::demo();

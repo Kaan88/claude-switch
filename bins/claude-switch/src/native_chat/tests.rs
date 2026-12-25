@@ -4537,9 +4537,94 @@ fn send_now_cannot_stop_a_turn_that_already_took_the_message() {
 }
 
 impl Pane {
-    fn alert(&self, show: bool) -> String {
-        crate::attention::native_alert(&self.status, &self.port.inner.lock().unwrap().session, show)
+    /// What the head of a notice says happened, and its body.
+    fn notice(&self, show: bool) -> (Option<String>, String) {
+        crate::attention::native_notice(&self.status, &self.port.inner.lock().unwrap().session, show)
     }
+
+    fn alert(&self, show: bool) -> String {
+        self.notice(show).1
+    }
+}
+
+fn said(what: &str, body: &str) -> (Option<String>, String) {
+    (Some(what.into()), body.into())
+}
+
+#[test]
+fn a_notice_says_what_happened_and_the_body_does_not_repeat_it() {
+    let bash =
+        || fake::anthropic_turn(&[], &[Call("shell", "Bash", json!({"command":"echo Hello"}))], Tokens::default());
+    let question = json!({"questions": [{"question": "Which database?", "header": "Database", "multiSelect": false,
+        "options": [{"label": "SQLite", "description": ""}, {"label": "Postgres", "description": ""}]}]});
+    let (_keep, gate) = mpsc::channel();
+    for (state, reply) in [
+        ("asks", bash()),
+        ("question", fake::anthropic_turn(&[], &[Call("q1", "AskUserQuestion", question)], Tokens::default())),
+        ("done", answer("**Done** with it.")),
+        ("fails", Reply::status(401, json!({"error": "no"}))),
+        ("stops", Reply::Gate(gate, Box::new(answer("late")))),
+    ] {
+        let model = FakeModel::start(vec![reply]);
+        let mut pane = open(&model, &tempfile_dir(&format!("notice-{state}")));
+        pane.send(1, "msg-1", "Run");
+        if state == "stops" {
+            pane.until("asked the model", |_| model.model_requests().len() == 1);
+            assert!(pane.port.send(Command::Stop));
+        }
+        pane.until(state, |p| !p.status.asks.is_empty() || p.status.run == RunState::Idle);
+        let hidden = pane.notice(false);
+        match state {
+            "asks" => {
+                assert_eq!(pane.notice(true), said("Needs permission", "echo Hello"));
+                assert_eq!(hidden, said("Needs permission", "Waiting for you"));
+            }
+            "question" => {
+                assert_eq!(pane.notice(true), said("Question", "Which database?"));
+                assert_eq!(hidden, said("Question", "Waiting for you"));
+            }
+            "done" => {
+                assert_eq!(pane.notice(true), said("Finished", "Done with it."));
+                assert_eq!(hidden, said("Finished", "Waiting for you"));
+            }
+            "fails" => {
+                let (what, body) = pane.notice(true);
+                assert_eq!(what.as_deref(), Some("Failed"));
+                assert!(body.starts_with("The gateway refused the key."), "{body}");
+                assert_eq!(hidden, said("Failed", "Waiting for you"));
+            }
+            _ => assert_eq!(pane.notice(true), said("Stopped", "Waiting for you")),
+        }
+    }
+}
+
+#[test]
+fn a_notice_tells_of_background_work_and_of_the_call_limit() {
+    let bash = fake::anthropic_turn(&[], &[Call("shell", "Bash", json!({"command":"echo Hello"}))], Tokens::default());
+    let model = FakeModel::start(vec![answer("Started it."), bash]);
+    let mut pane = open(&model, &tempfile_dir("notice-running"));
+    pane.send(1, "msg-1", "Run");
+    pane.until("finished", |p| p.status.run == RunState::Idle);
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    let _first = session.fake_worker("first");
+    let _second = session.fake_worker("second");
+    assert_eq!(pane.notice(true), said("Finished, 2 still running", "Started it."));
+    assert_eq!(pane.notice(false), said("Finished, 2 still running", "Waiting for you"));
+    pane.send(2, "msg-2", "Again");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    assert_eq!(pane.notice(true), said("Needs permission", "echo Hello\n2 still running"));
+
+    let glob =
+        |id: &str| fake::anthropic_turn(&[], &[Call(id, "Glob", json!({"pattern":"*.none"}))], Tokens::default());
+    let model = FakeModel::start(vec![glob("one"), glob("two")]);
+    let (port, woke) = open_budget(&model, &tempfile_dir("notice-limit"), 1);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.send(1, "msg-1", "Run");
+    pane.until("the limit", |p| p.status.run == RunState::Idle && p.status.turn_number == 1);
+    let (what, body) = pane.notice(true);
+    assert_eq!(what.as_deref(), Some("Paused"));
+    assert!(body.starts_with("Model call limit reached"), "{body}");
 }
 
 #[test]
@@ -4552,7 +4637,7 @@ fn native_alerts_show_the_command_and_plain_answer_unless_hidden() {
     let mut pane = open(&model, &dir);
     pane.send(1, "msg-1", "Run");
     pane.until("asked", |p| !p.status.asks.is_empty());
-    assert!(pane.alert(true).contains("echo Hello"));
+    assert_eq!(pane.alert(true), "echo Hello");
     assert_eq!(pane.alert(false), "Waiting for you");
     let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
     assert!(pane.port.send(Command::Permission { key: ask.key.clone(), decision: Decision::Once, message: None }));

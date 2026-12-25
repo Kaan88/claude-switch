@@ -834,9 +834,17 @@ impl AppState {
         let mut publish = false;
         let mut advance = Vec::new();
         let mut pending_actions = Vec::new();
+        let mut named = Vec::new();
+        self.tell_native_names();
         for tab in &mut self.tabs.list {
             let Some(pane) = &mut tab.opencode_chat else { continue };
+            let before = pane.title().map(str::to_owned);
             let d = pane.drain(now);
+            if let (Some(native), Some(name)) = (&tab.native, pane.title())
+                && before.as_deref() != Some(name)
+            {
+                named.push((native.session.clone(), name.to_owned()));
+            }
             if let Some(status) = pane.attention_status() {
                 let marked = tab.attention.marked;
                 let attended = self.window_focused && !self.notifications.hidden && active == Some(tab.id);
@@ -853,6 +861,10 @@ impl AppState {
             if !d.actions.is_empty() {
                 pending_actions.push((tab.id, d.actions));
             }
+        }
+        for (session, name) in named {
+            // The list can be beside the chat.
+            shown_changed |= self.list_native_name(&session, &name);
         }
         for id in advance {
             self.advance_chat(id, now);

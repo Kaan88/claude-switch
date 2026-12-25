@@ -644,7 +644,7 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 
 - The chat key route uses the window keymap for the palette and New session. With the keyboard in a terminal or its drawer, Ctrl+K and Ctrl+N go to the program.
 
-- Notifications use the first waiting question or permission, a failure or the start of a plain-text answer. Switch masks the text before display. Turn off ‘Show native chat text in notifications’ for a generic notice.
+- A notification's head says what happened, then where. What happened is "Needs permission", "Question", "Finished", "Finished, 2 still running" (commands and subagents that go on after the turn), "Stopped", "Paused" (the limit of model calls) or "Failed". Where is the name you gave the chat, else its project's folder. A worktree under `.claude/worktrees` counts as its project. The automatic name is never in it. A long name is cut to what Windows shows. The body has the first waiting question or permission, the failure or the start of a plain-text answer. Switch masks both before display. Turn off ‘Show native chat text in notifications’ to get "Waiting for you" as the body.
 
 - After the writer answers, Switch adds live command and subagent IDs and recent worktree, branch and commit names found in successful Git tool exchanges. Switch reads plain commands using the Bash or PowerShell parser for the platform. It records a worktree creation only when the command’s success follows from the exit status. For example, a later successful git status on a separate line proves nothing about the creation. Switch skips ambiguous combined output and accepts a starred branch only from git branch. This is a masked, bounded list of observations. It does not query Git or add those records to an outside writer’s request.
 
@@ -683,8 +683,21 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   rotated credential and retries against the last saved version. After sign-in, idle tabs
   reconnect automatically only for the same known user and workspace. For a different or
   unknown identity the draft stays in place until you choose a model in that tab.
-- An automatic chat title can change without an extra model request. Every eight user
-  prompts Switch looks for a new phrase shared by the last three. A name you chose wins.
+- The chat's model names it once, in a small request after the first turn, which counts in the chat's
+  cost. No other request is made for a name. When that model writes a compaction or handover summary,
+  the same request asks it for a `title` of the present work: at most eight words, in your language.
+  Switch takes it off the answer, so the summary is the same with or without it, and it becomes the
+  chat's automatic name, or the new session's after **Hand over to a new session**. In a summary in
+  parts, only the last part's request asks for it. A missing or unusable title changes nothing.
+  If the whole answer cannot be read, the usual second try no longer asks for a title. The tab
+  and the sessions list show the new name at once.
+  - Summaries by the handover writer in Settings (OpenCode or Claude) bring no name, and neither do
+    those the tab's model writes from the outside evidence only, after its key or endpoint changed.
+    The name then stays as it is.
+  - A name you gave, in Switch or as a `custom-title` record, is never replaced, also when it comes
+    while a request runs, and the model is not asked to name such a chat. A handover in the same tab
+    gives it to the new session. Copies and handovers that Switch named in its marks count as named
+    by you.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
   A worker reads the conversation while the old tab keeps the draft and file lock.
   Switch checks the file and the selected endpoint again before handing the writer over.

@@ -299,6 +299,7 @@ fn read_inner(file: &Path, stamp: Stamp, lines: &Lines) -> Option<(Session, Titl
     let session = Session {
         kind: SessionKind::Claude,
         title,
+        named: from == TitleFrom::Custom,
         last_prompt,
         grouping,
         turn_ended,
@@ -347,6 +348,7 @@ fn read_native_inner(file: &Path, f: &mut File, stamp: Stamp) -> Option<(Session
     let session = Session {
         kind: SessionKind::Native,
         title,
+        named: from == TitleFrom::Custom,
         last_prompt,
         grouping: Default::default(),
         turn_ended,

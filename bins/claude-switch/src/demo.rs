@@ -199,6 +199,7 @@ fn sessions() -> Vec<Session> {
             id: format!("{:08x}-1c2d-4e5f-8a9b-{:012x}", 0x5eed_0000 + i * 7919, i * 104_729),
             kind: SessionKind::Claude,
             title: title.clone(),
+            named: false,
             last_prompt,
             grouping: claude_switch_core::grouping::Transcript {
                 first_active: Some(at.saturating_sub(14 * 60_000)),
@@ -264,6 +265,7 @@ fn sessions() -> Vec<Session> {
             id: id.into(),
             kind: SessionKind::Native,
             title: title.into(),
+            named: false,
             last_prompt: prompt.into(),
             grouping: claude_switch_core::grouping::Transcript {
                 first_active: Some(at.saturating_sub(18 * 60_000)),
