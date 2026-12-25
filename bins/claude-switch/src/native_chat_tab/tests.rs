@@ -6067,5 +6067,105 @@ fn native_plan_menu_saves_the_mode_and_only_the_reviewed_plan_can_start_in_ask()
     let execution = &turns()[1];
     let messages = execution["messages"].to_string();
     assert!(messages.contains(&latest.text) && !messages.contains(&first.text));
-    assert!(!execution["tools"].to_string().contains("PlanEdit"));
+    assert_eq!(feedback["tools"], execution["tools"]);
+}
+
+fn unsaved_plan_tab(name: &str) -> (AppState, u64, FakeModel) {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer"], &[], Tokens::default())]);
+    let (mut st, id, _) = tab_with_history(name, &model);
+    seed_turn(&mut st, id, "Plan this");
+    st.set_native_mode(id, NativeMode::Plan);
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.stage_plan_draft();
+    assert!(pane.has_plan_draft());
+    (st, id, model)
+}
+
+#[test]
+fn unsaved_plan_refuses_handover_before_writing() {
+    let (mut st, id, model) = unsaved_plan_tab("plan-unsaved-start");
+    st.start_native_handover(id);
+    assert!(st.toasts.find(|t| t.contains("unsaved plan")).is_some());
+    assert!(!st.native_lives[&id].writing());
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn unsaved_plan_is_named_when_clearing() {
+    let (mut st, id, _model) = unsaved_plan_tab("plan-unsaved-clear");
+    st.ask_native_clear(id, false);
+    assert!(matches!(&st.dialog,Some(crate::dialogs::Dialog::Confirm{text,..}) if text.contains("unsaved plan draft")));
+}
+
+#[test]
+fn native_plan_handover_reads_the_saved_revision_on_the_first_turn() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Answer"], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"goal":"continue planning"}"#], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[fake::Call("read", "PlanRead", serde_json::json!({}))], Tokens::default()),
+        fake::anthropic_turn(&["Read"], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_history("plan-handover", &model);
+    seed_turn(&mut st, id, "Plan this");
+    st.set_native_mode(id, NativeMode::Plan);
+    let old = live_session(&st, id);
+    let saved = old.edit_plan(0, "keep this exact document".into()).unwrap();
+    wait(&mut st, "plan persisted", |_| old.review_plan(saved.revision).is_some());
+    st.start_native_handover(id);
+    wait(&mut st, "plan read after handover", |_| model.model_requests().len() >= 4);
+    assert!(model.model_requests()[3].json()["messages"].to_string().contains("keep this exact document"));
+    assert_eq!(live_session(&st, id).current_plan().unwrap().text, saved.text);
+}
+
+#[test]
+fn unsaved_plan_typed_while_writing_stays_in_the_original_tab() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Answer"], &[], Tokens::default()),
+        fake::Reply::Gate(
+            gate,
+            Box::new(fake::anthropic_turn(&[r#"{"goal":"continue planning"}"#], &[], Tokens::default())),
+        ),
+    ]);
+    let (mut st, id, _) = tab_with_history("plan-late", &model);
+    seed_turn(&mut st, id, "Plan this");
+    st.set_native_mode(id, NativeMode::Plan);
+    let source = live_session(&st, id);
+    st.start_native_handover(id);
+    wait(&mut st, "summary started", |_| model.model_requests().len() == 2);
+    st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().stage_plan_draft();
+    release.send(()).unwrap();
+    wait(&mut st, "handover stopped", |s| !s.native_lives[&id].writing());
+    assert!(Arc::ptr_eq(&live_session(&st, id), &source));
+    assert!(st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().has_plan_draft());
+    assert!(st.toasts.find(|t| t.contains("unsaved plan")).is_some());
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn native_plan_handover_preview_carries_open_and_closed_documents() {
+    for closed in [false, true] {
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["Answer"], &[], Tokens::default()),
+            fake::anthropic_turn(&["Continue"], &[], Tokens::default()),
+        ]);
+        let (mut st, id, _) =
+            tab_with_history(if closed { "plan-preview-closed" } else { "plan-preview-open" }, &model);
+        seed_turn(&mut st, id, "Plan this");
+        st.set_native_mode(id, NativeMode::Plan);
+        let old = live_session(&st, id);
+        let name = st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+        let doc = old.edit_plan(0, "carry this plan".into()).unwrap();
+        wait(&mut st, "plan persisted", |_| old.review_plan(doc.revision).is_some());
+        drop(old);
+        if closed {
+            st.close_tab_now(id);
+        }
+        let scan = st.source.scan(&st.config, &mut claude_switch_core::sessions::ScanCache::default());
+        st.apply_scan(scan);
+        let row = st.sessions[st.by_id[&name]].clone();
+        let next = st.continue_in_native_target(&row, "Continue planning", None, None, None).unwrap();
+        wait(&mut st, "new tab sent", |_| model.model_requests().len() >= 2);
+        assert_eq!(live_session(&st, next).current_plan().unwrap().text, doc.text);
+    }
 }
