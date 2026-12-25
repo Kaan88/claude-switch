@@ -870,8 +870,12 @@ impl History {
             if include_answer {
                 // IDs from providers can be reused after a retry or rewind.
                 // Never publish a branch at a different occurrence.
-                for later in std::io::Read::by_ref(&mut input).lines() {
-                    if let Ok(record) = serde_json::from_str::<Value>(&later?)
+                loop {
+                    line.clear();
+                    if input.read_until(b'\n', &mut line)? == 0 {
+                        break;
+                    }
+                    if let Ok(record) = serde_json::from_slice::<Value>(&line)
                         && record["native"]["id"].as_str() == Some(prompt)
                     {
                         return Err(io::Error::other("This message ID occurs more than once."));
