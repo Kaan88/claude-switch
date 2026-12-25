@@ -31,6 +31,7 @@ struct SpyLog {
     press_losts: usize,
     context_menu_keys: usize,
     ticks: usize,
+    worker_due: Option<Instant>,
     drains: usize,
     shown: Vec<bool>,
 }
@@ -146,6 +147,12 @@ impl ChatPane for SpyPane {
         InputOutcome::handled(true)
     }
 
+    fn worker_deadline(&self) -> Option<Instant> {
+        self.log.borrow().worker_due
+    }
+    fn tick_workers(&mut self, _now: Instant) {
+        self.log.borrow_mut().worker_due = None;
+    }
     fn deadline(&self) -> Option<Instant> {
         self.deadline
     }
@@ -729,4 +736,20 @@ fn unified_patch_reader_keeps_hunk_offsets_and_caps_the_whole_patch() {
     assert_eq!(capped[0].lines, [" same"]);
     assert_eq!(capped[0].more, 3);
     assert!(parse_unified_patch_with_limit(patch, 0).is_empty());
+}
+
+#[test]
+fn hidden_worker_deadline_is_serviced_without_ticking_the_hidden_ui() {
+    let mut app = demo();
+    let now = Instant::now();
+    let log = Rc::new(RefCell::new(SpyLog { worker_due: Some(now), ..Default::default() }));
+    let mut pane =
+        SpyPane::new(Attach { folder: app.sessions[0].cwd.clone(), ..Default::default() }, None, log.clone());
+    pane.deadline = Some(now);
+    app.open_test_pane(Box::new(pane));
+    app.show_sessions();
+    assert_eq!(app.opencode_chat_deadline(), Some(now));
+    app.opencode_chat_tick_at(now);
+    assert_eq!(app.opencode_chat_deadline(), None);
+    assert_eq!(log.borrow().ticks, 0);
 }
