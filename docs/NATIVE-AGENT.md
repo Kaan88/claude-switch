@@ -2,9 +2,8 @@
 
 A native agent tab is a coding agent built into Claude Switch, in Rust, with no Node or Bun process
 behind it. It talks to a model endpoint you add in Settings, such as your own gateway, and uses
-the same chat pane as OpenCode tabs. It is meant to replace OpenCode's chat tabs for everyday work
-at a fraction of their memory. OpenCode tabs stay as they are until native tabs have proved
-themselves.
+a chat pane of its own beside Claude's tabs. It replaced the OpenCode tabs of earlier versions
+([what became of them](OPENCODE-CHAT.md)).
 
 Open one from the ⋯ menu or the palette: **New native agent tab…**.
 
@@ -520,6 +519,7 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- Native tabs retain unfinished answers and rejection reasons after the card closes. Choose **Review unfinished work…** in the tab menu to copy or discard them before restarting. Saved tab recovery skips old OpenCode tabs. See [OpenCode tabs](OPENCODE-CHAT.md).
 - Task lists each endpoint model once. Its default is the current chat model unless a named agent specifies another. A child that names the chat model uses its live context window and available efforts.
 
 - During a turn, queued messages join at the next step. An unstarted goal reserves the next automatic turn, so a reports-only turn cannot get ahead of it. If the final answer has no further step, the tab takes back the whole queue in order, including messages sent while a goal was replaced. A handover waits for those messages. While idle, the goal and messages keep their send order. Waiting reports leave the goal and usage-limit buttons available.
@@ -918,8 +918,7 @@ cargo run --release -p claude-switch-agent --example cache_trial -- \
 ## Sessions list, details, handover, and Scout icon
 
 Native agent sessions live alongside Claude Code sessions in the Sessions list, details pane,
-conversation search, search by meaning, Quick Switcher, and command palette regardless of whether
-"Show OpenCode sessions" is enabled.
+conversation search, search by meaning, Quick Switcher, and command palette.
 
 - **List & filters:** Native sessions participate in All, Running, Waiting, Pinned, Unseen,
   Hidden, and Archived filters, Recent/Projects/Threads/Topics grouping, pinning, hiding with undo,
@@ -933,7 +932,7 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
   and open native tabs (always reopening as a native tab).
 - **Handover:** Open or closed native sessions can hand over through the shared handover dialog to
   a Claude Code tab (choosing account and agent), Claude Desktop (opens the chosen account with
-  the handover copied to the clipboard), Codex CLI, ChatGPT app, OpenCode, or another native
+the handover copied to the clipboard), Codex CLI, ChatGPT app, or another native
   endpoint and model. When handing over to Claude Code or another native tab, "Delete the original
   session afterwards" waits until the new transcript is confirmed on disk and the original's lock
   is free.

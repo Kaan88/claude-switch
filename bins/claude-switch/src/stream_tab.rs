@@ -953,7 +953,6 @@ impl AppState {
             && tab.term.pty.is_some()
             && tab.term.running()
             && !tab.signing_in
-            && tab.opencode.is_none()
             && tab.resume_id.is_some();
         if !terminal_session
             || self.source.is_demo()

@@ -224,6 +224,7 @@ fn tip_rect(pane: &OpenCodePane, id: &str) -> Rect {
 #[test]
 fn the_button_says_it_stops_the_step_and_never_promises_claudes_send_now() {
     assert_eq!(SEND_NOW_LABEL, "Stop and send now");
+    assert!(!SEND_NOW_TIP.contains("OpenCode"));
     assert!(SEND_NOW_TIP.contains("Cuts off") && SEND_NOW_TIP.contains("as Stop does"), "{SEND_NOW_TIP}");
     assert!(!SEND_NOW_TIP.contains("background"), "OpenCode moves nothing to the background");
 }

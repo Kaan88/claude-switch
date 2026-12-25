@@ -35,54 +35,6 @@ fn run_captures_trimmed_output_and_diagnostic() {
 }
 
 #[test]
-fn status_counts_only_running_and_distinguishes_absent_and_bad_responses() {
-    assert_eq!(status(|| None), Status::default());
-    let online = status(|| Some(fake("")));
-    assert_eq!(online.path, Some(fixture::fake_program()));
-    assert_eq!(online.version.as_deref(), Some("2.0.5"));
-    assert_eq!(online.running, Some(2));
-    assert_eq!(active_sessions(fake("idle")), Some(0));
-    assert_eq!(status(|| Some(fake("malformed"))).running, None);
-    assert_eq!(active_sessions(fake("unknown")), None);
-    let log = fixture::fake_program().with_file_name("down.log");
-    assert_eq!(
-        status(|| {
-            let mut cmd = fake("down");
-            cmd.env("FAKE_LOG", &log);
-            Some(cmd)
-        })
-        .running,
-        None
-    );
-    assert_eq!(fs::read_to_string(&log).unwrap(), "--version\nservice status\n");
-}
-
-#[test]
-fn restart_uses_fallback_only_on_failure_and_proves_response() {
-    for (mode, expected) in [
-        ("normal", "service restart\napi session.active\n"),
-        ("fallback", "service restart\nservice stop\nservice start\napi session.active\n"),
-        ("failed-stop", "service restart\nservice stop\n"),
-        ("malformed", "service restart\napi session.active\n"),
-    ] {
-        let log = fixture::fake_program().with_file_name(format!("{mode}.log"));
-        let result = restart_service(|| {
-            let mut cmd = fake(mode);
-            cmd.env("FAKE_LOG", &log);
-            cmd
-        });
-        if mode == "failed-stop" {
-            assert!(result.unwrap_err().contains("Could not stop"));
-        } else if mode == "malformed" {
-            assert!(result.unwrap_err().contains("does not answer"));
-        } else {
-            assert_eq!(result.unwrap(), 2);
-        }
-        assert_eq!(fs::read_to_string(&log).unwrap(), expected);
-    }
-}
-
-#[test]
 fn model_listing_and_private_stdin_round_trip() {
     let models = models(fake(""), TIME, || false).unwrap();
     assert_eq!(models.iter().map(Model::id).collect::<Vec<_>>(), ["p/first", "p/group/model#high", "z/a"]);

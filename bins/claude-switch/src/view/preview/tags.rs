@@ -10,8 +10,9 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use super::{BlockKind, Document, SPACER, SpanKind};
-use crate::opencode_chat::session::reducer::PART_TRUNCATED_SUFFIX;
 
+/// What the end of a reply that was cut says.
+const PART_TRUNCATED_SUFFIX: &str = "\n… (message truncated)";
 const DROPPED: &str = "[dropped ";
 
 fn digits(s: &str) -> usize {

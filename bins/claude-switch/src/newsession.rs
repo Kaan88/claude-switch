@@ -40,7 +40,6 @@ const JSON: u8 = 4;
 /// A picker for a folder only: the program its tab runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FolderOnly {
-    OpenCode,
     Codex,
     /// The native agent (`native_chat_tab`).
     Native,
@@ -49,16 +48,13 @@ pub(crate) enum FolderOnly {
 impl FolderOnly {
     fn title(self) -> &'static str {
         match self {
-            Self::OpenCode => "New OpenCode tab",
             Self::Codex => "New Codex tab",
             Self::Native => "New native agent tab",
         }
     }
 
-    fn note(self, opencode_chat: bool) -> &'static str {
+    fn note(self) -> &'static str {
         match self {
-            Self::OpenCode if opencode_chat => "Switch's own chat for OpenCode. Not a Claude session.",
-            Self::OpenCode => "Your own OpenCode setup, in a terminal tab. Not a Claude session.",
             Self::Codex => "Your own Codex CLI setup, in a terminal tab. Not a Claude session.",
             Self::Native => "Switch's own agent, through your gateway. Not a Claude Code session.",
         }
@@ -92,10 +88,8 @@ pub struct NewSession {
     /// Relative input resolves against this rather than Switch's launch directory; when `None`,
     /// relative input is refused with [`FULL_PATH`].
     base: Option<PathBuf>,
-    /// "New OpenCode tab" or "New Codex tab": the folder only; neither has a Claude account or app.
+    /// "New Codex tab" or "New native agent tab": the folder only; neither has a Claude account or app.
     folder_only: Option<FolderOnly>,
-    /// Whether Settings › OpenCode opens new OpenCode tabs in Switch's own chat.
-    opencode_chat: bool,
     /// Start found this folder missing and offered to create it: Start again with the same path
     /// creates it. Any edit of the field withdraws the offer.
     create: Option<PathBuf>,
@@ -392,7 +386,6 @@ impl NewSession {
             error: None,
             base,
             folder_only: None,
-            opencode_chat: st.config.opencode_chat,
             create: None,
             checking: None,
             browsing: None,
@@ -405,7 +398,7 @@ impl NewSession {
         picker
     }
 
-    /// The picker for a folder only, starting an OpenCode or a Codex tab.
+    /// The picker for a folder only, starting a Codex or a native agent tab.
     pub(crate) fn folder_only(st: &AppState, kind: FolderOnly) -> Self {
         let mut picker = Self::new(st);
         picker.folder_only = Some(kind);
@@ -483,7 +476,7 @@ impl NewSession {
         }
         y += list_height + 10.0;
         if let Some(kind) = self.folder_only {
-            p.text(Face::Ui, 12.0, x, y + 8.0, kind.note(self.opencode_chat), pal.muted, width);
+            p.text(Face::Ui, 12.0, x, y + 8.0, kind.note(), pal.muted, width);
             d.footer(p, footer, &[("Start", true, OK), ("Cancel", false, CANCEL)]);
             return;
         }
@@ -611,19 +604,7 @@ impl NewSession {
     }
 
     fn launch(&self, st: &mut AppState, now: Instant, cwd: &Path) {
-        if self.folder_only == Some(FolderOnly::OpenCode) {
-            let res = if st.config.opencode_chat {
-                st.open_opencode_chat_tab(
-                    crate::opencode_chat::types::Attach { folder: cwd.to_owned(), ..Default::default() },
-                    None,
-                )
-            } else {
-                st.open_opencode_tab(cwd, crate::opencode_tab::Start::Fresh)
-            };
-            if let Err(e) = res {
-                st.error("Could not open OpenCode", e);
-            }
-        } else if self.folder_only == Some(FolderOnly::Native) {
+        if self.folder_only == Some(FolderOnly::Native) {
             if let Err(e) = st.open_native_agent_tab(cwd, None, None) {
                 st.error("Could not open the native agent", e);
             }

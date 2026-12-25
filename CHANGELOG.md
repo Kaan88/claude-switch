@@ -6,6 +6,9 @@
 
 - Native Undo and Redo leave a redirected folder alone even when two names look identical. Writes to a link whose target name cannot be saved now stop safely.
 
+- OpenCode tabs have been removed. Save any unsent OpenCode drafts before updating. Switch skips those tabs silently and keeps previously converted native chats. OpenCode can still write summaries and search answers and run workers.
+- Native tabs let you review and discard unfinished answers from the tab menu before restarting for an update.
+
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
 
 - Native subagent cards show the effort chosen for the task, including after a resume or restart.

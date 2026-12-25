@@ -37,7 +37,7 @@ use mdshared_ui::theme::Palette;
 
 use crate::fieldmouse::with_gfx;
 use crate::opencode_chat::types::{
-    CompactionState, DraftText, LinkState, ModelRef, PromptText, RevertBusy, RunState, SendState, SessionList, Status,
+    CompactionState, DraftText, LinkState, ModelRef, PromptText, RunState, SendState, SessionList, Status,
 };
 use crate::view::{look, pasted};
 use cards::Cards;
@@ -166,7 +166,6 @@ enum PickerChoice {
 struct PickerMenu {
     kind: PickerKind,
     waiting: Option<u64>,
-    started_with: Option<String>,
     checking: Option<u64>,
     cascade: Cascade<PickerChoice>,
     filter_input: FieldInput,
@@ -1117,22 +1116,13 @@ impl Composer {
         self.layout = BoxLayout::default();
         self.hits.clear();
         self.cancel();
-        self.leave_tab(false);
+        self.leave_tab();
         self.area = None;
         self.caret = None;
         self.clear_all_preedits();
     }
-    pub fn leave_tab(&mut self, keep_sessions: bool) {
-        // A terminal confirmation belongs to this tab. A verification in flight
-        // must never take focus after leaving it, even if its reply arrives late.
-        if keep_sessions && self.picker_kind() == Some(PickerKind::Sessions) {
-            if let Some(picker) = &mut self.picker {
-                picker.checking = None;
-                picker.cascade.cancel_wait();
-            }
-        } else {
-            self.picker = None;
-        }
+    pub fn leave_tab(&mut self) {
+        self.picker = None;
         self.slash.close();
         self.files.close();
         self.history.close();
@@ -1145,12 +1135,6 @@ impl Composer {
         }
         self.picker = None;
         true
-    }
-
-    pub fn mark_started_with(&mut self, id: Option<String>) {
-        if let Some(picker) = &mut self.picker {
-            picker.started_with = id;
-        }
     }
 
     pub fn browse_sessions(&mut self, status: &Status) -> ComposerAction {
@@ -1169,10 +1153,9 @@ impl Composer {
         picker.waiting = None;
         let anchor =
             self.hits.iter().find(|(_, h)| *h == ToolbarHit::Commands).map_or(self.layout.toolbar, |(r, _)| *r);
-        // New session is the only selectable row during loading. An explicit
-        // keyboard or pointer selection takes priority over the launch hint.
+        // New session is the only selectable row during loading: keep it selected.
         let chose_new = picker.cascade.menu(0).is_some_and(|menu| menu.hover == Some(0));
-        let mut cascade = build_sessions_cascade(anchor, status, Some(list), picker.started_with.as_deref());
+        let mut cascade = build_sessions_cascade(anchor, status, Some(list));
         cascade.set_high_contrast(self.high_contrast);
         if let Some(old) = picker.cascade.menu_mut(0).and_then(|m| m.filter_field_mut())
             && let Some(new) = cascade.menu_mut(0).and_then(|m| m.filter_field_mut())
@@ -1181,12 +1164,6 @@ impl Composer {
         }
         if chose_new {
             cascade.highlight(0, 0);
-        } else if let Some(id) = &picker.started_with
-            && let Ok(rows) = &list.rows
-            && cascade.menu(0).is_some_and(|menu| menu.query().is_empty())
-            && let Some(i) = rows.iter().position(|row| &row.id == id)
-        {
-            cascade.highlight(0, i + 1);
         }
         picker.cascade = cascade;
     }
@@ -1266,7 +1243,7 @@ impl Composer {
             )
             .min_width(160.)
             .keys_cancel_wait(true),
-            PickerKind::Sessions => build_sessions_cascade(anchor, status, None, None),
+            PickerKind::Sessions => build_sessions_cascade(anchor, status, None),
             PickerKind::Model => build_model_cascade(status, anchor),
             PickerKind::Effort => native_bar::build_effort_cascade(status, anchor),
             PickerKind::Overflow => {
@@ -1280,7 +1257,6 @@ impl Composer {
         self.picker = Some(PickerMenu {
             kind,
             waiting,
-            started_with: None,
             checking: None,
             cascade,
             filter_input,
@@ -3074,6 +3050,7 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                 );
             }
             if let Some(busy) = &status.revert_busy {
+                use crate::opencode_chat::types::RevertBusy;
                 let text = match busy {
                     RevertBusy::Interrupting { .. } => "Stopping current turn before undo…",
                     RevertBusy::Staging { .. } => "Undoing to before that message…",
@@ -3083,7 +3060,6 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
             }
             if status.compaction.is_active() {
                 let text = match &status.compaction {
-                    CompactionState::Requested => "Compacting conversation…".to_owned(),
                     CompactionState::Running { preview, .. } => {
                         let snippet: String = preview.split_whitespace().collect::<Vec<_>>().join(" ");
                         if snippet.is_empty() {
@@ -3287,12 +3263,7 @@ pub(super) fn agent_chip_label(status: &Status) -> String {
     format!("{name} ▾")
 }
 
-fn build_sessions_cascade(
-    anchor: Rect,
-    status: &Status,
-    list: Option<&SessionList>,
-    started_with: Option<&str>,
-) -> Cascade<PickerChoice> {
+fn build_sessions_cascade(anchor: Rect, status: &Status, list: Option<&SessionList>) -> Cascade<PickerChoice> {
     let mut nodes = vec![MarkedNode::new(Item::new(PickerChoice::Session(None), "New session"))];
     let message = match list.map(|list| &list.rows) {
         None => Some("Loading sessions…"),
@@ -3305,12 +3276,7 @@ fn build_sessions_cascade(
                 } else {
                     crate::details::local_date_time(row.updated)
                 };
-                let title = if started_with == Some(row.id.as_str()) {
-                    format!("Started with · {}", row.title)
-                } else {
-                    row.title.clone()
-                };
-                let mut item = Item::new(PickerChoice::Session(Some(row.id.clone())), title)
+                let mut item = Item::new(PickerChoice::Session(Some(row.id.clone())), row.title.clone())
                     .checked(status.session.as_ref() == Some(&row.id))
                     .text_hint(time);
                 item.separator_before = i == 0;

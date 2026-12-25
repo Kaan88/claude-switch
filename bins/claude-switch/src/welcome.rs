@@ -63,7 +63,7 @@ pub fn extras(found: Option<&Found>) -> Vec<Extra> {
         Extra {
             name: "OpenCode",
             found: known(|f| f.opencode),
-            adds: "Optional: OpenCode tabs, and a model of your choice for handover summaries (Claude writes them otherwise). Asked once.",
+            adds: "Optional: a model of your choice for handover summaries (Claude writes them otherwise). Asked once.",
             button: "Install",
             action: Action::Open("https://opencode.ai"),
         },

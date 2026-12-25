@@ -169,11 +169,6 @@ pub(crate) const SET_GOAL: u32 = 249;
 const TAB_HANDOVER_POINT: u32 = 254;
 const MEANING_INDEX: u32 = 240;
 const MEANING_ASK: u32 = 241;
-pub const NEW_OPENCODE: u32 = 242;
-pub const OPEN_OPENCODE_TERMINAL: u32 = 255;
-pub const FLIP_OPENCODE: u32 = 257;
-pub const OPEN_OPENCODE_CHAT: u32 = 256;
-pub const OPEN_CHAT_LABEL: &str = "Open in Switch's chat";
 pub const NEW_CODEX: u32 = 252;
 /// "New native agent tab…", in the main menu and the palette, marked experimental (`native_chat_tab`).
 pub const NEW_NATIVE: u32 = 258;
@@ -247,7 +242,6 @@ pub const COMMANDS: &[Command] = &[
     Command::new(OPEN_COPY, "session.open_copy", "Open a copy in CLI"),
     Command::new(crate::compact_dialog::COMMAND, "session.compact", crate::compact_dialog::LABEL),
     Command::new(NEW_SHELL, "tab.new_shell", "New shell tab").keys("Ctrl+Shift+T"),
-    Command::new(NEW_OPENCODE, "tab.new_opencode", "New OpenCode tab…"),
     Command::new(NEW_CODEX, "tab.new_codex", "New Codex tab…"),
     Command::new(NEXT_TAB, "tab.next", "Next tab").keys("Ctrl+Tab"),
     Command::new(PREV_TAB, "tab.previous", "Previous tab").keys("Ctrl+Shift+Tab"),
@@ -348,7 +342,7 @@ impl AppState {
             }
             REFRESH => self.refresh(now),
             ACCOUNTS => self.dialog = Some(dialogs::accounts(self, now)),
-            SETTINGS => self.opencode_settings(false),
+            SETTINGS => self.dialog = Some(dialogs::settings(self, None)),
             ABOUT => self.dialog = Some(Dialog::About),
             WELCOME => self.open_welcome(),
             PALETTE => self.open_palette(),
@@ -385,23 +379,7 @@ impl AppState {
             }
             PASTE => self.paste(),
             NEW_SHELL => self.new_shell(now),
-            NEW_OPENCODE => self.ask_new_opencode_tab(),
             NEW_NATIVE => self.ask_new_native_tab(),
-            FLIP_OPENCODE => {
-                if let Some(id) = self.tabs.active {
-                    self.flip_opencode(id);
-                }
-            }
-            OPEN_OPENCODE_CHAT => {
-                if let Some(id) = self.tabs.active {
-                    self.open_terminal_in_chat(id);
-                }
-            }
-            OPEN_OPENCODE_TERMINAL => {
-                if let Some(id) = self.tabs.active {
-                    self.ask_open_opencode_terminal(id);
-                }
-            }
             NEW_CODEX => self.ask_new_codex_tab(),
             FIND_TERMINAL => self.open_find(),
             SPLIT_RIGHT | SPLIT_DOWN => {
@@ -456,9 +434,7 @@ impl AppState {
                 }
             }
             OPEN_LAST => {
-                if let Some(choice) = self.selected_history() {
-                    self.open_history(choice);
-                } else if let Some(id) = self.selected_session().map(|s| s.id.clone()) {
+                if let Some(id) = self.selected_session().map(|s| s.id.clone()) {
                     self.open_last(now, &id);
                 }
             }
@@ -542,9 +518,7 @@ impl AppState {
                 }
             }
             x if x >= SESSION_BASE => {
-                if let Some(choice) = self.oc_history.palette.get(&x).cloned() {
-                    self.open_history(choice);
-                } else if let Some(id) = self.palette_session(x).map(str::to_owned) {
+                if let Some(id) = self.palette_session(x).map(str::to_owned) {
                     self.select(&id);
                     self.reveal_selected();
                     self.command(now, OPEN_LAST, None);
@@ -2059,7 +2033,6 @@ impl AppState {
             if self.terminal_shown() && !self.chat_has_keyboard() { "Ctrl+Shift+K" } else { self.keymap.hint(PALETTE) };
         let mut items = vec![
             Item::new(SWITCHER, "Quick switcher").hint(if self.terminal_shown() { "Ctrl+Shift+P" } else { "Ctrl+P" }),
-            Item::new(NEW_OPENCODE, "New OpenCode tab…"),
             Item::new(NEW_NATIVE, "New native agent tab…").text_hint("experimental"),
         ];
         items.extend([
@@ -2109,20 +2082,6 @@ impl AppState {
             if !self.opencode_chat_active() {
                 entries.push(Entry::new(FIND_TERMINAL, "Find in terminal").hint("Ctrl+Shift+F").group(0));
             }
-            if let Some(tab) = self.tabs.shown().filter(|t| t.opencode.is_some()) {
-                entries.push(Entry::new(FLIP_OPENCODE, tab.flip_label()).group(0));
-            }
-            if let Some(label) = self.tabs.shown().and_then(crate::tabs::Tab::opencode_chat_action) {
-                entries.push(Entry::new(OPEN_OPENCODE_CHAT, label).group(0));
-            }
-            // A native tab's session is not OpenCode's: it has no terminal to open.
-            if let Some(tab) = self.tabs.shown().filter(|t| t.is_opencode_chat() && !t.is_native()) {
-                entries.push(
-                    Entry::new(OPEN_OPENCODE_TERMINAL, "Open in terminal")
-                        .enabled(tab.opencode_chat_session().is_some())
-                        .group(0),
-                );
-            }
             if self.tabs.active.is_some_and(|t| self.can_split(t)) {
                 entries.push(Entry::new(SPLIT_RIGHT, "Split right").group(0));
                 entries.push(Entry::new(SPLIT_DOWN, "Split down").group(0));
@@ -2165,7 +2124,6 @@ impl AppState {
         for (k, a) in self.config.accounts.iter().enumerate() {
             entries.push(Entry::new(ACCOUNT_BASE + k as u32, format!("Switch to account {}", a.name)).group(1));
         }
-        let mut times = Vec::new();
         for (i, s) in self.sessions.iter().enumerate() {
             if !self.listed(s) {
                 continue;
@@ -2175,17 +2133,6 @@ impl AppState {
             let entry = SESSION_BASE + i as u32;
             session_entries.insert(entry, s.id.clone());
             entries.push(Entry::new(entry, format!("Open {}", self.title_of(s))).text_hint(hint).group(2));
-            if self.config.show_opencode_sessions {
-                times.push(s.last_active_ms);
-            }
-        }
-        self.oc_history.palette.clear();
-        self.oc_history.snapshot = None;
-        if self.config.show_opencode_sessions {
-            if self.oc_history.loading.is_some() && self.oc_history.rows.is_empty() {
-                self.oc_history.snapshot = Some((entries.clone(), times.clone()));
-            }
-            entries = self.oc_history.merge_palette(entries, times);
         }
         let mut p = Palette::new();
         p.set_groups(vec![(0, "Commands".into()), (1, "Accounts".into()), (2, "Sessions".into())]);

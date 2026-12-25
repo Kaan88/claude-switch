@@ -2537,7 +2537,6 @@ impl Inner {
                 self.session.set_workflows_free(on);
                 self.children();
             }
-            Command::RefreshDiff => self.turn_diff(),
             Command::AsksShown => self.asking_sessions(|s| s.asks_shown(std::time::Instant::now())),
             Command::KeepAsks => self.asking_sessions(|s| s.keep_asks(std::time::Instant::now())),
             // Nothing to retry, start or refresh.
