@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Ctrl+Shift+T opens New terminal. Pick a shell and folder for a plain tab; changing the default is a separate action.
 - Review handover puts the editable name and summary first. Pick where to continue below them, or copy, save or share the summary without starting a session.
 - New session puts folders and search together, with Claude, Native and Codex options beside them. Claude CLI can start in a new worktree.
 

@@ -381,7 +381,7 @@ impl AppState {
                 }
             }
             PASTE => self.paste(),
-            NEW_SHELL => self.new_shell(now),
+            NEW_SHELL => self.new_shell(),
             NEW_NATIVE => self.ask_new_native_tab(),
             NEW_CODEX => self.ask_new_codex_tab(),
             FIND_TERMINAL => self.open_find(),
@@ -1939,27 +1939,6 @@ impl AppState {
             }
         }
         true
-    }
-
-    /// A plain shell in a tab, in the selected session's folder or the home folder.
-    pub fn new_shell(&mut self, now: Instant) {
-        let cwd = self.start_folder();
-        let l = claude_switch_core::launch::shell(&cwd);
-        if self.source.is_demo() {
-            self.toast(format!("{} (demo: nothing started)", l.label), now);
-            return;
-        }
-        if let Err(e) = self.open_tab(&l, None, None) {
-            self.error("Could not start it", format!("{}: {e}", l.program.display()));
-        }
-    }
-
-    /// An existing folder for a shell, or the home folder.
-    fn start_folder(&self) -> PathBuf {
-        self.selected_session()
-            .map(|s| s.cwd.clone())
-            .filter(|c| !c.as_os_str().is_empty() && (self.source.is_demo() || c.is_dir()))
-            .unwrap_or_else(|| self.source.home())
     }
 
     /// Starts a new session in `cwd` as `account` in `app`. `json`: the New session dialog's "Open

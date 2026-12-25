@@ -724,8 +724,8 @@ lit half as much. A native tab shows Scout, the native agent's own animated icon
 - **When the program ends** the tab stays, showing its launch label with ` (ended)` in the strip and a
   last line `[ended with code N - press Enter to close]`; Enter or the close button closes it.
 - **Keys** go to the program while a terminal tab is shown, as an xterm sends them. The window keeps
-  Ctrl+Tab and Ctrl+Shift+Tab (next and previous tab), Ctrl+Shift+W (close the tab), Ctrl+Shift+T (a
-  plain shell in the selected session's folder), Ctrl+Shift+K (the command palette; Ctrl+K is the
+  Ctrl+Tab and Ctrl+Shift+Tab (next and previous tab), Ctrl+Shift+W (close the tab), Ctrl+Shift+T
+  (New terminal), Ctrl+Shift+K (the command palette; Ctrl+K is the
   program's), Ctrl+Shift+C and Ctrl+V / Ctrl+Shift+V (copy, paste; Ctrl+C copies only while something is
   selected) and Shift+Page Up/Down (scroll back). Shift+Enter alone sends `CSI 13;2u` only when
   Switch launched Claude Code in the tab, identified by the executable's filename, not its title
@@ -770,8 +770,17 @@ An answer field that disappears when its question card changes also gives up the
 opens Switch's own agent in a folder, with no Claude account; see [Native agent](NATIVE-AGENT.md).
 Its row in `terminal-tabs.json` is `"kind": "native"`.
 
-**Codex tabs.** The palette's **New Codex tab…** opens the same folder-only picker ("New Codex tab",
-`NewSession::folder_only` with `FolderOnly::Codex`) and starts the owner's normal Codex CLI there
+**Plain terminal tabs.** Ctrl+Shift+T and the palette's **New shell tab** open **New terminal**.
+Choose a profile and a folder; the selected session's folder is prefilled when it still exists,
+otherwise the starting folder is home. The window shows the initial tab name. Windows offers the
+installed PowerShells, Command Prompt, Git Bash and registered WSL distributions; Unix offers
+the system shell and installed login shells. Discovery and the terminal launch run in the
+background. **Change default…** opens a separate choice with **Save default** and a way back to
+the automatic shell. Opening another profile once does not write this preference. Plain tabs keep
+no session ID or Claude account, and inherit no Claude session variables.
+
+**Codex tabs.** The palette's **New Codex tab…** opens **New session** with Codex selected, and
+starts the owner's normal Codex CLI there
 (`codex_open.rs`): `codex_program` (native `codex` on the path, or the native binary of an npm
 install whose `codex.cmd` is on the path), the plain shell's sanitized environment and no Codex
 overrides, so the owner's own config applies, run as `codex --cd <folder>` with the same absolute
@@ -783,7 +792,7 @@ checking the folder, finding `codex` and spawning its terminal (`codex_open::Ope
 background threads so a hanging network share or slow `PATH` search cannot hold the window. Finished
 openings are collected with `Job::take` first, drain any early PTY output and post `Msg::Term` on
 attach, and take focus only when the user has not switched tabs or started a newer opening since
-(otherwise they attach in the background). The handover preview's **In Codex CLI** opens the same
+(otherwise they attach in the background). Choosing **Codex** in Review handover opens the same
 kind of tab in the source session's folder, beside the source's tab, with the note (or the request
 to read the saved file, as for Claude Code) after `--`, so a note that starts like an option is
 never read as one; the handover is marked opened only once the tab attaches, and a spawn failure
@@ -1606,15 +1615,13 @@ refuses before reading the transcript. Both routes recheck persisted consent bef
 
 The preview is editable, with characters and approximate tokens (characters / 4). Its text wraps at word
 boundaries (a word is cut only when it alone is longer than a row); End, Up/Down and a click past a
-row's end stay on that row. The review card is up to 760 px wide (880 px with **Open in… ▾**). Its
-footer has Back, Cancel and Open in CLI (or Continue here) on the right and Copy, Save
-as… and **Open in… ▾** in a group on the left, which folds into **More ▾** when the card is too
-narrow for the two groups. **Open in… ▾** lists only what is there (`elsewhere_actions`): **In Claude
-Desktop**, **In Codex CLI**, **In ChatGPT app** and **In native agent** (with a choice of model when
-several are set up; the note is the new native tab's first message, see [Native agent](NATIVE-AGENT.md)).
-For Claude Desktop the note is copied to the clipboard and the app opened as the chosen account. Any
-dialog's footer narrows its buttons toward their labels' width rather than run past the card. Previewing or
-canceling does not save a handover. Only an explicit Save As or Open writes the edited text.
+row's end stay on that row. The editable name and the full-width summary come before the
+destination. Pick **Claude** (CLI or Desktop, and its account), **Native** (and its model), or
+**Codex**. For Native the note is the new tab's first message; for Desktop it is copied for you
+to paste. **Continue** opens the selected destination; **Continue here** uses the current Claude
+tab when eligible. Copy, Save as… and ChatGPT are separate actions, behind **More** or
+**Copy, save or share** where space is limited. Back and Cancel stay in the footer. The edited
+summary is saved before continuing so a failed opening can be retried.
 Local Markdown files live in `handover/<session-id>-<time>.md` beside config; the newest 20
 are kept per session. An opened edited handover is kept as a new revision. Save As never
 overwrites an existing file. Native Claude Code receives `claude --session-id <new-uuid> --name=<title> -- <text>`

@@ -429,6 +429,8 @@ pub struct Config {
     pub settings_share: settings_sync::Share,
     /// Terminal colour scheme id; unknown ids are treated as automatic by the window.
     pub terminal_scheme: String,
+    /// Explicit profile for New terminal; empty uses the platform shell.
+    pub terminal_default: String,
     /// Terminal font size in logical pixels.
     pub terminal_font_size: u8,
     /// Window theme: "system", "light" or "dark".

@@ -133,6 +133,7 @@ pub fn config() -> Config {
         suggest_topics: false,
         settings_share: Default::default(),
         terminal_scheme: "auto".into(),
+        terminal_default: String::new(),
         terminal_font_size: claude_switch_core::config::TERMINAL_FONT_DEFAULT,
         window_theme: "system".into(),
         appearance: Default::default(),

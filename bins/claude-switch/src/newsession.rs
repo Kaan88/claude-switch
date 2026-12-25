@@ -20,6 +20,8 @@ use crate::state::{AppState, PollJob, Target, poll_job};
 #[path = "newsession/list.rs"]
 mod list;
 use list::List;
+#[path = "newsession/terminal.rs"]
+mod terminal;
 
 /// A folder row's hit is `ROW` plus its place in the filtered list.
 const ROW: u32 = 1000;
@@ -116,6 +118,8 @@ pub struct NewSession {
     desktop_missing: bool,
     /// The account was chosen by the folder's remembered default (not by the user here).
     remembered: bool,
+    /// Plain terminals share the folder controls, never the session options or account.
+    terminal: Option<terminal::Terminal>,
 }
 
 impl Drop for NewSession {
@@ -169,13 +173,16 @@ impl AppState {
             return Some("Chat talks to Claude Code directly instead of typing into a terminal. Gains: no terminal screen to read. Loses: MCP servers' questions are declined, and some commands only work in the terminal.".into());
         }
         let (Some(Dialog::NewSession(picker)), Target::Dialog(id)) = (&self.dialog, target) else { return None };
+        if let Some(tip) = picker.terminal_tip(id) {
+            return Some(tip);
+        }
         let folder = picker.list.folder(id.checked_sub(ROW)? as usize)?;
         Some(folder.path.to_string_lossy().into_owned())
     }
 
     fn folder_list(&mut self) -> Option<&mut List> {
         match &mut self.dialog {
-            Some(Dialog::NewSession(picker)) => Some(&mut picker.list),
+            Some(Dialog::NewSession(picker)) if !picker.editing_terminal_default() => Some(&mut picker.list),
             _ => None,
         }
     }
@@ -203,7 +210,7 @@ impl AppState {
     /// When the folder list's held track pages next.
     pub(crate) fn folder_scroll_deadline(&self) -> Option<std::time::Instant> {
         match &self.dialog {
-            Some(Dialog::NewSession(picker)) => picker.list.scroll_deadline(),
+            Some(Dialog::NewSession(picker)) if !picker.editing_terminal_default() => picker.list.scroll_deadline(),
             _ => None,
         }
     }
@@ -232,7 +239,10 @@ impl AppState {
         let Some(Dialog::NewSession(mut picker)) = self.dialog.take_if(|d| matches!(d, Dialog::NewSession(_))) else {
             return false;
         };
-        let mut changed = false;
+        let (mut changed, close) = picker.poll_terminal(self);
+        if close {
+            return true;
+        }
         if let Some(job) = &picker.browsing {
             match poll_job(job) {
                 PollJob::Done(start) => {
@@ -406,6 +416,7 @@ impl NewSession {
             json: false,
             desktop_missing: st.desktop_missing(),
             remembered: false,
+            terminal: None,
         };
         picker.sync_defaults(st);
         picker
@@ -445,6 +456,9 @@ impl NewSession {
     }
 
     fn sync_defaults(&mut self, st: &AppState) {
+        if self.terminal.is_some() {
+            return;
+        }
         let resolved = self.current_folder();
         let cwd = resolved.as_deref().unwrap_or_else(|| Path::new(self.field.text().trim()));
         let key = folder_key(cwd);
@@ -462,6 +476,10 @@ impl NewSession {
     }
 
     pub(super) fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
+        if self.terminal.is_some() {
+            self.draw_terminal(d, p, w, h);
+            return;
+        }
         let wide = w >= 600.0;
         let claude = self.kind == Kind::Claude;
         let options_h = if claude { 224.0 } else { 122.0 };
@@ -637,7 +655,7 @@ impl NewSession {
 
     /// Desktop is chosen: it asks for its own folder, so the field is not used.
     fn folder_unused(&self) -> bool {
-        self.kind == Kind::Claude && self.app == App::Desktop
+        self.terminal.is_none() && self.kind == Kind::Claude && self.app == App::Desktop
     }
 
     fn json_enabled(&self) -> bool {
@@ -705,6 +723,9 @@ impl NewSession {
     }
 
     fn launch(&mut self, st: &mut AppState, now: Instant, cwd: &Path) -> bool {
+        if self.terminal.is_some() {
+            return self.start_terminal(st, now, cwd);
+        }
         let result = match self.kind {
             Kind::Native => {
                 let Some((endpoint, model)) = self.models.get(self.model).cloned() else { return true };
@@ -759,6 +780,9 @@ impl NewSession {
     }
 
     pub(super) fn click(&mut self, st: &mut AppState, now: Instant, id: u32) -> bool {
+        if let Some(keep) = self.terminal_click(st, id) {
+            return keep;
+        }
         self.sync_defaults(st);
         if let Some(kind) = Kind::ALL.into_iter().find(|kind| kind.id() == id) {
             self.set_kind(kind);
@@ -870,6 +894,7 @@ impl NewSession {
         self.cancel_check();
         self.cancel_browse();
         self.error = None;
+        self.launch_error = None;
         self.create = None;
         self.focus = FOLDER;
         self.list.filter(self.field.text());
@@ -877,6 +902,9 @@ impl NewSession {
     }
 
     fn tab(&mut self, back: bool) {
+        if self.terminal_tab(back) {
+            return;
+        }
         let mut stops = vec![FOLDER, BROWSE_FOCUS, KIND];
         if self.kind == Kind::Claude || self.kind == Kind::Native && !self.models.is_empty() {
             stops.push(ACCOUNT);
@@ -900,6 +928,9 @@ impl NewSession {
         if !matches!(key, KeyName::Enter | KeyName::Space) {
             return None;
         }
+        if let Some(id) = self.terminal_default_action() {
+            return Some(id);
+        }
         match self.focus {
             BROWSE_FOCUS => Some(BROWSE),
             JSON if self.json_enabled() => Some(JSON_BOX),
@@ -913,6 +944,9 @@ impl NewSession {
     /// True when the key was used up. Otherwise Enter and Escape go on through the common dialog
     /// routes to Start and Cancel.
     pub(super) fn key(&mut self, st: &AppState, key: &KeyName, mods: Mods, text: Option<&str>) -> bool {
+        if self.terminal_key(key) {
+            return true;
+        }
         let listing = matches!(self.focus, FOLDER | LIST);
         match key {
             KeyName::Escape => return false,
@@ -951,7 +985,9 @@ impl NewSession {
     }
 
     pub(super) fn wheel(&mut self, dy: f32) {
-        self.list.wheel(dy);
+        if !self.editing_terminal_default() {
+            self.list.wheel(dy);
+        }
     }
 
     pub(crate) fn field_parts(&mut self) -> (&mut TextField, Option<FieldHit>) {

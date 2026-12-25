@@ -86,11 +86,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
     the Claude pane, so a native tab probably shows none (read in the code, not tried).
   - Marks can be 6 px apart or closer: moving along them changes the card without flicker.
 
-- **Redesigns asked for by the owner** (2026-12-22). He chose from the mockups on 2026-12-25; none is built, and building starts on
-  his word. Pictures and reasons: `docs/mockups/README.md` at commit d38c8178 (#239).
-  - New session, the one way in for every kind of session: **B**, the folder on the left, kind, account and options on the right.
-  - Review handover: **A**, one column with a wide preview.
-  - Plain terminal tabs apart from sessions, with a choice of shell: **B**, profiles on the left, "Change default…" on its own.
 ### Claude Code 2.1.332 to 2.1.353
 
 - **Worth considering** are the `Interrupt` hook (2.1.335), hooks that get the model and the window size (2.1.345)
@@ -163,6 +158,12 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- **Redesigns asked for by the owner** (2026-12-22). New session **B** puts the folder before the
+  session options; Review handover **A** gives the editable summary a full-width preview; New
+  terminal **B** separates a one-off shell choice from changing the default. See
+  `docs/mockups/README.md` at d38c8178 (#239). Checked by focused behaviour and offscreen light
+  and dark tests. No real windows, shell launches or live model calls were tried.
 
 - Follow-ups to D1 and D2 (#252). Open tabs obey rules removed in another window, unsaved ChatGPT renewals are saved again while idle,
   provider keys go only after the save, and MCP commands hide Docker keys. Each has a regression test. No live
