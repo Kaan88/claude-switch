@@ -417,6 +417,7 @@ fn a_click_on_a_task_row_opens_its_own_subagent_also_after_a_reopen() {
         tab.pane.wheel(200.0, 200.0, 0.0, 9000.0, Instant::now());
         tab.draw();
         let rows = tab.pane.ui.test_agent_rects();
+        assert!(rows.len() >= 2, "both original task rows remain clickable after reopen at {size:?}");
         tab.click(rows[1].0);
         assert_eq!(tab.pane.model.agent.as_deref(), Some(second.as_str()));
         tab.until("its file", |p| says(p, "Do the second") && says(p, "More done."));
