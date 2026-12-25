@@ -1214,7 +1214,10 @@ impl History {
                 let (tx, rx) = mpsc::channel();
                 *pending = Some(Reopening::Reading(rx));
                 crate::runtime::get().spawn_blocking(move || {
-                    let result = File::open(&path).and_then(|mut file| Replay::load(&mut file, &path, true));
+                    let result = crate::panics::caught_now(|| {
+                        File::open(&path).and_then(|mut file| Replay::load(&mut file, &path, true))
+                    })
+                    .unwrap_or_else(|_| Err(io::Error::other("Reading the conversation stopped.")));
                     if tx.send(result).is_ok() {
                         wake();
                     }
@@ -1666,6 +1669,24 @@ impl History {
         }
         serde_json::to_writer(&mut line, &record).map_err(io::Error::other)?;
         line.push(b'\n');
+        // A model switch checkpoints running shells under the publication gate.
+        // Carry precisely those redacted records into the worker's replay. Any
+        // other change still invalidates it when the writer is transferred.
+        if record["type"] == OWN_TYPE
+            && record["op"] == "work"
+            && let Some(Reopening::Ready(result)) = self.reopening.lock().unwrap().as_mut()
+            && let Ok(replay) = result.as_mut()
+            && state.end.as_ref() == Some(&replay.end)
+            && state.modified.is_some()
+            && state.modified == replay.modified
+        {
+            state.append(&line, replacing, broken)?;
+            replay.end.advance(&line);
+            replay.digest.update(&line);
+            replay.modified = state.modified;
+            replay.work.push(work_record(&record["item"], &self.path));
+            return Ok(());
+        }
         state.append(&line, replacing, broken)
     }
 
@@ -1684,6 +1705,11 @@ impl History {
     }
 
     pub(crate) fn update_title(&self, old: &str, title: &str) -> io::Result<()> {
+        // A custom title can have arrived through a different window since open.
+        let saved = claude_switch_core::native_history::read_file(self.path())?;
+        if saved.custom_title.is_some() || saved.ai_title.as_deref() != Some(old) {
+            return Err(moved());
+        }
         let mut state = self.state.lock().unwrap();
         let end = FileEnd::read(&mut state.file)?;
         if self.title().as_deref() != Some(old) || state.end.as_ref() != Some(&end) {
@@ -2171,6 +2197,14 @@ fn publish_new_file(
     }
 }
 
+fn work_record(item: &Value, path: &Path) -> Record {
+    let mut item = <Record as serde::Deserialize>::deserialize(item).unwrap_or_else(|_| Record::unreadable(item));
+    if let Some(name) = &item.file {
+        item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
+    }
+    item
+}
+
 /// Reads the visible conversation and records whether replay omitted any unreadable work. Sums
 /// all it read into `digest` and takes the call budget from the file's newest record of it.
 fn read<R: Read + Seek>(
@@ -2258,13 +2292,7 @@ fn read<R: Read + Seek>(
         }
         if record["type"] == OWN_TYPE && record["op"] == "work" {
             // One that cannot be read changes no message, but what became of its work is not known.
-            let item = &record["item"];
-            let mut item =
-                <Record as serde::Deserialize>::deserialize(item).unwrap_or_else(|_| Record::unreadable(item));
-            if let Some(name) = &item.file {
-                item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
-            }
-            work.push(item);
+            work.push(work_record(&record["item"], path));
             continue;
         }
         if record["type"] == CHILD_TYPE {
@@ -3009,6 +3037,7 @@ mod admission_tests {
         let path = dir.join("s.jsonl");
         let (history, _) = History::open(&path, "s", &dir, "m", Default::default()).unwrap();
         history.message(&Message::user().with_text("first words"), None).unwrap();
+        history.set_title("Original").unwrap();
         assert_eq!(history.current(), Current::Same, "our own file");
         std::fs::OpenOptions::new()
             .append(true)
@@ -3021,6 +3050,9 @@ mod admission_tests {
         assert!(history.is_current().unwrap(), "the end is ours again, the title included");
         assert_eq!(history.current(), Current::Checking, "the time is not ours yet: the file is compared once");
         assert!(history.verified(), "our record follows the title: the file is ours, title included");
+        let before = std::fs::read(&path).unwrap();
+        assert!(history.update_title("Original", "New subject").is_err());
+        assert_eq!(before, std::fs::read(&path).unwrap());
         history.message(&Message::user().with_text("third words"), None).unwrap();
         assert_eq!(history.current(), Current::Same, "the confirmed time is ours: nothing is compared again");
         assert!(history.state.lock().unwrap().verification.is_none());

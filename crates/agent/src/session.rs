@@ -2703,11 +2703,6 @@ impl Session {
                 let weak = Arc::downgrade(&self.inner);
                 let version = self.inner.store.version();
                 crate::runtime::get().spawn_blocking(move || {
-                    // Another program may have renamed the tab since it opened.
-                    let Ok(saved) = claude_switch_core::native_history::read_file(file.path()) else { return };
-                    if saved.custom_title.is_some() || saved.ai_title.as_ref() != Some(&old) {
-                        return;
-                    }
                     let Some(inner) = weak.upgrade() else { return };
                     if inner.store.version() == version
                         && !inner.close_cancel.is_cancelled()
@@ -3663,6 +3658,9 @@ impl Session {
     }
 
     fn set_switch(&self, pending: bool, report: bool) {
+        if !pending && let Some(file) = &self.inner.file {
+            file.cancel_reopen();
+        }
         let wake = {
             let mut state = self.inner.state.lock().unwrap();
             state.switching = pending;

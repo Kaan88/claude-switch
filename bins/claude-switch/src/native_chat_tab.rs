@@ -1116,9 +1116,6 @@ impl AppState {
                     live.meter.switch_key.lock().unwrap().take();
                 }
                 if let Some(session) = self.native_session(id) {
-                    if let Some(file) = session.history_file() {
-                        file.cancel_reopen();
-                    }
                     session.switching(false);
                 }
                 if let Some(live) = self.native_lives.get(&id)
@@ -1446,9 +1443,6 @@ impl AppState {
             live.meter.session()
         };
         if let Some(session) = session {
-            if let Some(file) = session.history_file() {
-                file.cancel_reopen();
-            }
             session.switching(false);
         }
         self.opencode_chat_wake()();
