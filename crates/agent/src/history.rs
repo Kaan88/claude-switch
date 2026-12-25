@@ -2402,6 +2402,25 @@ mod fork_tests {
     use super::*;
 
     #[test]
+    fn branching_at_an_answer_includes_it_but_no_later_prompt() {
+        let dir = std::env::temp_dir().join(format!("cs-answer-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("original.jsonl");
+        let target = dir.join("branch.jsonl");
+        let (source, _) = History::open(&path, "original", &dir, "test", Default::default()).unwrap();
+        let mut reply = Message::assistant().with_text("First answer");
+        reply.id = Some("answer".into());
+        for message in [Message::user().with_text("First question"), reply, Message::user().with_text("Later")] {
+            source.message(&message, None).unwrap();
+        }
+        History::fork_before(&path, &target, "branch", "answer").unwrap();
+        let (fork, prefix) = History::open(&target, "branch", &dir, "test", Default::default()).unwrap();
+        assert_eq!(prefix.messages().len(), 2);
+        assert_eq!(prefix.messages()[1].id.as_deref(), Some("answer"));
+        drop((source, fork));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_fork_restores_the_context_at_the_prompt_even_after_compaction() {
         let dir = std::env::temp_dir().join(format!("cs-fork-{}", uuid::Uuid::new_v4()));
         let original = dir.join("original.jsonl");
