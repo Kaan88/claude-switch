@@ -140,6 +140,10 @@ struct Found {
 impl Policy {
     async fn decide(&self, id: &str, call: &rmcp::model::CallToolRequestParams) -> ApprovalDecision {
         let name = call.name.to_string();
+        // Denial takes precedence over quiet MCP, saved grants and tools that never ask.
+        if self.rules.read().unwrap().plan_denies(&name) {
+            return ApprovalDecision::Deny { reason: crate::rules::PLAN_ONLY.into() };
+        }
         let reads = matches!(name.as_str(), "Read" | "Grep" | "Glob");
         // Binds the call to the server or search service the model was offered, before anything else.
         let quiet = self.tools.bind_and_check_quiet(id, &name, call.arguments.as_ref());

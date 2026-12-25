@@ -123,3 +123,59 @@ fn plan_reads_local_files_and_still_asks_for_private_files() {
     assert!(events.iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "e")));
     session.stop();
 }
+
+#[test]
+fn model_reads_the_users_revision_and_must_refresh_before_replacing_a_passage() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("read", "PlanRead", json!({}))], Tokens::default()),
+        fake::anthropic_turn(
+            &[],
+            &[Call(
+                "edit",
+                "PlanEdit",
+                json!({
+                    "revision":1, "old_text":"inspect", "new_text":"test"
+                }),
+            )],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(
+            &[],
+            &[Call(
+                "stale",
+                "PlanEdit",
+                json!({
+                    "revision":1, "old_text":"test", "new_text":"skip"
+                }),
+            )],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Ready."], &[], Tokens::default()),
+    ]);
+    let session = open(dir.path(), &model, true);
+    let initial = session.edit_plan(0, "First inspect the parser.".into()).unwrap();
+    assert_eq!(initial.revision, 1);
+    session.send("Refine one step");
+    let events = settle(&session);
+    assert!(events.iter().any(|event| matches!(event,
+        Event::ToolResult { id, output, is_error: false } if id == "read" && output.contains(&initial.text)
+    )));
+    assert!(events.iter().any(|event| matches!(event,
+        Event::ToolResult { id, is_error: false, .. } if id == "edit"
+    )));
+    assert!(events.iter().any(|event| matches!(event,
+        Event::ToolResult { id, output, is_error: true } if id == "stale" && output.contains("PlanRead")
+    )));
+    let plan = session.current_plan().unwrap();
+    assert_eq!(plan.text, "First test the parser.");
+    assert_eq!(plan.revision, 2);
+    assert!(session.rules().read().unwrap().plan);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 4);
+    for (request, revision) in requests.iter().zip([1, 1, 2, 2]) {
+        let json = request.json();
+        let read = json["tools"].as_array().unwrap().iter().find(|t| t["name"] == "PlanRead").unwrap();
+        assert!(read["description"].as_str().unwrap().contains(&format!("revision {revision}")));
+    }
+}
