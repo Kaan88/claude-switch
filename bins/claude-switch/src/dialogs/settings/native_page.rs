@@ -1070,11 +1070,13 @@ fn extra_site_rows(sites: &[String], typed: &str, offered: bool) -> Vec<Row> {
         rows.push(Row::action(AUTO_EXTRA_SITE_REMOVE + i as u32, label, "Remove"));
     }
     if offered {
-        rows.push(Row::text(AUTO_EXTRA_SITE_INPUT, "Site", typed).placeholder("registry.example.com").help(
-            "Each name allows just that host. Commands can send data there too. Local and \
-                 private addresses stay blocked.",
-        ));
-        rows.push(Row::action(AUTO_EXTRA_SITE_ADD, "Add to the known package and Git sites", "Add site"));
+        rows.push(Row::header("Local and private addresses stay blocked."));
+        rows.push(
+            Row::text(AUTO_EXTRA_SITE_INPUT, "Site", typed)
+                .placeholder("registry.example.com")
+                .help("Exact host only. Commands can send data there."),
+        );
+        rows.push(Row::action(AUTO_EXTRA_SITE_ADD, "Add to the site list", "Add site"));
     }
     rows
 }
