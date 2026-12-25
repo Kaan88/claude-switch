@@ -124,8 +124,12 @@ fn undo_puts_files_back_redo_returns_them_and_survives_a_restart() {
             (staged.files[0].change, staged.files[0].additions, staged.files[0].deletions),
             (FileChange::Restored, 1, 1)
         );
-        assert!(s.stage_undo(&prompts[0], true).is_err(), "one undo at a time");
+        assert!(s.stage_undo(&prompts[1], true).is_err(), "undone already");
+        // It goes on to the first, and Redo takes back both.
+        assert_eq!(s.stage_undo(&prompts[0], true).unwrap().message_id, prompts[0]);
+        assert_eq!((read(&old).as_deref(), read(&new)), (Some("zero\n"), None));
         assert!(s.redo(true).unwrap().is_empty());
+        assert_eq!(read(&new).as_deref(), Some("made\n"));
         assert_eq!(read(&old).as_deref(), Some("two\n"));
 
         // Undo both: the made file goes, old.txt is as it was before them.
