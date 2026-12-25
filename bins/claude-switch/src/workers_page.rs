@@ -340,6 +340,7 @@ pub(crate) fn rows(st: &AppState) -> Vec<Row> {
     } else if !st.config.helpers.workers_on() {
         rows.push(note(&mut n, "Off: switch on \u{201c}Use claude-workers\u{201d} in Settings › OpenCode."));
     }
+    rows.extend(st.workers.notes.iter().map(|line| note(&mut n, line.clone())));
     let account = account_words(st);
     for (i, w) in k.workers.iter().enumerate() {
         let name = if w.is_default { format!("{} (default)", w.name) } else { w.name.clone() };

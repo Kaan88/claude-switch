@@ -101,7 +101,7 @@ pub fn list(d: &Detected) -> Vec<Piece> {
             "Handover notes by a model of your choice.",
             "Optional: handover notes are written by Claude.",
         ),
-        piece("claude-workers", &d.workers, "Workers and the Workers tab.", "Optional: no Workers tab and no workers."),
+        piece("claude-workers", &d.workers, "Background jobs in Agents.", "Optional: no background worker jobs."),
         piece("Node.js", &d.node, "Runs claude-workers.", "Needed by claude-workers only: workers cannot run."),
         piece(
             "Codex CLI",

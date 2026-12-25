@@ -399,7 +399,7 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 
 - **Worker jobs in the OpenCode chat and every bridge state folder in Workers** (owner, 2026-12-18;
   `bridge::folders`, `bridge_folders.rs`, `opencode_chat/session/worker_runs.rs`, `view/opencode/workers.rs`,
-  `effort_label.rs`). The Workers tab reads the default folder and each `WORKERS_STATE_DIR` that OpenCode's config,
+  `effort_label.rs`). Agents › Other jobs reads the default folder and each `WORKERS_STATE_DIR` that OpenCode's config,
   the accounts' `.claude.json` and open folders' `.mcp.json` set, merged by folder and id, Cancel in the job's own
   folder. The OpenCode chat takes job ids from `cliworkers.run` answers (in a script or direct), shows each job in the
   Agents tab with the bridge's state, worker, label and effort, counts running ones in the working line and opens one

@@ -419,6 +419,10 @@ impl WorkerDetails {
         self.demo.is_some() || self.present
     }
 
+    pub(crate) fn inventory(&self) -> &[BridgeJob] {
+        &self.all
+    }
+
     fn set_project(&mut self, project: Vec<PathBuf>) {
         if self.project != project {
             self.project = project;
@@ -845,6 +849,21 @@ impl AppState {
         self.tabs.workers_shown()
     }
 
+    pub(crate) fn open_other_job(&mut self, job: &str, dir: &Path) {
+        self.workers.select_asked(job, Some(dir));
+        self.tabs.worker_details = true;
+        self.poll_workers();
+    }
+
+    // Other jobs spans chats. A direct link from a row stays within that chat's approvals.
+    fn worker_sessions(&self) -> Vec<Arc<claude_switch_agent::Session>> {
+        self.native_lives
+            .keys()
+            .filter(|&&id| self.tabs.other_jobs.is_some() || self.tabs.active == Some(id))
+            .filter_map(|&id| self.native_session(id))
+            .collect()
+    }
+
     pub(crate) fn open_worker_details(&mut self, tab: u64, job: &str, dir: Option<&Path>) {
         if self.tabs.active != Some(tab) {
             return;
@@ -909,12 +928,9 @@ impl AppState {
             for session in self.native_lives.keys().filter_map(|&id| self.native_session(id)) {
                 masks.also(&session.redactor());
             }
-            let project = self
-                .tabs
-                .active
-                .and_then(|id| self.native_session(id))
-                .map(|s| s.worker_state_dirs())
-                .unwrap_or_default();
+            let mut project: Vec<_> = self.worker_sessions().iter().flat_map(|s| s.worker_state_dirs()).collect();
+            project.sort();
+            project.dedup();
             self.workers.set_project(project);
             self.workers.add_masks(&masks);
             self.workers.poll(move || wake());
@@ -954,7 +970,7 @@ impl AppState {
     pub fn workers_key(&mut self, name: &KeyName) -> bool {
         match name {
             KeyName::Escape => {
-                self.tabs.worker_details = false;
+                self.tabs.back_from_workers();
                 true
             }
             _ => false,
@@ -964,7 +980,7 @@ impl AppState {
     /// A click on a row or on Cancel.
     pub fn workers_activate(&mut self, t: Target) {
         match t {
-            Target::WorkerBack => self.tabs.worker_details = false,
+            Target::WorkerBack => self.tabs.back_from_workers(),
             Target::WorkerResult => self.workers.full_result = !self.workers.full_result,
             Target::WorkerCall => {
                 let Some(job) = self.workers.selected_job() else { return };
@@ -973,6 +989,7 @@ impl AppState {
                     || tab.pane.as_mut().is_some_and(|p| p.show_worker_call(&job.id))
                 {
                     self.tabs.worker_details = false;
+                    self.tabs.other_jobs = None;
                 } else {
                     self.workers.notice = Some((
                         key(job),
@@ -1086,12 +1103,13 @@ impl AppState {
         }
         let wake = self.wake_fn();
         let configured = self.workers.configured;
-        let session = self.tabs.active.and_then(|id| self.native_session(id));
+        let sessions = self.worker_sessions();
         if let Ok(j) = Job::start(wake, move |_, _| {
             if configured
                 && !crate::bridge_folders::dirs_now().iter().any(|d| bridge::folders::same_dir(d, &target.dir))
-                && !session
-                    .is_some_and(|s| s.worker_state_dirs().iter().any(|d| bridge::folders::same_dir(d, &target.dir)))
+                && !sessions
+                    .iter()
+                    .any(|s| s.worker_state_dirs().iter().any(|d| bridge::folders::same_dir(d, &target.dir)))
             {
                 return Err(Refused::Unreadable("the folder is no longer approved".into()));
             }
@@ -1221,6 +1239,9 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect, i
         (Target::WorkerCall, "Show call"),
         (Target::WorkerResult, if st.workers.full_result { "Less" } else { "Full result" }),
     ] {
+        if target == Target::WorkerCall && st.tabs.other_jobs.is_some() {
+            continue;
+        }
         if target == Target::WorkerResult && job.reply.is_none() {
             continue;
         }

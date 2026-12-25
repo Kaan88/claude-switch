@@ -261,7 +261,9 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   Running commands show elapsed time, even when no text arrives.
 - **Panels.** Agents combines subagents and worker jobs, and Shells has the background commands.
   Both put active entries first and sort by recency. New entries above the visible cards
-  keep the reader's place.
+  keep the reader’s place. Choose **Other jobs** to see scanned jobs without a row in the chat,
+  pending jobs first. With no chat open, choose **Agents › Other jobs** from the main menu.
+  Open a job by folder and ID to inspect its output or request cancellation.
 - **Links and running work.** Paths in answers, sent messages and tool rows are links by the rules
   of Claude Code chats (`docs/DESIGN.md`), relative ones from the tab's folder. A thread of the
   conversation's own checks the disk (`view/model/memory_files.rs`). A file outside the folder opens
