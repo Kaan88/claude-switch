@@ -26,6 +26,7 @@ use mdshared_app::job::Job;
 
 pub(super) mod key_jobs;
 mod layout;
+mod removal;
 #[cfg(test)]
 pub(super) use layout::{BACK, NEW_PROVIDER, SEARCH, SERVER, show_add, show_provider};
 pub(super) use layout::{
@@ -2032,7 +2033,7 @@ fn keep_window_text(
     }
 }
 
-fn sync_endpoint_rows(st: &mut AppState) {
+pub(super) fn sync_endpoint_rows(st: &mut AppState) {
     let endpoints = &st.config.native_agent.endpoints;
     let page = &mut st.native_page;
     page.endpoint_slots.retain(|name, _| endpoints.iter().any(|e| e.name == *name));
