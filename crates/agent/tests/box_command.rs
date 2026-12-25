@@ -113,6 +113,11 @@ fn a_strict_reasoning_provider_accepts_a_normal_prompt_after_a_box_command() {
 }
 
 #[test]
+fn strict_replay_after_a_summary_without_retained_messages_and_a_box_command() {
+    strict_replay(PriorTurn::SummaryOnly);
+}
+
+#[test]
 fn strict_replay_after_compaction_and_a_box_command() {
     strict_replay(PriorTurn::Compacted);
 }
@@ -129,6 +134,7 @@ fn strict_replay_after_compacting_a_stopped_prompt_and_running_a_box_command() {
 
 enum PriorTurn {
     Empty,
+    SummaryOnly,
     Compacted,
     Stopped,
     StoppedThenCompacted,
@@ -160,6 +166,9 @@ fn strict_replay(prior: PriorTurn) {
         Session::open_file("commands", config.clone(), &dir.path().join("commands.jsonl"), Arc::new(|| {})).unwrap();
     match prior {
         PriorTurn::Empty => {}
+        PriorTurn::SummaryOnly => {
+            session.compact("A summary without earlier messages.", session.version()).unwrap();
+        }
         PriorTurn::Compacted => {
             session.send("Summarize the notes.");
             let events = until(&session, |e| matches!(e, Event::Idle(_)));
