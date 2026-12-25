@@ -591,6 +591,8 @@ pub struct OutsideRule {
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct NativeAgent {
+    /// Parallel subagents in a new chat. Existing chats keep their own limit.
+    pub subagent_limit: Option<usize>,
     /// Endpoint and model for tool-free goal reviews. None follows the tab.
     pub goal_reviewer: Option<(String, String)>,
     pub endpoints: Vec<Endpoint>,
@@ -846,6 +848,13 @@ pub(super) fn models_json(models: &[Model]) -> Value {
 }
 
 impl NativeAgent {
+    pub const DEFAULT_SUBAGENTS: usize = 4;
+    pub const MAX_SUBAGENTS: usize = 16;
+
+    pub fn new_chat_subagent_limit(&self) -> usize {
+        self.subagent_limit.filter(|n| (1..=Self::MAX_SUBAGENTS).contains(n)).unwrap_or(Self::DEFAULT_SUBAGENTS)
+    }
+
     pub(super) fn read(v: &Value) -> Self {
         let mut endpoints: Vec<Endpoint> = Vec::new();
         // The cold wait was one value for every endpoint before it was each endpoint's own: saved
@@ -1038,6 +1047,10 @@ impl NativeAgent {
             chatgpt_host_id,
             search,
             search_default,
+            subagent_limit: v["subagentLimit"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|n| (1..=Self::MAX_SUBAGENTS).contains(n)),
             goal_reviewer: v["goalReviewer"][0]
                 .as_str()
                 .zip(v["goalReviewer"][1].as_str())
@@ -1379,6 +1392,7 @@ impl NativeAgent {
             "outsideSandboxRules": outside_rules, "autoWritable": self.auto_writable, "mcp": mcp,
             "mcpImported": self.mcp_imported, "openNotice": self.open_notice, "mcpAllowed": allowed,
             "chatgptHostId": self.chatgpt_host_id,
+            "subagentLimit": self.subagent_limit,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
         })
     }
@@ -1560,6 +1574,15 @@ mod tests {
         for (index, size) in [(0, 8192), (1, 4096), (2, 8000)] {
             assert_eq!(saved[index]["contextWindow"], size);
             assert_eq!(endpoint.resolve_window(&endpoint.models[index].id, None, None, |_| Some(400_000)), Some(size));
+        }
+    }
+
+    #[test]
+    fn new_chat_subagent_limit_round_trips_and_ignores_bad_values() {
+        let saved = NativeAgent::read(&json!({"subagentLimit": 10})).json();
+        assert_eq!(saved["subagentLimit"], 10);
+        for odd in [json!(0), json!(17), json!(-1), json!("4"), json!(1.5), Value::Null] {
+            assert_eq!(NativeAgent::read(&json!({"subagentLimit": odd})), NativeAgent::default());
         }
     }
 

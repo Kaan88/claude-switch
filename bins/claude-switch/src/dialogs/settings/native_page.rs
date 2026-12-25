@@ -20,7 +20,8 @@ use std::collections::HashMap;
 use super::{AppState, Dialog, Row, native_instructions, native_providers};
 use crate::native_chat_tab::{NativeMode, RulesFrom};
 use claude_switch_core::config::{
-    COLD_CHOICES, Endpoint, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider, valid_env,
+    COLD_CHOICES, Endpoint, NativeAgent, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider,
+    valid_env,
 };
 use mdshared_app::job::Job;
 
@@ -83,6 +84,7 @@ pub(super) const IMPORT_MCP: u32 = 15093;
 const ALLOWED: u32 = 15100;
 /// The browser switch: Browse in Switch's MCP list, on or off.
 pub(super) const BROWSER: u32 = 15095;
+pub(super) const SUBAGENT_LIMIT: u32 = 15096;
 pub(super) const GOAL_REVIEWER: u32 = 15097;
 pub(super) const AUTO_TAB: u32 = 15098;
 pub(super) const AUTO_NETWORK_TAB: u32 = 15099;
@@ -2571,6 +2573,18 @@ mod tests {
         apply(&mut st, id(0, REMOVE_KEY), None);
         wait(&mut st);
         assert_eq!(claude_switch_core::secret::read(&roots, "GPT").unwrap(), None);
+    }
+
+    #[test]
+    fn new_chat_subagent_limit_uses_every_choice() {
+        let mut st = demo();
+        assert!(owns(SUBAGENT_LIMIT));
+        for n in 1..=NativeAgent::MAX_SUBAGENTS {
+            apply(&mut st, SUBAGENT_LIMIT, Some(Value::Choice(n - 1)));
+            assert_eq!(st.config.native_agent.new_chat_subagent_limit(), n);
+        }
+        apply(&mut st, SUBAGENT_LIMIT, Some(Value::Choice(usize::MAX)));
+        assert_eq!(st.config.native_agent.new_chat_subagent_limit(), NativeAgent::MAX_SUBAGENTS);
     }
 
     #[test]

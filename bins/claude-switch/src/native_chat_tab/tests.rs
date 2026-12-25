@@ -217,6 +217,20 @@ fn without_an_endpoint_the_menu_entry_opens_the_settings_page() {
 }
 
 #[test]
+fn new_chat_subagent_limit_is_taken_only_at_open() {
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint("http://localhost:8080")];
+    let dir = folder("default-subagents");
+    let first = st.open_native_agent_tab(&dir, None, None).unwrap();
+    opened(&mut st, first);
+    st.config.native_agent.subagent_limit = Some(10);
+    let second = st.open_native_agent_tab(&dir, None, None).unwrap();
+    opened(&mut st, second);
+    assert_eq!(live_session(&st, first).subagent_limit(), 4);
+    assert_eq!(live_session(&st, second).subagent_limit(), 10);
+}
+
+#[test]
 fn a_native_tab_opens_on_the_first_endpoint_and_is_saved_as_its_own_row() {
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Hi."], &[], Tokens::default())]);
     let mut st = AppState::new(Source::Demo, None, Default::default());
