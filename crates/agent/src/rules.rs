@@ -1418,6 +1418,13 @@ impl Rules {
                 let Some(script) = input["command"].as_str() else {
                     return Some("Command is missing.".into());
                 };
+                if self.auto
+                    && self.sandbox_mode
+                    && inside::hides_a_delete(shell, script, cwd, env)
+                    && (bash::outside(input) || !self.deletes_only_inside(cwd, shell, script, env))
+                {
+                    return Some("Contains a dangerous command.".into());
+                }
                 if self.auto && bash::outside(input) {
                     let checked = command_safety::check(shell, script);
                     if checked.dangerous {
@@ -1434,10 +1441,7 @@ impl Rules {
                 // scripts, and non-plain scripts fall back to the word-level `LEAVE_SANDBOX` check.
                 if self.auto && !(self.all_tools || self.shell) {
                     let checked = command_safety::check_plain_legacy(shell, script);
-                    let hidden = self.sandbox_mode && inside::hides_a_delete(shell, script, cwd, env);
-                    if (checked.dangerous || hidden)
-                        && !(self.sandbox_mode && self.deletes_only_inside(cwd, shell, script, env))
-                    {
+                    if checked.dangerous && !(self.sandbox_mode && self.deletes_only_inside(cwd, shell, script, env)) {
                         return Some("Contains a dangerous command.".into());
                     }
                     let leaves = match &checked.commands {
@@ -1755,6 +1759,10 @@ impl Rules {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return false };
                 if self.auto {
+                    // A saved prefix must not override a delete whose targets we could not bound.
+                    if self.sandbox_mode && reason.is_some() && inside::hides_a_delete(shell, script, cwd, env) {
+                        return false;
+                    }
                     // Only the separate list for it lets a command out of the sandbox.
                     if bash::outside(input) {
                         return self.covers_outside(cwd, shell, script, &[], env);

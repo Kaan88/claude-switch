@@ -802,3 +802,27 @@ fn a_tab_in_sandbox_mode_protects_git() {
     assert!(!work.join("src/a.txt").exists(), "the forced delete ran unasked: {events:?}");
     assert!(!work.join(".git/hooks/pre-commit").exists(), "{events:?}");
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_second_name_at_the_top_does_not_give_write_access_to_git_config() {
+    let work = folder("second-name");
+    repository(&work);
+    let config = work.join(".git/config");
+    let before = std::fs::read(&config).unwrap();
+    std::fs::hard_link(&config, work.join("alias")).unwrap();
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    assert!(!run(&sb, &work, "echo changed > alias").0);
+    assert_eq!(std::fs::read(config).unwrap(), before);
+}
+
+#[test]
+fn a_saved_extra_folder_cannot_redirect_the_grant() {
+    let work = folder("extra-link");
+    let extra = folder("extra");
+    let other = folder("other");
+    std::fs::remove_dir(&extra).unwrap();
+    std::os::unix::fs::symlink(&other, &extra).unwrap();
+    let sb = Sandbox::for_folder_with_extra(&work, false, &[extra]);
+    assert!(!sb.writable.contains(&other));
+}

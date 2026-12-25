@@ -270,6 +270,13 @@ pub(crate) fn settle_container_record(path: &Path) {
     let _ = path;
 }
 
+/// Extra folders are stored resolved. A replacement link is a different grant.
+pub(crate) fn unchanged_extra(path: &Path) -> bool {
+    std::fs::canonicalize(path).is_ok_and(|real| {
+        crate::path_policy::strip_verbatim(real) == crate::path_policy::strip_verbatim(path.to_owned())
+    })
+}
+
 impl Sandbox {
     /// The tab's folder and the temporary folders writable.
     pub fn for_folder(cwd: &Path, network: bool) -> Sandbox {
@@ -291,7 +298,13 @@ impl Sandbox {
             writable.push(PathBuf::from("/var/tmp"));
         }
         let mut seen = Vec::new();
-        for p in writable {
+        for (i, p) in writable.into_iter().enumerate() {
+            if (1..=extra_writable.len()).contains(&i) {
+                if unchanged_extra(&p) && p.is_dir() && !seen.contains(&p) {
+                    seen.push(p);
+                }
+                continue;
+            }
             // Landlock and Seatbelt match the real path: `/tmp` is `/private/tmp` on macOS.
             let real = std::fs::canonicalize(&p).unwrap_or(p);
             if real.is_dir() && !seen.contains(&real) {
@@ -801,7 +814,15 @@ mod imp {
                 continue;
             }
             // SAFETY: as above.
-            let dir = unsafe { OwnedFd::from_raw_fd(raw) };
+            let dir = unsafe { std::fs::File::from_raw_fd(raw) };
+            // A direct file grant follows the inode, including every other name it has.
+            // Check the descriptor we actually pass to Landlock.
+            if follow != 0 && allowed == file_rights {
+                use std::os::unix::fs::MetadataExt;
+                if !dir.metadata().is_ok_and(|m| m.is_file() && m.nlink() == 1) {
+                    continue;
+                }
+            }
             let rule = PathBeneath { allowed_access: allowed, parent_fd: dir.as_raw_fd() };
             // SAFETY: `rule` lives across the call.
             let r = unsafe {
