@@ -3,10 +3,10 @@
 //! kept when something new starts above it.
 
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
-use crate::opencode_chat::panels::PanelSnapshot;
+use crate::opencode_chat::panels::{Child, PanelSnapshot};
 
 use super::RailRow;
 
@@ -45,6 +45,20 @@ pub(super) struct Order {
     seen: HashMap<Key, i64>,
 }
 
+/// The subagents with a card of their own, each with its place in `panels.children`. A workflow's
+/// agents stand in the rows of its card, so they are not listed a second time.
+pub(super) fn own_cards(panels: &PanelSnapshot) -> impl Iterator<Item = (usize, &Child)> {
+    let in_flows: HashSet<&str> = panels
+        .flows
+        .iter()
+        .flat_map(|f| &f.run.phases)
+        .flat_map(|phase| &phase.agents)
+        .filter(|a| a.has_transcript)
+        .map(|a| a.id.as_str())
+        .collect();
+    panels.children.iter().enumerate().filter(move |(_, c)| !in_flows.contains(c.id.as_str()))
+}
+
 impl Order {
     pub fn agents_revision(panels: &PanelSnapshot) -> u64 {
         let mut hash = DefaultHasher::new();
@@ -73,7 +87,7 @@ impl Order {
     }
     /// The Agents tab: subagents and worker jobs as one list.
     pub fn agents(&mut self, panels: &PanelSnapshot, now: i64) -> Vec<Entry> {
-        let children = panels.children.iter().enumerate().map(|(index, c)| {
+        let children = own_cards(panels).map(|(index, c)| {
             let key = Key::Child(c.id.clone());
             (Entry { key, active: c.state.active(), index }, (c.started > 0).then_some(c.started), c.ended)
         });

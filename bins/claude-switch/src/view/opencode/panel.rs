@@ -238,12 +238,13 @@ fn worker_card(run: &WorkerRun) -> Card {
     Card::from_session("Worker job".into(), detail, worker_status(run), run.started_ms(), run.ended_ms())
 }
 
-/// The Agents tab's running and listed entries: subagents, workflows and worker jobs.
+/// The Agents tab's running and listed entries: subagents, workflows and worker jobs. A workflow
+/// counts once, whatever number of agents it has.
 fn agents_count(panels: &PanelSnapshot) -> (usize, usize) {
-    let running = panels.children.iter().filter(|c| c.state.active()).count()
+    let running = order::own_cards(panels).filter(|(_, c)| c.state.active()).count()
         + panels.flows.iter().filter(|f| f.state.active()).count()
         + panels.workers.iter().filter(|w| w.live()).count();
-    (running, panels.children.len() + panels.flows.len() + panels.workers.len())
+    (running, order::own_cards(panels).count() + panels.flows.len() + panels.workers.len())
 }
 
 /// A native workflow's state in the words and marks of a Claude tab's run, and what its card says.
@@ -289,12 +290,18 @@ fn flow_status(flow: &FlowRun) -> (runs::RunState, agent_status::Status) {
     (run, agent_status::Status { state, word, why })
 }
 
+/// The agents and tokens a run under way is expected to take, while that says more than what it
+/// has used: once it has used as much, the least it takes is no news.
+fn flow_expected(flow: &FlowRun) -> Option<(u32, u32, u64)> {
+    // A plan without a step that has a model has nothing to expect.
+    flow.expected.filter(|e| flow.state.active() && e.1 > 0 && (e.2 == 0 || flow.spent < e.2))
+}
+
 /// What a run under way is expected to take, next to its limits: the least it will, since a loop
 /// is counted for one round and agents' replies are not there to size what reads them. `short`:
 /// in fewer words, for a card too narrow for the sentence.
 fn flow_expects(flow: &FlowRun, short: bool) -> Option<String> {
-    // A plan without a step that has a model has nothing to expect.
-    let (agents, most, tokens) = flow.expected.filter(|e| flow.state.active() && e.1 > 0)?;
+    let (agents, most, tokens) = flow_expected(flow)?;
     let tokens = format_compact_tokens(tokens);
     Some(match (agents, most > agents, short) {
         // Its agents are for what earlier agents reply: none can be counted yet.
@@ -346,7 +353,7 @@ fn flow_rows(rows: &mut RailRows, flow: &FlowRun) {
     };
     let of = |used: u64, most: u64| format!("{} of {}", format_compact_tokens(used), format_compact_tokens(most));
     rows.push(ROW_H - 4., RailRow::Stat { label: "Tokens counted".into(), value: of(flow.spent, flow.limit), tone });
-    if let Some((agents, most, tokens)) = flow.expected.filter(|e| flow.state.active() && e.1 > 0) {
+    if let Some((agents, most, tokens)) = flow_expected(flow) {
         let agents = if most > agents { format!("{agents} to {most}") } else { agents.to_string() };
         let tokens = format!("{} or more", format_compact_tokens(tokens));
         for (label, value) in [("Agents expected", agents), ("Tokens expected", tokens)] {
