@@ -104,11 +104,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - **Spending limits well, one item left from the study of 2026-12-20.** Group routine reports in the workers bridge.
   Failures, questions and blockers still need immediate delivery, including during a handover.
 
-- **Go over Settings as a whole with the owner** (layout A picked by the owner, 2026-12-22; to be built after the OpenCode tabs are gone) (owner, 2026-12-20): "it probably needs reorganization and redesign." Not to be
-  started alone. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what applies to Claude
-  tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
-  search, rules, MCP servers, instructions, skills, waits).
-
 - **Steer a native tab without cutting off its work** (owner, 2026-12-23: "if possible, non distruptive steering support").
   A message sent during a turn already reaches the model between two steps. While a long tool runs it waits for that tool,
   and the only way past it, "Stop and send now", ends the tool: the owner's question cut off a trial of several minutes, whose
@@ -216,6 +211,9 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- Settings layout A groups Claude and native controls, searches across pages and opens provider details separately.
+  The page inventory and offscreen images cover both themes. A live Windows window remains unchecked.
 
 - **Remove OpenCode tabs** (#232). Removed the tab compatibility probe, recorder and converter.
   Mixed snapshots and missing pictures tested on Linux, including secondary windows. No live Windows trial.

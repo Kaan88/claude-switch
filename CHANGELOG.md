@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Settings opens on General and lets you search across pages. Claude and native tabs have separate groups.
+  Open a native provider to manage its models. Test the OpenCode summary writer under Handovers and the worker bridge under Workers.
+
 - OpenCode tabs have been removed. Save any unsent OpenCode drafts before updating. Switch skips those tabs silently and keeps previously converted native chats. OpenCode can still write summaries and search answers and run workers.
 - Native tabs let you review and discard unfinished answers from the tab menu before restarting for an update.
 
