@@ -1343,6 +1343,7 @@ pub(super) fn reset_changed_windows(st: &mut AppState, i: usize, old: &str) {
     if endpoint.window_identity() != old {
         for model in &mut endpoint.models {
             model.window = Default::default();
+            model.image_input = None;
         }
         let slot = st.native_page.endpoint_slots[&endpoint.name];
         st.native_page.window_edits.retain(|(index, _), _| *index != slot);
@@ -2956,8 +2957,13 @@ mod tests {
     fn a_changed_address_does_not_keep_the_previous_window() {
         let model = claude_switch_agent::fake::FakeModel::start(vec![]);
         let (mut st, _) = real_state("address-window", &model);
+        st.config.native_agent.endpoints[0].models[0].image_input = Some(true);
         apply(&mut st, id(0, URL), Some(Value::Text("http://localhost:7123/v1".into())));
         assert_eq!(st.config.native_agent.endpoints[0].window_of("sonnet"), None);
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].image_input, None);
+        st.config.native_agent.endpoints[0].models[0].image_input = Some(false);
+        apply(&mut st, id(0, FORMAT), Some(Value::Choice(0)));
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].image_input, None);
     }
 
     #[test]

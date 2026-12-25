@@ -219,6 +219,7 @@ pub struct Meter {
     pending_mcp: Mutex<Option<PendingMcp>>,
     /// Settings may change the primary provider or any fallback while the tab opens.
     pending_search: Mutex<Option<crate::native_chat_tab::SearchProviders>>,
+    pending_images: Mutex<Option<std::collections::HashMap<String, bool>>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -296,6 +297,7 @@ impl Meter {
             session: _, // dropped: old session is closed by reopen_file/handover_to/Clear
             opening_keys: _, // dropped: already protected on old session and merged into file redactor
             pending_mcp: _, // rebuilt from current settings for destination folder on next
+            pending_images: _, // rebuilt for the destination endpoint
             pending_search: _, // rebuilt from current settings on next
             idle_since, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
             compacted: _, // waited for on switches/handovers; dropped on Clear
@@ -534,6 +536,16 @@ impl Meter {
         };
         drop(pending);
         session.set_search_providers(search.0, search.1)
+    }
+
+    pub(crate) fn update_model_images(&self, images: std::collections::HashMap<String, bool>) {
+        let mut pending = self.pending_images.lock().unwrap();
+        let Some(session) = self.session() else {
+            *pending = Some(images);
+            return;
+        };
+        drop(pending);
+        session.set_model_images(images);
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
@@ -979,6 +991,10 @@ impl NativePort {
             let mut pending_keys = meter.opening_keys.lock().unwrap();
             let mut pending_mcp = meter.pending_mcp.lock().unwrap();
             let mut pending_search = meter.pending_search.lock().unwrap();
+            let mut pending_images = meter.pending_images.lock().unwrap();
+            if let Some(images) = pending_images.take() {
+                session.set_model_images(images);
+            }
             for key in pending_keys.drain(..) {
                 session.protect_key(&key);
             }

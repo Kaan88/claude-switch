@@ -423,6 +423,10 @@ pub(crate) fn agent_config(e: &Endpoint, key: String, model: &str) -> claude_swi
     agent_config_at(e, key, model, None)
 }
 
+fn model_images(endpoint: &Endpoint) -> HashMap<String, bool> {
+    endpoint.models.iter().filter_map(|m| Some((m.id.clone(), m.image_input?))).collect()
+}
+
 /// [`agent_config`] at an effort level picked in the model picker.
 pub(crate) fn agent_config_at(
     e: &Endpoint,
@@ -444,7 +448,7 @@ pub(crate) fn agent_config_at(
     c.endpoint_id = Some(e.identity_fingerprint());
     c.context_window = claude_switch_agent::providers::model_window(None, e, model);
     // A subagent may run on another model of the same endpoint (E10).
-    c.model_images = e.models.iter().filter_map(|m| Some((m.id.clone(), m.image_input?))).collect();
+    c.model_images = model_images(e);
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).collect();
     c.subagent_windows = claude_switch_agent::providers::other_model_windows(None, e, model);
     c.subagent_efforts = e.efforts();
@@ -3656,11 +3660,7 @@ impl AppState {
                     variant: native.effort.clone(),
                 };
                 let models = self.native_models();
-                let models_note = Self::native_picture_note(
-                    Some(&endpoint),
-                    &self.config.native_agent.endpoints,
-                    self.native_model_refresh_note(),
-                );
+                let models_note = self.native_model_refresh_note();
                 let sessions = self.native_lister(&resolved.folder);
                 let history_file = session.history_path().or(resolved.file.clone());
                 let had_history =
@@ -5847,23 +5847,12 @@ impl AppState {
             .min()
     }
 
-    // The picker updates immediately. The running engine and its subagents hold the model
-    // capabilities they opened with. Never restart a conversation on a background refresh.
-    fn native_picture_note(opened: Option<&Endpoint>, endpoints: &[Endpoint], note: Option<String>) -> Option<String> {
-        let Some(opened) = opened else { return note };
-        let Some(current) = endpoints.iter().find(|e| e.fits(opened)) else { return note };
-        if !current
-            .models
-            .iter()
-            .any(|m| opened.models.iter().find(|old| old.id == m.id).and_then(|old| old.image_input) != m.image_input)
-        {
-            return note;
+    fn sync_native_images(&self, id: u64) {
+        let Some(live) = self.native_lives.get(&id) else { return };
+        let Some(opened) = live.endpoint.as_ref() else { return };
+        if let Some(current) = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)) {
+            live.meter.update_model_images(model_images(current));
         }
-        let picture = "Picture support changed. Reopen this tab to update tool and subagent access.";
-        Some(match note {
-            Some(previous) => format!("{previous} {picture}"),
-            None => picture.into(),
-        })
     }
 
     /// Pushes the live config's model list and refresh note into one open native tab.
@@ -5872,9 +5861,8 @@ impl AppState {
             return false;
         }
         let models = self.native_models();
-        let opened = self.native_lives.get(&tab_id).and_then(|live| live.endpoint.as_ref());
-        let note =
-            Self::native_picture_note(opened, &self.config.native_agent.endpoints, self.native_model_refresh_note());
+        self.sync_native_images(tab_id);
+        let note = self.native_model_refresh_note();
         self.tabs
             .get_mut(tab_id)
             .and_then(|t| t.opencode_chat.as_mut())
@@ -5883,6 +5871,9 @@ impl AppState {
 
     /// Pushes the live config's model list and refresh note into every open native tab.
     pub(crate) fn sync_open_native_models(&mut self) -> bool {
+        for &id in self.native_lives.keys() {
+            self.sync_native_images(id);
+        }
         let models = self.native_models();
         let note = self.native_model_refresh_note();
         let mut changed = false;
@@ -5890,9 +5881,7 @@ impl AppState {
             if tab.is_native()
                 && let Some(pane) = tab.opencode_chat.as_mut()
             {
-                let opened = self.native_lives.get(&tab.id).and_then(|live| live.endpoint.as_ref());
-                let note = Self::native_picture_note(opened, &self.config.native_agent.endpoints, note.clone());
-                changed |= pane.sync_native_models(models.clone(), note);
+                changed |= pane.sync_native_models(models.clone(), note.clone());
             }
         }
         changed
@@ -5955,6 +5944,9 @@ impl AppState {
         mcp_grant_folders: &std::collections::HashMap<String, Option<String>>,
     ) -> (Option<u64>, Vec<(String, String, String)>) {
         let current_ep = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)).cloned();
+        if let Some(current) = &current_ep {
+            meter.update_model_images(model_images(current));
+        }
         if current_ep.is_none() && !self.source.is_demo() {
             meter.endpoint_changed.store(true, std::sync::atomic::Ordering::Release);
             session.selection_invalid(true);

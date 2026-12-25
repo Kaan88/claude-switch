@@ -2184,7 +2184,7 @@ fn endpoint_picture_reports_override_the_catalogue_only_for_that_endpoint() {
     let mut other = endpoint("https://second.example");
     other.name = "Other".into();
     other.models[0].image_input = Some(true);
-    st.config.native_agent.endpoints = vec![original.clone(), other];
+    st.config.native_agent.endpoints = vec![original, other];
     let read = |report, fallback| ModelRead {
         models: vec![
             Listed {
@@ -2221,12 +2221,27 @@ fn endpoint_picture_reports_override_the_catalogue_only_for_that_endpoint() {
     assert_eq!(config.model_images.get("sonnet"), Some(&false));
     assert!(!config.model_images.contains_key("unknown"));
     assert_eq!(agent_config(&endpoints[1], String::new(), "sonnet").model_images.get("sonnet"), Some(&true));
-    assert!(AppState::native_picture_note(Some(&original), endpoints, None).unwrap().contains("Reopen"));
-    assert_eq!(AppState::native_picture_note(Some(&endpoints[1]), endpoints, None), None);
     crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read(None, true));
     assert_eq!(st.native_models()[0].2.images, Some(false));
     crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read(None, false));
     assert_eq!(st.native_models()[0].2.images, None);
+}
+
+#[test]
+fn open_tabs_follow_picture_reports_only_from_their_own_endpoint() {
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_endpoint("live-images", endpoint(&model.url));
+    let session = st.native_session(id).unwrap();
+    for supported in [true, false] {
+        st.config.native_agent.endpoints[0].models[0].image_input = Some(supported);
+        st.sync_open_native_models();
+        assert_eq!(session.supports_images(), supported);
+    }
+    st.config.native_agent.endpoints[0].base_url = "https://other.example".into();
+    st.config.native_agent.endpoints[0].models[0].image_input = Some(true);
+    st.sync_open_native_models();
+    assert!(!session.supports_images());
+    assert!(model.model_requests().is_empty());
 }
 
 #[test]
@@ -4845,6 +4860,7 @@ fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
         key: Some(Secret::new("opening-research-key")),
     };
     meter.update_search((Some(searx.clone()), vec![brave]));
+    meter.update_model_images(HashMap::from([("claude-sonnet-4-5".into(), false)]));
 
     let mut cfg = Config::new(Format::Anthropic, &model_open.url, Secret::new("k"), "claude-sonnet-4-5");
     cfg.system_prompt = "Test.".into();
@@ -4857,6 +4873,7 @@ fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
         Arc::new(|| {}),
     );
     let published = meter.session().expect("NativePort must publish session");
+    assert!(!published.supports_images());
     assert_eq!(published.mcp().len(), 1);
     assert_eq!(published.mcp()[0].name, "pending_demo");
     published.send("hello");
