@@ -1749,7 +1749,6 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         match job.take() {
             Some(Ok(confirmed)) => {
                 st.native_page.signed_in.remove(&name);
-                super::refresh_search(st);
                 if !confirmed {
                     unconfirmed(st);
                 }
@@ -1758,6 +1757,7 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
             None => st.error("Sign-out did not finish", "Try signing out again.".into()),
         }
         refresh(st);
+        super::refresh_search(st);
         revoked = true;
     }
     let changed = revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st);
