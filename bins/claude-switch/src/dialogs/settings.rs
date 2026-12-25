@@ -1701,6 +1701,30 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_worker_account_refreshes_the_displayed_advice_immediately() {
+        let mut st = AppState::new(Source::Demo, None, WindowFile::default());
+        st.usage.seed_notification_demo();
+        st.config.workers = WorkersUse::Account("work".into());
+        st.dialog = Some(settings_page(&mut st, Some(crate::workers_page::WORKERS)));
+        let shows = |st: &AppState, text: &str| {
+            current(st).form.rows().iter().any(|row| match row {
+                Row::Action { label, .. } | Row::Toggle { label, .. } => label.contains(text),
+                _ => false,
+            })
+        };
+        assert!(shows(&st, "Week 27% used"));
+        assert!(shows(&st, "Routine build: cc-fable"));
+        let main = st.config.accounts.iter().position(|a| a.slug == "main").unwrap() + 2;
+        let select = |i| Outcome::Changed { id: SET_WORKERS, value: Value::Choice(i) };
+        settings_outcome(&mut st, select(main));
+        assert!(shows(&st, "Routine build: gpt-6.2-astra"));
+        assert!(!shows(&st, "Week 27% used"));
+        settings_outcome(&mut st, select(1));
+        assert!(shows(&st, "Routine build: cc-fable"));
+        assert!(shows(&st, "no current usage reading in Switch"));
+    }
+
+    #[test]
     fn status_page_reads_the_account_and_links_to_usage() {
         let mut st = AppState::new(Source::Demo, Some(true), WindowFile::default());
         st.dialog = Some(settings(&mut st, Some(cc_status::STATUS)));
