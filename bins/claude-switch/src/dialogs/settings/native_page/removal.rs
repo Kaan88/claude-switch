@@ -110,11 +110,13 @@ pub(super) fn finish_search_keys(st: &mut AppState) {
     if st.config_job.is_some() {
         return;
     }
+    let mut kept = false;
     for (key, keyed) in std::mem::take(&mut st.native_page.pending_search_keys) {
         if st.config_damaged
             || key_users(&st.saved_config().native_agent, &key) > 0
             || key_users(&st.config.native_agent, &key) > 0
         {
+            kept = true;
             continue;
         }
         st.native_page.typed_keys.remove(&key);
@@ -122,6 +124,10 @@ pub(super) fn finish_search_keys(st: &mut AppState) {
         if keyed {
             remove_key(st, &key);
         }
+    }
+    // The open tabs lost the provider when Remove was pressed, and it is still in the settings.
+    if kept {
+        st.sync_native_search();
     }
 }
 

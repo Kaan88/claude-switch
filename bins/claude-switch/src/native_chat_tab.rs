@@ -939,11 +939,14 @@ impl AppState {
     /// so [`Self::search_key_changed`] would not find it, and one added under the same name would
     /// be given the old key.
     pub(crate) fn search_key_gone(&mut self, name: &str) {
-        for (secret, key) in self.search_key_cache.iter_mut().flatten() {
+        let cache = self.search_key_cache.get_or_insert_default();
+        for (secret, key) in cache.iter_mut() {
             if claude_switch_core::secret::same_entry(secret, name) {
                 *key = None;
             }
         }
+        // A read under way that began before the removal must not bring it back.
+        cache.entry(name.to_owned()).or_insert(None);
     }
 
     /// Applies changed MCP settings to every open or opening native tab from its next request

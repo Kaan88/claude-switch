@@ -4482,6 +4482,20 @@ fn a_secondary_brave_key_adds_and_removes_research_on_the_open_tab() {
 }
 
 #[test]
+fn a_key_read_before_its_provider_was_removed_does_not_come_back() {
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    let name = claude_switch_core::config::search_secret("Brave");
+    let old = || Some(claude_switch_agent::Secret::new("removed-key".to_owned()));
+    // Removed while the first tab's worker still reads the keys, and once more after it.
+    st.search_key_gone(&name);
+    st.merge_search_keys([(name.clone(), old())].into_iter().collect());
+    assert!(st.search_key_cache.as_ref().unwrap()[&name].is_none());
+    st.search_key_cache.as_mut().unwrap().insert(name.clone(), old());
+    st.search_key_gone(&name);
+    assert!(st.search_key_cache.as_ref().unwrap()[&name].is_none());
+}
+
+#[test]
 fn changed_mcp_server_loses_quiet_approval_and_pending_search_keeps_offered_provider() {
     use claude_switch_agent::tools::{SearchKind, SearchProvider};
     use claude_switch_agent::{Answer, Config, Format, Secret, Session};

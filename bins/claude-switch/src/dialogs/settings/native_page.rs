@@ -3817,6 +3817,12 @@ mod tests {
         assert!(!outside_rule_rows_for(&[], true).is_empty());
     }
 
+    /// The open page's rows.
+    fn rows_of(st: &AppState) -> Vec<Row> {
+        let Some(Dialog::Settings(page)) = &st.dialog else { panic!("Settings must be open") };
+        page.form.rows().to_vec()
+    }
+
     /// The Brave row as the user sees it, light and dark: a masked key field, the help line that
     /// says what the key adds. With CLAUDE_SWITCH_SEARCH_SHOTS set, the pictures go there.
     #[test]
@@ -3842,8 +3848,11 @@ mod tests {
                 matches!(&row, Row::Text { secret: true, help, .. } if help.contains("WebResearch")),
                 "the key is masked and the row says what it adds"
             );
-            let super::super::Dialog::Settings(mut page) = super::super::settings_page(&mut st, Some(NATIVE_AGENT))
-            else {
+            st.dialog = Some(super::super::settings_page(&mut st, Some(TOOLS)));
+            let open = rows_of(&st).iter().position(|r| matches!(r, Row::Action { label, .. } if label == "Brave"));
+            let open = rows_of(&st)[open.expect("Tools lists Brave")].id().unwrap();
+            apply(&mut st, open, None);
+            let Some(super::super::Dialog::Settings(mut page)) = st.dialog.take() else {
                 panic!("Settings must be open")
             };
             let window = Rect::new(0.0, 0.0, 900.0, 900.0);
