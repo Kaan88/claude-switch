@@ -708,7 +708,7 @@ pub struct McpOffer {
 
 #[derive(Clone)]
 enum BoundCall {
-    Mcp(Option<(crate::mcp::OfferedServer, String)>),
+    Mcp(Option<(Box<crate::mcp::OfferedServer>, String)>),
     Search(String, std::sync::Weak<()>),
     UnkeyedSearch(Arc<dyn Handler>),
 }
@@ -1000,7 +1000,10 @@ impl Tools {
             let quiet = offered.as_ref().is_some_and(|(s, _)| {
                 s.is_quiet(call_name, input.unwrap_or(&nothing)) && mcp.is_current(s.generation, &s.spec)
             });
-            self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Mcp(offered));
+            self.bound_calls
+                .lock()
+                .unwrap()
+                .insert(call_id.to_owned(), BoundCall::Mcp(offered.map(|(server, tool)| (Box::new(server), tool))));
             return quiet;
         }
         false
@@ -1027,7 +1030,7 @@ impl Tools {
             fingerprint: s.spec.fingerprint(),
             generation: s.generation,
         });
-        map.insert(call_id.to_owned(), BoundCall::Mcp(offered));
+        map.insert(call_id.to_owned(), BoundCall::Mcp(offered.map(|(server, tool)| (Box::new(server), tool))));
         identity
     }
 
