@@ -158,6 +158,7 @@ pub struct Meter {
     /// A finished turn waits for an idle next-prompt suggestion request.
     pub(crate) suggest_waits: std::sync::atomic::AtomicBool,
     pub writer: Mutex<crate::compact_runner::WriterUsage>,
+    pub signed_out: std::sync::atomic::AtomicBool,
     pub endpoint_changed: std::sync::atomic::AtomicBool,
     pub history_changed: std::sync::atomic::AtomicBool,
     /// Tokens in the context at the newest model call.
@@ -280,6 +281,7 @@ impl Meter {
             prompt_suggestions: _, // set from current chat preference on next
             suggest_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
             writer, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            signed_out: _, // recomputed with the bound endpoint
             endpoint_changed: _, // dropped: recomputed for the new Live's bound endpoint
             history_changed: _, // dropped: verified fresh by prepare_history_read
             tokens, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
@@ -755,7 +757,7 @@ struct Inner {
     status: Status,
     status_changed: bool,
     notices_changed: bool,
-    endpoint_warning: bool,
+    endpoint_warning: Option<&'static str>,
     selection_warning: bool,
     history_warning: bool,
     was_read_only: bool,
@@ -1104,7 +1106,7 @@ impl NativePort {
             status,
             status_changed: true,
             notices_changed: false,
-            endpoint_warning: false,
+            endpoint_warning: None,
             selection_warning: false,
             history_warning: false,
             was_read_only,
@@ -3690,12 +3692,18 @@ impl Inner {
             self.history_warning = true;
             self.notice("This conversation has continued in another window. Close and reopen this tab to reload it.");
         }
-        let endpoint_changed = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
-        if self.endpoint_warning != endpoint_changed {
-            self.endpoint_warning = endpoint_changed;
-            if endpoint_changed {
-                self.notice(ENDPOINT_CHANGED);
-            } else if self.status.notice.as_deref() == Some(ENDPOINT_CHANGED) {
+        let warning = if self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed) {
+            Some(ENDPOINT_CHANGED)
+        } else if self.meter.signed_out.load(std::sync::atomic::Ordering::Relaxed) {
+            Some("Signed out of ChatGPT. Sign in again in Settings.")
+        } else {
+            None
+        };
+        if self.endpoint_warning != warning {
+            let old = std::mem::replace(&mut self.endpoint_warning, warning);
+            if let Some(message) = warning {
+                self.notice(message);
+            } else if self.status.notice.as_deref() == old {
                 self.status.notice = None;
                 self.status_changed = true;
             }

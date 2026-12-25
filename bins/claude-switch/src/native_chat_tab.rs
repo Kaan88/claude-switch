@@ -4407,7 +4407,8 @@ impl AppState {
         if endpoint.chatgpt
             && let Some(session) = live.meter.session()
             && session.chatgpt_sign_in_ended()
-            && !crate::chatgpt_login::cached(&endpoint.name)?.is_some_and(|next| session.same_chatgpt_account(&next))
+            && let Ok(Some(next)) = crate::chatgpt_login::cached(&endpoint.name)
+            && !session.same_chatgpt_account(&next)
         {
             return Err("Choose a model in this tab to use the new ChatGPT sign-in.".into());
         }
@@ -5935,7 +5936,15 @@ impl AppState {
         let mut idle_windows: Vec<(u64, Option<u64>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let endpoint = self.bound_endpoint(live).ok();
-            if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none() {
+            let signed_out = endpoint.is_some_and(|e| {
+                e.chatgpt
+                    && live.meter.session().is_some_and(|s| s.chatgpt_sign_in_ended())
+                    && matches!(crate::chatgpt_login::cached(&e.name), Ok(None))
+            });
+            let sign_in_changed = live.meter.signed_out.swap(signed_out, Ordering::AcqRel) != signed_out;
+            if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none()
+                || sign_in_changed
+            {
                 self.opencode_chat_wake()();
             }
             let Some(tab) = self.tabs.get(*id) else { continue };

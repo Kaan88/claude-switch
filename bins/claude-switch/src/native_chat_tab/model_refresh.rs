@@ -280,9 +280,12 @@ impl AppState {
         {
             return;
         }
-        // bound_endpoint compares the old and current user's workspace on ended grants.
+        // The endpoint remains usable for local operations after sign-out. Only a
+        // cached sign-in for the same account can replace the session automatically.
         let Ok(endpoint) = self.bound_endpoint(live) else { return };
-        if !endpoint.chatgpt {
+        if !endpoint.chatgpt
+            || !matches!(crate::chatgpt_login::cached(&endpoint.name), Ok(Some(next)) if session.same_chatgpt_account(&next))
+        {
             return;
         }
         let Some(native) = self.tabs.get(id).and_then(|t| t.native.as_ref()) else { return };
@@ -919,6 +922,20 @@ mod tests {
     }
 
     const KNOWN: (Option<&str>, Option<&str>) = (Some("person"), Some("workspace"));
+
+    #[test]
+    fn sign_out_keeps_the_endpoint_without_queuing_a_switch() {
+        use claude_switch_core::{config::chatgpt_secret, secret};
+        let (mut st, roots, _scratch, ep, tab) = active_plan("signed-out", KNOWN);
+        secret::remove_long(&roots, &chatgpt_secret(&ep.name)).unwrap();
+        assert!(crate::chatgpt_login::read(&roots, &ep.name).unwrap().is_none());
+        st.check_native_points(Instant::now());
+        let live = &st.native_lives[&tab];
+        assert!(live.meter.signed_out.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(st.bound_endpoint(live).is_ok());
+        st.queue_chatgpt_rebind(tab, live);
+        assert!(live.meter.switch.lock().unwrap().is_none());
+    }
 
     #[test]
     fn signing_in_again_rebinds_the_open_session_without_losing_its_draft() {
