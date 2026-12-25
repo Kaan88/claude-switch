@@ -3752,7 +3752,11 @@ impl Session {
             return None;
         }
         let history = self.active_conversation();
-        let at = history.messages().iter().position(|m| m.id.as_deref() == Some(prompt))?;
+        let mut matches = history.messages().iter().enumerate().filter(|(_, m)| m.id.as_deref() == Some(prompt));
+        let (at, _) = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
         let end = at + usize::from(history.messages()[at].role == rmcp::model::Role::Assistant);
         let mut prefix = Conversation::new_unvalidated(history.messages().iter().take(end).cloned());
         crate::history::mark_fork_prefix(&mut prefix);
