@@ -608,7 +608,7 @@ fn every_chat_carries_a_small_workflow_tool_whose_words_follow_the_mode() {
     let task = names.iter().position(|n| n == "Task").unwrap();
     assert_eq!(names[task + 1], "Workflow");
     // A chat that takes the tool away has none. (A workflow's agent has only its step's tools:
-    // n_agent_has_only_its_steps_tools_and_its_calls_ask_the_user_like_any_subagents.)
+    // an_agent_has_only_its_steps_tools_and_its_calls_ask_the_user_like_any_subagents.)
     let (without, wake) = open(&model, &dir, |config| config.tools_without = vec!["Workflow".into()]);
     without.send("hello");
     until(&without, &wake, "idle", idle);
