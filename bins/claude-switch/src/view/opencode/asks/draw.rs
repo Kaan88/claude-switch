@@ -257,7 +257,10 @@ impl Asks {
             painted.well_rect = Some(well_rect);
             self.draw_well(p, pal, well_rect, well, well_over, body_origin_y, painted, record.then_some(viewport));
             reviewed &= self.permission_review.resources.covers(well.resource_end);
-            painted.page_past_preview = minimum > area.h && well.preview_count > 0 && !self.well_expanded && reviewed;
+            // Bring a clipped first resource into view before paging inside the preview.
+            let below = well_rect.y + WELL_PAD_Y + WELL_LINE > viewport.bottom();
+            painted.page_past_preview =
+                minimum > area.h && well.preview_count > 0 && !self.well_expanded && (below || reviewed);
             scope_end += well.total_h + WELL_GAP;
         }
 
