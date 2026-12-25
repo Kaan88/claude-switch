@@ -2002,12 +2002,10 @@ impl Session {
 
     /// What to tell the user when the end of the staged undo could not be saved.
     pub fn undo_unsaved(&self) -> Option<String> {
-        self.inner.undo.unsaved().map(|why| {
-            format!(
-                "The end of the undo could not be saved ({why}). Switch tries again; if it closes before that works, \
-                 Redo does not bring back the files that the undo removed."
-            )
-        })
+        self.inner
+            .undo
+            .unsaved()
+            .map(|why| format!("The end of the undo could not be saved ({why}). Switch tries again."))
     }
 
     pub fn undo_boundary(&self) -> Option<UndoBoundary> {

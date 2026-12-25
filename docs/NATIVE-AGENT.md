@@ -686,6 +686,8 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   This includes Write and Edit calls made by a subagent in that turn. Bash changes are outside undo.
   The tab asks before a send makes a staged undo final. A headless job reports that the undo
   needs confirmation and leaves it staged. Changes made by Bash commands are not undone.
+  Undo lists every file it leaves alone because you changed it, and Redo does the same for files
+  changed since the undo. This also holds after Switch closed in the middle of either.
 - Undo and **Rewind** put the first undone message back in the message box, with its pictures and
   pasted text as cards. A custom command comes back as the line you typed. If the box has a draft,
   that stays, and the message waits below the conversation as **Undone message**. Undo again
