@@ -77,6 +77,10 @@ impl Scope {
             if rules.sandbox_mode {
                 sandbox = sandbox.with_sites(&rules.auto_extra_sites);
             }
+            // A new writable folder needs a fresh approval even with unrestricted network access.
+            if let Some(before) = &self.sandbox {
+                sandbox.writable.retain(|path| before.writable.contains(path));
+            }
             // No site comes on that the sandbox of this approval did not reach.
             if let Some(before) = self.sandbox.as_ref().filter(|s| !s.network) {
                 sandbox.sites = match (&before.sites, sandbox.sites) {
