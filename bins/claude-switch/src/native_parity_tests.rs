@@ -2065,6 +2065,55 @@ fn b17_recorded_endpoint_reopens_exact_service_and_ambiguous_or_repointed_histor
     st.close_tab_now(chosen_id);
 }
 
+/// Finding: the question where an old chat goes on named gateway models without their backend,
+/// offered floating aliases, and had no faster versions, unlike the tab's own picker.
+#[test]
+fn an_old_chat_without_its_endpoint_is_offered_the_models_of_the_picker() {
+    let (scratch, roots, mut st) = real_app("cs-old-chat-choices");
+    let project = scratch.join("proj");
+    std::fs::create_dir_all(&project).unwrap();
+    // Names of its own: the key store is the user's, and may have a key for a "Gateway".
+    let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+    let [gateway, plan, second] = ["gateway", "plan", "second"].map(|name| keys.endpoint(name));
+    st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+    for (endpoint, name) in st.config.native_agent.endpoints.iter_mut().zip([&gateway, &plan]) {
+        endpoint.name.clone_from(name);
+    }
+    let ask = |st: &mut AppState, id: &str, model: &str| {
+        write_production_native_transcript(&roots, &project, id, &[("Legacy", "Reply")], model);
+        rescan(st);
+        assert!(st.open_native_session_sync(&project, id.into(), Some(model.into())).is_err(), "{id}: it asks");
+        let Some((MenuKind::NativeEndpoint, menu)) = st.menu.take() else { panic!("{id}: no question") };
+        menu.items[1..].iter().map(|item| item.label.clone()).collect::<Vec<_>>()
+    };
+    let offered = ask(&mut st, "ses_old_gone", "a-model-that-is-gone");
+    assert_eq!(
+        offered,
+        [
+            format!("{gateway} · claude-opus-4-8 · Claude"),
+            format!("{gateway} · gpt-6-luna · Codex"),
+            format!("{plan} · gpt-6.2-sol"),
+            format!("{plan} · gpt-6.2-sol-fast · 2x speed, increased usage"),
+        ]
+    );
+    // What is picked is what the row says.
+    st.choose_native_endpoint(crate::native_chat_tab::NATIVE_ENDPOINT_BASE + 1);
+    st.drain_native_open_jobs();
+    let why = st.info.as_ref().map(|i| i.message().to_owned());
+    let tab = st.native_tab_of("ses_old_gone").unwrap_or_else(|| panic!("not opened: {why:?}"));
+    let (id, native) = (tab.id, tab.native.clone().unwrap());
+    assert_eq!((native.endpoint.as_str(), native.model.as_str()), (gateway.as_str(), "gpt-6-luna"));
+    st.close_tab_now(id);
+
+    // The chat's own model stays offered where it is listed, a floating alias too.
+    let mut other = st.config.native_agent.endpoints[0].clone();
+    other.name.clone_from(&second);
+    other.base_url = "http://localhost:10".into();
+    st.config.native_agent.endpoints.push(other);
+    let offered = ask(&mut st, "ses_old_alias", "opus");
+    assert_eq!(offered, [format!("{gateway} · opus · Claude"), format!("{second} · opus · Claude")]);
+}
+
 #[test]
 fn b18_b20_wide_saved_runner_rule_dropped_with_notice_and_replaced_mcp_server_invalidates_grant() {
     let (scratch, roots, mut st) = real_app("cs-b18-b20-rules-ui");

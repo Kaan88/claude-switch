@@ -645,7 +645,7 @@ fn a_native_endpoint_writes_the_handover_after_its_own_consent() {
     let mut dialog = Compact::new(&st, source, None);
     let entry = format!("{NATIVE_ENTRY}Claude\tsonnet[1m]");
     let at = dialog.models.iter().position(|m| *m == entry).expect("listed");
-    assert_eq!(writer_label(&entry), "sonnet[1m] · Claude (native agent)");
+    assert_eq!(dialog.writer(at), "sonnet[1m] · Claude (native agent)");
     assert_eq!(claude_switch_core::compact::provider(&entry), None, "never taken for an OpenCode model");
     dialog.job = None;
     dialog.model = at;
@@ -1048,6 +1048,42 @@ fn the_native_targets_are_the_ones_of_a_native_tabs_picker() {
     st.config.native_agent.endpoints.remove(0);
     dialog.reopened(&st, None);
     assert_eq!(dialog.native_label(dialog.native_targets.at).unwrap().0, want[0].0);
+}
+
+/// Finding: the summary writers named gateway models without their backend and offered floating
+/// aliases. The saved one stays offered, also when the list is read again, and can write.
+#[test]
+fn the_native_writers_are_the_models_of_the_picker_and_a_saved_alias_stays() {
+    let mut st = app();
+    st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+    let shown = |dialog: &Compact| -> Vec<String> {
+        (1..dialog.models.len()).map(|i| dialog.writer(i).trim_end_matches(" (native agent)").to_owned()).collect()
+    };
+    let models = ["claude-opus-4-8 · Claude · Gateway", "gpt-6-luna · Codex · Gateway", "gpt-6.2-sol · ChatGPT plan"];
+    let source = st.selected_session().unwrap().clone();
+    let mut dialog = Compact::new(&st, source.clone(), None);
+    assert_eq!(shown(&dialog), models, "no alias and no faster version");
+    dialog.apply(&mut st, Ok(Update::Loaded(None, Ok(vec!["fast/one".into()]))));
+    assert_eq!(shown(&dialog), [&["fast/one"][..], &models].concat());
+
+    st.config.compact.model = format!("{NATIVE_ENTRY}Gateway\topus");
+    let mut dialog = Compact::new(&st, source, None);
+    dialog.job = None;
+    let with_alias = [&["opus · Claude · Gateway"][..], &models].concat();
+    assert_eq!(shown(&dialog), with_alias);
+    dialog.model = 1;
+    dialog.apply(&mut st, Ok(Update::Loaded(None, Ok(Vec::new()))));
+    assert!(shown(&dialog) == with_alias && dialog.model == 1, "still selected");
+    for (width, w, h) in [("normal", 680.0, 607.0), ("narrow", 368.0, 480.0)] {
+        for (theme, pal) in [("light", mdshared_ui::theme::LIGHT), ("dark", mdshared_ui::theme::DARK)] {
+            paint_review(&mut dialog, w, h, 1.0, Some(&format!("handover-writer-{theme}-{width}")), pal);
+            dialog.choice = Some(Choice::Model);
+            paint_review(&mut dialog, w, h, 1.0, Some(&format!("handover-writers-{theme}-{width}")), pal);
+            dialog.choice = None;
+        }
+    }
+    dialog.make(&mut st, true);
+    assert!(dialog.is_review(), "and it writes");
 }
 
 #[test]

@@ -1697,7 +1697,10 @@ with the accounts that have it when the accounts differ. A saved name that no ac
 as “(missing)” until another is chosen. Saving goes through the handover settings lock and leaves
 provider consent alone. **Summary written by** offers Claude (Haiku) first and then the OpenCode
 models this window last listed; choosing one is the yes to OpenCode (`helpers.handover`, with the
-model in `compact.model`) and is tested with one short call. The two are separate settings: one is
+model in `compact.model`) and is tested with one short call. The handover dialog also lists the native
+endpoints' models as writers. They and the native **Goal reviewer** and **Permission reviewer** are named
+as in the native picker (`choices::for_requests`), never as a faster version, and with a floating Claude
+alias only while it is the saved one. The two are separate settings: one is
 a Claude Code agent, the other who writes the summary. **None** adds no flag. A configured name is
 preselected but passed only if the target account and launch folder's catalog has it: the dialog
 and `compact --open` read that catalog before launching (the dialog even when its picker was
@@ -4658,7 +4661,8 @@ tab's own picker does (`NativeChoices`, also behind Review handover's native lis
 tab starts with when none is named): gateway models with their backend, each faster version after
 its model with what the list says of its speed and usage, and floating Claude aliases only when
 the user picked one before **Read models** named its backend, or when nothing else is listed. The
-first model is preselected. Without an endpoint it takes you to endpoint setup and returns to the
+first model is preselected. An old chat whose endpoint is gone is offered the same list, or its own
+model where that is still listed. Without an endpoint it takes you to endpoint setup and returns to the
 same draft when Settings closes
 (the draft is dropped when another window replaces Settings); Codex uses your CLI
 setup without a Claude account. A folder changes the account, and the app only when it has a saved

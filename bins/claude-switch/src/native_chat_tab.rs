@@ -497,22 +497,6 @@ pub(crate) fn available_endpoints(endpoints: &[Endpoint]) -> impl Iterator<Item 
     endpoints.iter().filter(|e| !model_refresh::signed_out(e))
 }
 
-/// Prefer the old chat's model where it is still available, otherwise offer every usable model.
-pub(crate) fn endpoint_choices(endpoints: &[Endpoint], preferred_model: Option<&str>) -> Vec<(String, String)> {
-    let mut matching: Vec<(String, String)> = Vec::new();
-    if let Some(m) = preferred_model {
-        for e in available_endpoints(endpoints) {
-            if e.offers(m) {
-                matching.push((e.name.clone(), m.to_owned()));
-            }
-        }
-    }
-    if !matching.is_empty() {
-        return matching;
-    }
-    available_endpoints(endpoints).flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
-}
-
 /// The endpoint and model a new tab uses: the first endpoint that has a model read.
 fn default_model(st: &AppState) -> Option<(String, String)> {
     choices::NativeChoices::new(&st.config.native_agent.endpoints).target()
@@ -520,7 +504,7 @@ fn default_model(st: &AppState) -> Option<(String, String)> {
 
 /// Every model of every endpoint, as the model pickers list them: the endpoint is the provider,
 /// effort levels are the variants.
-fn endpoint_models(endpoints: &[Endpoint]) -> Vec<crate::native_chat::ModelLookupEntry> {
+pub(crate) fn endpoint_models(endpoints: &[Endpoint]) -> Vec<crate::native_chat::ModelLookupEntry> {
     let mut out = Vec::new();
     for e in available_endpoints(endpoints) {
         let mut plain = agent_config_at(e, String::new(), "", None);
@@ -2416,7 +2400,7 @@ pub(crate) struct PendingNativeEndpoint {
     pub(crate) folder: PathBuf,
     pub(crate) file: Option<PathBuf>,
     pub(crate) session: String,
-    pub(crate) candidates: Vec<(String, String)>,
+    pub(crate) candidates: Vec<crate::opencode_chat::types::ModelInfo>,
     pub(crate) allow_unwritten: bool,
     pub(crate) require_writer: bool,
     /// When `Some`, choosing an endpoint completes a closed-session move into this folder.
@@ -2500,7 +2484,7 @@ pub(crate) enum NativeOpenIssue {
         file: Option<PathBuf>,
         folder: PathBuf,
         keep_folder_grants: bool,
-        candidates: Vec<(String, String)>,
+        candidates: Vec<crate::opencode_chat::types::ModelInfo>,
     },
 }
 
@@ -2525,7 +2509,7 @@ enum NativeOpenWorkerResult {
         file: Option<PathBuf>,
         folder: PathBuf,
         keep_folder_grants: bool,
-        candidates: Vec<(String, String)>,
+        candidates: Vec<crate::opencode_chat::types::ModelInfo>,
     },
     Refused(String),
 }
@@ -2844,7 +2828,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     }
 
     let ask = |reason: String, preferred: Option<&str>| -> NativeOpenIssue {
-        let candidates = endpoint_choices(endpoints, preferred);
+        let candidates = choices::for_chat(endpoints, preferred);
         if candidates.is_empty() {
             NativeOpenIssue::Refused("No endpoint of Settings › Native tabs › Models has a model read.".into())
         } else {
@@ -3032,11 +3016,10 @@ impl AppState {
             None => format!("{folder_name} · {} — {}", front.session, front.reason),
         };
         let mut items = vec![mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_HEADER, header).enabled(false)];
-        for (i, (ep, m)) in front.candidates.iter().enumerate() {
-            items.push(mdshared_ui::menu::Item::new(
-                NATIVE_ENDPOINT_BASE + i as u32,
-                format!("{ep} · {}", shown_model(m)),
-            ));
+        for (i, model) in front.candidates.iter().enumerate() {
+            let speed = model.note.as_deref().map_or_else(String::new, |note| format!(" · {note}"));
+            let label = format!("{} · {}{speed}", model.provider, model.shown_name());
+            items.push(mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_BASE + i as u32, label));
         }
         let anchor = mdshared_ui::gfx::Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0);
         self.menu = Some((
@@ -3117,8 +3100,10 @@ impl AppState {
     /// (`start_native_open_job` with `verify_recorded_endpoint: false`) (Item 4).
     pub(crate) fn choose_native_endpoint(&mut self, item_id: u32) {
         let Some(pending) = self.pending_native_endpoints.pop_front() else { return };
-        let Some((endpoint, model)) =
-            item_id.checked_sub(NATIVE_ENDPOINT_BASE).and_then(|i| pending.candidates.get(i as usize)).cloned()
+        let Some((endpoint, model)) = item_id
+            .checked_sub(NATIVE_ENDPOINT_BASE)
+            .and_then(|i| pending.candidates.get(i as usize))
+            .map(|m| (m.provider.clone(), m.id.clone()))
         else {
             self.keep_failed_native_open(
                 pending.restore_entry,
@@ -6697,7 +6682,8 @@ fn signed_out_plan_cannot_be_the_new_tab_default() {
 fn signed_out_plan_is_not_offered_for_an_old_chat() {
     let endpoints = signed_out_first();
     for preferred in [Some("plan-model"), None] {
-        assert_eq!(endpoint_choices(&endpoints, preferred), [("gateway".into(), "local".into())]);
+        let offered = choices::for_chat(&endpoints, preferred);
+        assert_eq!(offered.iter().map(|m| (&*m.provider, &*m.id)).collect::<Vec<_>>(), [("gateway", "local")]);
     }
 }
 

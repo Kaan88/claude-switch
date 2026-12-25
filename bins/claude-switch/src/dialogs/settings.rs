@@ -822,18 +822,18 @@ fn handover_rows(st: &AppState, (claude_point, claude_help): (String, String)) -
     let mut writer_labels = vec![claude_switch_core::helpers::CLAUDE_LABEL];
     let writer_names: Vec<_> = model_ids
         .iter()
-        .map(|id| {
-            let label = crate::compact_dialog::writer_label(id);
+        .zip(crate::compact_dialog::writer_labels(st, &model_ids))
+        .map(|(id, label)| {
             if let Some((endpoint, model)) = crate::compact_dialog::native_writer(id)
                 && !crate::native_chat_tab::available_endpoints(&st.config.native_agent.endpoints)
                     .any(|e| e.name == endpoint && e.models.iter().any(|m| m.id == model))
             {
-                return std::borrow::Cow::Owned(format!("{label} (unavailable)"));
+                return format!("{label} (unavailable)");
             }
             label
         })
         .collect();
-    writer_labels.extend(writer_names.iter().map(|label| &**label));
+    writer_labels.extend(writer_names.iter().map(String::as_str));
     let writer_value = if st.config.helpers.handover { model_value + 1 } else { 0 };
     let writer_value = writer_value.min(writer_labels.len() - 1);
     let writer_help = match (st.config.helpers.handover, st.config.helpers.why_claude(&st.config.compact)) {
@@ -2102,6 +2102,21 @@ mod tests {
         };
         assert!(options[*value].contains("plan-model") && options[*value].contains("unavailable"));
         assert_eq!(st.config.compact.model, saved);
+    }
+
+    /// A floating alias saved as the writer is still named, selected and not called unavailable.
+    #[test]
+    fn a_native_writer_is_named_as_in_the_picker_and_a_saved_alias_stays() {
+        let mut st = AppState::new(Source::Demo, None, WindowFile::default());
+        st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+        st.config.helpers.handover = true;
+        for (model, name) in [("opus", "opus · Claude"), ("gpt-6-luna", "gpt-6-luna · Codex")] {
+            st.config.compact.model = format!("native:Gateway\t{model}");
+            st.dialog = Some(settings_page(&mut st, Some(HANDOVERS)));
+            let row = current(&st).form.rows().iter().find(|r| r.id() == Some(SET_HANDOVER_MODEL)).cloned();
+            let Some(Row::Choice { options, value, .. }) = row else { panic!("missing writer") };
+            assert_eq!(options[value], format!("{name} · Gateway (native agent)"));
+        }
     }
 
     #[test]

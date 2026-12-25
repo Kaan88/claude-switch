@@ -45,22 +45,32 @@ pub(crate) fn native_writer(entry: &str) -> Option<(&str, &str)> {
     entry.strip_prefix(NATIVE_ENTRY)?.split_once('\t')
 }
 
-/// The writer entries of the native agent's endpoints: each model each endpoint has read.
+/// The writer entries of the native agent's endpoints, with the saved one.
 pub(crate) fn native_entries(st: &AppState) -> Vec<String> {
-    crate::native_chat_tab::available_endpoints(&st.config.native_agent.endpoints)
-        .flat_map(|e| e.models.iter().map(move |m| format!("{NATIVE_ENTRY}{}\t{}", e.name, m.id)))
-        .collect()
+    let saved = native_writer(&st.config.compact.model);
+    let models = crate::native_chat_tab::choices::for_requests(&st.config.native_agent.endpoints, saved);
+    models.iter().map(|m| format!("{NATIVE_ENTRY}{}\t{}", m.provider, m.id)).collect()
 }
 
-/// How a writer entry reads in the dialog.
-pub(crate) fn writer_label(model: &str) -> std::borrow::Cow<'_, str> {
-    if model == CLAUDE_ENTRY {
-        claude_switch_core::helpers::CLAUDE_LABEL.into()
-    } else if let Some((endpoint, model)) = native_writer(model) {
-        format!("{model} · {endpoint} (native agent)").into()
-    } else {
-        model.into()
-    }
+/// Every writer: Claude, OpenCode's models as `listed`, the native ones.
+fn writer_entries(st: &AppState, listed: Vec<String>) -> Vec<String> {
+    [vec![CLAUDE_ENTRY.to_owned()], listed, native_entries(st)].concat()
+}
+
+/// How writer entries read, in their order: a native model by its name in the native picker.
+pub(crate) fn writer_labels(st: &AppState, entries: &[String]) -> Vec<String> {
+    let native = crate::native_chat_tab::endpoint_models(&st.config.native_agent.endpoints);
+    let label = |entry: &String| {
+        if entry == CLAUDE_ENTRY {
+            claude_switch_core::helpers::CLAUDE_LABEL.to_owned()
+        } else if let Some((endpoint, id)) = native_writer(entry) {
+            let listed = native.iter().map(|(_, _, m)| m).find(|m| m.provider == endpoint && m.id == id);
+            format!("{} · {endpoint} (native agent)", listed.map_or(id, |m| m.shown_name()))
+        } else {
+            entry.clone()
+        }
+    };
+    entries.iter().map(label).collect()
 }
 const ACCOUNT: u32 = 11;
 const REFRESH: u32 = 12;
@@ -207,6 +217,8 @@ pub struct Compact {
     program: Option<PathBuf>,
     data: Option<std::sync::Arc<compact::Handover>>,
     models: Vec<String>,
+    /// How each of `models` reads (`writer_labels`).
+    model_labels: Vec<String>,
     model: usize,
     /// The last handover was written (or tried) by OpenCode: a failure offers Claude instead.
     pub(crate) tried_opencode: bool,
@@ -521,7 +533,7 @@ impl AppState {
             dialog.focus.set(text.clone());
             dialog.picked = Some((Some(kind), text));
             let listed = vec!["demo/summary-fast".to_owned(), "demo/summary-thorough".to_owned()];
-            dialog.models = [vec![CLAUDE_ENTRY.to_owned()], listed.clone(), native_entries(self)].concat();
+            dialog.set_writers(self, writer_entries(self, listed.clone()));
             self.compact.models = Some(listed);
         } else if !dialog.compact_in_place {
             dialog.load(self, false);
@@ -665,6 +677,7 @@ impl Compact {
         let native_targets = NativeChoices::new(&st.config.native_agent.endpoints);
         let is_native_source = session.is_native();
         let desktop = if st.source.is_demo() { is_native_source } else { cfg!(windows) && !st.desktop_missing() };
+        let models = writer_entries(st, Vec::new());
         let mut this = Self {
             source_tab,
             elsewhere: false,
@@ -691,7 +704,8 @@ impl Compact {
             source_version: None,
             program: None,
             data: None,
-            models: [vec![CLAUDE_ENTRY.to_owned()], native_entries(st)].concat(),
+            model_labels: writer_labels(st, &models),
+            models,
             model: 0,
             tried_opencode: false,
             offers: if st.source.is_demo() { Default::default() } else { st.compact.offers.unwrap_or_default() },
@@ -796,13 +810,18 @@ impl Compact {
         }
     }
 
+    fn set_writers(&mut self, st: &AppState, models: Vec<String>) {
+        self.model_labels = writer_labels(st, &models);
+        self.models = models;
+    }
+
     /// How writer `i` reads in the dialog: Claude with the account it writes on.
     pub(crate) fn writer(&self, i: usize) -> std::borrow::Cow<'_, str> {
         match self.accounts.get(self.account) {
             Some((_, name)) if self.elsewhere && self.models[i] == CLAUDE_ENTRY => {
                 format!("Claude (Haiku, on {name})").into()
             }
-            _ => writer_label(&self.models[i]),
+            _ => self.model_labels[i].as_str().into(),
         }
     }
 
@@ -898,7 +917,7 @@ impl Compact {
                 }
                 match models {
                     Ok(listed) => {
-                        let models = [vec![CLAUDE_ENTRY.to_owned()], listed.clone(), native_entries(st)].concat();
+                        let models = writer_entries(st, listed.clone());
                         let writer = match st.config.helpers.handover_writer(&st.config.compact) {
                             claude_switch_core::helpers::Writer::OpenCode(model) => model,
                             claude_switch_core::helpers::Writer::Claude => CLAUDE_ENTRY.into(),
@@ -913,12 +932,12 @@ impl Compact {
                         if !listed.is_empty() {
                             st.compact.models = Some(listed);
                         }
-                        self.models = models;
+                        self.set_writers(st, models);
                         self.refresh_note(st);
                     }
                     // Claude stays available: the failed list is said, not a blocked dialog.
                     Err(e) => {
-                        self.models = [vec![CLAUDE_ENTRY.to_owned()], native_entries(st)].concat();
+                        self.set_writers(st, writer_entries(st, Vec::new()));
                         self.model = 0;
                         self.error(format!("{e} Claude writes the handover meanwhile."));
                     }
