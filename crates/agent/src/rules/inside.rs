@@ -518,6 +518,31 @@ mod tests {
     }
 
     #[test]
+    fn unresolved_rm_options_do_not_get_the_plain_cleanup_exemption() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let rules = sandbox_mode();
+        for command in [
+            "[ -d x ] && F=-rf; rm $F dist",
+            "rm ${FLAGS} dist",
+            "cargo build && rm output -$FLAGS",
+            "rm $FLAGS -- dist",
+        ] {
+            assert!(asks(&rules, dir.path(), Shell::Bash, command), "{command}");
+        }
+        for command in [
+            "F=-i; rm $F dist",
+            "file=output; rm $file",
+            "rm -- $file",
+            "rm '$file'",
+            "rm \"$file\"",
+            "cargo build && rm output",
+        ] {
+            assert!(!asks(&rules, dir.path(), Shell::Bash, command), "{command}");
+        }
+    }
+
+    #[test]
     fn package_and_build_operations_are_not_direct_file_removals() {
         let _sb = SandboxOverride::availability(Availability::Ready);
         let dir = tempfile::tempdir().unwrap();
