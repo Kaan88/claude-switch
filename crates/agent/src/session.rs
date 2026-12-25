@@ -2829,6 +2829,8 @@ impl Session {
             id: format!("child-message-{}", uuid::Uuid::new_v4()),
             prompt: text.into(),
             pastes: Vec::new(),
+            // It joins the turn that runs, as any message sent meanwhile.
+            queued: true,
             tells: Vec::new(),
             after_goal: None,
         });
