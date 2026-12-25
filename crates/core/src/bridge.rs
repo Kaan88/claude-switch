@@ -431,6 +431,26 @@ fn credential_line(line: &str) -> bool {
     })
 }
 
+/// A trailing pipe, angle bracket or backslash is a continuation only when
+/// it directly follows a credential assignment or a command-line option.
+fn wrapped_key(line: &str) -> bool {
+    let Some(prefix) = ["|-", ">-", "|", ">", "\\"].iter().find_map(|m| line.strip_suffix(m)) else {
+        return false;
+    };
+    let prefix = prefix.trim_end();
+    let assignment = prefix.strip_suffix([':', '=']);
+    let Some(name) = assignment.unwrap_or(prefix).split_whitespace().next_back() else { return false };
+    if assignment.is_none() && !name.starts_with("--") {
+        return false;
+    }
+    // Keep environment prefixes and numbered keys such as OPENAI_API_KEY_2.
+    let name = name.trim_matches(['"', '\'']).trim_end_matches(|c: char| c.is_ascii_digit() || c == '_');
+    KEY_NAMES
+        .iter()
+        .chain(&["password", "authorization"])
+        .any(|key| name.strip_suffix(key).is_some_and(|before| before.is_empty() || before.ends_with(['_', '-'])))
+}
+
 /// Mask a credential-bearing line before clipping it for display. Keep the other
 /// lines, including their indentation. PEM blocks and wrapped assignments can span
 /// lines, so do not treat their contents as independent log messages.
@@ -440,28 +460,35 @@ pub fn redact_worker_text(text: &str) -> Cow<'_, str> {
     let mut copied = 0;
     let mut block = false;
     let mut continuation = false;
-    let mut indented_value = false;
+    let mut block_indent = None;
     let mut offset = 0;
     for part in lower.split_inclusive('\n') {
         let line = part.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_end();
         let begin = line.contains("-----begin ");
-        // HTTP allows tabs and repeated spaces between the field and scheme.
-        let folded_bearer = trimmed.rsplit_once(':').is_some_and(|(name, scheme)| {
-            name.trim_end().ends_with("authorization") && scheme.trim_start() == "bearer"
-        }) && offset + part.len() < text.len();
-        let header = trimmed
-            .match_indices("authorization")
-            .any(|(i, name)| trimmed[i + name.len()..].trim_start().starts_with(':'));
-        let key = KEY_NAMES.iter().any(|name| trimmed.contains(name));
-        let wrapped = (key || header || trimmed.contains("password")) && trimmed.ends_with(['|', '>', '\\']);
-        let next = trimmed.ends_with("authorization:")
-            || folded_bearer
-            || wrapped
+        let indent = line.len() - line.trim_start().len();
+        // Only an actual header opens a folded value. A quoted name in prose
+        // must not hide the example below it.
+        let header = trimmed.match_indices("authorization").find_map(|(i, name)| {
+            let value = trimmed[i + name.len()..].trim_start().strip_prefix(':')?.trim_start();
+            if let Some(quote @ ('`' | '\'' | '"')) = trimmed[..i].chars().next_back()
+                && value.starts_with(quote)
+            {
+                return None;
+            }
+            Some(value)
+        });
+        let folded_bearer = header == Some("bearer") && offset + part.len() < text.len();
+        let wrapped = header.is_none() && wrapped_key(trimmed);
+        let next = wrapped
             || trimmed.strip_suffix('=').is_some_and(|name| name.trim_end().ends_with("password"))
-            || (key && trimmed.ends_with(['=', ':']));
-        let indented = indented_value && line.starts_with([' ', '\t']);
-        indented_value = header || wrapped || indented || (indented_value && trimmed.is_empty());
+            || (trimmed.ends_with(['=', ':']) && KEY_NAMES.iter().any(|name| trimmed.contains(name)));
+        // Keep the original indentation through all continuation lines. A
+        // sibling header or a return to the surrounding code ends the block.
+        let indented = block_indent.is_some_and(|base| indent > base);
+        if !indented && !trimmed.is_empty() {
+            block_indent = (header.is_some() || wrapped).then_some(indent);
+        }
         if block || begin || continuation || indented || folded_bearer || credential_line(line) {
             out.push_str(&text[copied..offset]);
             out.push_str(GONE);

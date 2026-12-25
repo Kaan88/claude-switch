@@ -1561,3 +1561,16 @@ fn worker_block_accepts_only_the_continuation_marker_after_an_option() {
     let docs = "run --password help |\n  sort";
     assert_eq!(redact_worker_text(docs), docs);
 }
+
+#[test]
+fn worker_block_distinguishes_quoted_markers_from_folded_headers() {
+    for header in ["Proxy-Authorization: Basic", "curl -H 'Authorization: Bearer", "Authorization: |"] {
+        let reply = format!("  {header}\n    made-up\n  Accept: text/plain");
+        let safe = redact_worker_text(&reply);
+        assert!(!safe.contains("made-up") && safe.ends_with("\n  Accept: text/plain"), "{header}");
+    }
+    for header in ["Authorization: Bearer", "Authorization:", "Authorization: |"] {
+        let reply = format!("  {header}\n  Accept: text/plain");
+        assert!(redact_worker_text(&reply).ends_with("\n  Accept: text/plain"), "{header}");
+    }
+}
