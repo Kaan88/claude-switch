@@ -824,6 +824,16 @@ pub fn own_summary(answer: &str) -> Option<(String, Option<String>)> {
     Some((out, title))
 }
 
+/// Whether the last object with a `title` in the answer cannot be read, as a quote in the title does:
+/// what [`own_summary`] read can then be an example beside it.
+pub fn broken_by_title(answer: &str) -> bool {
+    let object = answer.rfind("\"title\"").and_then(|at| answer[..at].rfind('{'));
+    object.is_some_and(|at| {
+        let mut json = serde_json::Deserializer::from_str(&answer[at..]).into_iter::<Value>();
+        !matches!(json.next(), Some(Ok(_)))
+    })
+}
+
 fn fields(answer: &str) -> Option<[String; FIELDS]> {
     parse_fields(answer, KEYS, cut_field).map(|(fields, _)| fields)
 }

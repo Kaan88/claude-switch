@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::request::Capture;
 use crate::panics::Held as _;
-use claude_switch_core::compact::{Handover, excerpt, own_summary};
+use claude_switch_core::compact::{Handover, broken_by_title, excerpt, own_summary};
 use oi_kit_provider_types::conversation::message::{Message, MessageContent};
 use oi_kit_provider_types::conversation::{Conversation, merge_consecutive_messages_for_request};
 use oi_kit_provider_types::errors::ProviderError;
@@ -361,8 +361,10 @@ Focus for this summary: {focus}"
                             Err(e) => return Err(e),
                         }
                     };
+                    let text = redact.debug_text(&answer.as_concat_text());
                     if answer.get_tool_request_ids().is_empty()
-                        && let Some((summary, title)) = own_summary(&redact.debug_text(&answer.as_concat_text()))
+                        && let Some((summary, title)) = own_summary(&text)
+                        && (retry || !retry_thin || title.is_some() || !broken_by_title(&text))
                     {
                         if let Some(title) = title.as_deref().and_then(crate::session::clean_title) {
                             *self.title.held() = Some(title);

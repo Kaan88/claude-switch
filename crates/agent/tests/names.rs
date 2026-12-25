@@ -278,6 +278,11 @@ fn a_title_that_breaks_the_answer_is_not_asked_for_again() {
             .collect();
         assert_eq!(asked, [(true, true), (true, false)], "{title}");
     }
+    // Also where an example before it could be read: that is not the summary.
+    let broken = r#"Example: {"goal":"an example"} Actual: {"title":"The "dry" bed","goal":"finish the beds"}"#;
+    server.summaries.lock().unwrap().extend([say(broken), summary(None)]);
+    let text = c.written().text;
+    assert!(text.contains("finish the beds") && !text.contains("an example"), "{text}");
     c.settle();
     assert!(c.renamed().is_empty());
 }
