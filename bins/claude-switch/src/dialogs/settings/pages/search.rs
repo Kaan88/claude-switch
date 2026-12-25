@@ -286,6 +286,20 @@ mod tests {
     }
 
     #[test]
+    fn workflow_search_finds_all_three_claude_settings() {
+        use crate::dialogs::settings::{GENERAL, cc_advanced, page_index};
+        let st = AppState::new(Source::Demo, Some(true), Default::default());
+        let mut page = Settings::new(&st, page_index(GENERAL));
+        page.search.field.set_text("workflow");
+        page.search.update(&st);
+        for key in ["enableWorkflows", "workflowKeywordTriggerEnabled", "workflowSizeGuideline"] {
+            let index = claude_switch_core::cc_config::ENTRIES.iter().position(|e| e.key == key).unwrap();
+            let target = (page_index(cc_advanced::ADVANCED), Some(cc_advanced::FIRST + 2 * index as u32));
+            assert!(page.search.targets.contains(&target), "{key}");
+        }
+    }
+
+    #[test]
     fn active_group_is_expanded_and_a_click_on_another_group_opens_it() {
         let st = AppState::new(Source::Demo, Some(false), Default::default());
         let mut gfx = Gfx::new();
