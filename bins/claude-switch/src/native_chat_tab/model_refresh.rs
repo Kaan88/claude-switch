@@ -938,6 +938,32 @@ mod tests {
         check_rebind((KNOWN.0, None), (KNOWN.0, None), false);
     }
 
+    #[test]
+    fn chatgpt_rebind_rechecks_the_account_after_waiting_for_idle() {
+        use claude_switch_core::{config::chatgpt_secret, secret};
+        let (mut st, roots, _scratch, ep, tab) = active_plan("rebind-wait", KNOWN);
+        let old = st.native_session(tab).unwrap();
+        let replace = |person, registration| {
+            crate::chatgpt_login::tests::save_account_as(&roots, &ep.name, Some(person), KNOWN.1, registration);
+            assert!(crate::chatgpt_login::read(&roots, &ep.name).unwrap().is_some());
+        };
+        replace("person", "app_next");
+        st.sync_open_native_models();
+        let meter = st.native_meter(tab).unwrap();
+        assert!(meter.switch.lock().unwrap().is_some());
+        // The ordinary rebind is queued, but before its checkpoint another window changes users.
+        replace("other", "app_different");
+        let until = Instant::now() + Duration::from_secs(10);
+        while meter.switch.lock().unwrap().is_some() {
+            st.drain_opencode_chats(Instant::now());
+            st.check_native_points(Instant::now());
+            assert!(Instant::now() < until, "the pending switch never settled");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(Arc::ptr_eq(&old, &st.native_session(tab).unwrap()));
+        secret::remove_long(&roots, &chatgpt_secret(&ep.name)).unwrap();
+    }
+
     fn check_rebind(before: (Option<&str>, Option<&str>), after: (Option<&str>, Option<&str>), automatic: bool) {
         use claude_switch_core::{config::chatgpt_secret, secret};
         let (mut st, roots, _scratch, ep, tab) = active_plan("rebind-account", before);
