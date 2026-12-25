@@ -1373,8 +1373,44 @@ fn flow_pane(state: crate::opencode_chat::panels::FlowRunState) -> OpenCodePane 
         limit: 150_000,
         cached: 30_000,
         agents: (1, 6),
+        expected: None,
+        too_large: false,
     }]);
     pane
+}
+
+#[test]
+fn a_running_workflows_card_says_what_it_expects_as_a_lower_bound() {
+    use crate::opencode_chat::panels::{FlowAct, FlowRunState};
+    let lines = |flow: &crate::opencode_chat::panels::FlowRun| -> Vec<String> {
+        super::flow_card(flow).detail.lines().map(str::to_owned).collect()
+    };
+    let mut flow = flow_pane(FlowRunState::Running).status.panels.flows[0].clone();
+    // Until the run was sized the card has its id there.
+    assert_eq!(lines(&flow)[1..], ["12.0k of 150k tokens · 1 of 6 agents", "flow_1"]);
+    flow.expected = Some((4, 6, 40_000));
+    assert_eq!(
+        lines(&flow)[1..],
+        ["12.0k of 150k tokens · 1 of 6 agents", "expects 4 to 6 agents, 40.0k tokens or more"]
+    );
+    assert_eq!(super::flow_expects(&flow, true).as_deref(), Some("expects 4–6 agents, 40.0k+ tokens"));
+    // Once it has used as much, the least it takes is no news.
+    flow.spent = 40_000;
+    assert_eq!(lines(&flow)[1..], ["40.0k of 150k tokens · 1 of 6 agents", "flow_1"]);
+    flow.spent = 500;
+    // What the plan can start at most is no more than what was found, or nothing was found to count.
+    flow.expected = Some((1, 1, 900));
+    assert_eq!(lines(&flow)[2], "expects 1 agent, 900 tokens or more");
+    flow.expected = Some((0, 6, 0));
+    assert_eq!(lines(&flow)[2], "expects up to 6 agents");
+    // A run that is over says what it took, not what was expected.
+    flow.state = FlowRunState::Limit;
+    assert_eq!(lines(&flow)[2], "flow_1");
+    assert_eq!(super::flow_acts(&flow), [("Resume", FlowAct::Resume)]);
+    // One whose step is larger than its whole limit has no Resume: it would end the same way.
+    flow.too_large = true;
+    assert!(super::flow_acts(&flow).is_empty());
+    assert!(super::flow_status(&flow).1.why.contains("higher limit"));
 }
 
 fn flow_acts(pane: &OpenCodePane) -> Vec<(crate::opencode_chat::panels::FlowAct, Rect)> {
@@ -1391,7 +1427,7 @@ fn a_native_workflow_is_a_card_that_opens_its_steps_and_its_buttons_act_on_it() 
     let tall = 1800.;
     let mut pane = flow_pane(FlowRunState::Running);
     render_at(&mut pane, true, tall, 1.);
-    assert_eq!(pane.panel.agent_count, (2, 2), "the run and its agent are both at work");
+    assert_eq!(pane.panel.agent_count, (1, 1), "a run counts once, not again for its agents");
     assert!(pane.panel.timer_visible(&pane.status.panels));
     let card = pane.panel.hits.iter().find(|(_, hit)| *hit == PanelHit::Flow("flow_1".into())).unwrap().0;
     // Its rows are placed one under another, so the height is the card's but for the rounding.
@@ -1400,14 +1436,14 @@ fn a_native_workflow_is_a_card_that_opens_its_steps_and_its_buttons_act_on_it() 
     let agent_hits = |pane: &OpenCodePane| {
         pane.panel.hits.iter().filter(|(_, hit)| *hit == PanelHit::Child("child_a".into())).count()
     };
-    assert_eq!(agent_hits(&pane), 1, "its agent's own card");
+    assert_eq!(agent_hits(&pane), 0, "its agent has no card of its own beside it");
 
     // A click opens it: its steps, its agents and its buttons.
     assert_eq!(click_panel(&mut pane, card.cx(), card.cy()), Some(PanelEvent::Redraw));
     render_at(&mut pane, true, tall, 1.);
     let acts = flow_acts(&pane);
     assert_eq!(acts.iter().map(|(act, _)| *act).collect::<Vec<_>>(), [FlowAct::Pause, FlowAct::Stop]);
-    assert_eq!(agent_hits(&pane), 2, "the agent's line opens its conversation as its card does");
+    assert_eq!(agent_hits(&pane), 1, "the agent's line opens its conversation");
     let pause = acts[0].1;
     assert_eq!(
         click_panel(&mut pane, pause.cx(), pause.cy()),

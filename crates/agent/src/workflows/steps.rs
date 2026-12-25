@@ -112,27 +112,34 @@ fn input(pairs: Value) -> Map<String, Value> {
     }
 }
 
-/// The lines of a tool's answer that are results, not its notes about them.
-fn result_lines(text: &str) -> Vec<String> {
-    text.lines()
-        .map(str::trim_end)
-        .filter(|l| !l.trim().is_empty() && !(l.starts_with('[') && l.ends_with(']')))
-        .map(str::to_owned)
-        .collect()
+/// A tool's answer as its results and its notes about them: a line in brackets says that the
+/// answer is not all there is (entries left out, a search that ended early), and a step that
+/// dropped it would pass part of the material on as the whole.
+fn result_lines(text: &str) -> (Vec<String>, Vec<String>) {
+    let (mut lines, mut notes) = (Vec::new(), Vec::new());
+    for line in text.lines().map(str::trim_end).filter(|l| !l.trim().is_empty()) {
+        match line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+            Some(note) => notes.push(note.to_owned()),
+            None => lines.push(line.to_owned()),
+        }
+    }
+    (lines, notes)
 }
 
 /// Runs a step that needs no model. `files` are the items of the step a `read` names. Blocking:
 /// it reads the disk.
 pub(crate) fn run(cx: &Context, kind: &Kind, files: Option<&[String]>, until: &Until) -> Result<Out, String> {
     let cwd = crate::tools::shown(&cx.cwd);
-    let found =
-        |text: &str| -> Vec<String> { result_lines(text).iter().map(|line| local(&cwd, line).to_owned()).collect() };
+    let found = |text: &str| -> Out {
+        let (lines, notes) = result_lines(text);
+        Out { items: lines.iter().map(|line| local(&cwd, line).to_owned()).collect(), labels: Vec::new(), notes }
+    };
     match kind {
         Kind::Glob { pattern, path, limit } => {
             let text = crate::tools::plain(cx, "Glob", &input(json!({"pattern": pattern, "path": path})), until)?;
             let mut out = Out::default();
             if text.trim() != "No files found." {
-                out.items = found(&text);
+                out = found(&text);
             }
             if out.items.len() > *limit {
                 out.notes.push(format!(
@@ -151,15 +158,29 @@ pub(crate) fn run(cx: &Context, kind: &Kind, files: Option<&[String]>, until: &U
             let text = crate::tools::plain(cx, "Grep", &call, until)?;
             let mut out = Out::default();
             if !text.trim_start().starts_with("No matches") {
-                out.items = found(&text);
+                out = found(&text);
             }
+            // The tool's own word for its cut names a key the plan does not have.
+            let cut = out.notes.iter().any(|note| note.contains("head_limit")) || out.items.len() > *limit;
+            out.notes.retain(|note| !note.contains("head_limit"));
             out.items.truncate(*limit);
+            if cut {
+                out.notes.push(format!("The search stopped at its limit of {limit} lines: there may be more."));
+            }
             Ok(out)
         }
         Kind::Read { max_chars, .. } => {
             let mut out = Out::default();
             let mut seen = std::collections::HashSet::new();
-            for file in files.unwrap_or_default() {
+            for (index, file) in files.unwrap_or_default().iter().enumerate() {
+                // The run was stopped, or the step's time is over: a long list is not read to its end.
+                if until.over() {
+                    out.notes.push(format!(
+                        "{} of the listed files were not looked at: the step was ended first.",
+                        files.unwrap_or_default().len() - index
+                    ));
+                    break;
+                }
                 // An item of a search is `file:line:text`, and several of them name one file.
                 let path = path_of(file);
                 if path.is_empty() || !seen.insert(path) {
@@ -256,6 +277,18 @@ mod tests {
         assert_eq!(path_of("src/a.rs\n     1\tfn main() {}"), "src/a.rs");
         assert_eq!(path_of(r"C:\work\a.rs"), r"C:\work\a.rs");
         assert_eq!(path_of(" a.rs "), "a.rs");
+    }
+
+    #[test]
+    fn what_a_search_says_it_left_out_is_kept_as_a_note() {
+        let answer = "src/a.rs:1:x\nsrc/b.rs:2:y\n\n[The search is incomplete: its 120 seconds were over before every \
+                      file was looked at. Narrow the path or the pattern to search the rest.]";
+        let (lines, notes) = result_lines(answer);
+        assert_eq!(lines, ["src/a.rs:1:x", "src/b.rs:2:y"]);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].starts_with("The search is incomplete") && !notes[0].ends_with(']'), "{notes:?}");
+        // A line that only starts like a note is a result.
+        assert_eq!(result_lines("[a] b\nc").0, ["[a] b", "c"]);
     }
 
     #[test]

@@ -198,6 +198,13 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - 62. Dark outline on dim glyphs in a translucent terminal: app side done; needs the toolkit's uniform default background under `BackgroundOpacity` (row CS26 of markdown-shared-rs's roadmap).
 - Turning an MCP server off per folder, and an "Artifacts tools" switch per tab: not built; needs one logged run of Claude Code first, to pick `--disallowedTools` or the connector setting.
 
+## Ideas, not planned
+
+The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing here until he asks.
+
+- **Voice input:** either transcription into the message box or a live voice chat.
+- **A computer control skill,** with which the agent operates the computer.
+
 ## Belongs elsewhere
 
 - **A message sent during a turn looks like tool output to the model** (owner, 2026-12-23), through the gateway. Switch wraps it in a

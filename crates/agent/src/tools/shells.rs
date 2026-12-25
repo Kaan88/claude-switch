@@ -2385,6 +2385,28 @@ impl Shells {
         }
         close_items(doomed, true);
     }
+
+    /// Ends the running background work that the subagent sessions `owners` started, whose turn
+    /// is being undone. For the agents of a workflow that went on in an undone turn: they are of
+    /// their run's call, which is of an earlier turn and stands, so
+    /// [`Self::kill_undone_child_shells`] does not find what they started by its launch.
+    pub(crate) fn kill_undone_owners(&self, owners: &[String]) {
+        let doomed: Vec<Arc<Background>> = self
+            .list
+            .held()
+            .iter()
+            .filter(|b| {
+                !b.imported.load(Ordering::Acquire)
+                    && b.ending().is_none()
+                    && owners.iter().any(|owner| b.visible_to(Some(owner)))
+            })
+            .cloned()
+            .collect();
+        for b in &doomed {
+            b.killed.store(true, Ordering::SeqCst);
+        }
+        close_items(doomed, true);
+    }
 }
 
 impl std::fmt::Debug for Shells {

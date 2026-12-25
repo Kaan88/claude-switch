@@ -613,6 +613,11 @@ pub const WAITS_FOR_SUMMARY: &str = "The model changes once the summary finishes
 pub const WAITS_FOR_CHILDREN: &str = "The model changes once running subagents finish.";
 /// Said when a handover is requested while background subagents are still running.
 pub const HANDOVER_WAITS_FOR_CHILDREN: &str = "The handover starts once running subagents finish.";
+/// Said for both where what they wait for is a paused workflow: that does not finish by itself.
+pub const WAITS_FOR_PAUSED_WORKFLOW: &str =
+    "The model changes once the paused workflow is resumed or stopped, in the Agents tab.";
+pub const HANDOVER_WAITS_FOR_PAUSED_WORKFLOW: &str =
+    "The handover starts once the paused workflow is resumed or stopped, in the Agents tab.";
 /// Said when a handover is requested while messages sent before it still wait to go in.
 pub const HANDOVER_WAITS_FOR_SENDS: &str = "The handover starts once the messages you sent before it have gone in.";
 /// Said while a requested handover's summary is being written.
@@ -2474,6 +2479,8 @@ impl Inner {
                         self.notice(WAIT);
                     } else if self.meter.writing.load(std::sync::atomic::Ordering::Acquire) {
                         self.notice(WAITS_FOR_SUMMARY);
+                    } else if self.session.has_paused_workflow() {
+                        self.notice(WAITS_FOR_PAUSED_WORKFLOW);
                     } else if self.session.has_active_children() {
                         self.notice(WAITS_FOR_CHILDREN);
                     }
@@ -2485,7 +2492,10 @@ impl Inner {
                     self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.switching(false);
                     self.session.selection_invalid(false);
-                    if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN)) {
+                    if matches!(
+                        self.status.notice.as_deref(),
+                        Some(WAIT | WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN | WAITS_FOR_PAUSED_WORKFLOW)
+                    ) {
                         self.status.notice = None;
                         self.status_changed = true;
                     }
@@ -3529,7 +3539,11 @@ impl Inner {
         let switch_waiting = switching;
         if self.status.native_switch_waiting != switch_waiting {
             self.status.native_switch_waiting = switch_waiting;
-            if !switch_waiting && matches!(self.status.notice.as_deref(), Some(WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN))
+            if !switch_waiting
+                && matches!(
+                    self.status.notice.as_deref(),
+                    Some(WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN | WAITS_FOR_PAUSED_WORKFLOW)
+                )
             {
                 self.status.notice = None;
             }
