@@ -264,14 +264,18 @@ impl Allowlist {
         for site in DEFAULT_SITES {
             list.insert_validated(site.pattern)?;
         }
+        if extra.len() > MAX_EXTRA_SITES {
+            return Err(format!("At most {MAX_EXTRA_SITES} extra sites can be saved."));
+        }
         for raw in extra {
-            list.insert_validated(raw)?;
+            list.exact.insert(validate_site_entry(raw)?);
         }
         Ok(list)
     }
 
-    /// Builds an allowlist from explicit patterns only (useful in unit tests).
-    pub fn from_patterns(patterns: &[&str]) -> Result<Self, String> {
+    /// Explicit patterns for proxy tests. Only built-ins may grant a whole suffix in production.
+    #[cfg(test)]
+    pub(crate) fn from_patterns(patterns: &[&str]) -> Result<Self, String> {
         let mut list = Self { exact: HashSet::new(), wildcards: Vec::new() };
         for pattern in patterns {
             list.insert_validated(pattern)?;
@@ -280,13 +284,10 @@ impl Allowlist {
     }
 
     fn insert_validated(&mut self, raw: &str) -> Result<(), String> {
-        let normalized = validate_site_entry(raw)?;
-        if let Some(suffix) = normalized.strip_prefix("*.") {
-            if !self.wildcards.iter().any(|existing| existing == suffix) {
-                self.wildcards.push(suffix.to_owned());
-            }
+        if let Some(suffix) = raw.strip_prefix("*.") {
+            self.wildcards.push(validate_site_entry(suffix)?);
         } else {
-            self.exact.insert(normalized);
+            self.exact.insert(validate_site_entry(raw)?);
         }
         Ok(())
     }
@@ -339,61 +340,25 @@ pub(crate) fn request_host(raw: &str) -> Option<String> {
     Some(lower)
 }
 
-/// Validates a single user-entered site pattern (exact host or `*.suffix`).
-/// Rejects schemes, paths, queries, userinfo, ports, bare `*`, localhost, and IP literals.
+/// User sites are always exact hosts. A pasted URL can include credentials, so no
+/// validation error repeats any part of the entry.
 pub fn validate_site_entry(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err("Enter a host name such as registry.example.com or *.example.com.".into());
+    if trimmed.contains('*') {
+        return Err("Enter each host separately, without wildcards.".into());
     }
-    if trimmed.contains("://") {
-        return Err(format!("Remove the scheme from \"{trimmed}\" (use a bare host name, not http:// or https://)."));
+    if trimmed.ends_with('.') {
+        return Err("Leave off the dot at the end of the host name.".into());
     }
-    if trimmed.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
-        return Err(format!("\"{trimmed}\" contains spaces or control characters."));
+    let host = request_host(trimmed)
+        .ok_or("Enter a host name such as registry.example.com, without a scheme, port or path.")?;
+    if host == "localhost" || host.ends_with(".localhost") {
+        return Err("Localhost cannot be added.".into());
     }
-    if trimmed.contains(['/', '\\', '?', '#']) {
-        return Err(format!("\"{trimmed}\" must be a host name only, without a path or query."));
+    if !host.contains('.') || host.rsplit('.').next().is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())) {
+        return Err("Enter a domain name such as registry.example.com.".into());
     }
-    if trimmed.contains('@') {
-        return Err(format!("\"{trimmed}\" must be a host name only, without credentials."));
-    }
-    if trimmed.contains([':', '[', ']']) {
-        return Err(format!("\"{trimmed}\" must be a host name only, without a port or IPv6 address."));
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if lower == "*" || lower == "*." || lower == "*.*" {
-        return Err("A bare wildcard is not allowed; name a domain such as *.example.com.".into());
-    }
-    let (wildcard, base) = if let Some(rest) = lower.strip_prefix("*.") {
-        if rest.contains('*') {
-            return Err(format!("\"{trimmed}\" may only have a single leading *. wildcard."));
-        }
-        (true, rest)
-    } else if lower.contains('*') {
-        return Err(format!("Wildcards in \"{trimmed}\" are only allowed as a leading *. prefix."));
-    } else {
-        (false, lower.as_str())
-    };
-    if base.starts_with('.') || base.ends_with('.') || base.contains("..") {
-        return Err(format!("\"{trimmed}\" is not a valid host name."));
-    }
-    if is_ip_literal(base) {
-        return Err(format!("IP addresses are not allowed (\"{trimmed}\"); enter a domain name."));
-    }
-    if base == "localhost" || base.ends_with(".localhost") {
-        return Err(format!("Localhost cannot be added (\"{trimmed}\")."));
-    }
-    if !base.contains('.') {
-        return Err(format!("\"{trimmed}\" must include a domain name (for example example.com or *.example.com)."));
-    }
-    if !is_valid_dns_name(base) {
-        return Err(format!("\"{trimmed}\" is not a valid host name."));
-    }
-    if base.rsplit('.').next().is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit())) {
-        return Err(format!("IP addresses or numeric domains are not allowed (\"{trimmed}\")."));
-    }
-    Ok(if wildcard { format!("*.{base}") } else { base.to_owned() })
+    Ok(host)
 }
 
 /// Parses a list of extra sites separated by newlines (or whitespace/commas/semicolons when
@@ -464,7 +429,11 @@ mod tests {
         let list = Allowlist::default();
         for site in DEFAULT_SITES {
             assert!(!site.source.is_empty(), "missing provenance for {}", site.pattern);
-            assert!(validate_site_entry(site.pattern).is_ok(), "invalid built-in entry {}", site.pattern);
+            assert!(
+                validate_site_entry(site.pattern.strip_prefix("*.").unwrap_or(site.pattern)).is_ok(),
+                "invalid built-in entry {}",
+                site.pattern
+            );
         }
         for allowed in [
             "crates.io",
@@ -534,7 +503,7 @@ mod tests {
     fn validate_site_entry_rejects_bad_user_inputs_and_accepts_good_ones() {
         for (input, expected) in [
             ("Registry.Example.COM", "registry.example.com"),
-            ("  *.internal.example.org  ", "*.internal.example.org"),
+            ("  internal.example.org  ", "internal.example.org"),
             ("my-mirror-1.corp.local", "my-mirror-1.corp.local"),
         ] {
             assert_eq!(validate_site_entry(input).unwrap(), expected);
@@ -588,11 +557,33 @@ mod tests {
     #[test]
     fn parse_extra_sites_handles_multiline_dedup_and_rejects_invalid_lines() {
         let parsed =
-            parse_extra_sites("\n  registry.corp.example \n*.mirror.example.org\nREGISTRY.CORP.EXAMPLE\n\n").unwrap();
-        assert_eq!(parsed, vec!["registry.corp.example", "*.mirror.example.org"]);
+            parse_extra_sites("\n  registry.corp.example \nmirror.example.org\nREGISTRY.CORP.EXAMPLE\n\n").unwrap();
+        assert_eq!(parsed, vec!["registry.corp.example", "mirror.example.org"]);
 
         assert!(parse_extra_sites("good.example.com\nhttps://bad.example.com").is_err());
         assert!(parse_extra_sites("good.example.com\n*").is_err());
         assert!(parse_extra_sites("good.example.com\n127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn extra_sites_are_exact_even_when_loaded_from_settings() {
+        let sites = Allowlist::with_extra(&["Mirror.Example".into()]).unwrap();
+        assert!(sites.allows("mirror.example"));
+        assert!(!sites.allows("sub.mirror.example"));
+        assert!(!sites.allows("mirror.example.other"));
+        assert!(Allowlist::with_extra(&["*.mirror.example".into()]).is_err());
+        assert!(parse_extra_sites("mirror.example *.example.org").is_err());
+    }
+
+    #[test]
+    fn extra_site_limit_also_applies_to_saved_settings() {
+        let sites: Vec<_> = (0..=MAX_EXTRA_SITES).map(|n| format!("server{n}.example")).collect();
+        assert!(Allowlist::with_extra(&sites).is_err());
+    }
+
+    #[test]
+    fn an_invalid_site_is_not_repeated_in_an_error() {
+        let error = parse_extra_sites("https://user:secret@mirror.example").unwrap_err();
+        assert!(!error.contains("secret"));
     }
 }
