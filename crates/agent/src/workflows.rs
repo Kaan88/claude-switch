@@ -693,9 +693,12 @@ impl Flow {
         }
     }
 
-    /// Takes an agent's model calls that ended without token counts for what they sent, `sent`
-    /// being the size of each one's request, and a reply each: what was taken for the agent
-    /// before is put right, up or down. Whether the run is over its limit with that.
+    /// Takes an agent's model calls that ended without token counts for what they sent, and a
+    /// reply each: what was taken for the agent before is put right, up or down. `sent` has for
+    /// each call what its request held that the agent's request before it had not, since the
+    /// rest is taken to be read from the cache, as it is where the endpoint counts; the whole
+    /// request where there is no such start ([`Lean::goes_on`]). Whether the run is over its
+    /// limit with that.
     fn guess(&self, key: &str, sent: &[u64]) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let taken: Vec<u64> = sent.iter().map(|request| request + REPLY_TOKENS).collect();
@@ -1766,8 +1769,9 @@ impl Workflows {
         // Counted before it runs: a run that is cut off has started it all the same.
         self.save(flow);
         // A model call of this agent for which the endpoint gives no counts is taken for what it
-        // sent ([`Flow::guess`]): the size of its own request, which grows with every tool call's
-        // result, and a reply. Else such calls would be free, and the limit would never act.
+        // sent ([`Flow::guess`]): what its request has that the one before had not, which is
+        // every tool call's result once, and a reply. Else such calls would be free, and the
+        // limit would never act.
         let usage = {
             let (this, flow, step, key) = (Arc::downgrade(self), flow.clone(), step.to_owned(), key.to_owned());
             Arc::new(move |used: Usage| {

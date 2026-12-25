@@ -903,6 +903,8 @@ pub(crate) struct Budget {
     denied: AtomicBool,
     pub(crate) background_deferred: AtomicBool,
     pub(crate) weak: std::sync::atomic::AtomicU32,
+    /// A workflow's agent: its run is asked before each model call the turn makes.
+    gate: Option<crate::config::CallGate>,
 }
 
 impl std::fmt::Debug for Budget {
@@ -912,13 +914,14 @@ impl std::fmt::Debug for Budget {
 }
 
 impl Budget {
-    fn new(events: Events, state: Arc<Mutex<State>>) -> Self {
+    fn new(events: Events, state: Arc<Mutex<State>>, gate: Option<crate::config::CallGate>) -> Self {
         Self {
             events,
             state,
             denied: Default::default(),
             background_deferred: Default::default(),
             weak: Default::default(),
+            gate,
         }
     }
 
@@ -945,16 +948,11 @@ impl Budget {
         Ok(())
     }
 
-    /// `size` works out what the request about to be sent takes, in tokens; asked only for a gate.
-    fn calling(
-        &self,
-        who: Caller,
-        gate: Option<&crate::config::CallGate>,
-        size: &dyn Fn() -> u64,
-    ) -> anyhow::Result<()> {
+    /// `parts` works out what the request about to be sent holds; asked only for a gate.
+    fn calling(&self, who: Caller, parts: crate::machine::RequestParts<'_>) -> anyhow::Result<()> {
         // A workflow's agent: its own limits first, so that a call they refuse is not counted.
-        if let Some(gate) = gate
-            && let Err(why) = (gate.0)(self.events.counted_calls.load(Ordering::Relaxed), size())
+        if let Some(gate) = &self.gate
+            && let Err(why) = gate.0.call(self.events.counted_calls.load(Ordering::Relaxed), parts)
         {
             self.denied.store(true, Ordering::Release);
             anyhow::bail!(why);
@@ -1724,6 +1722,7 @@ impl Session {
         } else {
             OpeningContext::default()
         };
+        let call_gate = config.call_gate.clone();
         let inner = Arc::new(Inner {
             opening_context,
             id,
@@ -1739,7 +1738,10 @@ impl Session {
             used,
             store,
             tools,
-            turn: Mutex::new(Turn { budget: Arc::new(Budget::new(events.clone(), state.clone())), verified: None }),
+            turn: Mutex::new(Turn {
+                budget: Arc::new(Budget::new(events.clone(), state.clone(), call_gate)),
+                verified: None,
+            }),
             events,
             state,
             close_cancel: CancellationToken::new(),
@@ -4450,8 +4452,9 @@ impl Inner {
                     self.calls.reset();
                 }
                 // Per-turn compaction state survives permission pauses but not a new submission.
+                let gate = self.config.call_gate.clone();
                 *self.turn.lock().unwrap() =
-                    Turn { budget: Arc::new(Budget::new(self.events.clone(), self.state.clone())), verified };
+                    Turn { budget: Arc::new(Budget::new(self.events.clone(), self.state.clone(), gate)), verified };
                 self.events.uncounted.store(0, Ordering::Relaxed);
                 if let Some(routing) = &self.config.chatgpt_turn {
                     routing.clear();
@@ -4874,8 +4877,7 @@ impl Inner {
                     calling: {
                         let budget = budget.clone();
                         let who = self.caller;
-                        let gate = self.config.call_gate.clone();
-                        Box::new(move |size: &dyn Fn() -> u64| budget.calling(who, gate.as_ref(), size))
+                        Box::new(move |parts: crate::machine::RequestParts<'_>| budget.calling(who, parts))
                     },
                 },
             ));

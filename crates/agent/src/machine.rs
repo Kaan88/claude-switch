@@ -10,12 +10,21 @@ use oi_kit_provider_types::conversation::Conversation;
 
 use crate::store::Loaded;
 
-/// Works out the size in tokens of the request a model call sends: the instructions, the tools
-/// and the conversation so far. Asked only where somebody counts by it.
-pub(crate) type RequestSize<'a> = &'a dyn Fn() -> u64;
+/// Works out what the request of a model call holds, part by part ([`crate::config::Parts`]): the
+/// instructions and the tools, then the conversation so far. Asked only where somebody counts by
+/// it.
+pub(crate) type RequestParts<'a> = &'a dyn Fn() -> crate::config::Parts;
 
 /// Told that a model call is about to be made; an error ends the turn before anything is sent.
-pub(crate) type Calling = Box<dyn Fn(RequestSize<'_>) -> Result<()> + Send + Sync>;
+pub(crate) type Calling = Box<dyn Fn(RequestParts<'_>) -> Result<()> + Send + Sync>;
+
+/// A mark of what `of` holds: the same for the same content, within this process.
+fn mark(of: &impl serde::Serialize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    serde_json::to_vec(of).unwrap_or_default().hash(&mut hasher);
+    hasher.finish()
+}
 
 /// Builds each request: our system prompt, the tools the steps offer, nothing else. The prompt is
 /// the same text on every call of a session, so the provider can cache it.
@@ -46,11 +55,14 @@ impl InferenceRequestPreparer<Loaded> for Preparer {
         conversation: &Conversation,
         input: InferenceInput,
     ) -> Result<PreparedInferenceRequest> {
-        let size = || {
-            let messages = conversation.messages().iter().map(crate::compaction::message_tokens).sum::<u64>();
-            crate::compaction::fixed_tokens(&self.system, &input.tools) + messages
+        let parts = || {
+            let fixed = crate::compaction::fixed_tokens(&self.system, &input.tools);
+            let mut parts = vec![(mark(&(&self.system, &input.tools)), fixed)];
+            let messages = conversation.messages().iter();
+            parts.extend(messages.map(|m| (mark(&(&m.role, &m.content)), crate::compaction::message_tokens(m))));
+            parts
         };
-        (self.calling)(&size)?;
+        (self.calling)(&parts)?;
         Ok(PreparedInferenceRequest {
             system_prompt: self.system.clone(),
             tools: input.tools,

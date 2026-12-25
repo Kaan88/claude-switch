@@ -1552,7 +1552,7 @@ fn stopping_the_subagents_holds_a_run_as_stop_on_its_card_does() {
 }
 
 #[test]
-fn calls_that_give_no_counts_are_taken_for_the_whole_request_they_sent() {
+fn calls_that_give_no_counts_are_taken_for_what_their_requests_held() {
     let dir = scratch("no-counts-grow");
     // Twelve files of about 12,000 characters: each call reads one more, and the agent's
     // conversation grows by it.
@@ -1576,16 +1576,61 @@ fn calls_that_give_no_counts_are_taken_for_the_whole_request_they_sent() {
     let events = until(&s, &wake, "idle", idle);
     let (text, is_error) = result_of(&events, "w1");
     // Its first request is small and each one after it carries every file read so far. Taken for
-    // the first one's size, all twelve calls would fit the limit; taken for what each sent, the
-    // run is over it after a few.
+    // the first one's size, all twelve calls would fit the limit; taken for what each sent that
+    // the one before had not, a file each, the run is over it after a few.
     assert!(is_error && text.contains("ended at a limit") && text.contains("counted by size"), "{text}");
     let flow = s.workflows().remove(0);
     assert_eq!(flow.state, FlowState::Limit, "{text}");
     let (_, agents) = requests(&model);
     assert!((3..=6).contains(&agents.len()), "{} calls were made", agents.len());
-    // What the limit counted is no less than what was sent, at four characters a token.
-    let sent: usize = agents.iter().map(|r| asked(r).len()).sum();
+    // What the limit counted is no less than all that was sent, each part of it once (the last
+    // request holds it all), at four characters a token.
+    let sent = asked(agents.last().unwrap()).len();
     assert!(flow.spent >= sent as u64 / 4, "{} counted for {sent} characters sent", flow.spent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Text that is sized at a token a character: single digits with a space between them.
+fn heavy(tokens: usize) -> String {
+    "7 ".repeat(tokens / 2)
+}
+
+/// How many tokens of such text a request carries.
+fn heavy_in(body: &Value) -> u64 {
+    asked(body).matches("7 ").count() as u64 * 2
+}
+
+#[test]
+fn a_long_agent_without_counts_is_taken_for_what_each_call_adds() {
+    let dir = scratch("no-counts-long");
+    std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+    // A prompt of about 12,000 tokens, which every request of the agent carries again.
+    let prompt = format!("Build it. {}", heavy(12_000));
+    let plan = json!({"steps": [
+        {"id": "build", "agent": {"prompt": prompt, "tools": ["Read"], "max_calls": 30}}
+    ]});
+    // An endpoint that counts nothing: twenty-four calls that read a small file, then the reply.
+    let calls = Mutex::new(0);
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("Done.")], move |_| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 25 {
+            return say("It is built.");
+        }
+        let id = format!("read{calls}");
+        fake::anthropic_turn(&["Next."], &[Call(&id, "Read", json!({"file_path": "a.rs"}))], Tokens::default())
+    });
+    let (s, wake) = open(&model, &dir, |_| {});
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    // Taken for its whole request each time, the agent would be past the default limit of 150,000
+    // tokens with its twelfth call. What a call sent before is read from the cache where an
+    // endpoint counts, and is taken to be here: the prompt counts once.
+    assert!(!is_error && text.contains("It is built."), "{text}");
+    let flow = s.workflows().remove(0);
+    assert_eq!((flow.state, requests(&model).1.len()), (FlowState::Done, 25), "{text}");
+    assert!((12_000..60_000).contains(&flow.spent), "{} tokens counted", flow.spent);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

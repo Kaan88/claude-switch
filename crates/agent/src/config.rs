@@ -127,13 +127,27 @@ impl fmt::Debug for RequestGuard {
     }
 }
 
+/// What a model call is about to send, in the order it is sent: the instructions and the tools as
+/// one part, then each message. For each part a mark of what it holds and its size in tokens, so
+/// that two requests can be told apart from where they differ.
+pub(crate) type Parts = Vec<(u64, u64)>;
+
 /// Asked before each model call of a workflow's agent, where the call budget is asked. A reason
 /// ends the agent's turn there, before anything is sent, as the budget's end does. It is told how
 /// many of the session's model calls have given token counts so far: every call before this one
-/// has ended, so the rest gave none. And it is told the size in tokens of the request this call
-/// sends, the conversation so far included: what the call is taken for if it gives no counts.
+/// has ended, so the rest gave none.
+pub(crate) trait Gate: Send + Sync {
+    /// Before a call of the conversation. `parts`: the request it sends, the conversation so far
+    /// included, from which the call is sized if it gives no counts.
+    fn call(&self, counted: u32, parts: &dyn Fn() -> Parts) -> Result<(), String>;
+    /// Before a call beside the conversation: a request of its summary writer.
+    fn aside(&self, counted: u32) -> Result<(), String>;
+    /// Such a request ended and gave no token counts. `sent`: its size in tokens.
+    fn aside_uncounted(&self, sent: u64);
+}
+
 #[derive(Clone)]
-pub(crate) struct CallGate(pub std::sync::Arc<dyn Fn(u32, u64) -> Result<(), String> + Send + Sync>);
+pub(crate) struct CallGate(pub std::sync::Arc<dyn Gate>);
 
 impl fmt::Debug for CallGate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
