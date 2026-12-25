@@ -154,10 +154,9 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - A list of sites the sandbox may reach: branch `feat/net-allowlist`, on top of stage 4.
 - **The interface audit against Claude tabs** (owner, 2026-12-21: "also do audit items properly"): 78 findings. 17 are merged
   (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
-  - Share the transcript decoder and Details pages. Move worker facts into the chat.
-  - Panels to check include files of the whole session (16); shells one can look into (17); cost and reasoning (29); goal and limit
-    details (39, 40); from a task to its place (58); tasks after an undo (59); the first panel shown (60); a shell sent to the
-    background (62); background MCP calls (63); recovery of a failed MCP server (64); outputs (65).
+  - Remaining panel checks include cost and reasoning (29), goal and limit details (39, 40),
+    tasks after an undo (59), the first panel shown (60), background MCP calls (63) and
+    recovery of a failed MCP server (64).
   - Larger parts, 7 not started: shell commands from the box (52); Send now (57); a message to a running subagent (61); topics and
     suggested names (72); related sessions (73); plan mode (76); a compaction point per tab (77).
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
@@ -207,6 +206,11 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- Native transcript decoding, command clocks, session files and outputs, task navigation and
+  shell controls. Worker output, usage and findings open from Agents in the chat. Hidden jobs
+  refresh and approved native bridges can supply local state folders. Live Windows process
+  cancellation and an interactive Windows window remain unchecked.
 
 - Native chats share full message rows, file and Task links, Rewind and Branch actions and jump
   previews with Claude chats. Approval cards keep native scopes and show changes or arguments.

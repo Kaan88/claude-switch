@@ -256,6 +256,9 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   the permissions of files you own outside the project. Landlock still blocks writes to their
   contents.
 - Git keeps its configured SSH command. Native Bash adds BatchMode to recognized OpenSSH commands inherited through GIT_SSH_COMMAND.
+- **Conversation.** Switch feeds the masked conversation in memory to the same transcript
+  reader used for Claude chats. The current turn adds live steps over the saved rows.
+  Running commands show elapsed time, even when no text arrives.
 - **Panels.** Agents combines subagents and worker jobs, and Shells has the background commands.
   Both put active entries first and sort by recency. New entries above the visible cards
   keep the reader's place.
@@ -266,7 +269,7 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   Code chats, a click never waits for the disk: the file opens once its drive answered, unless you
   clicked another one meanwhile, and Switch says so when no answer comes within 10 seconds. A Task
   row opens its subagent. The working line's count of running subagents and workers opens a list
-  of them: a subagent opens in the tab, a worker's job in the Workers tab. The line stays for a
+  of them. Either opens inside the chat. The line stays for a
   worker that outlives the answer. What ends while the list is open stays in it, dimmed. Escape,
   a click elsewhere or leaving the window closes the list.
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
