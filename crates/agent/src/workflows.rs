@@ -2091,7 +2091,7 @@ impl Workflows {
         let text = |key: &str| input.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let flag = |key: &str| input.get(key).and_then(Value::as_bool) == Some(true);
         if flag("help") {
-            return Ok(plan::help(self.subagents.models(), &self.saved_names()));
+            return Ok(plan::help(&self.subagents.model_names(), &self.saved_names()));
         }
         if let Some(id) = text("id") {
             return self.act(id, text("action").unwrap_or("status"), text("step"), anchor, cancel).await;
@@ -2530,7 +2530,11 @@ pub fn status(info: &FlowInfo) -> String {
                     "\n{pad}   - {}: {}{kept} ({}, {} in, {} out)",
                     agent.label,
                     agent.state.word(),
-                    if agent.model.is_empty() { "this chat's model" } else { &agent.model },
+                    if agent.model.is_empty() {
+                        "this chat's model".into()
+                    } else {
+                        claude_switch_core::config::shown_model(&agent.model)
+                    },
                     tokens(agent.usage.input),
                     tokens(agent.usage.output)
                 ));

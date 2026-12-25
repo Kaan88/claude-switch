@@ -1662,6 +1662,7 @@ mod tests {
                     chatgpt: false,
                     models: vec![model("sonnet[1m]", Some(1_000_000)), model("opus", None)],
                     cold_minutes: None,
+                    speed_tiers: Default::default(),
                     provider: None,
                 },
                 Endpoint {
@@ -1673,6 +1674,7 @@ mod tests {
                     chatgpt: false,
                     models: vec![model("gpt-6.2-sol", None)],
                     cold_minutes: Some(55),
+                    speed_tiers: Default::default(),
                     provider: None,
                 },
             ];

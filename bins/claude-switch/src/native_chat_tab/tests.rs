@@ -216,6 +216,7 @@ fn endpoint(url: &str) -> Endpoint {
             default_effort: None,
         }],
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     }
 }
@@ -2050,6 +2051,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
             default_effort: None,
         }],
         cold_minutes: None,
+        speed_tiers: Default::default(),
     };
     let on_a = endpoint(&a_name, &a.url);
     let on_b = endpoint(&b_name, &b.url);
@@ -2254,6 +2256,7 @@ fn endpoint_picture_reports_override_the_catalogue_only_for_that_endpoint() {
             },
         ],
         base_windows: Default::default(),
+        speed_tiers: Default::default(),
         fallback,
     };
     crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read(Some(false), false));

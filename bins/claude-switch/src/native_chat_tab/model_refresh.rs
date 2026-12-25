@@ -1771,6 +1771,7 @@ mod tests {
             at: t0,
             result: Some(Ok(ModelRead {
                 base_windows: Default::default(),
+                speed_tiers: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "static-catalogue-model".into(),
                     window: Some(128_000),

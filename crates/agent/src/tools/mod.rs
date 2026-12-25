@@ -939,9 +939,10 @@ impl Tools {
         config: &crate::Config,
         agents: &[crate::agents::AgentFile],
     ) -> Tools {
-        let models = &config.subagent_models;
+        let models = &config.model_names();
+        let default = &config.model_name(&config.model);
         let efforts = crate::subagents::efforts(config);
-        let Value::Object(schema) = crate::subagents::schema(&config.model, models, &efforts, self.cx.wake) else {
+        let Value::Object(schema) = crate::subagents::schema(default, models, &efforts, self.cx.wake) else {
             unreachable!()
         };
         let at = self.definitions.iter().position(|t| t.name == bash::NAME).map_or(self.definitions.len(), |i| i + 1);
@@ -950,8 +951,9 @@ impl Tools {
             Tool::new(
                 crate::subagents::NAME,
                 format!(
-                    "{} Task shares the workflow agent limit and refuses immediately when full.",
-                    crate::subagents::description(&config.model, models, agents, self.cx.wake)
+                    "{}{} Task shares the workflow agent limit and refuses immediately when full.",
+                    crate::subagents::description(default, models, agents, self.cx.wake),
+                    crate::subagents::versions_note(config)
                 ),
                 Arc::new(schema),
             ),

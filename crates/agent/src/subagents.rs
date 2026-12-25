@@ -71,6 +71,24 @@ pub fn description(default: &str, models: &[String], agents: &[AgentFile], wake:
     text
 }
 
+/// What Task says of the faster versions among its models, with the list's own words for each.
+pub(crate) fn versions_note(config: &Config) -> String {
+    let offered: Vec<String> = config
+        .versions
+        .list()
+        .into_iter()
+        .filter(|v| config.subagent_models.contains(&v.id))
+        .map(|v| v.note.map_or(v.name.clone(), |note| format!("{} ({})", v.name, note.trim_end_matches('.'))))
+        .collect();
+    if offered.is_empty() {
+        return String::new();
+    }
+    format!(
+        " These are faster versions of a model: {}. Set one only when the user or an agent file asks for that speed.",
+        offered.join(", ")
+    )
+}
+
 /// The levels at least one model of the endpoint takes, low to max: what Task offers.
 pub(crate) fn efforts(config: &Config) -> Vec<&'static str> {
     [Effort::Low, Effort::Medium, Effort::High, Effort::XHigh, Effort::Max]
@@ -551,9 +569,19 @@ impl Subagents {
         self.closing.load(Ordering::SeqCst)
     }
 
-    /// The models an agent may run on, the tab's own among them.
-    pub(crate) fn models(&self) -> &[String] {
-        &self.config.subagent_models
+    /// The models an agent may run on, the tab's own among them, by name.
+    pub(crate) fn model_names(&self) -> Vec<String> {
+        self.config.model_names()
+    }
+
+    /// The listed model or the faster version `asked` for. An alias finds a model only: a version
+    /// is run where it is named in full.
+    fn find_model(&self, asked: Option<&str>) -> Option<String> {
+        if let Some(version) = asked.and_then(|name| self.config.version_named(name.trim())) {
+            return Some(version);
+        }
+        let ids = self.config.subagent_models.iter().filter(|id| self.config.split_version(id).is_none());
+        crate::agents::resolve_model(asked, &ids.cloned().collect::<Vec<_>>())
     }
 
     /// A workflow can schedule agents without another model tool call or approval.
@@ -588,20 +616,27 @@ impl Subagents {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<(String, Option<Effort>), String> {
-        let models = &self.config.subagent_models;
         let model = match model {
             None => self.config.model.clone(),
-            Some(asked) => crate::agents::resolve_model(Some(asked), models).ok_or_else(|| {
-                format!("There is no model {asked} on this endpoint. These are: {}.", models.join(", "))
+            Some(asked) => self.find_model(Some(asked)).ok_or_else(|| {
+                self.config.version_gone(asked).unwrap_or_else(|| {
+                    format!("There is no model {asked} on this endpoint. These are: {}.", self.model_names().join(", "))
+                })
             })?,
         };
         let Some(asked) = effort else { return Ok((model, None)) };
-        let levels = self.config.subagent_efforts.get(&model).map(Vec::as_slice).unwrap_or_default();
+        let levels = self.levels(&model);
+        let name = self.config.model_name(&model);
         match Effort::from_wire(asked).filter(|e| levels.iter().any(|l| l == e.wire())) {
             Some(level) => Ok((model, Some(level))),
-            None if levels.is_empty() => Err(format!("{model} has no effort levels to choose. Leave effort out.")),
-            None => Err(format!("{model} has no effort {asked}. It takes: {}.", levels.join(", "))),
+            None if levels.is_empty() => Err(format!("{name} has no effort levels to choose. Leave effort out.")),
+            None => Err(format!("{name} has no effort {asked}. It takes: {}.", levels.join(", "))),
         }
+    }
+
+    /// The effort levels `model` takes; a faster version takes its model's.
+    fn levels(&self, model: &str) -> &[String] {
+        self.config.subagent_efforts.get(self.config.base_of(model)).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// The level a child on `model` runs at when nothing names one for it: the chat's own choice,
@@ -1258,31 +1293,33 @@ impl Subagents {
                 std::iter::once("general-purpose").chain(self.agents.iter().map(|a| a.name.as_str())).collect();
             format!("There is no agent named {kind}. These are: {}.", names.join(", "))
         });
+        let in_file = agent.as_ref().and_then(|a| a.model.as_deref());
+        let named = Some(text("model")).filter(|m| !m.is_empty());
+        if previous.is_none()
+            && let Some(gone) = named.as_deref().or(in_file).and_then(|name| self.config.version_gone(name))
+        {
+            refused.get_or_insert(gone);
+        }
         let model = previous
             .as_ref()
             .map(|c| c.model.clone())
-            .or_else(|| Some(text("model")))
-            .filter(|m| !m.is_empty())
-            .or_else(|| {
-                crate::agents::resolve_model(
-                    agent.as_ref().and_then(|a| a.model.as_deref()),
-                    &self.config.subagent_models,
-                )
-            })
+            .or_else(|| named.map(|name| self.config.version_named(&name).unwrap_or(name)))
+            .or_else(|| self.find_model(in_file))
             .unwrap_or_else(|| self.config.model.clone());
         let mut effort = agent.as_ref().and_then(|a| a.effort);
         // One that goes on keeps its own, as it keeps its model.
         let asked = text("effort");
         if previous.is_none() && !asked.is_empty() {
-            let levels = self.config.subagent_efforts.get(&model).map(Vec::as_slice).unwrap_or_default();
+            let levels = self.levels(&model);
+            let name = self.config.model_name(&model);
             match Effort::from_wire(&asked).filter(|e| levels.iter().any(|l| l == e.wire())) {
                 Some(level) => effort = Some(level),
                 None if levels.is_empty() => {
-                    refused.get_or_insert_with(|| format!("{model} has no effort levels to choose. Leave effort out."));
+                    refused.get_or_insert_with(|| format!("{name} has no effort levels to choose. Leave effort out."));
                 }
                 None => {
                     let levels = levels.join(", ");
-                    refused.get_or_insert_with(|| format!("{model} has no effort {asked}. It takes: {levels}."));
+                    refused.get_or_insert_with(|| format!("{name} has no effort {asked}. It takes: {levels}."));
                 }
             }
         }

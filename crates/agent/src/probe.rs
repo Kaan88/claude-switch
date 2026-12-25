@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use claude_switch_core::config::GatewayProvider;
+use claude_switch_core::config::{GatewayProvider, SpeedTier, SpeedTiers, split_version};
 use oi_kit_provider_types::base::model_info_for_provider_model;
 use oi_kit_provider_types::conversation::message::Message;
 use oi_kit_providers::anthropic::ANTHROPIC_API_VERSION;
@@ -36,6 +36,8 @@ pub struct ModelRead {
     pub models: Vec<Listed>,
     /// Reports used by variants whose base might not be offered in the picker.
     pub base_windows: std::collections::BTreeMap<String, u64>,
+    /// The faster versions a ChatGPT sign-in's list names, by model. Empty for every other endpoint.
+    pub speed_tiers: SpeedTiers,
     /// True when the live inventory request failed and static catalogue/definition data was returned.
     pub fallback: bool,
 }
@@ -71,9 +73,10 @@ pub fn models_named_checked(config: &Config, named: &[String]) -> Result<ModelRe
         let read = crate::runtime::get().block_on(crate::providers::list(&client, preset, config, named));
         return read.map_err(|e| clean(config, &e.to_string()));
     }
-    crate::runtime::get().block_on(models_async(config)).map(|models| ModelRead {
+    crate::runtime::get().block_on(read_async(config)).map(|(models, speed_tiers)| ModelRead {
         models,
         base_windows: Default::default(),
+        speed_tiers,
         fallback: false,
     })
 }
@@ -85,6 +88,10 @@ fn for_sign_in(model: &Value, level: &str) -> bool {
 }
 
 pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
+    read_async(config).await.map(|(models, _)| models)
+}
+
+async fn read_async(config: &Config) -> Result<(Vec<Listed>, SpeedTiers), String> {
     crate::runtime::install_crypto();
     let query = if config.format == Format::Anthropic { "?limit=1000" } else { "" };
     let url = format!("{}/v1/models{query}", crate::provider::root(&config.base_url));
@@ -124,6 +131,7 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
     };
     let catalogue = config.catalogue();
     let mut out: Vec<Listed> = Vec::new();
+    let mut speed_tiers = SpeedTiers::new();
     for m in data {
         if m["visibility"].as_str().is_some_and(|v| v != "list") {
             continue;
@@ -133,6 +141,11 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
         };
         if out.iter().any(|x| x.id == id) {
             continue;
+        }
+        // Named by the list or not offered: a model's name says nothing of it.
+        let tiers = if config.signed.is_some() { SpeedTier::read(&m["service_tiers"]) } else { Vec::new() };
+        if !tiers.is_empty() {
+            speed_tiers.insert(id.to_owned(), tiers);
         }
         // The gateway may give the window itself (claude-workers issue #47); several names are in use.
         let given = ["context_window", "context_length", "max_context_length", "max_input_tokens"]
@@ -167,7 +180,7 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
             m.window = model_info_for_provider_model(catalogue, base).context_limit.map(|w| w as u64);
         }
     }
-    Ok(out)
+    Ok((out, speed_tiers))
 }
 
 /// Whether the model takes pictures, by the provider's data or oi-kit's catalogue
@@ -175,7 +188,10 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
 /// The window a request of the session's model has when Settings names none: oi-kit's
 /// catalogue's ([`crate::probe::models`] reads the same).
 pub(crate) fn catalogue_window(config: &Config) -> Option<u64> {
-    model_info_for_provider_model(config.catalogue(), &config.model).context_limit.map(|w| w as u64).filter(|w| *w > 0)
+    model_info_for_provider_model(config.catalogue(), config.base_model())
+        .context_limit
+        .map(|w| w as u64)
+        .filter(|w| *w > 0)
 }
 
 pub fn takes_pictures(catalogue: &str, model: &str) -> Option<bool> {
@@ -228,7 +244,7 @@ pub(crate) fn card_verdict(
     prompt: &str,
     ready: impl FnOnce() -> bool,
 ) -> Option<(String, crate::Usage)> {
-    let client = crate::provider::build(config).ok()?;
+    let client = crate::provider::build(&config.standard_speed()).ok()?;
     crate::runtime::get().block_on(async {
         // Thinking consumes output tokens too. ChatGPT's sign-in route rejects an
         // explicit limit, so its only limit here is the same ten-second deadline.
@@ -271,7 +287,8 @@ fn request(
     summary: bool,
     clean_error: impl Fn(&str) -> String,
 ) -> Result<(String, crate::Usage), String> {
-    let client = crate::provider::build(config).map_err(|e| clean_error(&e.to_string()))?;
+    // Every caller asks on Switch's own account: a summary, a review, a search.
+    let client = crate::provider::build(&config.standard_speed()).map_err(|e| clean_error(&e.to_string()))?;
     crate::runtime::get().block_on(async {
         let ask = Message::user().with_text(prompt);
         let model = if summary && config.format == crate::Format::Anthropic {
@@ -346,8 +363,12 @@ mod picture_tests {
 /// the sum of several calls an endpoint did not count one by one are priced as calls of equal
 /// size. Pricing the sum as one request could put every token in a long-context tier that no call
 /// reached. If the individual calls crossed different tiers, pricing the average can land above or
-/// below their actual combined cost.
+/// below their actual combined cost. A faster version costs more than the catalogue says of its
+/// model, and how much more is not known: it has no estimate.
 pub fn estimate_cost(catalogue: &str, model: &str, usage: &crate::Usage) -> Option<f64> {
+    if split_version(model).is_some() {
+        return None;
+    }
     let shares = u64::from(usage.calls.max(1));
     let shared = |count: Option<u64>| count.map(|count| count / shares);
     let one = crate::Usage {

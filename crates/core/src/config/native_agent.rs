@@ -179,6 +179,9 @@ pub struct Endpoint {
     /// [`chatgpt_secret`], in place of a key, and the format is Responses.
     pub chatgpt: bool,
     pub models: Vec<Model>,
+    /// The faster versions its list names for a model, with a ChatGPT sign-in only
+    /// ([`super::model_speed`]).
+    pub speed_tiers: super::SpeedTiers,
     /// How long a tab on this endpoint waits after its last turn before an early compaction may
     /// land, in minutes (roadmap M5 L1): see [`Format::cold_minutes`]. `None`: the format's default.
     pub cold_minutes: Option<u32>,
@@ -933,6 +936,7 @@ impl NativeAgent {
                 env_origin_unverified,
                 chatgpt,
                 models: read_models(&e["models"]),
+                speed_tiers: if chatgpt { Endpoint::read_speed_tiers(&e["speedTiers"]) } else { Default::default() },
                 cold_minutes,
                 provider: None,
             });
@@ -1408,6 +1412,9 @@ impl NativeAgent {
                 if e.env_origin_unverified && e.key_env.is_some() {
                     row["envOriginUnverified"] = json!(true);
                 }
+                if let Some(tiers) = e.speed_tiers_json() {
+                    row["speedTiers"] = tiers;
+                }
                 row
             })
             .collect();
@@ -1729,6 +1736,7 @@ mod tests {
                         default_effort: Some("high".into()),
                     }],
                     cold_minutes: Some(55),
+                    speed_tiers: Default::default(),
                     provider: None,
                 },
                 Endpoint {
@@ -1747,6 +1755,7 @@ mod tests {
                         default_effort: None,
                     }],
                     cold_minutes: None,
+                    speed_tiers: Default::default(),
                     provider: None,
                 },
                 Endpoint {
@@ -1758,6 +1767,7 @@ mod tests {
                     chatgpt: true,
                     models: Vec::new(),
                     cold_minutes: Some(12),
+                    speed_tiers: Default::default(),
                     provider: None,
                 },
             ],

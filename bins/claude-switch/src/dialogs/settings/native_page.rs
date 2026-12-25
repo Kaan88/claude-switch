@@ -1102,6 +1102,7 @@ fn add_chatgpt(st: &mut AppState) {
         chatgpt: true,
         models: Vec::new(),
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     });
     st.bump_native_endpoint_generation(&name);
@@ -1956,6 +1957,7 @@ fn add(st: &mut AppState) {
         chatgpt: false,
         models: Vec::new(),
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     });
     st.bump_native_endpoint_generation(&name);
@@ -2469,6 +2471,7 @@ mod tests {
         let job = Job::start(st.wake_fn(), |_, _| {
             Done::Models(Ok(claude_switch_agent::probe::ModelRead {
                 base_windows: Default::default(),
+                speed_tiers: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "old-model".into(),
                     window: Some(8192),
@@ -2691,6 +2694,7 @@ mod tests {
                 default_effort: None,
             }],
             cold_minutes: None,
+            speed_tiers: Default::default(),
             provider: None,
         }];
         claude_switch_core::config::save(&roots, &file).unwrap();
@@ -3544,6 +3548,7 @@ mod tests {
         let fallback = Job::start(st.wake_fn(), |_, _| {
             Done::Models(Ok(claude_switch_agent::probe::ModelRead {
                 base_windows: Default::default(),
+                speed_tiers: Default::default(),
                 fallback: true,
                 models: vec![claude_switch_agent::providers::listed("openai", "gpt-5")],
             }))

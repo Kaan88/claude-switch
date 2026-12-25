@@ -29,6 +29,7 @@
 mod chat;
 mod coordination;
 mod idle_tabs;
+mod model_speed;
 mod native_agent;
 mod native_instructions;
 mod native_providers;
@@ -43,6 +44,7 @@ pub use chat::{
 };
 pub use coordination::{sync_workers, usage_enabled, usage_permit, usage_permit_until};
 pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
+pub use model_speed::{ModelVersion, SpeedTier, SpeedTiers, shown_model, split_version};
 pub use native_agent::{
     AllowedMcp, BROWSE_READING, COLD_CHOICES, CommandMatch as NativeCommandMatch, EFFORTS as NATIVE_EFFORTS, Endpoint,
     Format as NativeFormat, GatewayProvider, MAX_PATTERN as MAX_NATIVE_PATTERN, McpServer as NativeMcpServer,

@@ -279,7 +279,7 @@ Focus for this summary: {focus}"
                         .transpose()
                         .map_err(|_| ProviderError::RequestFailed("Could not prepare the summary request.".into()))?;
                 let client = apart.as_ref().unwrap_or(&capture.client);
-                let model = &capture.current_model(model);
+                let model = &crate::provider::at_standard_speed(capture.current_model(model));
                 let mut messages = clean(&redact, messages)?;
                 let system = redact.text(system);
                 let tools = clean(&redact, tools)?;
