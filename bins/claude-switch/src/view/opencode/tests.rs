@@ -4727,3 +4727,109 @@ fn waiting_reports_leave_limit_and_goal_actions_available() {
     st.native_goal = None;
     assert!(super::composer::state_infobar(&st, true).unwrap().message().contains("2 reports waiting"));
 }
+
+#[test]
+fn native_child_stop_is_bound_to_the_painted_run() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    use crate::view::chat::Side;
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.panels.children = Arc::new(vec![Child {
+        id: "child".into(),
+        name: "general".into(),
+        state: ChildState::Running,
+        started: 1,
+        ..Default::default()
+    }]);
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "root".into());
+    pane.set_native();
+    pane.drain();
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    let agents = pane.panel.tab_rect(Side::Agents).unwrap();
+    click(&mut pane, agents, now);
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    let stop = pane.panel.stop_child_rect().expect("a running subagent has a Stop button");
+    click(&mut pane, stop, now);
+    assert_eq!(port.take_commands(), vec![Command::StopChild("child".into())]);
+    Arc::make_mut(&mut st.panels.children)[0].started = 2;
+    port.push_status(st.clone());
+    pane.drain();
+    click(&mut pane, stop, now);
+    assert!(port.take_commands().is_empty(), "an old button must not stop a resumed task");
+    Arc::make_mut(&mut st.panels.children)[0].name = "workflow".into();
+    st.panels.viewing = Some("child".into());
+    port.push_status(st.clone());
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    assert!(pane.panel.stop_child_rect().is_none());
+    assert_eq!(pane.child_box.rect.w, 0.);
+    Arc::make_mut(&mut st.panels.children)[0].name = "general".into();
+    Arc::make_mut(&mut st.panels.children)[0].state = ChildState::Stopped;
+    port.push_status(st);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    assert!(pane.panel.stop_child_rect().is_none());
+}
+
+#[test]
+fn native_child_message_keeps_refused_drafts_separate_from_parent_and_siblings() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.panels.children = Arc::new(
+        ["one", "two"]
+            .into_iter()
+            .map(|id| Child { id: id.into(), name: "general".into(), state: ChildState::Running, ..Default::default() })
+            .collect(),
+    );
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "root".into());
+    pane.set_native();
+    let now = Instant::now();
+    let open = |pane: &mut OpenCodePane, st: &Status, id: &str| {
+        let mut st = st.clone();
+        st.panels.viewing = Some(id.into());
+        port.push_status(st);
+        pane.drain();
+        draw_frame(pane, &dark_pal(), 1100., 700., 1., now);
+        let rect = pane.child_box.rect;
+        assert!(rect.w > 0.);
+        click(pane, rect, now);
+    };
+    let send = |p: &mut OpenCodePane| {
+        p.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    };
+    open(&mut pane, &st, "one");
+    pane.text("first", now);
+    port.set_reject_sends(true);
+    send(&mut pane);
+    port.set_reject_sends(false);
+    assert_eq!(pane.child_box.field.text(), "first");
+    open(&mut pane, &st, "two");
+    assert!(pane.child_box.field.is_empty());
+    pane.paste("/clear", None, now);
+    send(&mut pane);
+    send(&mut pane);
+    assert_eq!(port.take_commands(), vec![Command::MessageChild { id: "two".into(), text: "/clear".into() }]);
+    let (mut pending, _) = permission_under_overlay(true);
+    pending.drain();
+    st.asks = pending.status.asks.clone();
+    assert!(!st.asks.is_empty());
+    open(&mut pane, &st, "one");
+    send(&mut pane);
+    assert!(port.take_commands().is_empty(), "a message must never answer a permission");
+    assert_eq!(pane.child_box.field.text(), "first");
+    st.asks.clear();
+    st.native_switch_waiting = true;
+    open(&mut pane, &st, "one");
+    send(&mut pane);
+    assert!(port.take_commands().is_empty());
+    st.native_switch_waiting = false;
+    Arc::make_mut(&mut st.panels.children)[0].state = ChildState::Finished;
+    open(&mut pane, &st, "one");
+    send(&mut pane);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.child_box.field.text(), "first");
+    assert_eq!(pane.draft(), "root");
+}

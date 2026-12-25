@@ -93,6 +93,7 @@ enum PanelHit {
     Tab(Side),
     Fold(Section),
     Child(String),
+    StopChild(String, i64),
     /// A worker job's card, by its job id.
     Worker(String),
     /// A workflow's card, by its id: opens and closes its steps.
@@ -236,6 +237,11 @@ fn worker_card(run: &WorkerRun) -> Card {
         .collect::<Vec<_>>()
         .join("\n");
     Card::from_session("Worker job".into(), detail, worker_status(run), run.started_ms(), run.ended_ms())
+}
+
+/// Workflow steps share the list with Task agents, but are controlled by their workflow.
+pub(super) fn controllable(c: &crate::opencode_chat::panels::Child) -> bool {
+    c.state.active() && c.name != "workflow"
 }
 
 /// The Agents tab's running and listed entries: subagents, workflows and worker jobs.
@@ -462,6 +468,11 @@ impl SidePanel {
     }
 
     #[cfg(test)]
+    pub fn stop_child_rect(&self) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::StopChild(..)).then_some(*r))
+    }
+
+    #[cfg(test)]
     pub fn child_rect(&self) -> Option<Rect> {
         self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::Child(_)).then_some(*r))
     }
@@ -652,7 +663,13 @@ impl SidePanel {
             PanelHit::Child(id) if panels.children.iter().any(|c| c.id == id) => {
                 Some(PanelEvent::Command(Command::ViewChild(Some(id))))
             }
-            PanelHit::Child(_) => Some(PanelEvent::Redraw),
+            PanelHit::StopChild(id, started)
+                if self.native
+                    && panels.children.iter().any(|c| c.id == id && c.started == started && controllable(c)) =>
+            {
+                Some(PanelEvent::Command(Command::StopChild(id)))
+            }
+            PanelHit::Child(_) | PanelHit::StopChild(..) => Some(PanelEvent::Redraw),
             PanelHit::Worker(job) => match panels.workers.iter().find(|w| w.job == job) {
                 Some(run) => Some(PanelEvent::WorkerJob(job, run.state.as_ref().map(|s| s.dir.clone()))),
                 None => Some(PanelEvent::Redraw),
@@ -1064,7 +1081,14 @@ impl SidePanel {
                     } else {
                         format!("{} · {}", c.name, first_line(&c.title))
                     };
-                    let detail = [first_line(&label), first_line(&model), &c.id]
+                    let can_stop = self.native && controllable(c);
+                    let d = Card::detail_rect(r);
+                    let id = if can_stop {
+                        p.elide(Face::Ui, agent_card::DETAIL_SIZE, &c.id, (d.w - 56.).max(0.))
+                    } else {
+                        c.id.clone()
+                    };
+                    let detail = [first_line(&label), first_line(&model), &id]
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
@@ -1077,6 +1101,12 @@ impl SidePanel {
                         c.ended,
                     );
                     draw_card(p, pal, r, card, hot, true);
+                    if can_stop {
+                        let stop = Rect::new(d.right() - 48., d.y + 38., 48., 22.);
+                        let hot = add_hit(stop, PanelHit::StopChild(c.id.clone(), c.started));
+                        p.frame(stop, 5., if hot { pal.hover } else { pal.bar }, look::edge(pal));
+                        p.text_center(Face::Semibold, 12., stop, "Stop", pal.danger);
+                    }
                 }
                 RailRow::Worker(i) => {
                     let run = &panels.workers[*i];
