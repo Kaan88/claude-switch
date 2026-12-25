@@ -2812,7 +2812,7 @@ fn short_card_pages_through_every_required_path_above_a_long_preview() {
     }
 }
 
-fn review_long_call(action: &str, keyboard: bool) {
+fn review_long_call(action: &str, keyboard: bool, command_is_resource: bool) {
     let now = Instant::now();
     let ready = now + ARM_DELAY;
     let area = Rect::new(0., 0., 640., 220.);
@@ -2820,9 +2820,11 @@ fn review_long_call(action: &str, keyboard: bool) {
     card.action = action.into();
     card.message = None;
     let command = "echo ".repeat(400);
-    if action == "bash" {
+    if command_is_resource {
         card.resources = vec![command];
-        card.preview = Arc::new(vec![r#""outside_sandbox": true"#.into()]);
+        if action == "bash" {
+            card.preview = Arc::new(vec![r#""outside_sandbox": true"#.into()]);
+        }
     } else {
         card.resources.clear();
         card.preview = Arc::new(vec![format!(r#""command": "{command}""#)]);
@@ -2859,20 +2861,30 @@ fn review_long_call(action: &str, keyboard: bool) {
 
 #[test]
 fn long_mcp_argument_requires_review_by_keyboard() {
-    review_long_call("mcp__server__run", true);
+    review_long_call("mcp__server__run", true, false);
 }
 
 #[test]
 fn long_mcp_argument_requires_review_by_wheel() {
-    review_long_call("mcp__server__run", false);
+    review_long_call("mcp__server__run", false, false);
 }
 
 #[test]
 fn bash_outside_sandbox_requires_review_by_keyboard() {
-    review_long_call("bash", true);
+    review_long_call("bash", true, true);
 }
 
 #[test]
 fn bash_outside_sandbox_requires_review_by_wheel() {
-    review_long_call("bash", false);
+    review_long_call("bash", false, true);
+}
+
+#[test]
+fn long_mcp_command_resource_requires_review_by_keyboard() {
+    review_long_call("mcp__server__run", true, true);
+}
+
+#[test]
+fn long_mcp_command_resource_requires_review_by_wheel() {
+    review_long_call("mcp__server__run", false, true);
 }
