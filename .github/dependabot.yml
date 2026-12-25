@@ -7,6 +7,10 @@ updates:
     groups:
       cargo:
         patterns: ["*"]
+    ignore:
+      # Pinned as Codex pins it: the copied command checks judge what this version reads. 0.26.6
+      # reads some commands otherwise and lets risky ones pass. Move it together with those checks.
+      - dependency-name: tree-sitter-powershell
   - package-ecosystem: github-actions
     directory: /
     schedule:
