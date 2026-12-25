@@ -130,7 +130,8 @@ fn a_strict_reasoning_provider_accepts_a_normal_prompt_after_a_box_command() {
     config.reroute = Some(model.url.clone());
     config.cwd = dir.path().to_owned();
     config.claude_home = None;
-    let session = Session::open_file("commands", config, &dir.path().join("commands.jsonl"), Arc::new(|| {})).unwrap();
+    let session =
+        Session::open_file("commands", config.clone(), &dir.path().join("commands.jsonl"), Arc::new(|| {})).unwrap();
     assert!(session.try_box_command("m1".into(), "!echo local-proof".into()).unwrap());
     let ask = until(&session, |e| matches!(e, Event::Ask { .. }));
     let id = ask.iter().find_map(|e| if let Event::Ask { id, .. } = e { Some(id) } else { None }).unwrap();
@@ -149,4 +150,14 @@ fn a_strict_reasoning_provider_accepts_a_normal_prompt_after_a_box_command() {
             .iter()
             .any(|m| m["role"] == "tool" && m["content"].to_string().contains("local-proof"))
     );
+    drop(session);
+    let reopened = Session::open_file("commands", config, &dir.path().join("commands.jsonl"), Arc::new(|| {})).unwrap();
+    reopened.send("What was the command?");
+    let events = until(&reopened, |e| matches!(e, Event::Idle(_)));
+    assert!(events.contains(&Event::Idle(End::Done)), "{events:?}");
+    assert_eq!(model.model_requests().len(), 2);
+    for r in model.model_requests() {
+        assert!(r.json()["messages"].as_array().unwrap().iter().any(|m| m["tool_calls"].is_array()
+            && m["reasoning_content"] == "The user requested this shell command directly."));
+    }
 }
