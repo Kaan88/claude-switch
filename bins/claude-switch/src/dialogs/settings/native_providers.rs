@@ -866,6 +866,53 @@ mod tests {
     }
 
     #[test]
+    fn a_named_model_keeps_its_gateway_backend_until_the_list_says_otherwise() {
+        claude_switch_agent::runtime::install_crypto();
+        use claude_switch_agent::{Config, Secret, fake::FakeModel, probe};
+        use claude_switch_core::config::{GatewayProvider, NativeAgent};
+        use serde_json::json;
+        let server = FakeModel::start(vec![]);
+        let choice = providers::Choice { id: "lmstudio".into(), values: Default::default() };
+        let mut config = Config::for_provider(choice, Secret::new("fake"), "");
+        config.reroute = Some(server.url.clone());
+        let mut cfg = NativeAgent::default();
+        cfg.add_endpoint(Endpoint {
+            provider: Some(Provider { id: "lmstudio".into(), typed: vec!["opus".into()], ..Default::default() }),
+            format: NativeFormat::Provider,
+            ..Default::default()
+        });
+        let route = |id: &str, by: &str| json!({"id": id, "owned_by": "model-gateway", "gateway_provider": by});
+        let read = |data: serde_json::Value| {
+            server.set_models(200, json!({"data": data}));
+            probe::models_named_checked(&config, &["opus".into()]).unwrap()
+        };
+        let backend = |cfg: &NativeAgent, id: &str| {
+            cfg.endpoints[0].models.iter().find(|m| m.id == id).expect("kept").gateway_provider
+        };
+        let all = json!([route("opus", "Claude"), route("named-gpt", "Codex")]);
+        crate::dialogs::merge_native_models(&mut cfg, 0, read(all.clone()));
+        assert_eq!(backend(&cfg, "opus"), Some(GatewayProvider::Claude));
+
+        // The gateway leaves Claude's models out while that account is down.
+        crate::dialogs::merge_native_models(&mut cfg, 0, read(json!([route("named-gpt", "Codex")])));
+        assert_eq!(backend(&cfg, "opus"), Some(GatewayProvider::Claude), "the list left it out");
+
+        // The built-in list, shown when a read fails, knows no backends.
+        let mut failed = read(all);
+        failed.fallback = true;
+        for model in &mut failed.models {
+            model.gateway_provider = None;
+        }
+        crate::dialogs::merge_native_models(&mut cfg, 0, failed);
+        assert_eq!(backend(&cfg, "opus"), Some(GatewayProvider::Claude), "the read failed");
+        assert_eq!(backend(&cfg, "named-gpt"), Some(GatewayProvider::Codex), "the read failed");
+
+        // Listed without a backend, it is that server's own model.
+        crate::dialogs::merge_native_models(&mut cfg, 0, read(json!([{"id": "opus"}])));
+        assert_eq!(backend(&cfg, "opus"), None);
+    }
+
+    #[test]
     fn a_model_with_a_typed_window_stays_when_the_list_leaves_it_out() {
         let live = |id: &str| Listed {
             id: id.into(),

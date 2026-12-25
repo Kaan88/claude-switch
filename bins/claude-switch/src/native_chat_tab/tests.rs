@@ -2253,6 +2253,7 @@ fn endpoint_picture_reports_override_the_catalogue_only_for_that_endpoint() {
                 image_input: None,
             },
         ],
+        kept: Vec::new(),
         base_windows: Default::default(),
         fallback,
     };

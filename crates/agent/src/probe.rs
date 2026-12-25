@@ -34,6 +34,8 @@ pub struct Listed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRead {
     pub models: Vec<Listed>,
+    /// Those of `models` that the endpoint did not list: the user named them.
+    pub kept: Vec<String>,
     /// Reports used by variants whose base might not be offered in the picker.
     pub base_windows: std::collections::BTreeMap<String, u64>,
     /// True when the live inventory request failed and static catalogue/definition data was returned.
@@ -73,6 +75,7 @@ pub fn models_named_checked(config: &Config, named: &[String]) -> Result<ModelRe
     }
     crate::runtime::get().block_on(models_async(config)).map(|models| ModelRead {
         models,
+        kept: Vec::new(),
         base_windows: Default::default(),
         fallback: false,
     })

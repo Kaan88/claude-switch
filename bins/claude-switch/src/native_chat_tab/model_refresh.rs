@@ -1770,6 +1770,7 @@ mod tests {
             generation,
             at: t0,
             result: Some(Ok(ModelRead {
+                kept: Vec::new(),
                 base_windows: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "static-catalogue-model".into(),

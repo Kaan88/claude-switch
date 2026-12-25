@@ -196,6 +196,7 @@ pub(crate) async fn list(
         out.sort_by_cached_key(|l| (place(&l.id), std::cmp::Reverse(date(&l.id)), l.id.clone()));
     }
     let mut first = Vec::new();
+    let mut kept = Vec::new();
     for name in named {
         if first.len() == ASKED {
             break;
@@ -205,7 +206,15 @@ pub(crate) async fn list(
         }
         first.push(match out.iter().position(|l| l.id == *name) {
             Some(i) => out.remove(i),
-            None => listed(preset, name.clone()),
+            None => {
+                let mut item = listed(preset, name.clone());
+                match models.and_then(|entries| entries.iter().find(|m| m["id"] == item.id)) {
+                    // Listed, but not among the models recommended above.
+                    Some(entry) => item.gateway_provider = crate::probe::gateway_provider(entry),
+                    None => kept.push(name.clone()),
+                }
+                item
+            }
         });
     }
     first.append(&mut out);
@@ -255,5 +264,5 @@ pub(crate) async fn list(
             }
         }
     }
-    Ok(ModelRead { models: out, base_windows, fallback })
+    Ok(ModelRead { models: out, kept, base_windows, fallback })
 }
