@@ -105,3 +105,21 @@ fn the_user_can_answer_before_the_reviewer_returns() {
         assert_eq!(worker.join().unwrap(), Some(false));
     });
 }
+
+#[test]
+fn a_reviewer_that_does_not_answer_times_out_without_settling_the_card() {
+    let (release, gate) = mpsc::channel();
+    let reply = Reply::Gate(gate, Box::new(fake::anthropic_turn(&["ALLOW"], &[], Tokens::default())));
+    let (model, session) = waiting(reply, 100);
+    enable(&session);
+    let (tx, rx) = mpsc::channel();
+    std::thread::scope(|scope| {
+        scope.spawn(|| tx.send(session.review_card("card", "small", facts())).unwrap());
+        wait_for(|| model.model_requests().len() == 2);
+        let result = rx.recv_timeout(Duration::from_secs(15));
+        drop(release);
+        assert_eq!(result, Ok(None));
+    });
+    assert!(session.is_asking());
+    assert_eq!(model.model_requests().len(), 2);
+}
