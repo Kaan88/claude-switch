@@ -180,7 +180,7 @@ mod tests {
             let win = Rect::new(0.0, 0.0, 760.0, 480.0);
             let mut bmp = Bitmap::new((760.0 * scale) as u32, (480.0 * scale) as u32);
             let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-            let mut page = super::super::Settings::new(&st, 0);
+            let mut page = super::super::Settings::new(&st, super::super::page_index("Appearance"));
             let mut anim = Animator::new();
             anim.begin_frame(Instant::now());
             page.draw(&mut p, &st, win, 1.0, &mut anim);
@@ -284,7 +284,7 @@ mod tests {
         let mut gfx = Gfx::new();
         let st = AppState::new(Source::Demo, Some(false), Default::default());
         let win = Rect::new(0.0, 0.0, 760.0, 480.0);
-        let mut page = super::super::Settings::new(&st, 0);
+        let mut page = super::super::Settings::new(&st, super::super::page_index("Appearance"));
         let mut draw = |page: &mut super::super::Settings| {
             let mut bmp = Bitmap::new(760, 480);
             let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
@@ -373,7 +373,7 @@ mod tests {
                     let win = Rect::new(0.0, 0.0, w, h);
                     let mut bmp = Bitmap::new((w * scale) as u32, (h * scale) as u32);
                     let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-                    let mut page = super::super::Settings::new(&st, 0);
+                    let mut page = super::super::Settings::new(&st, super::super::page_index("Appearance"));
                     let mut anim = Animator::new();
                     anim.begin_frame(Instant::now());
                     // Hover a dark card and give the keyboard the light line.
@@ -425,7 +425,7 @@ mod tests {
                     if h == 480.0 {
                         // At the smallest window, Tab to the light line brings all its cards
                         // into view, not only the label row the form itself reveals.
-                        let mut page = super::super::Settings::new(&st, 0);
+                        let mut page = super::super::Settings::new(&st, super::super::page_index("Appearance"));
                         page.draw(&mut p, &st, win, 1.0, &mut anim);
                         page.key(&st.config, &KeyName::Tab, Mods::default(), None);
                         for _ in 0..40 {

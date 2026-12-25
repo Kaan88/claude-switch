@@ -28,9 +28,9 @@ pub(crate) use settings::cc_updates::refresh as refresh_updates;
 pub(crate) use settings::peek::{PEEK_TIP, PeekInput};
 pub(crate) use settings::{
     AutoCheckError, AutoCheckRequest, CLAUDE_CODE, CcPage, CcRead, MCP_SERVERS, McpRead, NATIVE_AGENT, NativeRead,
-    OPENCODE, TERMINAL, finish_key_jobs, merge_native_models, native_global, refresh_helper_rows,
-    refresh_native_endpoint_rows, refresh_native_page, refresh_remote_rows, refresh_sessions_page, settings,
-    settings_event, settings_page, start_key_jobs, take_claude_code_jobs,
+    TERMINAL, finish_key_jobs, merge_native_models, native_global, refresh_helper_rows, refresh_native_endpoint_rows,
+    refresh_native_page, refresh_remote_rows, refresh_sessions_page, settings, settings_event, settings_page,
+    start_key_jobs, take_claude_code_jobs,
 };
 #[cfg(test)]
 pub(crate) use settings::{

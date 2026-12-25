@@ -267,7 +267,7 @@ fn main() {
     state.compact.demo = demo_compact.filter(|_| demo);
     state.compact.demo_long = demo && demo_compact_long;
     if demo && demo_workers {
-        state.dialog = Some(dialogs::settings(&mut state, Some(dialogs::OPENCODE)));
+        state.dialog = Some(dialogs::settings(&mut state, Some(workers_page::WORKERS)));
     }
     if !demo {
         compact_runner::cleanup_on_start();
