@@ -17,6 +17,7 @@ pub(crate) struct OtherJobs {
     first: usize,
     per_page: usize,
     total: usize,
+    wheel_remainder: f32,
     next_token: u64,
     visible: Vec<(u64, JobKey)>,
 }
@@ -41,17 +42,34 @@ impl AppState {
     }
 
     pub(crate) fn wheel_other_jobs(&mut self, dy: f32) {
-        self.page_other_jobs(dy < 0.);
+        use mdshared_ui::host::WHEEL_LINE;
+        let Some(list) = &mut self.tabs.other_jobs else { return };
+        let delta = list.wheel_remainder + dy;
+        list.wheel_remainder = delta % WHEEL_LINE;
+        let pages = (delta.abs() / WHEEL_LINE) as usize;
+        list.turn(delta < 0., pages);
     }
 
     pub(crate) fn page_other_jobs(&mut self, next: bool) {
         if let Some(list) = &mut self.tabs.other_jobs {
-            if !next {
-                list.first = list.first.saturating_sub(list.per_page);
-            } else if list.first + list.per_page < list.total {
-                list.first += list.per_page;
-            }
+            list.wheel_remainder = 0.;
+            list.turn(next, 1);
         }
+    }
+}
+
+impl OtherJobs {
+    fn turn(&mut self, next: bool, pages: usize) {
+        if pages == 0 || self.per_page == 0 {
+            return;
+        }
+        let rows = self.per_page.saturating_mul(pages);
+        self.first = if next {
+            let last = self.total.saturating_sub(1) / self.per_page * self.per_page;
+            self.first.saturating_add(rows).min(last)
+        } else {
+            self.first.saturating_sub(rows)
+        };
     }
 }
 
