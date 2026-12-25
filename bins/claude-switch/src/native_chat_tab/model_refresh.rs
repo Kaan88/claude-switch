@@ -425,6 +425,7 @@ mod tests {
                         let mut parts = line.split_whitespace();
                         let method = parts.next().unwrap_or_default().to_owned();
                         let path = parts.next().unwrap_or_default().to_owned();
+                        let path = path.split('?').next().unwrap_or_default();
                         let mut content_len = 0usize;
                         loop {
                             let mut h = String::new();
