@@ -111,3 +111,47 @@ fn server_command_keeps_short_paths_together_on_narrow_pages() {
     assert!(lines.iter().any(|line| line.contains("/opt/project/notes.js")));
     assert_eq!(lines.concat(), "/usr/bin/node /opt/project/notes.js --port 8081");
 }
+
+#[test]
+fn command_hides_credential_assignments_without_a_dash() {
+    let st = AppState::new(crate::source::Source::Demo, None, Default::default());
+    let server = NativeMcpServer {
+        name: "fixture".into(),
+        command: "docker".into(),
+        args: vec!["-e".into(), format!("LINEAR_KEY={}", 1), "-e".into(), "MODE=local".into()],
+        env: vec![],
+        enabled: false,
+    };
+    let shown = masked_command(&st, &server);
+    assert!(shown.contains("LINEAR_KEY=[hidden]"));
+    assert!(shown.contains("MODE=local"));
+}
+
+#[test]
+fn all_native_rows_have_distinct_ids_with_sandbox_offered() {
+    let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+    let agent = &mut st.config.native_agent;
+    agent.endpoints.push(Endpoint { name: "Gateway".into(), ..Default::default() });
+    agent.search.push(SearchProvider { name: "Search".into(), kind: SearchKind::Brave, ..Default::default() });
+    agent.auto_writable.push("fixture".into());
+    agent.mcp.push(NativeMcpServer {
+        name: "fixture".into(),
+        command: "worker".into(),
+        args: vec![],
+        env: vec![],
+        enabled: false,
+    });
+    sync_endpoint_rows(&mut st);
+    let mut inventory = rows_with_auto_offered(&st, true);
+    // Include navigation and notes from the list pages alongside the editable controls.
+    inventory.extend(model_list(&st).into_iter().filter(|r| r.id() != Some(GOAL_REVIEWER)));
+    inventory.extend(permissions(&st).into_iter().filter(|r| r.id() == Some(PERMISSIONS_NOTE)));
+    inventory.extend(
+        tools(&st)
+            .into_iter()
+            .filter(|r| matches!(r.id(), Some(TOOLS_NOTE | SEARCH | SERVER)) || r.id() == Some(search_id(0))),
+    );
+    let mut seen = std::collections::HashSet::from([BACK]);
+    let duplicates: Vec<_> = inventory.iter().filter_map(Row::id).filter(|id| !seen.insert(*id)).collect();
+    assert!(duplicates.is_empty(), "repeated native rows {duplicates:?}");
+}

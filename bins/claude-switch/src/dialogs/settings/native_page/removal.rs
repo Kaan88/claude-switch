@@ -134,6 +134,54 @@ pub(super) fn finish_search_keys(st: &mut AppState) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn refused_endpoint_removal_keeps_its_key() {
+        let scratch = crate::testing::Scratch::created("cs-settings-model-conflict");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+        let name = keys.endpoint("provider");
+        let mut file = config::load(&roots);
+        file.native_agent.endpoints.push(Endpoint {
+            name: name.clone(),
+            base_url: "https://example.invalid".into(),
+            ..Default::default()
+        });
+        config::save(&roots, &file).unwrap();
+        let mut a = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        sync_endpoint_rows(&mut a);
+        let slot = a.native_page.endpoint_slots[&name];
+        let hold = key_jobs::tests::hold(&mut a);
+        file.native_agent.endpoints[0].base_url = "https://other.invalid".into();
+        config::save(&roots, &file).unwrap();
+        crate::save_queue::set_threaded(true);
+        apply(&mut a, id(slot, REMOVE), None);
+        crate::save_queue::set_threaded(false);
+        assert!(a.config.native_agent.endpoints.is_empty());
+        a.drain_config();
+        let scheduled = claude_switch_core::secret::removal_pending(&roots, &name);
+        a.source = Source::Demo;
+        drop(hold);
+        assert_eq!(a.config.native_agent.endpoints, file.native_agent.endpoints);
+        assert!(!scheduled, "refused removal must keep the key");
+    }
+
+    #[test]
+    fn refused_rule_removal_restores_the_visible_rule() {
+        let (_scratch, mut a, mut b) = windows(PERMISSIONS, false);
+        b.config.native_agent.rules[0].pattern = "edited.invalid".into();
+        b.save_config();
+        b.drain_config();
+        crate::save_queue::set_threaded(true);
+        apply(&mut a, RULE + 1, None);
+        crate::save_queue::set_threaded(false);
+        assert_eq!(a.config.native_agent.rules.len(), 2);
+        a.drain_config();
+        assert_eq!(a.config.native_agent.rules, b.config.native_agent.rules);
+        let Some(Dialog::Settings(s)) = &a.dialog else { panic!() };
+        assert!(s.form.rows().iter().any(|r| r.id() == Some(RULE + 2)), "missing retained rule");
+    }
+
+    #[test]
     fn a_search_removal_refused_by_the_writer_keeps_the_key() {
         let scratch = crate::testing::Scratch::created("cs-settings-search-conflict");
         let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
