@@ -402,6 +402,19 @@ fn other_jobs_is_reachable_in_agents_even_when_the_chat_has_no_jobs() {
 }
 
 #[test]
+fn native_details_prefers_tasks_but_keeps_the_users_page() {
+    let mut pane = worker_pane();
+    pane.set_native();
+    assert!(!pane.status.panels.todos.is_empty());
+    assert_eq!(pane.panel.selected(&pane.status.panels), Side::Tasks);
+    pane.panel.open_tab(Side::Shells);
+    assert_eq!(pane.panel.selected(&pane.status.panels), Side::Shells);
+    pane.panel.side = None;
+    pane.status.panels.todos.clear();
+    assert_eq!(pane.panel.selected(&pane.status.panels), Side::Agents);
+}
+
+#[test]
 fn worker_jobs_show_in_agents_count_while_running_and_open_details() {
     let mut pane = worker_pane();
     // With nothing else in it, the Agents tab is chosen for them.

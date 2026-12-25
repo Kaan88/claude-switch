@@ -1379,7 +1379,9 @@ impl SidePanel {
 
     pub(super) fn selected(&self, panels: &PanelSnapshot) -> Side {
         self.side.unwrap_or_else(|| {
-            if !panels.children.is_empty() || !panels.flows.is_empty() || !panels.workers.is_empty() {
+            if self.native && !panels.todos.is_empty() {
+                Side::Tasks
+            } else if !panels.children.is_empty() || !panels.flows.is_empty() || !panels.workers.is_empty() {
                 Side::Agents
             } else if self.shell_count.0 > 0 {
                 Side::Shells

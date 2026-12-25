@@ -159,8 +159,8 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
 
 - **Native interface audit:** hover shows goal rounds or what it waits for, and usage-limit reset or continuation
   (39, 40; `app/pointer.rs:207`, `native_chat/goal.rs:349`). Undo and Redo rebuild Tasks from the effective transcript
-  (59; `native_chat.rs:3982,4438`). Details picks a page from the data until the user chooses one (60;
-  `view/opencode/panel.rs:1380`); background MCP calls use the Shells rows and their output and Stop controls
+  (59; `native_chat.rs:3982,4438`). Details opens on Tasks first when there are tasks and keeps the
+  page the user chose (60); background MCP calls use the Shells rows and their output and Stop controls
   (63; `native_chat.rs:4315`, `view/opencode/panel/details.rs:61`).
 - **Larger native audit items:** run a command with `!` (52), send a queued message without stopping a movable command
   or Task or wait for a step that cannot move (57), and message an open running Task (61), all in #233 and its
