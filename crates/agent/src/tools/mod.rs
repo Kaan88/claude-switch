@@ -836,7 +836,10 @@ impl Tools {
             at,
             Tool::new(
                 crate::subagents::NAME,
-                crate::subagents::description(&config.model, models, agents, self.cx.wake),
+                format!(
+                    "{} Task shares the workflow agent limit and refuses immediately when full.",
+                    crate::subagents::description(&config.model, models, agents, self.cx.wake)
+                ),
                 Arc::new(schema),
             ),
         );
@@ -919,12 +922,6 @@ impl Tools {
 
     fn base_definitions_with(&self, search: Option<&ActiveSearch>) -> Vec<Tool> {
         let mut all = self.definitions.clone();
-        if let Some(children) = &self.subagents
-            && let Some(task) = all.iter_mut().find(|t| t.name == crate::subagents::NAME)
-        {
-            let description = task.description.as_deref().unwrap_or_default();
-            task.description = Some(format!("{description} At most {} subagents can run at once, including workflow agents. When full, Task refuses immediately.", children.limit()).into());
-        }
         if self.search_allowed()
             && let Some(active) = search
         {

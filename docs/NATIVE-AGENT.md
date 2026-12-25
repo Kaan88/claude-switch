@@ -571,16 +571,19 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   leaves running agents alone. A workflow's agents take the same places.
 - Use **Stop** in the agent row to stop just that Task. Open a running Task to send a message
   after the current step. The parent can use KillShell and SendMessage with its ID. Messages
-  from the parent grant no permissions. A child message draft stays in the open pane.
+  from the parent grant no permissions. If a message arrives during a final answer, the
+  report keeps both that answer and the follow-up. A child message draft stays in the open pane.
 - **Send without stopping** moves a foreground command or Task into the background. The agent
-  reads queued text at its next step and receives the result when the work ends. For other
+  also starts later Task calls from that same step in the background. It reads queued text
+  at its next step and receives the result when the work ends. For other
   calls the message waits. **Stop and send now** also stops the tab's subagents and workflows.
 - Type `/tell` to list open native tabs in this window. Use `/tell NUMBER message` to wake an
   idle tab. On first use, insert `confirm ` before the number in the returned draft to send
   the exact text you reviewed. Each press sends one message. There are no automatic replies.
   A tab message identifies its source and cannot approve a request.
 - Start a command with `!` in an idle native tab. It runs through the Bash permission and
-  sandbox checks and returns its result without asking a model.
+  sandbox checks and returns its result without asking a model. A command started this way
+  has a ten-minute timeout.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
   `.mcp.json` servers run.
 - `/compact` writes a summary and goes on from it in the same session (below).
