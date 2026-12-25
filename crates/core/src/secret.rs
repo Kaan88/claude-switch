@@ -314,9 +314,9 @@ fn remove_pieces(roots: &crate::Roots, name: &str) -> io::Result<()> {
 #[cfg(all(unix, not(target_os = "macos")))]
 use file as imp;
 
-/// The store in a file of the user's own: Linux's, and on macOS that of a test whose home has no
-/// login keychain.
-#[cfg(any(all(unix, not(target_os = "macos")), all(target_os = "macos", any(test, feature = "test-support"))))]
+/// The store in a file of the user's own: Linux's, on macOS that of a test whose home has no login
+/// keychain, and on Windows that of every test.
+#[cfg(any(all(unix, not(target_os = "macos")), test, feature = "test-support"))]
 mod file {
     use std::collections::BTreeMap;
     use std::io;
@@ -462,7 +462,22 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// Whether `target` is one a test's [`super::testing::Keys`] made. Those are kept in the file
+    /// store: Credential Manager is the user's, holds a limited number of entries, and keeps the
+    /// ones of a test that was killed until it takes no new key, a real one neither.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn of_a_test(target: &str) -> bool {
+        let Some(name) = target.strip_prefix("Claude Switch native agent/") else { return false };
+        let mut words = name.strip_prefix("chatgpt/").unwrap_or(name).splitn(4, ' ');
+        let number = |word: Option<&str>| word.is_some_and(|w| w.parse::<u64>().is_ok());
+        words.next() == Some("test") && number(words.next()) && number(words.next()) && words.next().is_some()
+    }
+
     pub fn save(_roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if of_a_test(target) {
+            return super::file::save(_roots, &super::entry::id(target), key);
+        }
         let target = wide(target);
         let user = wide("claude-switch");
         let blob = key.as_bytes();
@@ -494,6 +509,11 @@ mod imp {
     }
 
     pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<super::entry::Shown>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if of_a_test(target) {
+            let value = super::file::read(_roots, &super::entry::id(target))?;
+            return Ok(value.map(|value| super::entry::Shown { value, written: None }));
+        }
         credential(&wide(target), |cred| {
             let date = cred.LastWritten;
             let written = Some((u64::from(date.dwHighDateTime) << 32) | u64::from(date.dwLowDateTime));
@@ -513,6 +533,15 @@ mod imp {
     }
 
     pub fn remove(_roots: &crate::Roots, target: &str) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if of_a_test(target) {
+            super::file::remove(_roots, &super::entry::id(target))?;
+            #[cfg(test)]
+            if FAIL_REMOVAL.with(std::cell::Cell::get) {
+                return confirm_removal(|| Ok(true), std::time::Duration::ZERO);
+            }
+            return Ok(());
+        }
         let target = wide(target);
         // SAFETY: a plain call with a live, NUL-ended buffer.
         unsafe {
@@ -520,13 +549,15 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
         }
-        #[cfg(test)]
-        if FAIL_REMOVAL.with(std::cell::Cell::get) {
-            return confirm_removal(|| Ok(true), std::time::Duration::ZERO);
-        }
         // The same target and generic type identify one credential. Confirm absence before
         // clearing the caller's pending removal, without reading the credential blob.
         confirm_removal(|| Ok(credential(&target, |_| ())?.is_some()), std::time::Duration::from_millis(300))
+    }
+
+    /// Whether Credential Manager has the entry, also one of a test.
+    #[cfg(test)]
+    pub(super) fn in_credential_manager(target: &str) -> io::Result<bool> {
+        Ok(credential(&wide(target), |_| ())?.is_some())
     }
 
     pub(super) fn confirm_removal(
@@ -547,11 +578,12 @@ mod imp {
 
 /// For the tests of every crate that reach the credential store.
 ///
-/// On Windows and macOS the store is the user's own (Credential Manager, the login Keychain),
-/// whatever `Roots` says. So a test saves through a [`testing::Keys`]: under names made by the
-/// guard, which no other test and no user has (a name of the test's own could be a real
-/// endpoint's, and parallel tests under one name overwrite each other's key), and the guard
-/// removes every entry it made when it drops, also after a panic.
+/// On macOS the store is the user's own login Keychain, whatever `Roots` says; on Windows the
+/// names made here go to a file in the test's own folders instead of Credential Manager. A test
+/// saves through a [`testing::Keys`]: under names made by the guard, which no other test and no
+/// user has (a name of the test's own could be a real endpoint's, and parallel tests under one name
+/// overwrite each other's key), and the guard removes every entry it made when it drops, also after
+/// a panic.
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
     use std::collections::BTreeSet;
@@ -566,6 +598,8 @@ pub mod testing {
         roots: crate::Roots,
         own: String,
         made: Mutex<BTreeSet<String>>,
+        /// Every name given out: a ChatGPT sign-in is saved under it without this guard.
+        named: Mutex<BTreeSet<String>>,
     }
 
     /// The store reads an entry wrongly for as long as this is kept ([`Keys::unreliable_reads`]).
@@ -590,12 +624,14 @@ pub mod testing {
     impl Keys {
         pub fn new(roots: &crate::Roots) -> Self {
             let own = format!("test {} {}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed));
-            Self { roots: roots.clone(), own, made: Mutex::new(BTreeSet::new()) }
+            Self { roots: roots.clone(), own, made: Mutex::default(), named: Mutex::default() }
         }
 
         /// The name of the endpoint `short` stands for in this test.
         pub fn endpoint(&self, short: &str) -> String {
-            format!("{} {short}", self.own)
+            let name = format!("{} {short}", self.own);
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone());
+            name
         }
 
         fn mark(&self, short: &str) -> String {
@@ -671,12 +707,38 @@ pub mod testing {
                 let _ = super::remove_queued(&self.roots, &name);
                 let _ = super::remove_long(&self.roots, &name);
             }
+            for name in std::mem::take(&mut *self.named.lock().unwrap_or_else(|e| e.into_inner())) {
+                let _ = super::remove_long(&self.roots, &crate::config::chatgpt_secret(&name));
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// Asked of Credential Manager itself: a test's key never gets there, and is still found.
+    #[cfg(windows)]
+    #[test]
+    fn a_tests_key_is_not_in_credential_manager() {
+        let t = crate::util::testing::TempDir::new("native-keys-apart");
+        let roots = t.roots();
+        let keys = super::testing::Keys::new(&roots);
+        let sign_in = crate::config::chatgpt_secret(&keys.endpoint("A"));
+        keys.save("A", "sk-one").unwrap();
+        super::save_long(&roots, &sign_in, "tokens").unwrap();
+        assert_eq!(keys.read("A").unwrap().as_deref(), Some("sk-one"));
+        assert_eq!(super::read_long(&roots, &sign_in).unwrap().as_deref(), Some("tokens"));
+        for target in [super::target(&keys.endpoint("A")), super::count(&sign_in)] {
+            assert!(super::imp::of_a_test(&target), "{target}");
+            assert!(!super::imp::in_credential_manager(&target).unwrap(), "{target}");
+        }
+        drop(keys);
+        assert!(super::read_long(&roots, &sign_in).unwrap().is_none(), "the guard removes a sign-in too");
+        for real in ["gateway", "chatgpt/ChatGPT", "test", "test 1", "test 1 2", "test one 2 A", "my test 1 2 A"] {
+            assert!(!super::imp::of_a_test(&super::target(real)), "{real}");
+        }
+    }
+
     thread_local! {
         /// What another process does before a long value is looked at again.
         pub(super) static BEFORE_ANOTHER_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
