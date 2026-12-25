@@ -1,16 +1,12 @@
 //! What stays read-only inside the writable folders on Linux and macOS: what the Write tool
 //! protects, and what Git takes commands from ([`super::git`]).
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 use super::{Sandbox, scan};
 
 /// More would not fit on the command line of the Mac's sandbox.
 const MAX_PLACES: usize = 512;
-const FRESH: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default)]
 pub(super) struct Kept {
@@ -25,25 +21,6 @@ pub(super) struct Kept {
     /// The folders above all these, up to the outermost root; one root inside another is among them.
     /// Moving one away would let a command put another in its place, or change what is in it there.
     pub above: Vec<PathBuf>,
-}
-
-/// The last whole look at a folder. A repository made since is new to Switch, which says so before
-/// Git runs outside ([`super::trust`]).
-static LOOKS: Mutex<Option<HashMap<PathBuf, (Instant, scan::Found)>>> = Mutex::new(None);
-
-fn look(root: &Path) -> Result<scan::Found, String> {
-    let held = || LOOKS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((at, found)) = held().as_ref().and_then(|l| l.get(root))
-        && at.elapsed() < FRESH
-    {
-        return Ok(found.clone());
-    }
-    let found = scan::look(root).map_err(|why| format!("what is protected in it could not be found: {why}"))?;
-    let mut held = held();
-    let looks = held.get_or_insert_default();
-    looks.retain(|_, (at, _)| at.elapsed() < FRESH);
-    looks.insert(root.to_path_buf(), (Instant::now(), found.clone()));
-    Ok(found)
 }
 
 /// The root that `path` is in, the innermost where one is inside another.
@@ -73,7 +50,20 @@ pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
     out.roots = sandbox.guarded_roots();
     let mut places: Vec<PathBuf> = Vec::new();
     for root in &out.roots {
-        let found = look(root)?;
+        // A previous command or another program can have created protected files since
+        // the last launch. No earlier directory listing can authorize this command.
+        let found = scan::look(root).map_err(|why| format!("what is protected in it could not be found: {why}"))?;
+        for bare in found.bare {
+            // A bare repository is its own Git directory. A writable root at or inside
+            // it would grant back access to its metadata.
+            if out.roots.iter().any(|r| r.starts_with(&bare)) {
+                return Err("A bare Git repository cannot be a writable project folder.".into());
+            }
+            let mut dirs = vec![bare.clone()];
+            dirs.extend(super::git::common_of(&bare));
+            let named = super::git::named_by(&bare, &dirs);
+            places.extend(dirs.into_iter().chain(named.hooks).chain(named.config));
+        }
         places.extend(crate::path_policy::PROTECTED_NAMES.iter().map(|name| root.join(name)));
         places.extend(found.git.iter().cloned().chain(found.protected));
         // Those that each repository names, with the root's own: it may have none yet.
