@@ -163,7 +163,6 @@ pub(crate) struct Read {
     panel: layout::Panel,
     targets: std::cell::RefCell<removal::Targets>,
     pending_search_keys: Vec<(String, bool)>,
-    browse_installed: bool,
     pub(super) endpoint_slots: HashMap<String, usize>,
     pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
@@ -760,14 +759,7 @@ fn mcp_rows(st: &AppState) -> Vec<Row> {
 /// Chrome and Firefox through OpenCode Browse (roadmap M4 A6): a switch while Browse is installed,
 /// a line saying how to get it while it is not. Switch never installs it.
 fn browser_row(st: &AppState) -> Row {
-    browser_status(st, browse_command(st).is_some())
-}
-
-fn browser_row_cached(st: &AppState) -> Row {
-    browser_status(st, st.native_page.browse_installed)
-}
-
-fn browser_status(st: &AppState, installed: bool) -> Row {
+    let installed = st.native_page.files.browse.is_some();
     let on = st.config.native_agent.mcp.iter().any(|s| s.enabled && claude_switch_core::config::is_browse(s));
     let found = installed || st.config.native_agent.mcp.iter().any(claude_switch_core::config::is_browse);
     if found {
@@ -778,16 +770,10 @@ fn browser_status(st: &AppState, installed: bool) -> Row {
     }
 }
 
-/// Where Browse is on this computer, if it is.
-fn browse_command(st: &AppState) -> Option<std::path::PathBuf> {
-    let crate::source::Source::Real(roots) = &st.source else { return None };
-    claude_switch_core::config::find_browse(&roots.home, std::env::var_os("PATH").as_deref())
-}
-
 /// The browser switch: on enables Browse's entry, adding it when the list has none; off turns
 /// every Browse entry off and keeps it.
 fn set_browser(st: &mut AppState, on: bool) {
-    let found = browse_command(st);
+    let found = st.native_page.files.browse.as_deref();
     let servers = &mut st.config.native_agent.mcp;
     let mut any = false;
     for s in servers.iter_mut().filter(|s| claude_switch_core::config::is_browse(s)) {
@@ -797,7 +783,7 @@ fn set_browser(st: &mut AppState, on: bool) {
     }
     if on && !any {
         let Some(command) = found else { return };
-        let mut entry = claude_switch_core::config::browse_server(&command);
+        let mut entry = claude_switch_core::config::browse_server(command);
         if servers.iter().any(|s| s.name == entry.name) {
             entry.name = "browser".into();
             servers.retain(|s| s.name != entry.name);
@@ -1247,13 +1233,10 @@ fn outside_rule_rows_for(outside: &[claude_switch_core::config::NativeOutsideRul
     rows
 }
 
-/// Reads which endpoints have a saved key (the page is opening), and looks at the instructions
-/// part's files in the background.
+/// Reads which endpoints have a saved key when opening the page.
 pub(super) fn load(st: &mut AppState) {
-    st.native_page.browse_installed = browse_command(st).is_some();
     sync_endpoint_rows(st);
     key_jobs::load(st);
-    native_instructions::load(st);
 }
 
 /// A change or a press on the page. After one that changed the endpoints, the open native tabs'
@@ -1766,6 +1749,7 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         match job.take() {
             Some(Ok(confirmed)) => {
                 st.native_page.signed_in.remove(&name);
+                super::refresh_search(st);
                 if !confirmed {
                     unconfirmed(st);
                 }
@@ -1921,6 +1905,7 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
                 unconfirmed(st);
             }
             st.native_page.signed_in.insert(name.clone(), Ok(stored.email));
+            super::refresh_search(st);
             st.bump_native_endpoint_generation(&name);
             // Its models next, read with the new sign-in.
             if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
