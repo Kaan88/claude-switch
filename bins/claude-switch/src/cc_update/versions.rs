@@ -56,7 +56,7 @@ impl AppState {
             "A tab runs an unchecked Claude Code",
             format!(
                 "A tab runs Claude Code {newer}, newer than {newest}, the newest version the compatibility check \
-                 passed: Chat may misread its screens. Settings › Claude Code › Updates can switch Claude Code's own \
+                 passed: Chat may misread its screens. Settings › Claude tabs › Updates can switch Claude Code's own \
                  updates off."
             ),
         );
@@ -102,7 +102,7 @@ impl AppState {
             format!(
                 "Claude Code {version} {why}, so Switch's screens were not checked against it: Chat may misread \
                  them. Nothing is blocked: the update to the newest tested version is off in Settings › \
-                 Claude Code › Updates. This is said once for this version."
+                 Claude tabs › Updates. This is said once for this version."
             ),
         );
         true

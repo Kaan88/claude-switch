@@ -211,6 +211,7 @@ fn endpoint(url: &str) -> Endpoint {
             id: "sonnet".into(),
             window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         cold_minutes: None,
@@ -233,6 +234,20 @@ fn without_an_endpoint_the_menu_entry_opens_the_settings_page() {
     assert!(matches!(&st.dialog, Some(crate::dialogs::Dialog::Settings(_))));
     assert_eq!(st.settings_category, Some(crate::dialogs::NATIVE_AGENT));
     assert!(st.info.is_some());
+}
+
+#[test]
+fn new_chat_subagent_limit_is_taken_only_at_open() {
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint("http://localhost:8080")];
+    let dir = folder("default-subagents");
+    let first = st.open_native_agent_tab(&dir, None, None).unwrap();
+    opened(&mut st, first);
+    st.config.native_agent.subagent_limit = Some(10);
+    let second = st.open_native_agent_tab(&dir, None, None).unwrap();
+    opened(&mut st, second);
+    assert_eq!(live_session(&st, first).subagent_limit(), 4);
+    assert_eq!(live_session(&st, second).subagent_limit(), 10);
 }
 
 #[test]
@@ -804,6 +819,7 @@ fn a_repaired_tool_result_allows_switching_compacting_and_handover_even_after_re
             id: "haiku".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         });
         st.switch_native_model(id, ModelRef { provider, id: "haiku".into(), variant: None }).unwrap();
@@ -1407,6 +1423,18 @@ fn always_is_kept_for_the_folder_and_reaches_its_other_tabs() {
     };
     assert_eq!(st.config.native_agent.rules, vec![rule]);
     assert!(allows(&st, b, "Bash", &build), "the other tab in the folder has it");
+    // A saved web search rule is not one for WebResearch, nor the other way round.
+    let query = serde_json::json!({"query": "rust"});
+    let web = |st: &AppState| (allows(st, b, "WebSearch", &query), allows(st, b, "WebResearch", &query));
+    for (kind, then) in [(NativeRuleKind::WebSearch, (true, false)), (NativeRuleKind::WebResearch, (true, true))] {
+        let any = vec![("*".into(), NativeCommandMatch::Prefix)];
+        st.native_lives[&a].meter.always.lock().unwrap().push((kind, any, None));
+        st.check_native_points(Instant::now());
+        assert_eq!(web(&st), then, "{kind:?}");
+    }
+    st.config.native_agent.rules.retain(|r| r.kind != NativeRuleKind::WebSearch);
+    st.sync_native_rules(RulesFrom::Settings);
+    assert_eq!(web(&st), (false, true));
     let elsewhere = folder("always-elsewhere");
     let c = st.open_native_agent_tab(&elsewhere, None, None).unwrap();
     st.set_native_mode(c, NativeMode::Ask);
@@ -1562,6 +1590,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
         id: "opus".into(),
         window: Default::default(),
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     st.config.native_agent.endpoints = vec![endpoint.clone()];
@@ -1663,6 +1692,11 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
     HeldOpen { st, id, fake, port, release, woken, pick, _scratch: scratch }
 }
 
+// Stop on the drain that consumes the pick. The next one can already stage a handover.
+fn wait_for_pick(st: &mut AppState, id: u64) {
+    wait(st, "pending model choice resolved", |st| picked(st, id).is_none());
+}
+
 fn choose_while_opening(fail_first: bool) {
     use crate::opencode_chat::types::{Command, LinkState};
     let mut tab = held_open(fail_first, false);
@@ -1696,7 +1730,7 @@ fn choose_while_opening(fail_first: bool) {
         tab.release.send(2).unwrap();
         tab.woken.recv_timeout(Duration::from_secs(5)).unwrap();
     }
-    st.drain_opencode_chats(now);
+    wait_for_pick(st, id);
     st.drain_opencode_chats(now);
     assert!(meter.switch.lock().unwrap().is_none());
     assert!(st.info.is_none());
@@ -1705,6 +1739,7 @@ fn choose_while_opening(fail_first: bool) {
     let current = &st.native_lives[&id].meter;
     *current.switch.lock().unwrap() = Some(ModelRef { id: "removed model".into(), ..tab.pick.clone() });
     st.check_native_points(now);
+    wait_for_pick(st, id);
     assert_eq!(st.info.take().unwrap().title(), "The model was not changed");
     st.check_native_points(now);
     assert!(st.info.is_none());
@@ -1720,7 +1755,7 @@ fn a_startup_model_choice_runs_before_the_handover_is_staged() {
     tab.pick_model();
     tab.finish_opening(1);
     let now = Instant::now();
-    tab.st.drain_opencode_chats(now);
+    wait_for_pick(&mut tab.st, tab.id);
     let state = tab.st.tabs.get(tab.id).unwrap();
     assert_eq!(state.native.as_ref().unwrap().model, "opus");
     let pane = state.opencode_chat.as_ref().unwrap();
@@ -1848,8 +1883,11 @@ fn startup_only_defers_the_drain_when_the_pending_model_can_switch() {
                     assert_eq!(meter.switch.lock().unwrap().is_some(), pending, "{case:?}");
                 } else {
                     tab.st.drain_opencode_chats(Instant::now());
-                    let state = tab.st.tabs.get(tab.id).unwrap();
                     let switches_now = pending && activity == "idle";
+                    if switches_now {
+                        wait_for_pick(&mut tab.st, tab.id);
+                    }
+                    let state = tab.st.tabs.get(tab.id).unwrap();
                     assert_eq!(
                         state.native.as_ref().unwrap().model,
                         if switches_now { "opus" } else { "sonnet" },
@@ -1901,6 +1939,7 @@ fn restored_held_messages_survive_model_pick_while_reopened_tab_connects() {
         id: "opus".into(),
         window: Default::default(),
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     st.config.native_agent.endpoints = vec![ep.clone()];
@@ -1949,7 +1988,7 @@ fn a_startup_model_choice_keeps_the_instruction_notice_in_the_transcript() {
     tab.finish_opening(1);
     let original_file = old.session().unwrap().history_file().unwrap();
     let now = Instant::now();
-    tab.st.drain_opencode_chats(now);
+    wait_for_pick(&mut tab.st, tab.id);
     let file = tab.st.native_session(tab.id).unwrap().history_file().unwrap();
     assert!(original_file.told_keys().is_empty(), "the original pane never told the notice");
     assert!(old.instruction_notices().is_empty());
@@ -2002,6 +2041,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
             id: "sonnet".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         cold_minutes: None,
@@ -2171,11 +2211,119 @@ fn an_mcp_approval_queued_with_a_model_choice_survives_opening() {
     assert_eq!(meter.allow_mcp.lock().unwrap().len(), 1);
 
     tab.finish_opening(1);
-    tab.st.drain_opencode_chats(Instant::now());
+    wait_for_pick(&mut tab.st, tab.id);
     tab.st.drain_opencode_chats(Instant::now());
     assert!(tab.st.native_session(tab.id).unwrap().mcp().iter().any(|server| server.name == "fixture"));
     assert_eq!(tab.st.tabs.get(tab.id).unwrap().native.as_ref().unwrap().model, "opus");
     assert!(tab.st.info.is_none());
+}
+
+#[test]
+fn endpoint_picture_reports_override_the_catalogue_only_for_that_endpoint() {
+    use claude_switch_agent::probe::{Listed, ModelRead};
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    let original = endpoint("https://first.example");
+    let mut other = endpoint("https://second.example");
+    other.name = "Other".into();
+    other.models[0].image_input = Some(true);
+    st.config.native_agent.endpoints = vec![original, other];
+    let read = |report, fallback| ModelRead {
+        models: vec![
+            Listed {
+                id: "sonnet".into(),
+                window: None,
+                live_window: false,
+                efforts: vec![],
+                default_effort: None,
+                image_input: report,
+            },
+            Listed {
+                id: "unknown".into(),
+                window: None,
+                live_window: false,
+                efforts: vec![],
+                default_effort: None,
+                image_input: None,
+            },
+        ],
+        base_windows: Default::default(),
+        fallback,
+    };
+    crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read(Some(false), false));
+    let listed = st.native_models();
+    let mut status = crate::opencode_chat::types::Status {
+        models: listed.iter().map(|(_, _, m)| m.clone()).collect(),
+        ..Default::default()
+    };
+    status.models[0].images = Some(true);
+    crate::native_chat::apply_models_to_status(&mut status, &listed, None);
+    assert_eq!(status.models.iter().map(|m| m.images).collect::<Vec<_>>(), [Some(false), None, Some(true)]);
+    let endpoints = &st.config.native_agent.endpoints;
+    let config = agent_config(&endpoints[0], String::new(), "unknown");
+    assert_eq!(config.model_images.get("sonnet"), Some(&false));
+    assert!(!config.model_images.contains_key("unknown"));
+    assert_eq!(agent_config(&endpoints[1], String::new(), "sonnet").model_images.get("sonnet"), Some(&true));
+    crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read(None, true));
+    assert_eq!(st.native_models()[0].2.images, Some(false));
+    crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read(None, false));
+    assert_eq!(st.native_models()[0].2.images, None);
+    crate::native_chat::apply_models_to_status(&mut status, &st.native_models(), None);
+    assert_eq!(status.models[0].images, None, "discard the previous gateway report");
+    let m = &status.models[0];
+    status.catalogue_images.insert((m.provider.clone(), m.id.clone()), true);
+    crate::native_chat::apply_models_to_status(&mut status, &st.native_models(), None);
+    assert_eq!(status.models[0].images, Some(true), "reuse the catalogue result");
+}
+
+#[test]
+fn open_tabs_follow_picture_reports_only_from_their_own_endpoint() {
+    let model = FakeModel::start(Vec::new());
+    let (mut st, id, _) = tab_with_endpoint("live-images", endpoint(&model.url));
+    let session = st.native_session(id).unwrap();
+    for supported in [true, false] {
+        st.config.native_agent.endpoints[0].models[0].image_input = Some(supported);
+        st.sync_open_native_models();
+        assert_eq!(session.supports_images(), supported);
+    }
+    st.config.native_agent.endpoints[0].base_url = "https://other.example".into();
+    st.config.native_agent.endpoints[0].models[0].image_input = Some(true);
+    st.sync_open_native_models();
+    assert!(!session.supports_images());
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn a_cancelled_picker_read_cannot_apply_a_stale_choice_or_lose_a_new_draft() {
+    let model = FakeModel::start(Vec::new());
+    let mut ep = endpoint(&model.url);
+    for id in ["opus", "haiku"] {
+        ep.models.push(NativeModel { id: id.into(), ..Default::default() });
+    }
+    let (mut st, id, _) = tab_with_endpoint("cancel-picker-read", ep);
+    let original = live_session(&st, id);
+    let pick = |st: &mut AppState, name: &str| {
+        st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider: "Claude".into(),
+            id: name.into(),
+            variant: None,
+        });
+    };
+    pick(&mut st, "opus");
+    st.switch_native_models();
+    assert_eq!(picked(&st, id).as_deref(), Some("opus"));
+    let draft = "Typed after starting the history read";
+    st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().paste(Instant::now(), draft, None);
+    pick(&mut st, "sonnet");
+    st.drain_opencode_chats(Instant::now());
+    assert!(picked(&st, id).is_none());
+    assert!(Arc::ptr_eq(&original, &live_session(&st, id)));
+    original.writer_status().unwrap();
+    pick(&mut st, "haiku");
+    wait_for_pick(&mut st, id);
+    let tab = st.tabs.get(id).unwrap();
+    assert_eq!(tab.native.as_ref().unwrap().model, "haiku");
+    assert_eq!(tab.opencode_chat.as_ref().unwrap().draft().unwrap().prompt.full, draft);
+    assert!(model.model_requests().is_empty());
 }
 
 #[test]
@@ -2187,6 +2335,7 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
         id: "opus".into(),
         window: Default::default(),
         efforts: vec!["high".into(), "max".into()],
+        image_input: None,
         default_effort: Some("high".into()),
     });
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
@@ -2205,7 +2354,7 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     st.native_lives[&id].meter.idle.store(true, Ordering::Relaxed);
     let (_call_id, finish_job) = st.native_session(id).unwrap().fake_worker_cancellable("picker_job");
     // As on each wake: the events are read, then the change is looked at.
-    st.drain_opencode_chats(Instant::now());
+    wait_for_pick(&mut st, id);
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
     finish_job();
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
@@ -2277,6 +2426,7 @@ fn a_side_question_survives_a_native_tab_model_switch() {
         id: "opus".into(),
         window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
@@ -2835,6 +2985,7 @@ fn goal_tab_with_two_models(name: &str) -> (AppState, u64, FakeModel) {
         id: "opus".into(),
         window: Default::default(),
         efforts: vec![],
+        image_input: None,
         default_effort: None,
     });
     (st, id, model)
@@ -3201,6 +3352,7 @@ fn native_goal_switch_precedes_the_next_round() {
         id: "opus".into(),
         window: Default::default(),
         efforts: vec![],
+        image_input: None,
         default_effort: None,
     });
     st.set_goal(Instant::now(), id, "work");
@@ -3297,10 +3449,10 @@ fn a_tab_moved_to_another_endpoint_keeps_its_tokens_and_idle_time_and_waits_that
     pick(&mut st, b, "Claude long");
     pick(&mut st, c, "Claude small");
     st.check_native_points(since + minutes(20));
-    // Finish the asynchronous credential lookups before checking the new
+    // Finish history reads and asynchronous credential lookups before checking the new
     // panes. Leave their first drain and compaction decisions below.
     let deadline = Instant::now() + Duration::from_secs(30);
-    while [a, b, c].iter().any(|id| st.native_lives[id].meter.switch_key.lock().unwrap().is_some()) {
+    while [a, b, c].iter().any(|id| picked(&st, *id).is_some()) {
         assert!(Instant::now() < deadline, "credential check did not finish");
         std::thread::sleep(Duration::from_millis(10));
         st.switch_native_models();
@@ -4262,6 +4414,87 @@ fn settings_search_and_mcp_changes_apply_to_open_native_tab_on_next_request() {
     assert_eq!(j2["system"].to_string(), s1, "unchanged settings must keep the system prompt identical");
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn saved_brave_key_reaches_a_new_direct_tab_after_restart() {
+    use claude_switch_core::config::{SearchKind, SearchProvider};
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let scratch = crate::testing::Scratch::created("cs-search-restart");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = claude_switch_core::config::search_secret("Brave");
+    claude_switch_core::secret::save_at(&roots, &name, None, "saved-test-key").unwrap();
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.source = Source::Real(roots);
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    st.config.native_agent.search.push(SearchProvider {
+        name: "Brave".into(),
+        kind: SearchKind::Brave,
+        ..Default::default()
+    });
+    assert!(st.search_key_cache.is_none());
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    wait(&mut st, "saved search credential", |st| {
+        st.native_lives[&id].meter.idle.load(Ordering::Relaxed)
+            && st.search_key_cache.as_ref().is_some_and(|keys| keys.contains_key(&name))
+    });
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Search").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+    seed_turn(&mut st, id, "one");
+    assert!(model.model_requests()[0].json()["tools"].to_string().contains("WebResearch"));
+}
+
+#[test]
+fn a_secondary_brave_key_adds_and_removes_research_on_the_open_tab() {
+    use claude_switch_core::config::{SearchKind, SearchProvider};
+
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["first"], &[], Tokens::default()),
+        fake::anthropic_turn(&["second"], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_endpoint("live-research", endpoint(&model.url));
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Live research").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+    for (name, kind) in [("Home", SearchKind::SearXng), ("Brave", SearchKind::Brave)] {
+        st.config.native_agent.search.push(SearchProvider {
+            name: name.into(),
+            kind,
+            base_url: "http://127.0.0.1:9".into(),
+            key_env: None,
+        });
+    }
+    let name = claude_switch_core::config::search_secret("Brave");
+    for (i, key) in [Some("live-brave-test"), None].into_iter().enumerate() {
+        st.search_key_changed(&name, key);
+        // A late credential read must not overwrite either a replacement or a removal.
+        let stale = key.is_none().then(|| claude_switch_agent::Secret::new("stale".to_owned()));
+        st.merge_search_keys([(name.clone(), stale)].into_iter().collect());
+        st.sync_native_search();
+        seed_turn(&mut st, id, if i == 0 { "one" } else { "two" });
+        let request = model.model_requests()[i].json();
+        let tools = request["tools"].to_string();
+        assert!(tools.contains("\"WebSearch\""));
+        assert_eq!(tools.contains("\"WebResearch\""), key.is_some());
+        assert!(!request.to_string().contains("live-brave-test"));
+    }
+}
+
+#[test]
+fn a_key_read_before_its_provider_was_removed_does_not_come_back() {
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    let name = claude_switch_core::config::search_secret("Brave");
+    let old = || Some(claude_switch_agent::Secret::new("removed-key".to_owned()));
+    // Removed while the first tab's worker still reads the keys, and once more after it.
+    st.search_key_gone(&name);
+    st.merge_search_keys([(name.clone(), old())].into_iter().collect());
+    assert!(st.search_key_cache.as_ref().unwrap()[&name].is_none());
+    st.search_key_cache.as_mut().unwrap().insert(name.clone(), old());
+    st.search_key_gone(&name);
+    assert!(st.search_key_cache.as_ref().unwrap()[&name].is_none());
+}
+
 #[test]
 fn changed_mcp_server_loses_quiet_approval_and_pending_search_keeps_offered_provider() {
     use claude_switch_agent::tools::{SearchKind, SearchProvider};
@@ -4737,7 +4970,14 @@ fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
     };
     assert!(meter.session().is_none());
     meter.update_mcp(vec![spec], Vec::new());
-    meter.update_search(Some(searx.clone()));
+    let brave = SearchProvider {
+        name: "Brave".into(),
+        kind: SearchKind::Brave,
+        base_url: "http://127.0.0.1:9".into(),
+        key: Some(Secret::new("opening-research-key")),
+    };
+    meter.update_search((Some(searx.clone()), vec![brave]));
+    meter.update_model_images(HashMap::from([("claude-sonnet-4-5".into(), false)]));
 
     let mut cfg = Config::new(Format::Anthropic, &model_open.url, Secret::new("k"), "claude-sonnet-4-5");
     cfg.system_prompt = "Test.".into();
@@ -4750,6 +4990,7 @@ fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
         Arc::new(|| {}),
     );
     let published = meter.session().expect("NativePort must publish session");
+    assert!(!published.supports_images());
     assert_eq!(published.mcp().len(), 1);
     assert_eq!(published.mcp()[0].name, "pending_demo");
     published.send("hello");
@@ -4760,6 +5001,7 @@ fn opening_tab_and_running_subagent_take_live_tool_changes_on_next_request() {
     }
     let tools_json = model_open.model_requests()[0].json()["tools"].to_string();
     assert!(tools_json.contains("\"WebSearch\""), "opening tab must get WebSearch queued during startup: {tools_json}");
+    assert!(tools_json.contains("\"WebResearch\""), "opening tab must get Brave queued during startup");
 
     // Part B: An already-running subagent picks up a live WebSearch change on its next request.
     let model_sub = FakeModel::start(vec![
@@ -4831,6 +5073,7 @@ fn model_switch_succeeds_while_background_call_runs_and_new_model_receives_compl
         id: "opus".into(),
         window: Default::default(),
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     let (mut st, id, _) = tab_with_endpoint("switch-with-bg", ep);
@@ -4897,12 +5140,14 @@ fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
             id: "claude-sonnet-4-5".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         },
         NativeModel {
             id: "claude-opus-4-6".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         },
     ];
@@ -5292,6 +5537,7 @@ fn model_switch_during_inflight_goal_review_keeps_valid_review_without_duplicate
         id: "opus".into(),
         window: Default::default(),
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     let (mut st, id, _) = tab_with_endpoint("goal-switch-review", ep);
@@ -5428,6 +5674,7 @@ fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_mod
         id: "opus".into(),
         window: Default::default(),
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     let (mut st, id, _) = tab_with_endpoint("switch-mcp-call", ep);
@@ -5477,6 +5724,7 @@ fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_mod
     }
     st.drain_opencode_chats(now);
     st.check_native_points(now);
+    wait_for_pick(&mut st, id);
     assert_eq!(
         st.tabs.get(id).unwrap().native.as_ref().unwrap().model,
         "opus",
@@ -5764,6 +6012,7 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
             id: "claude-sonnet-4-5".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(1_000_000), ..Default::default() },
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -5913,6 +6162,7 @@ fn renamed_folder_with_same_identity_asks_again_for_project_mcp_on_both_open_pat
             id: "claude-sonnet-4-5".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()

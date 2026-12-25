@@ -60,6 +60,16 @@ impl Rules {
             if !needs_check(shell, command) {
                 continue;
             }
+            // Ordinary cleanup in a script stays under the OS sandbox. Keep the
+            // stricter checks for every operand if any removal is forced.
+            if shell == Shell::Bash
+                && analysis.dangerous.is_none()
+                && command.words.first().is_some_and(|w| program_name(w) == "rm")
+                && (index > 0 || command.raw_words.iter().any(|word| word.contains('$')))
+            {
+                deletes += 1;
+                continue;
+            }
             // An earlier program could have replaced even an absolute path with a link.
             // Allow only simple checks, changes of directory and other checked removals.
             if analysis.commands[..index].iter().any(|earlier| {
@@ -494,6 +504,17 @@ mod tests {
         ] {
             assert!(asks(&rules, &cwd, Shell::Bash, script), "{script}");
         }
+    }
+
+    #[test]
+    fn sandboxed_plain_cleanup_after_a_build_does_not_ask() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let rules = sandbox_mode();
+        for command in ["cargo build && rm output", "file=output; rm \"$file\""] {
+            assert!(!asks(&rules, dir.path(), Shell::Bash, command), "{command}");
+        }
+        assert!(asks(&rules, dir.path(), Shell::Bash, "cargo build && rm -f ../outside"));
     }
 
     #[test]

@@ -387,7 +387,9 @@ fn unknown_window(config: &Config, fixed: u64) -> Option<String> {
         return None;
     }
     let set = match &config.endpoint_name {
-        Some(name) => format!("Type it in Settings › Native agent, under {name}, in the field {}", config.model),
+        Some(name) => {
+            format!("Type it in Settings › Native tabs › Models, under {name}, in the field {}", config.model)
+        }
         None => "Give it with --context-window".to_owned(),
     };
     Some(format!(
@@ -630,7 +632,7 @@ mod tests {
             assert!(why.contains(part), "{part}: {why}");
         }
         config.endpoint_name = Some("Gateway".into());
-        assert!(unknown_window(&config, 30_300).unwrap().contains("Settings › Native agent, under Gateway"));
+        assert!(unknown_window(&config, 30_300).unwrap().contains("Settings › Native tabs › Models, under Gateway"));
         config.context_window = Some(64_000);
         assert_eq!(unknown_window(&config, 30_300), None, "a window the user set is the user's");
     }

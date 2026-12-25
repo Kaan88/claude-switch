@@ -743,7 +743,7 @@ fn a_tab_is_warned_once_before_a_turn_in_an_assumed_window_too_small() {
     let warned = at(|e| matches!(e, Event::Warning(_))).expect("a warning");
     assert!(warned < at(|e| matches!(e, Event::Text { .. })).unwrap());
     let Event::Warning(why) = &events[warned] else { unreachable!() };
-    assert!(why.contains("sonnet") && why.contains("Settings › Native agent, under Gateway"), "{why}");
+    assert!(why.contains("sonnet") && why.contains("Settings › Native tabs › Models, under Gateway"), "{why}");
     assert!(matches!(events.last(), Some(Event::Idle(End::Done))), "the tab still answers");
     s.send("two");
     assert!(!idle(&s, &rx).iter().any(|e| matches!(e, Event::Warning(_))), "once is enough");

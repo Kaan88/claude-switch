@@ -516,6 +516,7 @@ pub enum NativeScope {
     Mcp { server: String, tool: String },
     WebFetch { domain: String },
     WebSearch,
+    WebResearch,
     OutsideFolder { folder: String, display: String },
 }
 /// What a command card's choices cover, as the session will match it.
@@ -546,6 +547,9 @@ pub struct PermissionAsk {
     pub action: String,
     /// What it wants to touch, whole: never shortened without saying so.
     pub resources: Vec<String>,
+    /// Masked proposed changes and arguments for the local card. Keep file contents
+    /// separate from the resource names that notifications and the phone show.
+    pub preview: std::sync::Arc<Vec<String>>,
     /// What "Always" would allow from now on in this project. Empty: there is no Always.
     pub save: Vec<String>,
     pub for_session: bool,
@@ -602,7 +606,7 @@ pub struct FormAsk {
     pub title: String,
     pub description: String,
     /// None: a form this chat cannot show (other field types, conditions, sign-ins, secrets). The
-    /// pane says so and offers the terminal.
+    /// pane says so and lets the user dismiss it.
     pub fields: Option<Vec<Field>>,
 }
 
@@ -758,6 +762,8 @@ pub struct Status {
     pub(crate) native_handover_writing: bool,
     /// A summary is being written, a handover's or a compaction's.
     pub(crate) native_writing: bool,
+    /// Picture support returned by catalogue lookups only, never by gateway reports.
+    pub(crate) catalogue_images: std::collections::HashMap<(String, String), bool>,
     /// The tab's current model is no longer listed on its endpoint.
     pub(crate) native_model_unlisted: bool,
     /// Small note shown in the model picker when a background refresh failed.
@@ -769,6 +775,8 @@ pub struct Status {
     pub(crate) ask_deadlines: Vec<AskDeadline>,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
+    /// Last text block of a stored reply with no pending tool request.
+    pub native_answers: std::sync::Arc<std::collections::BTreeMap<ItemId, String>>,
     pub link: LinkState,
     pub run: RunState,
     /// Present while a failed model request is being retried.
@@ -796,6 +804,8 @@ pub struct Status {
     /// A "Stop and send now" is on its way: the step is being cut off so that the waiting
     /// messages go in as the next turn.
     pub sending_now: bool,
+    /// A native step can keep its command or subagent running while reading a queued message.
+    pub can_move_foreground: bool,
     /// Oldest first; the pane shows the first and how many wait.
     pub asks: Vec<Ask>,
     pub answers: AnswerProgress,
@@ -941,6 +951,17 @@ pub enum Command {
         id: String,
     },
     Stop,
+    /// Native only. Keep the current work running and send the waiting message between steps.
+    MoveForeground {
+        id: String,
+    },
+    /// Native only. Stop this subagent and leave its siblings running.
+    StopChild(String),
+    /// Native only. Deliver to this subagent between steps.
+    MessageChild {
+        id: String,
+        text: String,
+    },
     /// "Stop and send now" on queued message `id`: cuts off the current step as Stop does, and
     /// OpenCode then starts the next turn with every waiting message. OpenCode has no way to hand
     /// a message to a step that is still running (Claude Code's `chat:sendNow`). For a message held

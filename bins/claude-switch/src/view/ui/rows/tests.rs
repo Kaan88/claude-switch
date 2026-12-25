@@ -22,7 +22,7 @@ fn review_newest_answer_keeps_its_footer_while_the_next_prompt_waits() {
             }),
         ),
     ]);
-    assert_eq!(answer_actions(&items).1, Some(id(1)));
+    assert_eq!(newest_answer(&items), Some(id(1)));
 }
 
 #[test]
@@ -1054,9 +1054,9 @@ fn the_typed_text_is_what_stands_around_the_pastes() {
     assert_eq!(typed_text("abc", &one(std::ops::Range { start: 2, end: 1 })), "abc");
 }
 
-fn compact_titles(items: Vec<Item>) -> Vec<String> {
+fn native_titles(items: Vec<Item>) -> Vec<String> {
     let mut model = Model::in_memory();
-    model.compact = Some(Default::default());
+    model.native_children = Some(Default::default());
     model.set_items(items.into_iter().enumerate().map(|(i, item)| (id(i as u64), item)));
     let open = BTreeSet::new();
     let tools = BTreeSet::new();
@@ -1080,28 +1080,28 @@ fn compact_titles(items: Vec<Item>) -> Vec<String> {
     rows.list.into_iter().map(|r| r.title).collect()
 }
 #[test]
-fn compact_recorded_error_and_interrupt_remain_visible() {
+fn native_recorded_error_and_interrupt_remain_visible() {
     let items = [(NoticeKind::ApiError, "Rate limit reached"), (NoticeKind::Interrupted, "Stopped")]
         .map(|(kind, text)| item(ItemKind::Notice { kind, text: text.into() }))
         .to_vec();
-    let titles = compact_titles(items);
+    let titles = native_titles(items);
     for name in ["API error", "Interrupted"] {
         assert!(titles.iter().any(|s| s == name), "{titles:?}");
     }
 }
 #[test]
-fn compact_counts_distinct_edits_and_live_commands() {
+fn native_runs_name_the_active_command() {
     let mut edit = tool("Edit", ToolState::Ok, None);
     if let ItemKind::Tool { file_path, .. } = &mut edit.kind {
         *file_path = Some("src/mod.rs".into());
     }
     assert_eq!(
-        compact_titles(vec![
+        native_titles(vec![
             edit.clone(),
             edit,
             tool("Bash", ToolState::Ok, None),
             tool("Bash", ToolState::Running, None)
         ]),
-        ["Edited mod.rs · Ran 1 command · Running 1 command"]
+        ["Running"]
     );
 }

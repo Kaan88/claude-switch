@@ -32,6 +32,7 @@ pub mod question;
 mod read;
 pub(crate) mod read_media;
 pub(crate) mod recall;
+pub mod research;
 pub(crate) mod sandbox_budget;
 pub mod search;
 pub mod shells;
@@ -45,6 +46,7 @@ pub use glob::Glob;
 pub use grep::Grep;
 pub use loads::{Folders, Open, Text};
 pub use read::Read;
+pub use research::WebResearch;
 pub use search::{SearchKind, SearchProvider, WebSearch};
 pub use todo::TodoWrite;
 pub use write::Write;
@@ -100,7 +102,7 @@ pub struct Context {
     pub wake: bool,
     /// Nobody is available to answer approval prompts (headless mode).
     pub unattended: bool,
-    read_images: bool,
+    pub(crate) read_images: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "fake")]
     pdf_test_worker: Option<&'static str>,
     #[cfg(test)]
@@ -191,7 +193,7 @@ impl Context {
             places: Vec::new(),
             wake: false,
             unattended: false,
-            read_images: false,
+            read_images: Arc::default(),
             #[cfg(feature = "fake")]
             pdf_test_worker: None,
             #[cfg(test)]
@@ -266,7 +268,7 @@ impl Context {
         self
     }
 
-    pub(crate) fn with_read_images(mut self, supported: bool) -> Context {
+    pub(crate) fn with_read_images(mut self, supported: Arc<std::sync::atomic::AtomicBool>) -> Context {
         self.read_images = supported;
         self
     }
@@ -687,6 +689,15 @@ pub trait Handler: Send + Sync {
     fn schema(&self) -> Value;
     fn call(&self, cx: &Context, input: &JsonObject) -> Output;
 
+    fn call_cancellable(
+        &self,
+        cx: &Context,
+        input: &JsonObject,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Output {
+        self.call(cx, input)
+    }
+
     fn content(&self, cx: &Context, input: &JsonObject) -> std::result::Result<Vec<ContentBlock>, String> {
         self.call(cx, input).map(|text| vec![ContentBlock::text(text)])
     }
@@ -701,11 +712,19 @@ pub trait Handler: Send + Sync {
     }
 }
 
-#[derive(Clone)]
+type SearchHandler = (Arc<dyn Handler>, std::sync::Weak<()>);
+
 struct ActiveSearch {
-    provider: search::SearchProvider,
-    tool: Tool,
-    handler: Arc<dyn Handler>,
+    provider: SearchProvider,
+    more: Vec<SearchProvider>,
+    generation: Arc<()>,
+    handlers: Vec<Arc<dyn Handler>>,
+}
+
+impl ActiveSearch {
+    fn generation(&self) -> std::sync::Weak<()> {
+        Arc::downgrade(&self.generation)
+    }
 }
 
 /// Versioned snapshot of the live-reconfigurable tools (MCP servers and WebSearch) offered to the
@@ -714,7 +733,7 @@ struct ActiveSearch {
 struct OfferedSnapshot {
     version: u64,
     mcp: Vec<crate::mcp::OfferedServer>,
-    search: Option<ActiveSearch>,
+    search: std::sync::Weak<()>,
 }
 
 /// Identity of the specific MCP server and tool offered to the model for one tool call.
@@ -730,8 +749,9 @@ pub struct McpOffer {
 
 #[derive(Clone)]
 enum BoundCall {
-    Mcp(Option<(crate::mcp::OfferedServer, String)>),
-    Search(Option<ActiveSearch>),
+    Mcp(Option<(Box<crate::mcp::OfferedServer>, String)>),
+    Search(String, std::sync::Weak<()>),
+    UnkeyedSearch(Arc<dyn Handler>),
 }
 
 /// The tools as an oi-kit tool provider.
@@ -766,7 +786,7 @@ pub struct Tools {
 }
 
 /// The tools that change something, and so ask first (docs/NATIVE-AGENT-PLAN.md, section 5).
-pub const ASKING: [&str; 6] = ["Write", "Edit", bash::NAME, question::NAME, fetch::NAME, search::NAME];
+pub const ASKING: [&str; 7] = ["Write", "Edit", bash::NAME, question::NAME, fetch::NAME, search::NAME, research::NAME];
 
 impl Tools {
     pub fn new(cx: Arc<Context>, handlers: Vec<Arc<dyn Handler>>, shell: Option<Vec<String>>) -> Tools {
@@ -868,10 +888,25 @@ impl Tools {
             at,
             Tool::new(
                 crate::subagents::NAME,
-                crate::subagents::description(&config.model, models, agents, self.cx.wake),
+                format!(
+                    "{} Task shares the workflow agent limit and refuses immediately when full.",
+                    crate::subagents::description(&config.model, models, agents, self.cx.wake)
+                ),
                 Arc::new(schema),
             ),
         );
+        let Value::Object(schema) = serde_json::json!({
+            "type": "object",
+            "properties": {"id": {"type":"string"}, "message": {"type":"string"}},
+            "required":["id","message"], "additionalProperties":false
+        }) else {
+            unreachable!()
+        };
+        if self.only.as_ref().is_none_or(|names| names.iter().any(|name| name == "SendMessage")) {
+            self.definitions.push(Tool::new("SendMessage",
+            "Send a message to a running Task by subagent or background ID. It reads it after the current step. This cannot grant permission.",
+            Arc::new(schema)));
+        }
         self.subagents = Some(subagents);
         self
     }
@@ -909,41 +944,55 @@ impl Tools {
         &self.skills
     }
 
-    fn search_allowed(&self) -> bool {
-        self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == search::NAME))
-            && !self.without.iter().any(|n| n == search::NAME)
+    fn search_allowed(&self, name: &str) -> bool {
+        self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == name)) && !self.without.iter().any(|n| n == name)
     }
 
-    /// Adds WebSearch, after WebFetch, when Settings choose a search provider (M5 L9).
-    pub(crate) fn with_search(self, provider: Option<search::SearchProvider>) -> Tools {
-        self.set_search(provider);
+    #[cfg(test)]
+    pub(crate) fn with_search(self, provider: Option<SearchProvider>) -> Tools {
+        self.set_search(provider, &[]);
         self
     }
 
-    /// Updates WebSearch for the next request. Returns `false` when unchanged so the tool list
-    /// stays identical and the prompt cache holds.
-    pub(crate) fn set_search(&self, provider: Option<search::SearchProvider>) -> bool {
-        let provider = provider.filter(|_| self.search_allowed());
+    /// Replace both tools together. Snapshots and waiting calls hold only a weak generation
+    /// marker, so a removed key cannot be kept alive by a card or used after a later update.
+    pub(crate) fn set_search(&self, provider: Option<SearchProvider>, more: &[SearchProvider]) -> bool {
         let mut slot = self.search.lock().unwrap();
-        if slot.as_ref().map(|s| &s.provider) == provider.as_ref() {
+        let Some(provider) = provider else { return slot.take().is_some() };
+        if slot.as_ref().is_some_and(|s| s.provider == provider && s.more == more) {
             return false;
         }
-        *slot = provider.map(|provider| {
-            let handler: Arc<dyn Handler> = Arc::new(search::WebSearch(provider.clone()));
-            let Value::Object(schema) = handler.schema() else { unreachable!("WebSearch schema is an object") };
-            let tool = Tool::new(search::NAME, handler.description(), Arc::new(schema));
-            ActiveSearch { provider, tool, handler }
-        });
+        let plan = search::plan(&provider, more);
+        let generation = Arc::new(());
+        let mut handlers: Vec<Arc<dyn Handler>> = Vec::new();
+        if self.search_allowed(search::NAME) {
+            let mut web = WebSearch::new(provider.clone()).with_fallback(plan.web_fallback);
+            if provider.kind != SearchKind::SearXng || provider.key.is_some() || web.fallback.is_some() {
+                web.generation = Some(Arc::downgrade(&generation));
+            }
+            handlers.push(Arc::new(web));
+        }
+        if let Some((brave, fallback)) = plan.research.filter(|_| self.search_allowed(research::NAME)) {
+            let mut research = WebResearch::new(brave).with_fallback(fallback);
+            research.generation = Some(Arc::downgrade(&generation));
+            handlers.push(Arc::new(research));
+        }
+        if handlers.is_empty() {
+            return slot.take().is_some();
+        }
+        *slot = Some(ActiveSearch { provider, more: more.to_vec(), generation, handlers });
         true
     }
 
     fn base_definitions_with(&self, search: Option<&ActiveSearch>) -> Vec<Tool> {
         let mut all = self.definitions.clone();
-        if self.search_allowed()
-            && let Some(active) = search
-        {
+        if let Some(active) = search {
             let at = all.iter().position(|t| t.name == fetch::NAME).map_or(all.len(), |i| i + 1);
-            all.insert(at, active.tool.clone());
+            let tools = active.handlers.iter().filter(|h| self.search_allowed(h.name())).map(|h| {
+                let Value::Object(schema) = h.schema() else { unreachable!("search schema is an object") };
+                Tool::new(h.name(), h.description(), Arc::new(schema))
+            });
+            all.splice(at..at, tools);
         }
         if let Some(tool) = self.workflow_tool() {
             let at = all.iter().position(|t| t.name == crate::subagents::NAME).map_or(all.len(), |i| i + 1);
@@ -953,8 +1002,38 @@ impl Tools {
     }
 
     pub(crate) fn base_definitions(&self) -> Vec<Tool> {
-        let search = self.search.lock().unwrap().clone();
-        self.base_definitions_with(search.as_ref())
+        self.base_definitions_with(self.search.lock().unwrap().as_ref())
+    }
+
+    fn search_generation(&self, snap: &OfferedSnapshot) -> std::sync::Weak<()> {
+        if snap.version > 0 {
+            snap.search.clone()
+        } else {
+            self.search.lock().unwrap().as_ref().map(ActiveSearch::generation).unwrap_or_default()
+        }
+    }
+
+    fn search_handler(&self, id: &str, name: &str) -> Option<SearchHandler> {
+        let bound = self.bound_calls.lock().unwrap().remove(id);
+        let generation = match bound {
+            Some(BoundCall::UnkeyedSearch(handler)) if name == search::NAME && self.search_allowed(name) => {
+                let slot = self.search.lock().unwrap();
+                return Some((handler, slot.as_ref()?.generation()));
+            }
+            Some(BoundCall::Search(tool, generation)) if tool == name => generation,
+            Some(_) => return None,
+            None => {
+                let snap = self.offered.lock().unwrap().clone();
+                self.search_generation(&snap)
+            }
+        };
+        let slot = self.search.lock().unwrap();
+        let active = slot.as_ref()?;
+        if !self.search_allowed(name) || !generation.ptr_eq(&active.generation()) {
+            return None;
+        }
+        let handler = active.handlers.iter().find(|h| h.name() == name)?;
+        Some((handler.clone(), generation))
     }
 
     /// Binds `call_id` to the exact MCP server or WebSearch provider that was offered to the model
@@ -962,9 +1041,28 @@ impl Tools {
     /// tool, with arguments that only read, whose server spec has NOT changed since it was offered.
     pub(crate) fn bind_and_check_quiet(&self, call_id: &str, call_name: &str, input: Option<&JsonObject>) -> bool {
         let snap = self.offered.lock().unwrap().clone();
-        if call_name == search::NAME {
-            let search = if snap.version > 0 { snap.search } else { self.search.lock().unwrap().clone() };
-            self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Search(search));
+        if matches!(call_name, search::NAME | research::NAME) {
+            let generation = self.search_generation(&snap);
+            // A pending call stays on the server it named when neither it nor its fallback
+            // has a key. Never keep a handler that could retain a removed credential.
+            let unkeyed = {
+                let slot = self.search.lock().unwrap();
+                slot.as_ref()
+                    .filter(|active| {
+                        call_name == search::NAME
+                            && active.provider.kind == SearchKind::SearXng
+                            && active.provider.key.is_none()
+                            && generation.ptr_eq(&active.generation())
+                            && search::plan(&active.provider, &active.more).web_fallback.is_none()
+                    })
+                    .and_then(|active| active.handlers.iter().find(|h| h.name() == call_name))
+                    .cloned()
+            };
+            let bound = match unkeyed {
+                Some(handler) => BoundCall::UnkeyedSearch(handler),
+                None => BoundCall::Search(call_name.to_owned(), generation),
+            };
+            self.bound_calls.lock().unwrap().insert(call_id.to_owned(), bound);
             return false;
         }
         if call_name.starts_with(crate::mcp::PREFIX) {
@@ -983,7 +1081,10 @@ impl Tools {
             let quiet = offered.as_ref().is_some_and(|(s, _)| {
                 s.is_quiet(call_name, input.unwrap_or(&nothing)) && mcp.is_current(s.generation, &s.spec)
             });
-            self.bound_calls.lock().unwrap().insert(call_id.to_owned(), BoundCall::Mcp(offered));
+            self.bound_calls
+                .lock()
+                .unwrap()
+                .insert(call_id.to_owned(), BoundCall::Mcp(offered.map(|(server, tool)| (Box::new(server), tool))));
             return quiet;
         }
         false
@@ -1010,7 +1111,7 @@ impl Tools {
             fingerprint: s.spec.fingerprint(),
             generation: s.generation,
         });
-        map.insert(call_id.to_owned(), BoundCall::Mcp(offered));
+        map.insert(call_id.to_owned(), BoundCall::Mcp(offered.map(|(server, tool)| (Box::new(server), tool))));
         identity
     }
 
@@ -1116,7 +1217,7 @@ impl Tools {
     pub(crate) fn without(mut self, names: &[String]) -> Tools {
         self.definitions.retain(|t| !names.iter().any(|n| *n == t.name));
         self.without = names.to_vec();
-        if !self.search_allowed() {
+        if !self.search_allowed(search::NAME) && !self.search_allowed(research::NAME) {
             *self.search.lock().unwrap() = None;
         }
         self
@@ -1164,11 +1265,14 @@ impl ToolProvider<Loaded> for Tools {
             // first of its tools as listed is held back.
             mcp.start().await;
         }
-        let search = if self.search_allowed() { self.search.lock().unwrap().clone() } else { None };
+        let (search, mut all) = {
+            let slot = self.search.lock().unwrap();
+            let generation = slot.as_ref().map(ActiveSearch::generation).unwrap_or_default();
+            (generation, self.base_definitions_with(slot.as_ref()))
+        };
         let mcp_snap = self.mcp.as_ref().map(|m| m.snapshot()).unwrap_or_default();
         let version = self.snapshot_version.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
-        *self.offered.lock().unwrap() = OfferedSnapshot { version, mcp: mcp_snap.clone(), search: search.clone() };
-        let mut all = self.base_definitions_with(search.as_ref());
+        *self.offered.lock().unwrap() = OfferedSnapshot { version, mcp: mcp_snap.clone(), search };
         if self.mcp.is_some() {
             let offered = |name: &str| {
                 self.only.as_ref().is_none_or(|o| o.iter().any(|n| n == name))
@@ -1320,6 +1424,24 @@ impl Tools {
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
         }
+        if call.name == "SendMessage"
+            && let Some(children) = &self.subagents
+            && self.definitions.iter().any(|t| t.name == "SendMessage")
+        {
+            let input = call.arguments.unwrap_or_default();
+            return Ok(
+                if !emit.cancel_token().is_cancelled()
+                    && let (Some(id), Some(text)) = (string(&input, "id"), string(&input, "message"))
+                    && children.message(id, text, false)
+                {
+                    CallToolResult::success(vec![ContentBlock::text("Message queued for the subagent's next step.")])
+                } else {
+                    CallToolResult::error(vec![ContentBlock::text(
+                        "Message not sent. Check the message and whether the subagent is still running.",
+                    )])
+                },
+            );
+        }
         if call.name == crate::subagents::NAME
             && let Some(subagents) = &self.subagents
         {
@@ -1349,18 +1471,15 @@ impl Tools {
             use oi_kit_agent::machine::MachineSession as _;
             self.cx.set_anchor(last_prompt(session.conversation()));
         }
-        let handler = if call.name == search::NAME && self.search_allowed() {
-            match self.bound_calls.lock().unwrap().remove(request_id) {
-                Some(BoundCall::Search(active)) => active.map(|s| s.handler),
-                _ => {
-                    let snap = self.offered.lock().unwrap().clone();
-                    if snap.version > 0 {
-                        snap.search.map(|s| s.handler)
-                    } else {
-                        self.search.lock().unwrap().as_ref().map(|s| s.handler.clone())
-                    }
-                }
-            }
+        let mut generation = None;
+        let handler = if matches!(call.name.as_ref(), search::NAME | research::NAME) {
+            let Some((handler, current)) = self.search_handler(request_id, &call.name) else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(
+                    "Search settings changed or this tool is unavailable. Ask again with the current tools.",
+                )]));
+            };
+            generation = Some(current);
+            Some(handler)
         } else {
             self.handlers.iter().find(|h| h.name() == call.name).cloned()
         };
@@ -1382,6 +1501,15 @@ impl Tools {
             });
         }
         let killed = if call.name == "KillShell" { string(&input, "shell_id").map(str::to_owned) } else { None };
+        if let Some(id) = &killed
+            && let Some(children) = &self.subagents
+            && !emit.cancel_token().is_cancelled()
+            && children.stop_one(id)
+        {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                "Stop requested. The Task will report its result.",
+            )]));
+        }
         let tool_name = call.name.to_string();
         let search = matches!(tool_name.as_str(), "Grep" | "Glob");
         let approved_target = if matches!(tool_name.as_str(), "Read" | "Grep" | "Glob") {
@@ -1396,6 +1524,9 @@ impl Tools {
             if cancel.is_cancelled() {
                 return Err("The tool was stopped before it ran.".into());
             }
+            if generation.is_some_and(|g| g.upgrade().is_none()) {
+                return Err("Search settings changed before the tool ran. Ask again.".into());
+            }
             match tool_name.as_str() {
                 "Write" => {
                     write::Write::call_checked(&cx, &input, rule_write).map(|text| vec![ContentBlock::text(text)])
@@ -1407,6 +1538,9 @@ impl Tools {
                 "Glob" => glob::Glob
                     .find(&cx, &input, approved_target.as_deref(), &Until::stopped_by(cancel))
                     .map(|text| vec![ContentBlock::text(text)]),
+                search::NAME | research::NAME => {
+                    handler.call_cancellable(&cx, &input, cancel).map(|text| vec![ContentBlock::text(text)])
+                }
                 _ => handler.content_approved(&cx, &input, approved_target.as_deref()),
             }
         };
@@ -1567,6 +1701,120 @@ mod description_tests {
 #[cfg(test)]
 mod search_tests {
     use super::*;
+
+    fn providers() -> (SearchProvider, SearchProvider) {
+        let primary = SearchProvider {
+            name: "local".into(),
+            kind: SearchKind::SearXng,
+            base_url: "http://127.0.0.1:9".into(),
+            key: None,
+        };
+        let brave = SearchProvider {
+            name: "fallback".into(),
+            kind: SearchKind::Brave,
+            base_url: String::new(),
+            key: Some(crate::Secret::new("test")),
+        };
+        (primary, brave)
+    }
+
+    #[test]
+    fn removing_the_key_during_a_request_prevents_either_fallback() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+        for tool in [search::NAME, research::NAME] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let (mut primary, mut brave) = providers();
+            primary.base_url = url.clone();
+            brave.base_url = url;
+            let tools = Tools::reading(Arc::new(Context::new(std::env::temp_dir())));
+            tools.set_search(Some(primary.clone()), &[brave]);
+            let (handler, _) = tools.search_handler("pending", tool).unwrap();
+            let cx = tools.cx.clone();
+            let task = std::thread::spawn(move || {
+                let input = serde_json::json!({"query":"rust"});
+                handler.call(&cx, input.as_object().unwrap())
+            });
+            let until = Instant::now() + Duration::from_secs(10);
+            let mut requests = 0;
+            while !task.is_finished() {
+                assert!(Instant::now() < until, "{tool} timed out");
+                let Ok((mut stream, _)) = listener.accept() else {
+                    std::thread::sleep(Duration::from_millis(5));
+                    continue;
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                for line in BufReader::new(&stream).lines() {
+                    if line.unwrap().is_empty() {
+                        break;
+                    }
+                }
+                requests += 1;
+                tools.set_search(Some(primary.clone()), &[]);
+                stream
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .unwrap();
+            }
+            let result = task.join().unwrap();
+            assert_eq!(requests, 1, "{tool}: {result:?}");
+            assert!(result.unwrap_err().contains("settings changed"));
+        }
+    }
+
+    #[test]
+    fn an_unkeyed_search_waiting_for_approval_stays_with_the_offered_server() {
+        let (primary, _) = providers();
+        let tools = Tools::reading(Arc::new(Context::new(std::env::temp_dir()))).with_search(Some(primary.clone()));
+        let (original, _) = tools.search_handler("before", search::NAME).unwrap();
+        tools.bind_and_check_quiet("waiting", search::NAME, None);
+        let next = SearchProvider { base_url: "http://127.0.0.1:10".into(), ..primary };
+        assert!(tools.set_search(Some(next), &[]));
+        let (bound, _) = tools.search_handler("waiting", search::NAME).unwrap();
+        let (current, _) = tools.search_handler("later", search::NAME).unwrap();
+        assert!(Arc::ptr_eq(&original, &bound));
+        assert!(!Arc::ptr_eq(&original, &current));
+    }
+
+    #[test]
+    fn removing_a_fallback_revokes_both_waiting_and_stale_search_calls() {
+        let tools = Tools::reading(Arc::new(Context::new(std::env::temp_dir())));
+        let (primary, brave) = providers();
+        let more = std::slice::from_ref(&brave);
+        assert!(tools.set_search(Some(primary.clone()), more));
+        assert!(!tools.set_search(Some(primary.clone()), more));
+        let generation = tools.search_generation(&OfferedSnapshot::default());
+        *tools.offered.lock().unwrap() =
+            OfferedSnapshot { version: 1, search: generation.clone(), ..Default::default() };
+        tools.bind_and_check_quiet("waiting", research::NAME, None);
+        let (_, queued) = tools.search_handler("queued", search::NAME).unwrap();
+        assert!(tools.set_search(Some(primary.clone()), &[]));
+        assert!(generation.upgrade().is_none() && queued.upgrade().is_none());
+        assert!(!tools.base_definitions().iter().any(|tool| tool.name == research::NAME));
+        assert!(tools.set_search(Some(primary), more));
+        tools.bind_and_check_quiet("stale", search::NAME, None);
+        assert!(tools.search_handler("waiting", research::NAME).is_none());
+        assert!(tools.search_handler("stale", search::NAME).is_none());
+    }
+
+    #[test]
+    fn research_and_search_have_independent_agent_tool_filters() {
+        for (allowed, denied) in [(research::NAME, search::NAME), (search::NAME, research::NAME)] {
+            let (primary, brave) = providers();
+            let tools = Tools::reading(Arc::new(Context::new(std::env::temp_dir()))).only(&[allowed.into()]);
+            assert!(tools.set_search(Some(primary.clone()), std::slice::from_ref(&brave)));
+            assert_eq!(tools.base_definitions().len(), 1);
+            assert_eq!(tools.base_definitions()[0].name, allowed);
+            assert!(tools.search_handler("allowed", allowed).is_some());
+            assert!(tools.search_handler("denied", denied).is_none());
+            let tools = tools.without(&[allowed.into()]);
+            tools.set_search(Some(primary), &[brave]);
+            assert!(tools.base_definitions().is_empty());
+            assert!(tools.search_handler("removed", allowed).is_none());
+        }
+    }
 
     /// A search that ran out of time or was stopped gives what it has and says that it is not all.
     #[test]

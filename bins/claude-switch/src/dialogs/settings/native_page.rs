@@ -20,11 +20,25 @@ use std::collections::HashMap;
 use super::{AppState, Dialog, Row, native_instructions, native_providers};
 use crate::native_chat_tab::{NativeMode, RulesFrom};
 use claude_switch_core::config::{
-    COLD_CHOICES, Endpoint, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider, valid_env,
+    COLD_CHOICES, Endpoint, NativeAgent, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider,
+    valid_env,
 };
 use mdshared_app::job::Job;
 
 pub(super) mod key_jobs;
+mod layout;
+mod removal;
+#[cfg(test)]
+pub(super) use layout::{BACK, NEW_PROVIDER, SEARCH, SERVER, show_add, show_provider};
+
+#[cfg(test)]
+pub(super) fn show_command(st: &mut AppState, name: &str) {
+    st.native_page.panel = layout::Panel::Command(name.to_owned());
+}
+pub(super) use layout::{
+    INSTRUCTIONS, PERMISSIONS, SearchPanel, TOOLS, index_rows, instructions, is_native, is_note, mark, permissions,
+    reset_panel, reveal, rows, title, tools,
+};
 use mdshared_ui::settings::Value;
 use std::time::{Duration, Instant};
 
@@ -83,6 +97,9 @@ pub(super) const IMPORT_MCP: u32 = 15093;
 const ALLOWED: u32 = 15100;
 /// The browser switch: Browse in Switch's MCP list, on or off.
 pub(super) const BROWSER: u32 = 15095;
+pub(super) const CLEAR_REVIEWS: u32 = 15094;
+pub(super) const CARD_REVIEWER: u32 = 15096;
+pub(super) const SUBAGENT_LIMIT: u32 = 15704;
 pub(super) const GOAL_REVIEWER: u32 = 15097;
 pub(super) const AUTO_TAB: u32 = 15098;
 pub(super) const AUTO_NETWORK_TAB: u32 = 15099;
@@ -159,6 +176,9 @@ type AutoCheckJob = (AutoCheckRequest, Job<Result<(), AutoCheckError>>);
 /// The page's state that is not a setting.
 #[derive(Default)]
 pub(crate) struct Read {
+    panel: layout::Panel,
+    targets: std::cell::RefCell<removal::Targets>,
+    pending_search_keys: Vec<(String, bool)>,
     pub(super) endpoint_slots: HashMap<String, usize>,
     pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
@@ -207,6 +227,8 @@ pub(crate) struct Read {
     pub(crate) auto_check: Option<AutoCheckJob>,
     pub(crate) auto_check_generation: u64,
     caches: Vec<claude_switch_agent::sandbox::caches::Cache>,
+    review_job: Option<Job<()>>,
+    confirm_clear: bool,
     unused_folders: HashMap<String, String>,
     cache_job: Option<Job<CacheScan>>,
     signing_in: Option<String>,
@@ -259,6 +281,7 @@ impl Read {
 
     pub(crate) fn job_running_for(&self, name: &str) -> bool {
         self.job.as_ref().is_some_and(|(active, _)| active == name)
+            || self.revoking.iter().any(|(active, _)| active == name)
     }
 
     #[cfg(test)]
@@ -271,10 +294,20 @@ pub(super) fn owns(id: u32) -> bool {
     (NEW_NAME..=ADD_CHATGPT).contains(&id)
         || (native_providers::PICK..native_providers::ADD_ROWS_END).contains(&id)
         || id >= FIRST
+        || layout::owns_navigation(id)
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (OUTSIDE_RULE..OUTSIDE_RULE + SHOWN_OUTSIDE_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
-        || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB | AUTO_EXTRA_SITE_INPUT | AUTO_EXTRA_SITE_ADD)
+        || matches!(
+            id,
+            SUBAGENT_LIMIT
+                | CARD_REVIEWER
+                | GOAL_REVIEWER
+                | AUTO_TAB
+                | AUTO_NETWORK_TAB
+                | AUTO_EXTRA_SITE_INPUT
+                | AUTO_EXTRA_SITE_ADD
+        )
         || (AUTO_WRITABLE_ADD..AUTO_WRITABLE_CACHE + SHOWN_CACHES as u32).contains(&id)
         || (AUTO_EXTRA_SITE_REMOVE..AUTO_EXTRA_SITE_REMOVE + SHOWN_AUTO_EXTRA_SITES as u32).contains(&id)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
@@ -307,23 +340,47 @@ fn format_of(index: usize) -> NativeFormat {
     }
 }
 
-pub(super) fn store_name() -> &'static str {
+pub(super) fn key_storage_help() -> &'static str {
     if cfg!(windows) {
-        "Credential Manager"
+        "Kept in Credential Manager."
     } else if cfg!(target_os = "macos") {
-        "the Keychain"
+        "Kept in the Keychain, not in settings."
     } else {
-        "a private file"
+        "Kept in a private file, not in settings."
     }
 }
 
 fn reviewers(st: &AppState) -> Vec<(String, String)> {
-    st.config
-        .native_agent
-        .endpoints
-        .iter()
-        .flat_map(|e| e.models.iter().map(|m| (e.name.clone(), m.id.clone())))
-        .collect()
+    crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None)
+}
+
+fn reviewer_choices(st: &AppState, models: &[(String, String)]) -> Vec<String> {
+    let mut labels = vec!["Tab’s model".to_owned()];
+    labels.extend(models.iter().map(|(e, m)| format!("{e} · {m}")));
+    if let Some(saved) = &st.config.native_agent.goal_reviewer
+        && !models.contains(saved)
+    {
+        labels.push(format!("{} · {} (unavailable)", saved.0, saved.1));
+    }
+    labels
+}
+
+/// The permission reviewer's options and the one that is picked: "Off", the models, and a saved
+/// choice that is gone.
+fn card_choices(st: &AppState, models: &[(String, String)]) -> (Vec<String>, usize) {
+    let mut options = vec!["Off".to_owned()];
+    options.extend(models.iter().map(|(e, m)| format!("{e} · {m}")));
+    let agent = &st.config.native_agent;
+    let picked = agent.card_reviewer.as_ref().map_or(0, |(_, _, model)| {
+        models.iter().position(|(name, id)| id == model && agent.card_reviewer_for(name).is_some()).map_or_else(
+            || {
+                options.push("Unavailable".to_owned());
+                options.len() - 1
+            },
+            |index| index + 1,
+        )
+    });
+    (options, picked)
 }
 
 /// Whether auto mode is offered on this build at all (not locked behind Windows rollout approval).
@@ -339,61 +396,111 @@ pub(super) fn auto_mode_offered() -> bool {
     }
 }
 
-pub(super) fn rows(st: &AppState) -> Vec<Row> {
-    rows_with_auto_offered(st, auto_mode_offered())
-}
-
-pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<Row> {
-    let page = &st.native_page;
+fn reviewer_row(st: &AppState) -> Row {
     let models = reviewers(st);
-    let labels: Vec<_> = models.iter().map(|(e, m)| format!("{e} · {m}")).collect();
-    let mut names = vec!["Tab’s model"];
-    names.extend(labels.iter().map(String::as_str));
+    let labels = reviewer_choices(st, &models);
+    let names: Vec<_> = labels.iter().map(String::as_str).collect();
     let selected = st.config.native_agent.goal_reviewer.as_ref().map_or(0, |r| {
         models.iter().position(|x| x == r).map_or_else(
             || {
-                names.push("Unavailable");
+                // A saved reviewer absent from the list is shown last, as unavailable.
                 names.len() - 1
             },
             |i| i + 1,
         )
     });
+    Row::choice(GOAL_REVIEWER, "Goal reviewer", &names, selected)
+        .help("Use the tab’s model unless a reviewer is selected.")
+}
+
+fn subagent_row(st: &AppState) -> Row {
+    let limits: Vec<_> = (1..=NativeAgent::MAX_SUBAGENTS).map(|n| n.to_string()).collect();
+    let labels: Vec<_> = limits.iter().map(String::as_str).collect();
+    Row::choice(SUBAGENT_LIMIT, "Subagents at once", &labels, st.config.native_agent.new_chat_subagent_limit() - 1)
+        .help("For new chats. Use /subagents to change it in one chat.")
+}
+
+/// The permission reviewer, what it sees and costs, and its record on this computer.
+fn review_rows(st: &AppState) -> Vec<Row> {
+    let (options, selected) = card_choices(st, &reviewers(st));
+    let options: Vec<_> = options.iter().map(String::as_str).collect();
+    let mut rows = vec![
+        Row::header("Reviewed mode · Compare decisions on this PC"),
+        Row::header("You decide every card. Reviews run in the background."),
+        Row::header("Only tabs on the selected endpoint use this model."),
+        Row::header("It receives the tool category, known command family,"),
+        Row::header("risk flags and whether the command leaves the sandbox."),
+        Row::header("No raw arguments, file contents or keys in the prompt."),
+        Row::header("Up to 20 paid calls per tab, 10 seconds each."),
+        Row::choice(CARD_REVIEWER, "Permission reviewer", &options, selected).help("Logs only. Never approves a tool."),
+        Row::header("2,048 output tokens including thinking."),
+        Row::header("No output cap for ChatGPT sign-ins."),
+        Row::header("Timeout costs are estimates when priced."),
+    ];
+    if let Some(folder) = st.native_private_folders().first() {
+        rows.extend(crate::native_chat::review_log::lines(folder).into_iter().map(Row::header));
+        rows.push(if st.native_page.confirm_clear {
+            Row::action(CLEAR_REVIEWS, "Delete all local reviews?", "Confirm deletion")
+        } else {
+            Row::action(CLEAR_REVIEWS, "Local review history", "Delete")
+        });
+    }
+    rows
+}
+
+fn endpoint_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
+    let mut rows = Vec::new();
+    if e.chatgpt {
+        rows.extend(chatgpt_rows(st, i, e));
+        return rows;
+    }
+    if let Some(p) = &e.provider {
+        rows.extend(native_providers::rows(st, i, e, p));
+        return rows;
+    }
+    rows.push(Row::header("Connection"));
+    rows.push(Row::choice(id(i, FORMAT), "Format", &FORMATS, format_index(e.format)).help(match e.format {
+        NativeFormat::Anthropic => "Claude models; keeps prompt caching.",
+        NativeFormat::OpenAi => "GPT models, Chat Completions.",
+        NativeFormat::Responses | NativeFormat::Provider => "GPT models, Responses; what ChatGPT sign-in uses.",
+    }));
+    rows.push(
+        Row::text(id(i, URL), "Address", e.base_url.clone())
+            .placeholder("http://gateway:8080")
+            .help("The gateway's address; /v1 is added."),
+    );
+    rows.extend(key_rows(st, i, e));
+    if e.caches_between_turns() {
+        rows.push(cold_row(i, e));
+    }
+    rows.extend(model_rows(st, i, e));
+    rows.push(end_rows(i));
+    rows
+}
+
+/// Inventory of editable controls across the native sections and their subpages.
+#[cfg(test)]
+pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let mut rows = Vec::new();
     for e in st.config.native_agent.endpoints.iter().take(SHOWN_ENDPOINTS) {
-        let Some(&i) = page.endpoint_slots.get(&e.name) else { continue };
-        if e.chatgpt {
-            rows.extend(chatgpt_rows(st, i, e));
-            continue;
+        if let Some(&i) = st.native_page.endpoint_slots.get(&e.name) {
+            rows.extend(endpoint_rows(st, i, e));
         }
-        if let Some(p) = &e.provider {
-            rows.extend(native_providers::rows(st, i, e, p));
-            continue;
-        }
-        rows.push(Row::header(format!("{} · {}", e.name, FORMATS[format_index(e.format)])));
-        rows.push(Row::choice(id(i, FORMAT), "Format", &FORMATS, format_index(e.format)).help(match e.format {
-            NativeFormat::Anthropic => "Claude models; keeps prompt caching.",
-            NativeFormat::OpenAi => "GPT models, Chat Completions.",
-            NativeFormat::Responses | NativeFormat::Provider => "GPT models, Responses; what ChatGPT sign-in uses.",
-        }));
-        rows.push(
-            Row::text(id(i, URL), "Address", e.base_url.clone())
-                .placeholder("http://gateway:8080")
-                .help("The gateway's address; /v1 is added."),
-        );
-        rows.extend(key_rows(st, i, e));
-        if e.caches_between_turns() {
-            rows.push(cold_row(i, e));
-        }
-        rows.extend(model_rows(st, i, e));
-        rows.push(end_rows(i));
     }
     rows.extend(native_providers::add_rows(st));
-    rows.push(Row::choice(GOAL_REVIEWER, "Goal reviewer", &names, selected).help("Use the tab’s endpoint."));
+    rows.push(subagent_row(st));
+    rows.push(reviewer_row(st));
+    rows.extend(review_rows(st));
     rows.extend(auto_mode_rows(st, auto_offered));
     rows.extend(native_instructions::rows(st));
     rows.extend(rule_rows(st, auto_offered));
+    rows.push(browser_row(st));
+    rows.extend(add_mcp_rows(st));
     rows.extend(mcp_rows(st));
-    rows.extend(search_rows(st));
+    for p in &st.config.native_agent.search {
+        rows.extend(search_rows(st, Some(&p.name)));
+    }
+    rows.extend(search_rows(st, None));
     rows
 }
 
@@ -407,7 +514,7 @@ pub(super) fn key_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
         Row::text(id(i, KEY), "API key", typed)
             .secret()
             .placeholder(if saved { "Saved" } else { "Not set" })
-            .help(format!("Kept in {}, not in settings.", store_name())),
+            .help(key_storage_help()),
     );
     let key_state = match (&e.key_env, saved) {
         (Some(var), _) => format!("Key: from {var}"),
@@ -421,7 +528,7 @@ pub(super) fn key_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
         }
         (None, false) => "Key: not set".to_owned(),
     };
-    rows.push(Row::action(id(i, SAVE_KEY), key_state, "Save key"));
+    rows.push(Row::toggle(id(i, SAVE_KEY), key_state, false));
     if saved {
         rows.push(Row::action(id(i, REMOVE_KEY), "The saved key", "Remove"));
     }
@@ -447,6 +554,7 @@ pub(super) fn model_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
     } else {
         format!("Models: {}", e.models.len())
     };
+    rows.push(Row::header(format!("Models ({})", e.models.len())));
     rows.push(Row::action(id(i, READ_MODELS), models, "Read models"));
     for (k, m) in e.models.iter().enumerate().take(64) {
         page.shown_models.borrow_mut().insert(id(i, MODEL + k as u32), m.id.clone());
@@ -528,16 +636,23 @@ pub(super) fn cold_row(i: usize, e: &Endpoint) -> Row {
     Row::choice(id(i, COLD), "Wait for a cold cache", &labels, at).help("Match the gateway's idle time.")
 }
 
+/// One line: the page cuts a longer one.
+const SEARCH_FOOTER: &str = "Native tabs use these providers from their next request";
+
 /// The search providers WebSearch can use (M5 L9, E8), and the form for a new one.
-fn search_rows(st: &AppState) -> Vec<Row> {
+fn search_rows(st: &AppState, selected: Option<&str>) -> Vec<Row> {
     let agent = &st.config.native_agent;
     let page = &st.native_page;
     let mut rows = vec![Row::header("Web search")];
     if agent.search.is_empty() {
         rows.push(Row::header("None yet: native tabs have no WebSearch until you add one"));
     }
+    rows.push(Row::header("SearXNG and Brave can retry failed or empty searches through each other."));
     let default = agent.search_provider().map(|p| p.name.clone());
     for (i, p) in agent.search.iter().enumerate().take(SHOWN_SEARCH) {
+        if selected != Some(&p.name) {
+            continue;
+        }
         let sid = |part| SEARCH_FIRST + i as u32 * SEARCH_STRIDE + part;
         rows.push(Row::header(format!("{} · {}", p.name, p.kind.label())));
         let help = match p.kind {
@@ -553,11 +668,18 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             let secret = claude_switch_core::config::search_secret(&p.name);
             let saved = page.saved.get(&secret).copied().unwrap_or(false);
             let typed = page.typed_keys.get(&secret).cloned().unwrap_or_default();
+            let help = if p.kind == SearchKind::Brave {
+                // The short form: the whole line has to fit the narrowest page.
+                let place = key_storage_help().trim_start_matches("Kept in ").trim_end_matches('.');
+                format!("In {}. Adds WebResearch.", place.trim_end_matches(", not in settings"))
+            } else {
+                key_storage_help().to_owned()
+            };
             rows.push(
                 Row::text(sid(S_KEY), "API key", typed)
                     .secret()
                     .placeholder(if saved { "Saved" } else { "Not set" })
-                    .help(format!("Kept in {}, not in settings.", store_name())),
+                    .help(help),
             );
             let key_state = match (&p.key_env, saved) {
                 (Some(var), _) => format!("Key: from {var}"),
@@ -576,9 +698,12 @@ fn search_rows(st: &AppState) -> Vec<Row> {
         }
         rows.push(
             Row::toggle(sid(S_DEFAULT), "Used for WebSearch", default.as_deref() == Some(p.name.as_str()))
-                .help("One at a time; else the first."),
+                .help("First choice for each query."),
         );
         rows.push(Row::action(sid(S_REMOVE), format!("The provider {}", p.name), "Remove"));
+    }
+    if selected.is_some() {
+        return rows;
     }
     rows.extend([
         Row::text(NEW_SEARCH_NAME, "Name", page.new_search_name.clone()).placeholder("Home SearXNG"),
@@ -587,8 +712,8 @@ fn search_rows(st: &AppState) -> Vec<Row> {
             .placeholder("http://searxng:8888")
             .help("Needed for SearXNG; optional for others."),
         Row::action(ADD_SEARCH, "The search provider above", "Add"),
-        Row::header("WebSearch asks unless the tab's mode or a rule allows it"),
-        Row::header("Native tabs use it from their next request"),
+        Row::header("Web search and research ask unless the mode or a rule allows them"),
+        Row::header(SEARCH_FOOTER),
     ]);
     rows
 }
@@ -635,7 +760,6 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     let var = (!t.is_empty()).then(|| t.to_owned());
                     if var.as_deref().is_none_or(claude_switch_core::config::valid_env) {
                         st.config.native_agent.search[i].key_env = var;
-                        st.invalidate_search_key_cache();
                         save(st);
                         st.sync_native_search();
                     }
@@ -653,16 +777,15 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     st.sync_native_search();
                 }
                 (S_REMOVE, None) => {
-                    if !remove_own_key(st, &secret, p.kind != SearchKind::SearXng) {
+                    if st.config_damaged {
                         return false;
                     }
-                    st.native_page.typed_keys.remove(&secret);
+                    st.native_page.pending_search_keys.push((secret, p.kind != SearchKind::SearXng));
                     let agent = &mut st.config.native_agent;
                     agent.search.remove(i);
                     if agent.search_default.as_deref() == Some(p.name.as_str()) {
                         agent.search_default = None;
                     }
-                    st.invalidate_search_key_cache();
                     save(st);
                     st.sync_native_search();
                 }
@@ -703,27 +826,33 @@ fn add_search(st: &mut AppState) {
 }
 
 /// Switch's MCP servers, the form for a new one, and the projects' servers allowed to run.
-fn mcp_rows(st: &AppState) -> Vec<Row> {
-    let agent = &st.config.native_agent;
+fn add_mcp_rows(st: &AppState) -> Vec<Row> {
     let page = &st.native_page;
-    let mut rows = vec![Row::header("Browser")];
-    rows.push(browser_row(st));
-    rows.push(Row::header("MCP servers"));
-    if agent.mcp.is_empty() {
-        rows.push(Row::header("None yet: add one below, or copy OpenCode's"));
-    }
-    for (i, s) in agent.mcp.iter().enumerate().take(SHOWN_MCP) {
-        let line = std::iter::once(s.command.as_str()).chain(s.args.iter().map(String::as_str)).collect::<Vec<_>>();
-        rows.push(Row::toggle(mcp_id(i, MCP_ON), s.name.clone(), s.enabled).help(line.join(" ")));
-        rows.push(Row::action(mcp_id(i, MCP_REMOVE), format!("The server {}", s.name), "Remove"));
-    }
-    rows.extend([
+    vec![
         Row::text(NEW_MCP_NAME, "Name", page.new_mcp_name.clone()).placeholder("browse"),
         Row::text(NEW_MCP_COMMAND, "Command", page.new_mcp_command.clone())
             .placeholder("npx -y some-mcp-server")
-            .help("Its tools ask before they run."),
+            .help("Prompts depend on the tab’s mode and saved rules."),
         Row::action(ADD_MCP, page.mcp_note.clone().unwrap_or_else(|| "The server above".into()), "Add"),
-        Row::action(IMPORT_MCP, "OpenCode's local servers not in this list", "Copy"),
+    ]
+}
+
+fn mcp_rows(st: &AppState) -> Vec<Row> {
+    let agent = &st.config.native_agent;
+    let mut rows = vec![Row::header(format!("MCP servers ({})", agent.mcp.len()))];
+    for (i, server) in agent.mcp.iter().enumerate().take(SHOWN_MCP) {
+        rows.push(Row::action(
+            mcp_id(i, MCP_ON),
+            server.name.clone(),
+            if server.enabled { "Turn off" } else { "Turn on" },
+        ));
+    }
+    rows.extend([
+        Row::action(
+            IMPORT_MCP,
+            st.native_page.mcp_note.clone().unwrap_or_else(|| "OpenCode's local servers not in this list".into()),
+            "Copy",
+        ),
         Row::header("Allowed from projects' .mcp.json"),
     ]);
     if agent.mcp_allowed.is_empty() {
@@ -739,27 +868,21 @@ fn mcp_rows(st: &AppState) -> Vec<Row> {
 /// Chrome and Firefox through OpenCode Browse (roadmap M4 A6): a switch while Browse is installed,
 /// a line saying how to get it while it is not. Switch never installs it.
 fn browser_row(st: &AppState) -> Row {
+    let installed = st.native_page.files.browse.is_some();
     let on = st.config.native_agent.mcp.iter().any(|s| s.enabled && claude_switch_core::config::is_browse(s));
-    let found =
-        browse_command(st).is_some() || st.config.native_agent.mcp.iter().any(claude_switch_core::config::is_browse);
+    let found = installed || st.config.native_agent.mcp.iter().any(claude_switch_core::config::is_browse);
     if found {
         Row::toggle(BROWSER, "Chrome and Firefox in native tabs", on)
-            .help("Through OpenCode Browse. Reading a page runs unasked; acting asks.")
+            .help("Through OpenCode Browse. Prompts depend on the tab’s mode and saved rules.")
     } else {
         Row::header("Install OpenCode Browse to use Chrome and Firefox")
     }
 }
 
-/// Where Browse is on this computer, if it is.
-fn browse_command(st: &AppState) -> Option<std::path::PathBuf> {
-    let crate::source::Source::Real(roots) = &st.source else { return None };
-    claude_switch_core::config::find_browse(&roots.home, std::env::var_os("PATH").as_deref())
-}
-
 /// The browser switch: on enables Browse's entry, adding it when the list has none; off turns
 /// every Browse entry off and keeps it.
 fn set_browser(st: &mut AppState, on: bool) {
-    let found = browse_command(st);
+    let found = st.native_page.files.browse.as_deref();
     let servers = &mut st.config.native_agent.mcp;
     let mut any = false;
     for s in servers.iter_mut().filter(|s| claude_switch_core::config::is_browse(s)) {
@@ -769,7 +892,7 @@ fn set_browser(st: &mut AppState, on: bool) {
     }
     if on && !any {
         let Some(command) = found else { return };
-        let mut entry = claude_switch_core::config::browse_server(&command);
+        let mut entry = claude_switch_core::config::browse_server(command);
         if servers.iter().any(|s| s.name == entry.name) {
             entry.name = "browser".into();
             servers.retain(|s| s.name != entry.name);
@@ -950,7 +1073,9 @@ fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoin
     }
     rows.push(Row::action(id(i, USAGE), "What Switch used of your plan", "Open"));
     rows.push(cold_row(i, e));
-    rows.extend(model_rows(st, i, e));
+    if !crate::chatgpt_login::signed_out(&e.name) {
+        rows.extend(model_rows(st, i, e));
+    }
     rows.push(Row::action(id(i, REMOVE), "This endpoint and its sign-in", "Remove"));
     rows
 }
@@ -1030,7 +1155,7 @@ fn sign_out(st: &mut AppState, name: &str) -> bool {
             true
         }
         Err(e) => {
-            st.error("Sign-out could not start", e.to_string());
+            st.native_settings_error("Sign-out could not start", e.to_string());
             false
         }
     }
@@ -1097,7 +1222,7 @@ fn auto_writable_rows_for(folders: &[String], offered: bool, unused: &HashMap<St
     if !offered && folders.is_empty() {
         return Vec::new();
     }
-    let mut rows = vec![Row::header("Folders that commands may also write to in auto mode")];
+    let mut rows = vec![Row::header("Folders that commands may also write to in Sandbox")];
     if folders.is_empty() {
         rows.push(Row::header(
             "None yet — add build-cache folders (such as Cargo, npm, or pip caches) outside the project.",
@@ -1117,7 +1242,7 @@ fn auto_writable_rows_for(folders: &[String], offered: bool, unused: &HashMap<St
     }
     if offered {
         rows.push(
-            Row::action(AUTO_WRITABLE_ADD, "Allow an extra folder in auto mode", "Add folder…")
+            Row::action(AUTO_WRITABLE_ADD, "Allow an extra folder in Sandbox", "Add folder…")
                 .help("Never a drive root, a private folder, or a parent of one."),
         );
     }
@@ -1168,13 +1293,14 @@ fn auto_mode_rows_for(
     active_native: Option<(bool, bool)>,
 ) -> Vec<Row> {
     use claude_switch_agent::sandbox::Availability;
-    let mut rows = vec![Row::header("Auto mode")];
+    let mut rows = vec![Row::header("Sandbox")];
     if checking {
-        rows.push(Row::header("Checking auto mode availability…"));
+        rows.push(Row::header("Checking Sandbox availability…"));
         return rows;
     }
     match availability {
         Availability::Unavailable(reason) => {
+            let reason = reason.replace("Auto mode", "Sandbox").replace("auto mode", "Sandbox");
             if claude_switch_agent::sandbox::is_retryable_availability_error(&reason) {
                 rows.push(Row::action(AUTO_TAB, reason, "Retry"));
             } else {
@@ -1186,7 +1312,7 @@ fn auto_mode_rows_for(
                 let help = format!(
                     "Off by default and off after restore. Switching it on runs a one-time sandbox check. {SANDBOX_HELP}"
                 );
-                rows.push(Row::toggle(AUTO_TAB, "Auto mode for this tab", auto).help(help));
+                rows.push(Row::toggle(AUTO_TAB, "Sandbox for this tab", auto).help(help));
             }
             None => {
                 rows.push(Row::action(AUTO_TAB, "Off by default per tab; switch on in a tab’s ⋯ menu", "Check"));
@@ -1197,10 +1323,10 @@ fn auto_mode_rows_for(
                 let help = format!(
                     "Runs commands in a sandbox without asking. Off by default and off after restore. {SANDBOX_HELP}"
                 );
-                rows.push(Row::toggle(AUTO_TAB, "Auto mode for this tab", auto).help(help));
+                rows.push(Row::toggle(AUTO_TAB, "Sandbox for this tab", auto).help(help));
                 if auto {
                     rows.push(
-                        Row::toggle(AUTO_NETWORK_TAB, "Allow network access in auto mode", network).help(NETWORK_HELP),
+                        Row::toggle(AUTO_NETWORK_TAB, "Allow network access in Sandbox", network).help(NETWORK_HELP),
                     );
                 }
             }
@@ -1213,9 +1339,23 @@ fn auto_mode_rows_for(
 }
 
 /// The saved rules, newest last, each with Remove.
+fn rule_location(r: &claude_switch_core::config::NativeRule) -> String {
+    let place = match &r.folder {
+        Some(f) => format!("In {f}"),
+        None => "In every folder".to_owned(),
+    };
+    if r.disabled {
+        format!("{place} · Switched off (uncertain rule — review or remove)")
+    } else if r.folder.is_some() && r.folder_id.is_none() {
+        format!("{place} · Needs one-time confirmation to bind folder identity")
+    } else {
+        place
+    }
+}
+
 fn rule_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let rules = &st.config.native_agent.rules;
-    let mut rows = vec![Row::header("Saved rules")];
+    let mut rows = vec![Row::header(format!("Always allowed ({})", rules.len()))];
     if rules.is_empty() {
         rows.push(Row::header("None yet: Always on a question saves one here"));
     } else {
@@ -1235,21 +1375,11 @@ fn rule_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
                 NativeRuleKind::Path => format!("Edits of {}", r.pattern),
                 NativeRuleKind::WebDomain => format!("Fetch from {}", r.pattern),
                 NativeRuleKind::WebSearch => "Web search".into(),
+                NativeRuleKind::WebResearch => "Web research".into(),
                 NativeRuleKind::WriteFolder => format!("Edits in {}", r.pattern),
             };
             let what = if r.disabled { format!("{base_what} (disabled)") } else { base_what };
-            let place = match &r.folder {
-                Some(f) => format!("In {f}"),
-                None => "In every folder".to_owned(),
-            };
-            let help = if r.disabled {
-                format!("{place} · Switched off (uncertain rule — review or remove)")
-            } else if r.folder.is_some() && r.folder_id.is_none() {
-                format!("{place} · Needs one-time confirmation to bind folder identity")
-            } else {
-                place
-            };
-            rows.push(Row::action(RULE + i as u32, what, "Remove").help(help));
+            rows.push(Row::action(RULE + i as u32, what, "Remove"));
         }
         if rules.len() > SHOWN_RULES {
             rows.push(Row::header(format!("{} more not shown", rules.len() - SHOWN_RULES)));
@@ -1279,11 +1409,7 @@ fn outside_rule_rows_for(outside: &[claude_switch_core::config::NativeOutsideRul
         } else {
             format!("Commands starting with {} (no longer used)", r.pattern)
         };
-        let place = match &r.folder {
-            Some(f) => format!("In {f}"),
-            None => "In every folder".to_owned(),
-        };
-        rows.push(Row::action(OUTSIDE_RULE + i as u32, what, "Remove").help(place));
+        rows.push(Row::action(OUTSIDE_RULE + i as u32, what, "Remove"));
     }
     if outside.len() > SHOWN_OUTSIDE_RULES {
         rows.push(Row::header(format!("{} more not shown", outside.len() - SHOWN_OUTSIDE_RULES)));
@@ -1291,13 +1417,15 @@ fn outside_rule_rows_for(outside: &[claude_switch_core::config::NativeOutsideRul
     rows
 }
 
-/// Reads which endpoints have a saved key (the page is opening), and looks at the instructions
-/// part's files in the background.
+/// Reads which endpoints have a saved key when opening the page.
 pub(super) fn load(st: &mut AppState) {
     sync_endpoint_rows(st);
     key_jobs::load(st);
-    st.native_page.instructions_file = None;
-    native_instructions::load(st);
+    st.native_page.confirm_clear = false;
+    st.native_page.review_job =
+        st.native_private_folders().into_iter().next().and_then(|folder| {
+            Job::start(st.wake_fn(), move |_, _| crate::native_chat::review_log::refresh(&folder)).ok()
+        });
     st.native_page.caches.clear();
     st.native_page.unused_folders.clear();
     scan_folders(st);
@@ -1309,7 +1437,7 @@ impl AppState {
     pub(crate) fn writable_folders_changed(&mut self) {
         self.native_page.unused_folders.retain(|folder, _| self.config.native_agent.auto_writable.contains(folder));
         if self.native_page.cache_job.is_some()
-            || matches!(&self.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT)
+            || matches!(&self.dialog, Some(Dialog::Settings(settings)) if layout::is_native(settings.category()))
         {
             scan_folders(self);
         }
@@ -1345,6 +1473,7 @@ fn scan_folders(st: &mut AppState) {
 /// points are judged again at once: a tab whose wait grew short is compacted now, and the window's
 /// next timer takes the new deadline.
 pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
+    let Some((id, value)) = layout::route(st, id, value) else { return };
     let endpoints = st.config.native_agent.endpoints.clone();
     match (id, value) {
         (NEW_NAME..native_providers::ADD_ROWS_END, _) if st.native_page.credentials.adds() => return,
@@ -1360,11 +1489,52 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (ADD, None) if native_providers::adding(st) => native_providers::add(st),
         (ADD, None) => add(st),
         (ADD_CHATGPT, None) => add_chatgpt(st),
+        (CLEAR_REVIEWS, None) => {
+            if st.native_page.confirm_clear {
+                st.native_page.confirm_clear = false;
+                if let Some(folder) = st.native_private_folders().into_iter().next() {
+                    st.native_page.review_job =
+                        Job::start(st.wake_fn(), move |_, _| crate::native_chat::review_log::clear(&folder)).ok();
+                }
+            } else {
+                st.native_page.confirm_clear = true;
+            }
+        }
+        (CARD_REVIEWER, Some(Value::Choice(c))) => {
+            if st.config_damaged && c != 0 {
+                st.sync_card_reviewers();
+                return;
+            }
+            let models = reviewers(st);
+            // Off stands first in every list, so it is taken whatever has changed since.
+            if c != 0 && super::choices_changed(st, CARD_REVIEWER, &card_choices(st, &models).0) {
+                refresh(st);
+                return;
+            }
+            st.config.native_agent.card_reviewer = if c == 0 {
+                None
+            } else {
+                let Some((name, model)) = models.get(c - 1).cloned() else { return };
+                let Some(endpoint) = st.config.native_agent.endpoints.iter().find(|e| e.name == name) else { return };
+                Some((name, endpoint.identity_fingerprint(), model))
+            };
+            st.sync_card_reviewers();
+            save(st);
+        }
+        (SUBAGENT_LIMIT, Some(Value::Choice(c))) if c < NativeAgent::MAX_SUBAGENTS => {
+            st.config.native_agent.subagent_limit = Some(c + 1);
+            save(st);
+        }
         (GOAL_REVIEWER, Some(Value::Choice(c))) => {
+            let models = reviewers(st);
+            if super::choices_changed(st, GOAL_REVIEWER, &reviewer_choices(st, &models)) {
+                refresh(st);
+                return;
+            }
             st.config.native_agent.goal_reviewer = if c == 0 {
                 None
             } else {
-                let Some(r) = reviewers(st).get(c - 1).cloned() else { return };
+                let Some(r) = models.get(c - 1).cloned() else { return };
                 Some(r)
             };
             save(st);
@@ -1487,6 +1657,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         }
     }
     st.native_endpoints_changed(&endpoints);
+    layout::after_action(st, id, &endpoints);
     refresh(st);
 }
 
@@ -1495,6 +1666,7 @@ pub(super) fn reset_changed_windows(st: &mut AppState, i: usize, old: &str) {
     if endpoint.window_identity() != old {
         for model in &mut endpoint.models {
             model.window = Default::default();
+            model.image_input = None;
         }
         let slot = st.native_page.endpoint_slots[&endpoint.name];
         st.native_page.window_edits.retain(|(index, _), _| *index != slot);
@@ -1575,6 +1747,9 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             if st.native_page.signing_in.as_ref() == Some(&name)
                 || st.native_page.revoking.iter().any(|(n, _)| n == &name) =>
         {
+            if part == REMOVE {
+                st.toast("Wait for the account change to finish, then try Remove again.".into(), Instant::now());
+            }
             return false;
         }
         (SIGN_IN, None) => sign_in(st, i, false),
@@ -1589,6 +1764,10 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (READ_MODELS, None) => start(st, i, true),
         (TEST, None) => start(st, i, false),
         (REMOVE, None) => {
+            if st.config_damaged {
+                st.endpoint_removal_failed("Repair the settings file first, then try again.".into());
+                return false;
+            }
             let chatgpt = st.config.native_agent.endpoints[i].chatgpt;
             if chatgpt && !sign_out(st, &name) {
                 return false;
@@ -1795,17 +1974,18 @@ pub(super) fn remove_key(st: &mut AppState, name: &str) -> bool {
     key_jobs::remove(st, name, None)
 }
 
-/// Removes the key of an endpoint or search provider that goes, where it has one (`keyed`) that no
-/// other uses: names given before [`same_name`] was asked may share an entry of the store.
-fn remove_own_key(st: &mut AppState, name: &str, keyed: bool) -> bool {
-    let agent = &st.config.native_agent;
+/// Count every owner because older configurations may have names differing only by case.
+fn key_users(agent: &claude_switch_core::config::NativeAgent, name: &str) -> usize {
     let endpoints = agent.endpoints.iter().filter(|e| !e.chatgpt).map(Endpoint::secret);
     let search = agent.search.iter().filter(|p| p.kind != SearchKind::SearXng);
-    let used = endpoints
+    endpoints
         .chain(search.map(|p| claude_switch_core::config::search_secret(&p.name)))
         .filter(|other| claude_switch_core::secret::same_entry(other, name))
-        .count();
-    !keyed || used > 1 || remove_key(st, name)
+        .count()
+}
+
+fn remove_own_key(st: &mut AppState, name: &str, keyed: bool) -> bool {
+    !keyed || key_users(&st.config.native_agent, name) > 1 || remove_key(st, name)
 }
 
 /// Reads the models (`models`) or tests the endpoint on a worker thread.
@@ -1874,15 +2054,23 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         match job.take() {
             Some(Ok(confirmed)) => {
                 st.native_page.signed_in.remove(&name);
+                st.native_page.model_notes.remove(&name);
+                st.sync_open_native_models();
                 if !confirmed {
                     unconfirmed(st);
                 }
             }
-            Some(Err(why)) => st.error("Sign-out did not finish", why),
-            None => st.error("Sign-out did not finish", "Try signing out again.".into()),
+            Some(Err(why)) => st.native_settings_error("Sign-out did not finish", why),
+            None => st.native_settings_error("Sign-out did not finish", "Try signing out again.".into()),
         }
         refresh(st);
+        super::refresh_search(st);
         revoked = true;
+    }
+    let reviews = st.native_page.review_job.as_ref().is_some_and(|job| !job.running());
+    if reviews {
+        st.native_page.review_job = None;
+        refresh(st);
     }
     let caches = st.native_page.cache_job.as_ref().and_then(|job| job.finished());
     let loaded = caches.is_some();
@@ -1893,7 +2081,7 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         st.native_page.unused_folders = scan.unused;
         refresh(st);
     }
-    let changed = loaded | revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st);
+    let changed = reviews | loaded | revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st);
     st.read_reset_windows();
     changed
 }
@@ -1948,13 +2136,13 @@ fn take_auto_check_job(st: &mut AppState) -> bool {
             }
         }
         Some(Err(AutoCheckError::Folder(why))) => {
-            st.note("Auto mode cannot run in this folder", why);
+            st.note("Sandbox cannot run in this folder", why);
         }
         Some(Err(AutoCheckError::Unavailable(why))) => {
-            st.note("Auto mode is not available", why);
+            st.note("Sandbox is not available", why);
         }
         None => {
-            st.note("Auto mode is not available", "The sandbox check did not finish.".into());
+            st.note("Sandbox is not available", "The sandbox check did not finish.".into());
         }
     }
     refresh(st);
@@ -2038,7 +2226,9 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
                 unconfirmed(st);
             }
             st.native_page.signed_in.insert(name.clone(), Ok(stored.email));
+            super::refresh_search(st);
             st.bump_native_endpoint_generation(&name);
+            st.sync_open_native_models();
             // Its models next, read with the new sign-in.
             if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
                 start(st, i, true);
@@ -2074,9 +2264,15 @@ pub(super) fn type_key_for_pictures(st: &mut AppState, endpoint: &str, key: &str
 
 fn refresh(st: &mut AppState) {
     sync_endpoint_rows(st);
-    if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT) {
+    if let Some(Dialog::Settings(settings)) = &st.dialog
+        && is_native(settings.category())
+    {
+        let category = settings.category();
+        if layout::return_if_removed(st, category) {
+            return;
+        }
         let old_models = st.native_page.shown_models.take();
-        let mut rows = rows(st);
+        let mut rows = layout::section(st, category);
         let models = st.native_page.shown_models.borrow().clone();
         if let Some(Dialog::Settings(settings)) = &mut st.dialog {
             let focused_model = settings
@@ -2103,6 +2299,10 @@ fn refresh(st: &mut AppState) {
                     _ => {}
                 }
             }
+        }
+        if let Some(Dialog::Settings(mut settings)) = st.dialog.take() {
+            mark(st, category, &mut settings.form);
+            st.dialog = Some(Dialog::Settings(settings));
         }
     }
 }
@@ -2152,7 +2352,7 @@ fn keep_window_text(
     }
 }
 
-fn sync_endpoint_rows(st: &mut AppState) {
+pub(super) fn sync_endpoint_rows(st: &mut AppState) {
     let endpoints = &st.config.native_agent.endpoints;
     let page = &mut st.native_page;
     page.endpoint_slots.retain(|name, _| endpoints.iter().any(|e| e.name == *name));
@@ -2165,6 +2365,7 @@ fn sync_endpoint_rows(st: &mut AppState) {
 }
 
 pub(super) fn refresh_after_save(st: &mut AppState, before: &[Endpoint]) {
+    removal::finish_search_keys(st);
     if st.config.native_agent.endpoints == before {
         return;
     }
@@ -2185,9 +2386,78 @@ pub(super) fn refresh_after_save(st: &mut AppState, before: &[Endpoint]) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sandbox_actions_are_routed_to_native_settings() {
+        for action in [
+            AUTO_WRITABLE_ADD,
+            AUTO_WRITABLE_REMOVE,
+            AUTO_WRITABLE_REMOVE + SHOWN_AUTO_WRITABLE as u32 - 1,
+            OUTSIDE_RULE,
+            OUTSIDE_RULE + SHOWN_OUTSIDE_RULES as u32 - 1,
+        ] {
+            assert!(owns(action), "missing sandbox action {action}");
+        }
+    }
+    #[test]
+    fn native_sections_group_every_control_and_route_actions() {
+        let mut st = demo();
+        st.config.native_agent.auto_writable.push("/test/cache".into());
+        let ids = |rows: Vec<Row>| rows.iter().filter_map(Row::id).collect::<Vec<_>>();
+        let models = ids(super::rows(&st));
+        let permissions = ids(permissions(&st));
+        let tools = ids(tools(&st));
+        let instructions = ids(instructions(&st));
+        assert!(models.contains(&GOAL_REVIEWER) && models.contains(&layout::NEW_PROVIDER));
+        assert!(permissions.contains(&AUTO_WRITABLE_REMOVE));
+        assert!(tools.contains(&IMPORT_MCP) && tools.contains(&layout::SERVER) && tools.contains(&layout::SEARCH));
+        assert!(instructions.contains(&native_instructions::SOURCE));
+        let mut seen = std::collections::HashSet::new();
+        for row in [models, permissions, tools, instructions].into_iter().flatten() {
+            assert!(owns(row) && seen.insert(row), "unrouted or repeated control {row}");
+        }
+        st.dialog = Some(super::super::settings_page(&mut st, Some(TOOLS)));
+        apply(&mut st, layout::SERVER, None);
+        assert!(ids(super::tools(&st)).contains(&ADD_MCP));
+        apply(&mut st, NEW_MCP_NAME, Some(Value::Text("example".into())));
+        apply(&mut st, NEW_MCP_COMMAND, Some(Value::Text("worker --key private-value".into())));
+        apply(&mut st, ADD_MCP, None);
+        assert!(ids(super::tools(&st)).contains(&mcp_id(0, MCP_ON)));
+        assert!(index_rows(&st, TOOLS).iter().all(|(r, _)| !format!("{r:?}").contains("private-value")));
+        apply(&mut st, mcp_id(0, MCP_ON), None);
+        assert!(!st.config.native_agent.mcp[0].enabled);
+        apply(&mut st, layout::SEARCH, None);
+        assert!(ids(super::tools(&st)).contains(&ADD_SEARCH));
+    }
+
+    #[test]
+    fn provider_navigation_preserves_drafts() {
+        let mut st = demo();
+        add_one(&mut st, "Test", "http://gw.invalid", 0);
+        st.dialog = Some(super::super::settings_page(&mut st, Some(NATIVE_AGENT)));
+        let open = id(0, layout::OPEN_PROVIDER);
+        let has = |st: &AppState, row: u32| super::rows(st).iter().any(|r| r.id() == Some(row));
+        assert!(has(&st, open) && !has(&st, id(0, KEY)));
+        apply(&mut st, open, None);
+        assert!(has(&st, id(0, KEY)));
+        apply(&mut st, id(0, KEY), Some(Value::Text("test-key".into())));
+        apply(&mut st, layout::BACK, None);
+        assert!(has(&st, open) && !has(&st, id(0, KEY)));
+        assert!(index_rows(&st, NATIVE_AGENT).iter().all(|(r, _)| !format!("{r:?}").contains("test-key")));
+        apply(&mut st, open, None);
+        assert!(super::rows(&st).iter().any(|r| matches!(r,Row::Text{value,secret:true,..} if value=="test-key")));
+        st.config.native_agent.endpoints.clear();
+        refresh(&mut st);
+        assert!(has(&st, layout::NEW_PROVIDER) && !has(&st, id(0, KEY)));
+        apply(&mut st, layout::NEW_PROVIDER, None);
+        assert!(has(&st, native_providers::PICK));
+    }
     use super::*;
     use crate::source::Source;
     use claude_switch_core::config::NativeModel;
+
+    fn rows(st: &AppState) -> Vec<Row> {
+        rows_with_auto_offered(st, auto_mode_offered())
+    }
 
     fn demo() -> AppState {
         AppState::new(Source::Demo, None, Default::default())
@@ -2209,6 +2479,7 @@ mod tests {
                     window: Some(8192),
                     live_window: true,
                     efforts: Vec::new(),
+                    image_input: None,
                     default_effort: None,
                 }],
                 fallback: false,
@@ -2283,6 +2554,7 @@ mod tests {
             },
         ];
         crate::dialogs::open_native_settings(&mut st);
+        apply(&mut st, id(0, layout::OPEN_PROVIDER), None);
         let slot = st.native_page.endpoint_slots["Gateway"];
         let id0 = id(slot, MODEL);
         let id1 = id(slot, MODEL + 1);
@@ -2418,6 +2690,7 @@ mod tests {
                 id: "sonnet".into(),
                 window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
+                image_input: None,
                 default_effort: None,
             }],
             cold_minutes: None,
@@ -2437,6 +2710,75 @@ mod tests {
         let mut st = AppState::new(Source::Real(roots), None, Default::default());
         sync_endpoint_rows(&mut st);
         (st, dir)
+    }
+
+    #[test]
+    fn the_permission_reviewer_log_can_be_deleted_after_confirmation() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, _) = real_state("review-delete", &model);
+        let folder = st.native_private_folders().remove(0);
+        crate::native_chat::review_log::record(&folder, "Write", Some(false), true);
+        let path = folder.join("review-comparisons.json");
+        assert!(owns(CLEAR_REVIEWS));
+        apply(&mut st, CLEAR_REVIEWS, None);
+        assert!(path.exists());
+        apply(&mut st, CLEAR_REVIEWS, None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while st.native_page.review_job.is_some() {
+            assert!(Instant::now() < deadline);
+            take_job(&mut st);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn another_window_turning_off_the_permission_reviewer_reaches_an_open_tab() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("review-windows", &model);
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(1)));
+        st.drain_config();
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[tab]);
+        let rules = st.native_live_rules(tab).unwrap();
+        assert!(rules.read().unwrap().card_reviewer.is_some());
+        let mut other = AppState::new(st.source.clone(), None, Default::default());
+        apply(&mut other, CARD_REVIEWER, Some(Value::Choice(0)));
+        other.drain_config();
+        st.follow_native_settings();
+        st.drain_config();
+        assert!(st.config.native_agent.card_reviewer.is_none());
+        assert!(rules.read().unwrap().card_reviewer.is_none());
+    }
+
+    #[test]
+    fn a_failed_save_reverts_a_new_permission_reviewer() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("review-fail", &model);
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[tab]);
+        let rules = st.native_live_rules(tab).unwrap();
+        st.config_damaged = true;
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(1)));
+        assert!(rules.read().unwrap().card_reviewer.is_none());
+    }
+
+    #[test]
+    fn changing_the_permission_reviewer_updates_open_tabs_without_a_call() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("card-reviewer", &model);
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[tab]);
+        let rules = st.native_live_rules(tab).unwrap();
+        let revision = rules.revision();
+        assert!(rules.read().unwrap().card_reviewer.is_none());
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(1)));
+        let fingerprint = st.config.native_agent.endpoints[0].identity_fingerprint();
+        assert_eq!(rules.read().unwrap().card_reviewer, Some((fingerprint, "sonnet".into())));
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(0)));
+        assert!(rules.read().unwrap().card_reviewer.is_none());
+        assert_eq!(rules.revision(), revision, "Logging does not change tool permissions");
+        assert!(model.model_requests().is_empty());
     }
 
     #[test]
@@ -2488,6 +2830,7 @@ mod tests {
         claude_switch_core::config::save(&roots, &original).unwrap();
         st = AppState::new(crate::source::Source::Real(roots.clone()), None, Default::default());
         st.dialog = Some(super::super::settings_page(&mut st, Some(NATIVE_AGENT)));
+        apply(&mut st, id(1, layout::OPEN_PROVIDER), None);
         let first = id(0, COLD);
         let second = id(1, COLD);
 
@@ -2563,6 +2906,7 @@ mod tests {
         assert_eq!(agent.search[1].kind, SearchKind::Brave);
         assert_eq!(agent.search_provider().unwrap().name, "Home", "the first until one is chosen");
         let rows = rows(&st);
+        assert!(rows.iter().any(|row| matches!(row, Row::Header(line) if line.contains("SearXNG") && line.contains("Brave") && line.contains("retry"))));
         assert!(!rows.iter().any(|r| r.id() == Some(SEARCH_FIRST + S_KEY)), "SearXNG has no key row");
         assert!(rows.iter().any(|r| r.id() == Some(SEARCH_FIRST + SEARCH_STRIDE + S_KEY)), "Brave has one");
         apply(&mut st, SEARCH_FIRST + SEARCH_STRIDE + S_DEFAULT, Some(Value::Bool(true)));
@@ -2595,6 +2939,18 @@ mod tests {
         apply(&mut st, BROWSER, Some(Value::Bool(false)));
         assert!(!st.config.native_agent.mcp[0].enabled);
         assert_eq!(st.config.native_agent.mcp.len(), 1, "kept, off");
+    }
+
+    #[test]
+    fn remove_chatgpt_refuses_before_signing_out_when_settings_cannot_be_saved() {
+        let mut st = demo();
+        apply(&mut st, ADD_CHATGPT, None);
+        st.config_damaged = true;
+        st.info = None;
+        apply(&mut st, id(0, REMOVE), None);
+        assert_eq!(st.config.native_agent.endpoints.len(), 1);
+        assert_eq!(st.info.as_ref().unwrap().title(), "The endpoint was not removed");
+        assert_eq!(st.info_over_dialog.title, Some("The endpoint was not removed"));
     }
 
     #[test]
@@ -2743,6 +3099,60 @@ mod tests {
     }
 
     #[test]
+    fn permission_reviewer_is_separate_opt_in_and_bound_to_the_destination() {
+        let mut st = demo();
+        add_one(&mut st, "Review", "http://example.invalid", 1);
+        st.config.native_agent.endpoints[0].models = vec![NativeModel { id: "small".into(), ..Default::default() }];
+        assert!(owns(CARD_REVIEWER));
+        assert!(st.config.native_agent.card_reviewer.is_none());
+        let shown = |st: &AppState| match rows(st).into_iter().find(|row| row.id() == Some(CARD_REVIEWER)) {
+            Some(Row::Choice { options, value, .. }) => (options, value),
+            _ => panic!("missing permission reviewer"),
+        };
+        assert_eq!(shown(&st).0, ["Off", "Review · small"], "the goal reviewer's entries stay out of this list");
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(1)));
+        assert_eq!(shown(&st).1, 1, "the picked model is the one shown");
+        let fingerprint = st.config.native_agent.endpoints[0].identity_fingerprint();
+        assert_eq!(st.config.native_agent.card_reviewer_for("Review"), Some((fingerprint, "small".into())));
+        assert!(st.config.native_agent.goal_reviewer.is_none());
+        apply(&mut st, id(0, URL), Some(Value::Text("https://other.invalid".into())));
+        assert!(st.config.native_agent.card_reviewer_for("Review").is_none());
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(0)));
+        assert!(st.config.native_agent.card_reviewer.is_none());
+    }
+
+    #[test]
+    fn signed_out_plan_is_not_a_reviewer_and_a_saved_choice_is_marked() {
+        let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+        st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+        let name = st.config.native_agent.endpoints[0].name.clone();
+        assert_eq!(reviewers(&st), [("gateway".into(), "local".into())]);
+        st.config.native_agent.goal_reviewer = Some((name.clone(), "plan-model".into()));
+        let Some(Row::Choice { options, value, .. }) =
+            rows(&st).into_iter().find(|row| row.id() == Some(GOAL_REVIEWER))
+        else {
+            panic!("missing reviewer")
+        };
+        assert!(
+            options[value].contains(&name)
+                && options[value].contains("plan-model")
+                && options[value].contains("unavailable")
+        );
+    }
+
+    #[test]
+    fn new_chat_subagent_limit_uses_every_choice() {
+        let mut st = demo();
+        assert!(owns(SUBAGENT_LIMIT));
+        for n in 1..=NativeAgent::MAX_SUBAGENTS {
+            apply(&mut st, SUBAGENT_LIMIT, Some(Value::Choice(n - 1)));
+            assert_eq!(st.config.native_agent.new_chat_subagent_limit(), n);
+        }
+        apply(&mut st, SUBAGENT_LIMIT, Some(Value::Choice(usize::MAX)));
+        assert_eq!(st.config.native_agent.new_chat_subagent_limit(), NativeAgent::MAX_SUBAGENTS);
+    }
+
+    #[test]
     fn native_goal_reviewer_follows_the_tab_or_a_named_endpoint_and_model() {
         let mut st = demo();
         add_one(&mut st, "Review", "http://example.invalid", 1);
@@ -2750,6 +3160,7 @@ mod tests {
             id: "small".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }];
         assert!(owns(GOAL_REVIEWER));
@@ -3114,8 +3525,13 @@ mod tests {
     fn a_changed_address_does_not_keep_the_previous_window() {
         let model = claude_switch_agent::fake::FakeModel::start(vec![]);
         let (mut st, _) = real_state("address-window", &model);
+        st.config.native_agent.endpoints[0].models[0].image_input = Some(true);
         apply(&mut st, id(0, URL), Some(Value::Text("http://localhost:7123/v1".into())));
         assert_eq!(st.config.native_agent.endpoints[0].window_of("sonnet"), None);
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].image_input, None);
+        st.config.native_agent.endpoints[0].models[0].image_input = Some(false);
+        apply(&mut st, id(0, FORMAT), Some(Value::Choice(0)));
+        assert_eq!(st.config.native_agent.endpoints[0].models[0].image_input, None);
     }
 
     #[test]
@@ -3126,6 +3542,7 @@ mod tests {
             id: "sonnet[1m]".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
@@ -3199,6 +3616,7 @@ mod tests {
                     ..Default::default()
                 },
                 efforts: Vec::new(),
+                image_input: None,
                 default_effort: None,
             }],
             "typed wins"
@@ -3397,6 +3815,73 @@ mod tests {
         assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_REMOVE)));
         assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
         assert!(!outside_rule_rows_for(&[], true).is_empty());
+    }
+
+    /// The open page's rows.
+    fn rows_of(st: &AppState) -> Vec<Row> {
+        let Some(Dialog::Settings(page)) = &st.dialog else { panic!("Settings must be open") };
+        page.form.rows().to_vec()
+    }
+
+    /// The Brave row as the user sees it, light and dark: a masked key field, the help line that
+    /// says what the key adds. With CLAUDE_SWITCH_SEARCH_SHOTS set, the pictures go there.
+    #[test]
+    fn the_brave_key_row_is_masked_and_draws_in_both_themes() {
+        use mdshared_text::Bitmap;
+        use mdshared_ui::anim::Animator;
+        use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
+
+        for (dark, theme) in [(false, "light"), (true, "dark")] {
+            let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
+            apply(&mut st, NEW_SEARCH_NAME, Some(Value::Text("Home".into())));
+            apply(&mut st, NEW_SEARCH_KIND, Some(Value::Choice(0)));
+            apply(&mut st, NEW_SEARCH_URL, Some(Value::Text("http://nas:8888".into())));
+            apply(&mut st, ADD_SEARCH, None);
+            apply(&mut st, NEW_SEARCH_NAME, Some(Value::Text("Brave".into())));
+            apply(&mut st, NEW_SEARCH_KIND, Some(Value::Choice(1)));
+            apply(&mut st, ADD_SEARCH, None);
+            st.native_page.saved.insert(claude_switch_core::config::search_secret("Brave"), true);
+            let key = SEARCH_FIRST + SEARCH_STRIDE + S_KEY;
+            apply(&mut st, key, Some(Value::Text("typed-not-a-real-key".into())));
+            let row = rows(&st).into_iter().find(|r| r.id() == Some(key)).expect("Brave has a key row");
+            assert!(
+                matches!(&row, Row::Text { secret: true, help, .. } if help.contains("WebResearch")),
+                "the key is masked and the row says what it adds"
+            );
+            st.dialog = Some(super::super::settings_page(&mut st, Some(TOOLS)));
+            let open = rows_of(&st).iter().position(|r| matches!(r, Row::Action { label, .. } if label == "Brave"));
+            let open = rows_of(&st)[open.expect("Tools lists Brave")].id().unwrap();
+            apply(&mut st, open, None);
+            let Some(super::super::Dialog::Settings(mut page)) = st.dialog.take() else {
+                panic!("Settings must be open")
+            };
+            let window = Rect::new(0.0, 0.0, 900.0, 900.0);
+            let (mut gfx, mut anim) = (Gfx::new(), Animator::new());
+            let mut bmp = Bitmap::new(window.w as u32, window.h as u32);
+            {
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                p.fill(window, st.pal().page);
+                anim.begin_frame(Instant::now());
+                page.draw(&mut p, &st, window, 1.0, &mut anim);
+                // The page is long: its rows have places only once it was drawn, then it scrolls.
+                let at = page.form.rows().iter().position(|r| r.id() == Some(key)).unwrap();
+                let body = page.form.body_rect();
+                page.form.wheel(body.cx(), body.cy(), page.form.control_rect(at).y - body.y - 260.0);
+                p.fill(window, st.pal().page);
+                page.draw(&mut p, &st, window, 1.0, &mut anim);
+                let control = page.form.control_rect(at);
+                assert!(control.y > body.y && control.bottom() < body.bottom(), "the key row is in view: {control:?}");
+                let room = control.x - page.form.rect_of_row(at).x - 28.0;
+                let Row::Text { help, .. } = &page.form.rows()[at] else { panic!("the key is a text row") };
+                assert!(p.measure(Face::Ui, 11.5, help) <= room, "{help} (room {room})");
+                anim.end_frame();
+            }
+            if let Some(dir) = std::env::var_os("CLAUDE_SWITCH_SEARCH_SHOTS") {
+                let dir = std::path::PathBuf::from(dir);
+                let _ = std::fs::create_dir_all(&dir);
+                bmp.write_png(&dir.join(format!("settings-brave-{theme}.png"))).unwrap();
+            }
+        }
     }
 
     #[test]

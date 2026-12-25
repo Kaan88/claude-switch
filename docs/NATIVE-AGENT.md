@@ -32,7 +32,7 @@ replacing history.
 
 ## Endpoints
 
-Settings › Native agent lists the endpoints. Each one has:
+Settings › Native tabs › Models lists the endpoints. Each one has:
 
 - **Format:** Anthropic Messages (Claude models; keeps prompt caching), OpenAI Chat Completions
   (GPT models) or OpenAI Responses.
@@ -63,7 +63,7 @@ session with an approximately 14,000-token prompt. See `NATIVE-CHATGPT-SIGNIN.md
 
 ## Providers
 
-**Add a provider** in Settings › Native agent is one list to search: **Custom endpoint** (an address
+**Add a provider** in Settings › Native tabs › Models is one list to search: **Custom endpoint** (an address
 of your own, as above), **ChatGPT plan**, then every model provider that oi-kit, the library under
 the native agent, brings: about 60. Picking one asks only for what it needs:
 
@@ -142,7 +142,7 @@ Left out of oi-kit's list: live voice, which is not a chat, and models run insid
 ## Tools
 
 Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashOutput, KillShell and
-SessionHistory, then WebSearch when a search provider is set, Task for subagents, Workflow for
+SessionHistory, then WebSearch when a search provider is set, WebResearch with a Brave key, Task for subagents, Workflow for
 workflows (below), Skill when there are skills, and the tools of the tab's MCP servers.
 
 - **Permission mode**, one per tab, in the tab's `⋯` menu, on the message box's **Mode** button and
@@ -151,12 +151,12 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   that have not started ask again if it no longer does. Worktree tabs and forks start in their
   tab's mode.
   - **Open** (the default): everything runs without asking, in any folder and without a sandbox.
-    That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch and
+    That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch, WebResearch and
     MCP tools. Only the file tools still ask: Read, Grep, Write and Edit for `.env` files (not the
     `.example`, `.sample` and `.template` ones), and these with Glob for credential and private folders. In every mode, no file tool touches
     Switch's own settings folder, which holds its keys; only its AGENTS.md and skills are open to
     reading and to edits you approve. Commands are not checked for any of this.
-  - **Ask**: Write, Edit, Bash, WebFetch, WebSearch and every MCP tool ask before they run, unless
+  - **Ask**: Write, Edit, Bash, WebFetch, WebSearch, WebResearch and every MCP tool ask before they run, unless
     a saved rule covers the call. Reading runs, except for the `.env` files and private folders
     named under Open.
   - **Edits**: as Ask, but Write and Edit run without asking inside the tab's folder, `.env` files
@@ -164,8 +164,9 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
     the like) still ask.
   - **Sandbox**: auto mode, below, with network access as its option. Commands run in a sandbox
     without asking. Write and Edit run as in Edits, also in the temporary folders. The extra
-    folders of Settings are for commands only. WebFetch, WebSearch and MCP tools ask as in Ask,
-    unless a saved rule allows all tools.
+    folders of Settings are for commands only. Full network access also allows WebFetch,
+    WebSearch and WebResearch. A command’s site list alone grants none of these tools.
+    Otherwise the web tools and MCP tools use their own permissions as in Ask.
 
   Native tabs saved before there were modes move to Open, which the window says until you close
   the message. A mode you pick is kept with the conversation: opened again from the list, copied or
@@ -184,7 +185,7 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
 - **Always allow** saves a command prefix or this exact command, all shell commands, a path pattern,
   one MCP tool or a whole MCP server, a web host, web search, or a folder outside the working one for
   Write and Edit. A rule holds for the tab's working folder. A `cd` in a command does not change
-  which folder's rules apply. Remove saved rules in Settings › Native agent.
+  which folder's rules apply. Remove saved rules in Settings › Native tabs › Permissions.
 - **Subagents** ask through the tab, on cards that name them and offer the same choices. Rules and
   what you allow for this session are one for the chat and all its subagents, both ways, in the
   same working folder and sandbox. They stay over a model switch and end with a handover or a move
@@ -234,7 +235,7 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   from an earlier version is switched off, which the window says once.
 - **Allow all tools in this folder** is a saved rule from before the modes. It still holds in every
   mode where it was saved, and the Mode button then says "all allowed"; the tab's menu shows it, to
-  switch it off. In Sandbox mode it lets WebFetch, WebSearch and MCP tools run without asking, and
+  switch it off. In Sandbox mode it lets WebFetch, WebSearch, WebResearch and MCP tools run without asking, and
   commands stay in the sandbox. In Ask and Edits mode it runs commands
   with your rights and without a sandbox — including redirections, variables, substitutions, loops,
   heredocs, here-strings and multi-line scripts. The check of the command text is a help, not a
@@ -272,10 +273,10 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
   to sign in, set up that CLI's own sign-in or credential mechanism before using it from a native tab.
 - **Sandbox mode** (auto mode) runs commands in a sandbox on supported Linux and macOS systems, picked per
-  tab in the tab's `⋯` menu or switched on in Settings › Native agent for the tab shown. Linux needs kernel 6.2 or later. On Linux and macOS, commands can read almost all your files, including browser profiles,
+  tab in the tab's `⋯` menu or switched on in Settings › Native tabs › Permissions for the tab shown. Linux needs kernel 6.2 or later. On Linux and macOS, commands can read almost all your files, including browser profiles,
   SSH files and Switch's own settings and sessions, and can write in the project and shared
   temporary folders (such as `/tmp`), plus any extra build-cache folders you explicitly allow in
-  Settings › Native agent. With full network access off, macOS commands may still reach
+  Settings › Native tabs › Permissions. With full network access off, macOS commands may still reach
   [known package and Git sites](NATIVE-WINDOWS-SANDBOX.md#the-site-list) and exact hosts you add.
   Linux blocks the network. Windows Sandbox mode stays locked pending VM validation.
   Full network access allows sending data anywhere and accepting connections. Turning auto mode off
@@ -285,14 +286,14 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
   refusal card can save a separate "always run outside the sandbox" rule for each non-shell command
   prefix of the script (shown and removable in Settings). No other saved rule lets a command out of
-  the sandbox, on any system. **Allow for this session** and **Always** say what they
+  the sandbox, on any system. The choices **for this session** and **don't ask again** say what they
   cover: commands starting with a named prefix, or this exact command. `git push` is never covered
   by a prefix, so an approved push does not let a later `--force` through. An **Always** prefix also
   lets through a script whose every command starts with an allowed prefix. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
   unavailable pending disposable-VM verification and owner approval; its availability check runs
   off the window thread only when a user first switches it on.
-- **What Sandbox mode asks about.** With network access on, WebFetch and WebSearch run unasked; MCP tools
-  always ask, as they run outside. A forced delete runs unasked where every path it names is written out
+- **What Sandbox mode asks about.** With full network access, WebFetch, WebSearch and WebResearch
+  run without asking. MCP permissions remain separate. A forced delete runs unasked where every path it names is written out
   and lies inside the writable folders. It asks for the project folder itself, a protected file, a folder
   with a repository in it, a path the script does not show, and a relative path after a change of folder,
   unless `&&` alone joins the commands and the folder is there. It also asks where the script uses `xargs`. Programs that reach past the sandbox
@@ -337,7 +338,7 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   reach services inside the sandbox once approved. That approval permits other Unix sockets too.
   On macOS project sockets work, but external services, the keychain and signals to other programs
   are restricted. Before Linux 6.12 a command can end your other programs.
-- **Build caches.** Settings › Native agent offers the caches it finds (Cargo's build, `registry` and `git`
+- **Build caches.** Settings › Native tabs › Permissions offers the caches it finds (Cargo's build, `registry` and `git`
   folders, npm, pip, Go, Gradle), each with one click. The card for a command that could not write to one
   offers it too, and the agent then runs the command in the sandbox again. It holds for every tab. Code that
   a command puts into a cache can later run outside the sandbox, when you or another project build with it.
@@ -396,7 +397,7 @@ A wake probe first checks for pending news. Without news it skips file verificat
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.
 
-- **Subagents** wait by default. Task returns a subagent ID. Pass it as `resume` in the same open session for another turn with the original model, effort, tools and history. The Agents card shows the effort specified by Task, the agent file, the parent chat or the selected model. Older cards without that information show default. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too. The session file records which Task call started or resumed which subagent (`native-child` records, by the message's mark and the call ID), so a reopened chat lists its subagents and opens them to read. They cannot be resumed there. One without a recorded end was cut off and counts as stopped, and an end in a word this version does not know counts as stopped too. A record that could not be saved is written with the next message, and the tab says so. Undo takes the subagents of the undone turns away and Redo brings them back, to read.
+- **Subagents** wait by default. Task returns a subagent ID. When all slots are occupied, a new or resumed Task immediately reports the running names and the limit. Only workflows wait for a slot. Pass it as `resume` in the same open session for another turn with the original model, effort, tools and history. The Agents card shows the effort specified by Task, the agent file, the parent chat or the selected model. Older cards without that information show default. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too. The session file records which Task call started or resumed which subagent (`native-child` records, by the message's mark and the call ID), so a reopened chat lists its subagents and opens them to read. They cannot be resumed there. One without a recorded end was cut off and counts as stopped, and an end in a word this version does not know counts as stopped too. A record that could not be saved is written with the next message, and the tab says so. Undo takes the subagents of the undone turns away and Redo brings them back, to read.
 - **Commands:** started in the background, or moved there when they reach their time limit (2
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.
@@ -504,7 +505,7 @@ When a handover is ready, a separate notice brings the new session the results t
   leaves all retained bytes available to read in order, even across a gap in the archive.
   If an automatic wake cannot load the key, it retries once after a short delay. If that fails,
   the result waits for the next message.
-- Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A
+- Subagents are not woken by background reports (`Config::wake` is off): their Task call is over once they answer. A
   command of theirs ends at its time limit, as before.
 - The rules and much of the wording follow OpenCode (MIT): `packages/core/src/tool/plugin/shell.ts`,
   `shell/result.ts` and PR #63699, read at `c3a0e3dea16b`. Its issue #55981 (a report beside the
@@ -553,11 +554,11 @@ what was measured and what was rejected is in [NATIVE-WORKFLOWS.md](NATIVE-WORKF
 
 ## Goals
 
-Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. An answer that ends with `GOAL STATUS: WAITING` holds the review while work of the goal runs, and so does an answer without a status line while a subagent of the goal works, each for 20 minutes at most. `BLOCKED` pauses the goal and `MET` is reviewed at once, also while subagents work. Work from before the goal holds it only when the answer says that it waits and nothing of the goal's own runs, for the same 20 minutes. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
+Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. An answer that ends with `GOAL STATUS: WAITING` holds the review while work of the goal runs, and so does an answer without a status line while a subagent of the goal works, each for 20 minutes at most. `BLOCKED` pauses the goal and `MET` is reviewed at once, also while subagents work. Work from before the goal holds it only when the answer says that it waits and nothing of the goal's own runs, for the same 20 minutes. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Claude tabs › Chat (five by default, counting the first round).
 
 Use **Pause**, **Edit goal…** or **Clear goal** above the toolbar or in the tab menu. Pause leaves the current turn to finish. Stop pauses the goal, ends the turn and all subagents, and cancels any planned continuation. A command can finish in the background. Its result waits for your next message. Undo removes the subagents started in the undone turns. Questions and permissions wait for your answer as usual. Switch keeps the goal text in the session's marks and reopens it paused. Setting or resuming a goal after Stop starts a fresh round count and uses the remaining model calls. Work that ran when you stopped still waits for a message of your own, also inside the goal's rounds; work the goal starts itself is told as usual. A handover takes an active goal along and pauses the original's, unless the new session has one already. While a goal is active, the title request waits for it. At the call limit, **Resume with fresh budget** starts a new allowance. The estimated cost includes reviews at the reviewer's price.
 
-**Settings › Native agent › Goal reviewer** defaults to the model, address and account the tab is using. A model change takes effect before the next round. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
+**Settings › Native tabs › Models › Goal reviewer** defaults to the model, address and account the tab is using. A model change takes effect before the next round. Starting or resuming a goal uses the selected reviewer. It receives only the goal and bounded recent results as data in a separate request without tools.
 
 ## Usage limits
 
@@ -607,7 +608,22 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   - a level written into a model's name (`o3-low`) is that model's default and is sent. A subagent
     whose agent file names an effort uses it.
   **Settings › Test** sends the request a tab on Default would.
+- After signing out of ChatGPT, the picker says **Sign in to ChatGPT**. Switch keeps
+  the endpoint in Settings and stops refreshing its models until sign-in. A temporary
+  error reading the account does not count as signing out.
+  Opening the picker checks every ChatGPT account again on a worker, including those
+  previously signed out. Saved reviewers and search models stay visible as unavailable.
+  Sign-out clears the active record before revocation. A rotation can only replace the
+  grant it started with, checked under the credential writer lock. Windows adopt a newer
+  rotation of the same registration in place. If saving fails, the running tab keeps the
+  rotated credential and retries against the last saved version. After sign-in, idle tabs
+  reconnect automatically only for the same known user and workspace. For a different or
+  unknown identity the draft stays in place until you choose a model in that tab.
+- An automatic chat title can change without an extra model request. Every eight user
+  prompts Switch looks for a new phrase shared by the last three. A name you chose wins.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
+  A worker reads the conversation while the old tab keeps the draft and file lock.
+  Switch checks the file and the selected endpoint again before handing the writer over.
   A model picked while the tab opens is applied when the session is ready, including after
   **Try again**. The choice takes effect before a new tab sends its handover. A message already
   staged for sending finishes saving and sending before the model changes.
@@ -622,8 +638,27 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   needs confirmation and leaves it staged. Changes made by Bash commands are not undone.
 - Recovered drafts fill an empty message box. Extra drafts stay below the conversation with
   **Put in the message box** and **Discard**. They stay out of the send queue.
-- `/subagents N` sets how many subagents run at once, 4 by default. They use the tab's model,
-  unless the call or an agent file names another. A workflow's agents take the same places.
+- `/subagents N` saves a limit of 1–16 in this chat, in a `native-subagent-limit` history record.
+  New chats use **Settings › Native tabs › Models › Subagents at once**, initially 4. Lowering the limit
+  leaves running agents alone. A workflow's agents take the same places.
+- Use **Stop** in the agent row to stop just that Task. Open a running Task to send a message
+  after the current step. The parent can use KillShell and SendMessage with its ID. Messages
+  from the parent grant no permissions. If a message arrives during a final answer, the
+  report keeps both that answer and the follow-up. A child message draft stays in the open pane.
+- **Send without stopping** moves a foreground command or Task into the background. The agent
+  also starts later Task calls from that same step in the background. Each later foreground Bash command
+  waits for completion unless you move it separately or it times out. The agent reads queued text
+  at its next step and receives the result when the work ends. For other
+  calls the message waits. **Stop and send now** also stops the tab's subagents and workflows.
+- Type `/tell` to list open native tabs in this window. Use `/tell NUMBER message` to wake an
+  idle tab. On first use, insert `confirm ` before the number in the returned draft to send
+  the exact text you reviewed. Each press sends one message. There are no automatic replies.
+  A tab message identifies its source and cannot approve a request.
+- Start a command with `!` in an idle native tab. It runs through the Bash permission and
+  sandbox checks and returns its result without asking a model. A command started this way
+  has a ten-minute timeout.
+  In Sandbox mode it stays in the sandbox, so a command that must leave it, such as `!git commit`, fails:
+  switch the tab to Ask first.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
   `.mcp.json` servers run.
 - `/compact` writes a summary and goes on from it in the same session (below).
@@ -637,7 +672,16 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   suggested name. Switch starts a new branch at this tab’s commit and uses the project’s worktree
   location, falling back to `.claude/worktrees`. The checkout shows in the existing worktree inventory.
   If it has submodules, the new tab shows the command to initialize them in that checkout.
-- Right-click a sent prompt and choose **Fork from this prompt**. A new tab starts with the
+- Native chats use the same full rows as Claude chats. Click a file name to open it, or a Task
+  to see its subagent. Hover over a mark at the right to preview a message and its picture count.
+  Reduced motion keeps the marks still. Permission cards show the proposed change or arguments
+  before approval. You can approve a file change without scrolling through the whole preview.
+  You still need to review every listed resource. For other tools, including Bash and MCP, scroll
+  through all arguments before approving. The choices apply to the scope named on each native button.
+- Use **Rewind** to go back to a prompt. Choose **Branch** on a saved final answer to keep
+  that answer in a separate conversation. Switch checks the journal position before branching.
+  A streaming answer or a tool call cannot be used as a branch point.
+- Choose **Branch** on a sent prompt. A new tab starts with the
   conversation before that prompt and puts the prompt in its message box. This also works across
   compaction. The new tab uses the same working folder and leaves project files as they are.
   The fork starts in its tab's permission mode and has its own live jobs. Earlier notices belong to the source and do not count as reads in the fork.
@@ -664,7 +708,7 @@ part that takes longer is left out and the tab says so; the others are kept, and
 time is not asked again while the tab opens. A tab whose session could not be opened says what
 went wrong, with **Try again**.
 
-- **Global instructions**, your rules for every project. Settings › Native agent says which file is
+- **Global instructions**, your rules for every project. Settings › Native tabs › Instructions says which file is
   in use. Switch's own is `AGENTS.md` in its settings folder (`%APPDATA%\claude-switch` on Windows,
   `~/.config/claude-switch` on Linux, `~/Library/Application Support/claude-switch` on macOS). While
   it does not exist, `~/.claude/CLAUDE.md` is used. **Copy** makes it from Claude's file, **Create**
@@ -696,7 +740,7 @@ first wins:
 
 1. the project's `.agents/skills`, the folder Codex and OpenCode read too
 2. the project's `.claude/skills`
-3. `skills` in Switch's settings folder (Settings › Native agent, **Open**)
+3. `skills` in Switch's settings folder (Settings › Native tabs › Instructions, **Open**)
 4. `~/.claude/skills`
 
 None of them has to exist. A skill of the project may not lead out of the project (a link), and
@@ -706,7 +750,7 @@ folder asks each time, also to run a script that comes with a skill kept there.
 
 ## MCP servers and the browser
 
-Settings › Native agent has Switch's own list of MCP servers, which can copy OpenCode's once. A
+Settings › Native tabs › Tools has Switch's own list of MCP servers, which can copy OpenCode's once. A
 project's `.mcp.json` server runs only after `/mcp allow`, and waits again if its entry changes.
 If a server disconnects, its next tool call gets one connection attempt with a 30-second limit.
 A call interrupted by the disconnect is never replayed. The original tool list stays fixed for
@@ -719,7 +763,7 @@ Switch does not know asks.
 
 ## Web search
 
-Add a search provider in Settings › Native agent: SearXNG, Brave Search, Tavily or Exa. One is
+Add a search provider in Settings › Native tabs › Tools: SearXNG, Brave Search, Tavily or Exa. One is
 used at a time, and a search gives 8 results unless the model asks for another number, up to 20. Brave, Tavily and Exa need a key, kept in the credential store. SearXNG needs its
 address, and answers only once its `settings.yml` lists `json` under `search.formats`:
 
@@ -729,6 +773,19 @@ search:
     - html
     - json
 ```
+
+With SearXNG selected, an empty or failed search tries the configured Brave service once.
+A WebSearch grant covers that fallback. WebResearch has a separate grant. It sends the query
+to Brave’s LLM context API to search and read pages together. If Brave is rate limited (HTTP
+429) the tool reports that and tries SearXNG when configured. Both tools label third-party
+material and limit the text returned. Removing a key changes the tools available in open tabs
+and their subagents. Requests already sent can finish.
+
+## Picture input
+
+Each model’s explicit `capabilities.image_input.supported` value takes precedence over the
+catalogue for that endpoint. An absent value preserves the usual lookup. Read uses the child’s
+own model when a subagent opens an image. Refreshed reports apply to open tabs and their subagents on the same endpoint.
 
 ## Long conversations
 
@@ -860,7 +917,7 @@ can bring the warning back after another idle period. Slash commands stay availa
 At the handover point a summary lands at once. On a tab whose history stays cached between turns
 (Claude and Codex through the claude-workers gateway, ChatGPT signed in, or providers using
 Anthropic cache markers), an automatic summary may land earlier, from half the point, once the tab has been idle for its endpoint's
-**Wait for a cold cache** (Settings › Native agent, under each endpoint beside its key). The wait
+**Wait for a cold cache** (Settings › Native tabs › Models, under each endpoint beside its key). The wait
 is each endpoint's own: a tab uses the wait of the endpoint it is on now, and one moved to another
 endpoint by the model picker takes its token count and idle time along and waits that endpoint's
 wait. Left on **Default**, it follows the endpoint's format: 55 minutes for Anthropic, 28 for
@@ -1002,14 +1059,17 @@ the handover copied to the clipboard), Codex CLI, ChatGPT app, or another native
   an image omission marker in replayed history.
 - Pasted-text cards keep their byte ranges in the message's metadata on disk so they stay cards
   after sending and after reopening a conversation.
-- When **Suggest the next prompt** is enabled in Settings › Chat, a completed idle turn makes one
+- When **Suggest the next prompt** is enabled in Settings › Claude tabs › Chat, a completed idle turn makes one
   tool-free request to suggest a follow-up prompt (accepted with **Tab** or click, never sent on
   its own).
 - Goal reviews use the selected reviewer model on the tab’s endpoint.
 - WebFetch fetches the address the model asks for, and WebSearch sends the query to your search
-  provider: at once in Open mode, else after you allow it.
+  provider and, when needed, its configured fallback. WebResearch sends the query to Brave and
+  can fall back to SearXNG. Open mode and Sandbox with full network access allow both.
+  When permission is required, WebSearch and WebResearch have separate grants.
 - The handover writer in Settings receives assistant text, focus and tool categories. Only the
   session’s own model can also receive user text, arguments and results when it writes summaries.
+- If you enable log-only permission reviews, the selected model receives tool categories and risk flags for new permission cards.
 - Nothing else. Switch has no telemetry.
 
 ## Where things are kept
@@ -1020,3 +1080,24 @@ the handover copied to the clipboard), Codex CLI, ChatGPT app, or another native
 - Subagents' conversations and workflows' states: `<session>.agents/` beside the conversation.
 - Your global instructions and skills: `AGENTS.md` and `skills` in the settings folder.
 - Keys and sign-ins: the system's credential store.
+
+## Reviewed mode (log only)
+
+The optional reviewer observes permission cards after the sandbox and saved rules have been
+applied. It cannot answer a card, change a rule, or launch a tool. The setting starts off.
+
+Choose a **Permission reviewer** in Settings › Native tabs › Permissions to opt in on that named
+endpoint. Each new permission card, including a subagent’s, can use one paid call.
+The tab can start at most 20 reviews, with a 10-second request timeout and a 2,048-token
+answer limit including thinking. ChatGPT sign-ins send no output limit. Timeout costs use estimated tokens when prices are available. Stop, a changed endpoint, missing credentials or the model-call limit
+can prevent a review. A review leaves a call available for the conversation.
+
+The reviewer receives a fixed category and flags describing the tool, including whether
+it requests outside access. The flags are hints derived from at most 4,096 bytes of a
+masked command. No command text, filenames, page content or conversation is sent for
+review. A tool-free request accepts only ALLOW or DENY. No reviewer answer changes a
+permission. Only a user answer accepted for the displayed card completes a comparison.
+
+Settings shows agreements and disagreements by tool category. Up to 200 decisions,
+including those without a verdict, stay in `review-comparisons.json` in Switch’s local
+configuration folder. A damaged or read-only record pauses paid reviews. Use Delete and confirm in Settings to clear the log. Granting a build cache is excluded from the comparisons. No command text, model reply text or API keys enter that file.

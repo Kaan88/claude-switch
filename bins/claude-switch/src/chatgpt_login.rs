@@ -3,6 +3,7 @@
 //! a log or a saved tab row.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use claude_switch_agent::chatgpt::{self, Grant, Signed};
 use claude_switch_core::config::{Endpoint, chatgpt_secret};
@@ -24,7 +25,19 @@ impl Stored {
 
     fn from_json(text: &str) -> Option<Stored> {
         let v: Value = serde_json::from_str(text).ok()?;
-        let url = |k: &str| v[k].as_str().filter(|u| u.starts_with("https://")).map(str::to_owned);
+        let url = |k: &str| {
+            v[k].as_str()
+                .filter(|u| {
+                    // The rotation tests use a loopback issuer, never a real credential.
+                    #[cfg(test)]
+                    if k == "tokenUrl" && u.strip_prefix("http://127.0.0.1:").is_some_and(|p| p.parse::<u16>().is_ok())
+                    {
+                        return true;
+                    }
+                    u.starts_with("https://")
+                })
+                .map(str::to_owned)
+        };
         Some(Stored {
             grant: Grant::from_json(v["grant"].as_str()?)?,
             token_url: url("tokenUrl")?,
@@ -81,9 +94,13 @@ impl Accounts {
         Ok(accounts)
     }
 
+    #[cfg(test)]
     fn save(&self, roots: &Roots, name: &str) -> Result<(), String> {
-        secret::save_long(roots, &chatgpt_secret(name), &self.encode())
-            .map_err(|_| "The ChatGPT sign-in could not be saved.".into())
+        self.publish(&change(roots, name)?)
+    }
+
+    fn publish(&self, guard: &secret::LongChange<'_>) -> Result<(), String> {
+        guard.save(&self.encode()).map_err(|_| "The ChatGPT sign-in could not be saved.".into())
     }
 
     fn select(&mut self, new: Stored, subject: String, another: bool) -> Result<(), String> {
@@ -107,8 +124,67 @@ impl Accounts {
     }
 }
 
+fn change<'a>(roots: &'a Roots, name: &str) -> Result<secret::LongChange<'a>, String> {
+    secret::change_long(roots, chatgpt_secret(name)).map_err(|_| CHANGING.to_owned())
+}
+
+struct Cached {
+    signed: Arc<Signed>,
+    token_url: String,
+    revoke_url: Option<String>,
+}
+impl Cached {
+    fn new(roots: &Roots, name: &str, stored: &Stored) -> Self {
+        Self {
+            signed: make_signed(roots, name, stored),
+            token_url: stored.token_url.clone(),
+            revoke_url: stored.revoke_url.clone(),
+        }
+    }
+
+    fn observe(&self) -> Result<Option<Stored>, String> {
+        if !self.signed.reconcile()? {
+            return Ok(None);
+        }
+        Ok(Some(Stored {
+            grant: self.signed.inspect(Clone::clone),
+            token_url: self.token_url.clone(),
+            revoke_url: self.revoke_url.clone(),
+        }))
+    }
+}
+
 pub(crate) fn read(roots: &Roots, name: &str) -> Result<Option<Stored>, String> {
-    Ok(Accounts::load(roots, name)?.active)
+    let slot = slot(name);
+    let Ok(live) = slot.try_read() else { return Ok(Accounts::load(roots, name)?.active) };
+    let loading = live.loading.lock().unwrap();
+    let Some(current) = live.grant.get() else {
+        let active = live.load(roots, name)?.active;
+        if let Some(stored) = &active {
+            live.grant.get_or_init(|| Cached::new(roots, name, stored));
+        }
+        return Ok(active);
+    };
+    // Another window can rotate a token while a request still owns this handle.
+    // Reconcile under its renewal mutex without replacing the running session.
+    if let Some(stored) = current.observe()? {
+        return Ok(Some(stored));
+    }
+    drop(loading);
+    drop(live);
+    let mut live = slot.write().unwrap();
+    if let Some(current) = live.grant.get()
+        && !current.signed.is_ended()
+        && let Some(stored) = current.observe()?
+    {
+        return Ok(Some(stored));
+    }
+    live.grant.take();
+    let active = live.load(roots, name)?.active;
+    if let Some(stored) = &active {
+        live.grant = std::sync::OnceLock::from(Cached::new(roots, name, stored));
+    }
+    Ok(active)
 }
 
 // Only replacing or ending the grant takes the write lock. Cold readers
@@ -116,16 +192,32 @@ pub(crate) fn read(roots: &Roots, name: &str) -> Result<Option<Stored>, String> 
 // within the shared read guard.
 #[derive(Default)]
 struct Live {
+    // A cold cache or an unreadable entry is not a confirmed sign-out.
+    signed_out: AtomicBool,
     loading: std::sync::Mutex<()>,
-    grant: std::sync::OnceLock<Arc<Signed>>,
+    grant: std::sync::OnceLock<Cached>,
 }
+impl Live {
+    fn load(&self, roots: &Roots, name: &str) -> Result<Accounts, String> {
+        let result = Accounts::load(roots, name);
+        self.signed_out.store(result.as_ref().is_ok_and(|a| a.active.is_none()), Ordering::Relaxed);
+        result
+    }
+}
+
+/// Only worker threads look in the credential store. The picker can check their last
+/// observation without waiting for a login or a revocation.
+pub(crate) fn signed_out(name: &str) -> bool {
+    slot(name).try_read().is_ok_and(|live| live.signed_out.load(Ordering::Relaxed))
+}
+
 type Slot = Arc<std::sync::RwLock<Live>>;
 const CHANGING: &str = "The ChatGPT sign-in is changing.";
 
 pub(crate) fn cached(name: &str) -> Result<Option<Arc<Signed>>, String> {
     let slot = slot(name);
     let live = slot.try_read().map_err(|_| CHANGING)?;
-    Ok(live.grant.get().filter(|s| !s.is_ended()).cloned())
+    Ok(live.grant.get().filter(|c| !c.signed.is_ended()).map(|c| c.signed.clone()))
 }
 
 fn slot(name: &str) -> Slot {
@@ -143,31 +235,43 @@ fn slot(name: &str) -> Slot {
 /// never waits for its browser, refresh or sign-out.
 pub(crate) fn signed(source: &crate::source::Source, e: &Endpoint) -> Result<Arc<Signed>, String> {
     let crate::source::Source::Real(roots) = source else { return Err("The demo has no ChatGPT sign-in.".into()) };
-    let slot = slot(&e.name);
-    let live = slot.try_read().map_err(|_| CHANGING)?;
-    let _loading = live.loading.lock().unwrap();
-    if let Some(s) = live.grant.get() {
-        return Ok(s.clone());
+    if let Some(signed) = cached(&e.name)? {
+        return Ok(signed);
     }
-    let accounts = Accounts::load(roots, &e.name)?;
-    let grant = make_signed(roots, &e.name, accounts)?;
-    Ok(live.grant.get_or_init(|| grant).clone())
+    read(roots, &e.name)?;
+    cached(&e.name)?
+        .ok_or_else(|| format!("Sign in to ChatGPT for {} in Settings › Native tabs › Models first.", e.name))
 }
 
-fn make_signed(roots: &Roots, name: &str, accounts: Accounts) -> Result<Arc<Signed>, String> {
-    let stored = accounts
-        .active
-        .clone()
-        .ok_or_else(|| format!("Sign in to ChatGPT for {name} in Settings › Native agent first."))?;
+fn make_signed(roots: &Roots, name: &str, stored: &Stored) -> Arc<Signed> {
     let (roots, name) = (roots.clone(), name.to_owned());
-    let s = Signed::new(stored.grant, stored.token_url, move |g| {
-        let mut next = accounts.clone();
-        if let Some(active) = &mut next.active {
-            active.grant = g.clone();
-            let _ = next.save(&roots, &name);
-        }
-    });
-    Ok(s)
+    let token_url = stored.token_url.clone();
+    let revoke_url = stored.revoke_url.clone();
+    Signed::with_store(
+        stored.grant.clone(),
+        stored.token_url.clone(),
+        move |last_saved, pending| {
+            let guard = change(&roots, &name)?;
+            let mut accounts = login_accounts(&roots, &name)?;
+            let Some(active) = &mut accounts.active else { return Ok(None) };
+            if active.grant.client_id != last_saved.client_id
+                || active.token_url != token_url
+                || active.revoke_url != revoke_url
+            {
+                return Ok(None);
+            }
+            if active.grant != *last_saved {
+                // The other window has already published a rotation. An in-flight
+                // response in this window must never overwrite that newer record.
+                return Ok(Some(active.grant.clone()));
+            }
+            let Some(next) = pending else { return Ok(Some(active.grant.clone())) };
+            active.grant = next.clone();
+            accounts.publish(&guard)?;
+            Ok(Some(next.clone()))
+        },
+        None,
+    )
 }
 
 fn authorize(
@@ -232,8 +336,11 @@ pub(crate) struct Login {
 
 fn login_accounts(roots: &Roots, name: &str) -> Result<Accounts, String> {
     // An I/O error is not permission to discard a working credential.
-    let value =
-        secret::read_long(roots, &chatgpt_secret(name)).map_err(|_| "The ChatGPT sign-in could not be read.")?;
+    let value = match secret::read_long_checked(roots, &chatgpt_secret(name)) {
+        Ok(value) => value,
+        Err(e) if secret::damaged_long(&e) => return Ok(Accounts { damaged: true, ..Default::default() }),
+        Err(_) => return Err("The ChatGPT sign-in could not be read.".into()),
+    };
     Ok(match value {
         None => Accounts::default(),
         Some(text) => Accounts::decode(&text).unwrap_or_else(|_| Accounts { damaged: true, ..Default::default() }),
@@ -287,29 +394,29 @@ pub(crate) fn login(
         let subject = verified_subject(&new.grant, &keys).ok_or("OpenAI's sign-in could not be verified.")?;
         let slot = slot(name);
         let mut live = slot.write().unwrap();
-        let mut accounts = login_accounts(roots, name)?;
-        let mut old = accounts.active.clone();
-        if accounts.damaged != before.damaged
-            || old.as_ref().map(|s| &s.grant.client_id) != before.active.as_ref().map(|s| &s.grant.client_id)
-        {
-            return Err("This sign-in changed. Try again.".into());
-        }
-        accounts.select(new.clone(), subject, another)?;
+        let mut old = None;
         let save = || {
+            let guard = change(roots, name)?;
+            let mut accounts = login_accounts(roots, name)?;
+            old = accounts.active.clone();
+            if accounts.damaged != before.damaged
+                || old.as_ref().map(|s| &s.grant.client_id) != before.active.as_ref().map(|s| &s.grant.client_id)
+            {
+                return Err("This sign-in changed. Try again.".into());
+            }
+            accounts.select(new.clone(), subject, another)?;
             if cancelled() {
                 return Err("Sign-in cancelled.".into());
             }
-            accounts.save(roots, name)
+            accounts.publish(&guard)
         };
-        if let Some(s) = live.grant.get() {
-            let latest = s.replace_after(save)?;
-            if let Some(old) = &mut old {
-                old.grant = latest;
-            }
+        if let Some(c) = live.grant.get() {
+            c.signed.replace_after(save)?;
         } else {
             save()?;
         }
-        live.grant = std::sync::OnceLock::from(make_signed(roots, name, accounts)?);
+        live.signed_out.store(false, Ordering::Relaxed);
+        live.grant = std::sync::OnceLock::from(Cached::new(roots, name, &new));
         drop(live);
         let previous_ended =
             !before.damaged && old.as_ref().is_none_or(|old| old.grant.client_id == new.grant.client_id || revoke(old));
@@ -327,28 +434,295 @@ pub(crate) fn logout(roots: &Roots, name: &str) -> Result<bool, String> {
     logout_with(roots, name, revoke)
 }
 
-fn logout_with(roots: &Roots, name: &str, revoke: impl FnOnce(&Stored) -> bool) -> Result<bool, String> {
+fn logout_with(roots: &Roots, name: &str, mut revoke: impl FnMut(&Stored) -> bool) -> Result<bool, String> {
     let slot = slot(name);
     let mut live = slot.write().unwrap();
-    let mut accounts = login_accounts(roots, name)?;
-    if accounts.damaged {
-        if let Some(s) = live.grant.take() {
-            let _ = claude_switch_agent::runtime::get().block_on(s.end_with_grant());
+    let mut stored = None;
+    let mut damaged = false;
+    // Lock order: live slot, rotating grant, then credential store. Never wait for
+    // a network response while holding the credential store lock.
+    let mut clear = || {
+        let guard = change(roots, name)?;
+        let mut accounts = login_accounts(roots, name)?;
+        damaged = accounts.damaged;
+        stored = accounts.active.take();
+        if damaged {
+            guard.remove().map_err(|_| "The ChatGPT sign-in could not be removed.")?;
+        } else if stored.is_some() {
+            accounts.publish(&guard)?;
         }
-        secret::remove_long(roots, &chatgpt_secret(name)).map_err(|_| "The ChatGPT sign-in could not be removed.")?;
-        return Ok(false);
+        Ok(())
+    };
+    let local = if let Some(c) = live.grant.get() {
+        let grant = c.signed.replace_after(clear)?;
+        Some(Stored { grant, token_url: c.token_url.clone(), revoke_url: c.revoke_url.clone() })
+    } else {
+        clear()?;
+        None
+    };
+    live.grant.take();
+    live.signed_out.store(true, Ordering::Relaxed);
+    drop(live);
+    let Some(stored) = stored else { return Ok(!damaged) };
+    let mut confirmed = revoke(&stored);
+    if let Some(local) = local
+        && (local.grant.client_id != stored.grant.client_id || local.grant.refresh != stored.grant.refresh)
+    {
+        confirmed &= revoke(&local);
     }
-    let Some(mut stored) = accounts.active.take() else { return Ok(true) };
-    if let Some(s) = live.grant.take() {
-        stored.grant = claude_switch_agent::runtime::get().block_on(s.end_with_grant());
-    }
-    let confirmed = revoke(&stored);
-    accounts.save(roots, name)?;
     Ok(confirmed)
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn ordinary_rotation_keeps_another_windows_running_grant() {
+        let scratch = crate::testing::Scratch::created("cs-login-rotate");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let e = Endpoint { name: keys.endpoint("rotate"), chatgpt: true, ..Default::default() };
+        save_account(&roots, &e.name);
+        let source = crate::source::Source::Real(roots.clone());
+        let b = signed(&source, &e).unwrap();
+        let mut a = Accounts::load(&roots, &e.name).unwrap();
+        let latest = &mut a.active.as_mut().unwrap().grant;
+        latest.access = chatgpt::new_host_id();
+        latest.refresh = chatgpt::new_host_id();
+        a.save(&roots, &e.name).unwrap();
+        let observed = read(&roots, &e.name).unwrap().unwrap();
+        secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+        assert!(!b.is_ended(), "reading a routine rotation must not end a running turn");
+        assert!(Arc::ptr_eq(&b, &cached(&e.name).unwrap().unwrap()));
+        assert!(b.inspect(|g| *g == observed.grant));
+    }
+    #[test]
+    fn another_window_replaces_the_live_grant_and_sign_out_clears_before_revoking() {
+        let scratch = crate::testing::Scratch::created("cs-login-two");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        for check in [false, true] {
+            let e = Endpoint {
+                name: keys.endpoint(if check { "observe" } else { "logout" }),
+                chatgpt: true,
+                ..Default::default()
+            };
+            save_account(&roots, &e.name);
+            let source = crate::source::Source::Real(roots.clone());
+            let old = signed(&source, &e).unwrap();
+            let mut other = Accounts::load(&roots, &e.name).unwrap();
+            other.select(stored("app_other"), "other".into(), true).unwrap();
+            other.save(&roots, &e.name).unwrap();
+            if check {
+                assert!(read(&roots, &e.name).unwrap().is_some());
+                assert!(old.is_ended());
+                assert!(!Arc::ptr_eq(&old, &signed(&source, &e).unwrap()));
+            }
+            let mut revoked = Vec::new();
+            let confirmed = logout_with(&roots, &e.name, |s| {
+                let cleared = read(&roots, &e.name).unwrap().is_none();
+                revoked.push(s.grant.client_id.clone());
+                cleared
+            })
+            .unwrap();
+            secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+            assert!(revoked.iter().any(|id| id == "app_other"));
+            assert_eq!(revoked.iter().any(|id| id == "app_first"), !check);
+            assert!(confirmed && old.is_ended());
+        }
+    }
+
+    #[test]
+    fn broken_piece_counts_can_be_repaired_but_not_a_store_read_failure() {
+        let scratch = crate::testing::Scratch::created("cs-login-pieces");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        for (label, count) in [("invalid", "0@9"), ("large", "17@1"), ("incomplete", "2@1")] {
+            let name = keys.endpoint(label);
+            let record = chatgpt_secret(&name);
+            secret::save(&roots, &format!("{record}#n"), count).unwrap();
+            let mut state = login_accounts(&roots, &name).unwrap();
+            assert!(state.damaged && read(&roots, &name).is_err(), "{label}");
+            state.select(stored("app_repair"), "repair".into(), false).unwrap();
+            state.save(&roots, &name).unwrap();
+            assert!(read(&roots, &name).unwrap().is_some());
+            secret::remove_long(&roots, &record).unwrap();
+        }
+        let name = keys.endpoint("unavailable");
+        save_account(&roots, &name);
+        let error = keys.unavailable_sign_in("unavailable");
+        assert!(login_accounts(&roots, &name).is_err());
+        assert!(logout_with(&roots, &name, |_| panic!("no revoke on read failure")).is_err());
+        assert!(error.reads() >= 2);
+        drop(error);
+        assert!(read(&roots, &name).unwrap().is_some());
+        secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
+    }
+
+    fn windows(roots: &Roots, name: &str, server: &std::net::TcpListener) -> (Arc<Signed>, Arc<Signed>) {
+        let mut record = stored("app_first");
+        record.token_url = format!("http://{}", server.local_addr().unwrap());
+        record.grant.access = chatgpt::new_host_id();
+        record.grant.refresh = chatgpt::new_host_id();
+        Accounts { active: Some(record.clone()), ..Default::default() }.save(roots, name).unwrap();
+        let a = make_signed(roots, name, &record);
+        let e = Endpoint { name: name.into(), chatgpt: true, ..Default::default() };
+        let b = signed(&crate::source::Source::Real(roots.clone()), &e).unwrap();
+        (a, b)
+    }
+
+    // Verify the incoming token without including a request, response or grant in failure output.
+    fn rotate(
+        server: &std::net::TcpListener,
+        signed: &Arc<Signed>,
+        expected: &Grant,
+        during: impl FnOnce() + Send,
+    ) -> Result<(), String> {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::time::{Duration, Instant};
+        server.set_nonblocking(true).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                let mut conn = loop {
+                    match server.accept() {
+                        Ok((conn, _)) => break conn,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(10) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(_) => panic!("expected a refresh request"),
+                    }
+                };
+                conn.set_nonblocking(false).unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut reader = std::io::BufReader::new(&conn);
+                let mut length = None;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((header, value)) = line.split_once(':')
+                        && header.eq_ignore_ascii_case("content-length")
+                    {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut form = vec![0; length.unwrap()];
+                reader.read_exact(&mut form).unwrap();
+                assert!(
+                    reqwest::Url::parse("http://localhost/")
+                        .unwrap()
+                        .join(&format!("?{}", std::str::from_utf8(&form).unwrap()))
+                        .unwrap()
+                        .query_pairs()
+                        .any(|(key, value)| key == "refresh_token" && value == expected.refresh),
+                    "only the latest refresh token can be sent"
+                );
+                during();
+                let body =
+                    json!({"access_token":chatgpt::new_host_id(),"refresh_token":chatgpt::new_host_id()}).to_string();
+                write!(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                    .unwrap();
+            });
+            claude_switch_agent::runtime::get().block_on(signed.force())
+        })
+    }
+
+    #[test]
+    fn two_windows_share_rotations_before_sending_and_during_a_turn() {
+        let scratch = crate::testing::Scratch::created("cs-rotate-window");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let name = keys.endpoint("two");
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (a, b) = windows(&roots, &name, &server);
+        let initial = a.inspect(Clone::clone);
+        rotate(&server, &a, &initial, || {}).unwrap();
+        let first = a.inspect(Clone::clone);
+        let rt = claude_switch_agent::runtime::get();
+        assert!(rt.block_on(b.access()).is_ok_and(|token| token == first.access));
+        rotate(&server, &a, &first, || {}).unwrap();
+        let second = a.inspect(Clone::clone);
+        assert!(read(&roots, &name).unwrap().is_some_and(|s| s.grant == second));
+        assert!(Arc::ptr_eq(&b, &cached(&name).unwrap().unwrap()));
+        assert!(!b.is_ended() && b.inspect(|g| *g == second));
+        rotate(&server, &b, &second, || {}).unwrap();
+        let latest = b.inspect(Clone::clone);
+        assert!(latest != second);
+        assert!(Accounts::load(&roots, &name).unwrap().active.is_some_and(|s| s.grant == latest));
+        secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
+    }
+
+    #[test]
+    fn a_refresh_cannot_restore_a_grant_ended_by_another_window() {
+        let scratch = crate::testing::Scratch::created("cs-login-renew");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        for case in ["changed", "absent", "rotated", "issuer", "unavailable", "current"] {
+            let name = keys.endpoint(case);
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let (signed, _) = windows(&roots, &name, &server);
+            let initial = signed.inspect(Clone::clone);
+            let mut unavailable = None;
+            let result = rotate(&server, &signed, &initial, || {
+                let mut other = Accounts::load(&roots, &name).unwrap();
+                match case {
+                    "changed" => other.active = Some(stored("app_other")),
+                    "absent" => other.active = None,
+                    "rotated" => {
+                        let active = other.active.as_mut().unwrap();
+                        active.grant.refresh = chatgpt::new_host_id();
+                        active.grant.access = chatgpt::new_host_id();
+                        active.grant.expires_at = 4_000_000_000;
+                    }
+                    "issuer" => other.active.as_mut().unwrap().revoke_url = None,
+                    "unavailable" => {
+                        unavailable = Some(keys.unavailable_sign_in(case));
+                        return;
+                    }
+                    _ => return,
+                }
+                other.save(&roots, &name).unwrap();
+            });
+            let retained = signed.inspect(Clone::clone);
+            if let Some(error) = unavailable {
+                assert!(error.reads() > 0 && !signed.is_ended());
+                assert!(retained != initial);
+                drop(error);
+                assert!(Accounts::load(&roots, &name).unwrap().active.is_some_and(|s| s.grant == initial));
+                assert!(
+                    claude_switch_agent::runtime::get()
+                        .block_on(signed.access())
+                        .is_ok_and(|token| token == retained.access)
+                );
+            }
+            let active = Accounts::load(&roots, &name).unwrap().active;
+            secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
+            if matches!(case, "current" | "rotated" | "unavailable") {
+                assert!(result.is_ok() && !signed.is_ended(), "{case}");
+                assert!(active.is_some_and(|s| retained == s.grant && retained != initial));
+                if case == "rotated" {
+                    assert_eq!(retained.expires_at, 4_000_000_000);
+                }
+            } else {
+                assert!(signed.is_ended() && result.is_err(), "{case}");
+                let expected = match case {
+                    "changed" => Some("app_other"),
+                    "issuer" => Some("app_first"),
+                    _ => None,
+                };
+                assert!(active.as_ref().map(|s| s.grant.client_id.as_str()) == expected);
+            }
+        }
+    }
     use super::*;
     use claude_switch_agent::chatgpt::{self, Endpoints};
 
@@ -383,6 +757,16 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn review_missing_login_points_to_models() {
+        let scratch = crate::testing::Scratch::created("cs-login-path");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let keys = secret::testing::Keys::new(&roots);
+        let e = Endpoint { name: keys.endpoint("missing"), chatgpt: true, ..Default::default() };
+        let why = signed(&crate::source::Source::Real(roots), &e).err().unwrap();
+        assert!(why.contains("Settings › Native tabs › Models"));
+    }
+
+    #[test]
     fn an_unreadable_sign_in_can_be_replaced() {
         let scratch = crate::testing::Scratch::created("cs-login-recover");
         let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
@@ -405,6 +789,23 @@ pub(crate) mod tests {
         let _guard = live.loading.lock().unwrap();
         assert!(live.grant.get().is_none());
         run()
+    }
+
+    pub(crate) fn save_account_as(
+        roots: &Roots,
+        name: &str,
+        sub: Option<&str>,
+        workspace: Option<&str>,
+        registration: &str,
+    ) {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut account = stored(registration);
+        let claims = json!({"sub":sub,"https://api.openai.com/auth":{"chatgpt_account_id":workspace}});
+        account.grant.id_token = Some(format!(".{}.", URL_SAFE_NO_PAD.encode(claims.to_string())));
+        account.grant.expires_at = 4_000_000_000;
+        account.grant.access = chatgpt::new_host_id();
+        account.grant.refresh = chatgpt::new_host_id();
+        Accounts { active: Some(account), ..Default::default() }.save(roots, name).unwrap();
     }
 
     pub(crate) fn save_account(roots: &Roots, name: &str) {
@@ -445,7 +846,37 @@ pub(crate) mod tests {
             true
         })
         .unwrap();
+        assert!(signed_out(&e.name));
         secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+    }
+
+    #[test]
+    fn reading_a_sign_out_in_another_window_ends_the_live_grant() {
+        let scratch = crate::testing::Scratch::created("cs-login-other");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let e = Endpoint { name: keys.endpoint("other"), chatgpt: true, ..Default::default() };
+        save_account(&roots, &e.name);
+        let grant = signed(&crate::source::Source::Real(roots.clone()), &e).unwrap();
+        secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+        assert!(read(&roots, &e.name).unwrap().is_none());
+        assert!(cached(&e.name).unwrap().is_none());
+        assert!(grant.is_ended());
+    }
+
+    #[test]
+    fn signing_out_after_another_window_still_ends_open_tabs_grant() {
+        let scratch = crate::testing::Scratch::created("cs-login-other");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let e = Endpoint { name: keys.endpoint("other"), chatgpt: true, ..Default::default() };
+        save_account(&roots, &e.name);
+        let grant = signed(&crate::source::Source::Real(roots.clone()), &e).unwrap();
+        secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+        logout_with(&roots, &e.name, |_| panic!("already signed out")).unwrap();
+        assert!(grant.is_ended());
     }
 
     #[test]
@@ -458,6 +889,7 @@ pub(crate) mod tests {
         secret::save_long(&roots, &chatgpt_secret(&name), "private-broken-data").unwrap();
         let why = read(&roots, &name).err().unwrap();
         assert!(!why.contains("private-broken-data"));
+        assert!(!signed_out(&name));
         assert!(!logout_with(&roots, &name, |_| panic!("no usable grant")).unwrap());
         assert!(secret::read_long(&roots, &chatgpt_secret(&name)).unwrap().is_none());
     }
@@ -499,8 +931,8 @@ pub(crate) mod tests {
         try_login(&second, false, "app_second");
         for (name, confirmed) in [(&first, true), (&second, false)] {
             let result = logout_with(&roots, name, |current| {
-                let saved = read(&roots, name).unwrap().unwrap();
-                assert_eq!(current.grant.client_id, saved.grant.client_id);
+                assert!(read(&roots, name).unwrap().is_none());
+                assert_eq!(current.grant.client_id, if name == &first { "app_first" } else { "app_second" });
                 confirmed
             });
             assert_eq!(result.unwrap(), confirmed);

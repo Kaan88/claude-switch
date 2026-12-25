@@ -48,6 +48,7 @@ fn model(id: &str) -> NativeModel {
         id: id.into(),
         window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     }
 }
@@ -810,7 +811,10 @@ fn failed_switch_keeps_the_original_writer_and_pane() {
     let to = ModelRef { provider: f.b_name.clone(), id: "sonnet".into(), variant: None };
     *f.st.native_lives[&f.id].meter.switch.lock().unwrap() = Some(to);
     f.st.switch_native_models();
-    wait(&mut f, "switch refused", |f| f.st.native_lives[&f.id].meter.switch_key.lock().unwrap().is_none());
+    wait(&mut f, "switch refused", |f| {
+        let meter = &f.st.native_lives[&f.id].meter;
+        meter.switch.lock().unwrap().is_none() && meter.switch_key.lock().unwrap().is_none()
+    });
     assert!(std::sync::Arc::ptr_eq(&old, &f.st.native_session(f.id).unwrap()));
     old.writer_status().unwrap();
     assert_eq!(f.st.tabs.get(f.id).unwrap().native.as_ref().unwrap().endpoint, f.a_name);

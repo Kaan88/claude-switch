@@ -286,6 +286,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
             id: "claude-sonnet-5-5".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["low".into(), "medium".into(), "high".into()],
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -640,6 +641,7 @@ fn up_in_an_empty_box_recalls_a_prompt_and_leaves_a_waiting_card_alone() {
     let mut status = native_status();
     status.session = Some("sess-drafts".into());
     status.asks = vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         native_scope: None,
         for_session: false,
         covers: Default::default(),
@@ -849,6 +851,7 @@ fn the_mode_button_says_when_a_rule_allows_everything() {
             id: "sonnet".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -1352,6 +1355,7 @@ fn native_goal_commands_in_composer_context_menu_and_command_palette() {
             id: "claude-sonnet-5-5".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["low".into(), "medium".into(), "high".into()],
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -1415,6 +1419,7 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
                 id: "sonnet".into(),
                 window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
+                image_input: None,
                 default_effort: None,
             }],
             ..Default::default()
@@ -2317,6 +2322,7 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
             id: "claude-sonnet-5-5".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["medium".into()],
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -2420,6 +2426,7 @@ fn opencode_preserves_background_running_slash_catalog_and_ctrl_shift_c() {
         model: None,
         id: "c1".into(),
         parent: "sess-bg".into(),
+        workflow_managed: false,
         name: "general".into(),
         title: "helper".into(),
         state: ChildState::Running,
@@ -2760,6 +2767,19 @@ fn idle_offer_guards_the_button_and_send_now_but_allows_compact() {
     pane.text("/compact", now);
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert!(matches!(port.take_commands().as_slice(), [Command::Compact { .. }]));
+}
+
+#[test]
+fn automatic_summary_has_a_working_clock_but_handover_is_separate() {
+    let mut status = native_status();
+    status.native_writing = true;
+    let (mut pane, _) = make_native_pane(status.clone());
+    pane.drain();
+    assert!(pane.working_label_for_test(Instant::now()).unwrap().starts_with("Compacting…"));
+    status.native_handover_writing = true;
+    let (mut pane, _) = make_native_pane(status);
+    pane.drain();
+    assert!(pane.working_label_for_test(Instant::now()).is_none());
 }
 
 /// A native chat's effort menu ends with Workflows, where a Claude tab's has Ultracode: checked

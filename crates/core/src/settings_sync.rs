@@ -665,7 +665,32 @@ pub fn get(roots: &Roots, config: &Config, setting: Setting) -> Option<Value> {
     let account = master_account(config, &config.settings_share)?;
     let (in_settings, path) = setting.place();
     let (root, _) = read_json_bom(&file_of(roots, account, in_settings))?;
-    let mut value = &root;
+    extract(&root, path)
+}
+
+/// Read each master file once. The returned lookup sees those values until
+/// the next snapshot, even when another process changes the files meanwhile.
+pub fn snapshot(roots: &Roots, config: &Config) -> impl Fn(Setting) -> Option<Value> + use<> {
+    snapshot_with(roots, config, |file| read_json_bom(file).map(|(root, _)| root))
+}
+
+fn snapshot_with<F: FnMut(&Path) -> Option<Value>>(
+    roots: &Roots,
+    config: &Config,
+    mut read: F,
+) -> impl Fn(Setting) -> Option<Value> + use<F> {
+    let account = master_account(config, &config.settings_share);
+    let mut load = |settings| read(&file_of(roots, account?, settings));
+    let settings = load(true);
+    let preferences = load(false);
+    move |setting| {
+        let (in_settings, path) = setting.place();
+        let root = if in_settings { &settings } else { &preferences };
+        extract(root.as_ref()?, path)
+    }
+}
+
+fn extract(mut value: &Value, path: &[&str]) -> Option<Value> {
     for key in path {
         value = value.get(key)?;
     }
@@ -773,6 +798,44 @@ mod setting_tests {
     use super::*;
     use crate::util::testing::{TempDir, config_with, put};
     use serde_json::json;
+
+    #[test]
+    fn snapshot_reads_each_master_file_once_even_for_repeated_lookups() {
+        let t = TempDir::new("sync-snapshot");
+        let roots = t.roots();
+        let mut config = config_with(&roots, &[("work", "Work")]);
+        config.settings_share.master = "work".into();
+        let work = &config.accounts[1];
+        let settings = file_of(&roots, work, true);
+        let prefs = file_of(&roots, work, false);
+        put(&settings, r#"{"model":"opus","permissions":{"defaultMode":"plan"},"theme":null}"#);
+        put(&prefs, r#"{"verbose":false,"autoCompactEnabled":true}"#);
+        let mut reads = Vec::new();
+        {
+            let lookup = snapshot_with(&roots, &config, |file| {
+                reads.push(file.to_owned());
+                read_json_bom(file).map(|(root, _)| root)
+            });
+            for setting in [
+                Setting::Model,
+                Setting::PermissionMode,
+                Setting::Theme,
+                Setting::AutoCompact,
+                Setting::Verbose,
+                Setting::Chrome,
+            ] {
+                assert_eq!(lookup(setting), get(&roots, &config, setting));
+            }
+            put(&settings, "{}");
+            put(&prefs, "{}");
+            assert_eq!(lookup(Setting::Model), Some(json!("opus")));
+            assert_eq!(lookup(Setting::Verbose), Some(json!(false)));
+        }
+        assert_eq!(reads, [settings, prefs]);
+        let fresh = snapshot(&roots, &config);
+        assert_eq!(fresh(Setting::Model), None);
+        assert_eq!(fresh(Setting::Verbose), None);
+    }
 
     #[test]
     fn a_setting_is_saved_in_the_master_and_reaches_every_sharing_account() {

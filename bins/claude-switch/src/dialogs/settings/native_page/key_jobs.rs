@@ -129,6 +129,15 @@ fn run(roots: &Roots, action: Action) -> Update {
     }
 }
 
+/// Global search can offer Sign out before Models has been opened.
+pub(in super::super) fn load_accounts(st: &mut AppState) {
+    let accounts: Vec<_> =
+        st.config.native_agent.endpoints.iter().filter(|e| e.chatgpt).map(|e| e.name.clone()).collect();
+    if !accounts.is_empty() {
+        enqueue(st, Action::Load { keys: Vec::new(), accounts });
+    }
+}
+
 pub(in super::super) fn load(st: &mut AppState) {
     let agent = &st.config.native_agent;
     let endpoints = agent.endpoints.iter().filter(|e| !e.chatgpt).map(|e| {
@@ -176,8 +185,12 @@ pub(in super::super) fn remove(st: &mut AppState, name: &str, then: Option<Endpo
     if let Source::Real(roots) = &st.source
         && let Err(e) = secret::queue_remove(roots, name)
     {
-        st.error("The key removal was not kept", e.to_string());
+        st.native_settings_error("The key removal was not kept", e.to_string());
         return false;
+    }
+    if name.starts_with("search/") {
+        st.search_key_changed(name, None);
+        st.sync_native_search();
     }
     enqueue(st, Action::Remove { name: name.to_owned(), then });
     true
@@ -241,7 +254,7 @@ fn next(st: &mut AppState) {
                 if saving {
                     st.native_page.credentials.refused.insert(name, format!("The key could not be saved: {e}"));
                 }
-                st.error("The credential store could not be opened", e.to_string());
+                st.native_settings_error("The credential store could not be opened", e.to_string());
             }
         }
     }
@@ -266,6 +279,7 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         return false;
     };
     let name = st.native_page.credentials.job.take().and_then(|(name, _)| name);
+    let accounts_loaded = matches!(&result, Some(Update::Loaded {signed_in, ..}) if !signed_in.is_empty());
     match result {
         Some(Update::Recovered(keys)) => {
             for (name, origin) in keys {
@@ -274,12 +288,18 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         }
         Some(Update::Loaded { saved, signed_in }) => {
             st.native_page.saved.extend(saved);
+            let checked_accounts = !signed_in.is_empty();
             for (name, email) in signed_in {
-                if let Some(email) = email {
+                if crate::chatgpt_login::signed_out(&name) {
+                    st.native_page.signed_in.remove(&name);
+                } else if let Some(email) = email {
                     st.native_page.signed_in.insert(name, email);
                 } else {
                     st.native_page.signed_in.remove(&name);
                 }
+            }
+            if checked_accounts {
+                st.sync_open_native_models();
             }
         }
         Some(Update::Changed { name, typed, then, origin, result: Ok(()) }) => {
@@ -303,12 +323,15 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
                     confirm_saved(st, &name, &origin);
                     st.native_key_saved(&name, &origin, typed.trim());
                 } else {
-                    st.invalidate_search_key_cache();
+                    // A queued removal already revoked this key while the save was in flight.
+                    if !st.native_page.credentials.changing(&name) {
+                        st.search_key_changed(&name, Some(typed.trim()));
+                    }
                     st.sync_native_search();
                 }
                 st.toast("The key is saved.".into(), Instant::now());
             } else if origin.is_none() {
-                st.invalidate_search_key_cache();
+                st.search_key_changed(&name, None);
                 st.sync_native_search();
             }
             if let Some(endpoint) = then {
@@ -323,16 +346,19 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
             if typed.is_some() {
                 st.native_page.credentials.refused.insert(name, e.to_string());
             }
-            st.error(title, e.to_string());
+            st.native_settings_error(title, e.to_string());
         }
         None => {
             if st.native_page.credentials.saving {
                 st.native_page.credentials.refused.insert(name, "The credential store did not answer.".into());
             }
-            st.error("The credential store did not answer", "Try again.".into());
+            st.native_settings_error("The credential store did not answer", "Try again.".into());
         }
     }
     next(st);
+    if accounts_loaded {
+        super::super::refresh_search(st);
+    }
     // Also when a close waits: it may stop, with Settings still open.
     refresh(st);
     true
@@ -402,7 +428,7 @@ fn unsaved_keys(st: &AppState) -> Option<String> {
     if !refused.is_empty() {
         let key = if refused.len() == 1 { "key" } else { "keys" };
         say.push(format!("Not saved: the {key} of {}.", refused.join(", ")));
-        todo.push(format!("Save the {key} again in Settings › Native agent"));
+        todo.push(format!("Save the {key} again in Settings › Native tabs › Models"));
     }
     if !saving.is_empty() {
         let (key, are) = if saving.len() == 1 { ("key", "is") } else { ("keys", "are") };

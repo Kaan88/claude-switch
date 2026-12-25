@@ -1003,6 +1003,7 @@ fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     pane.until("asked", |p| !p.status.asks.is_empty());
     let Ask::Permission(ask) = &pane.status.asks[0] else { panic!("a permission ask") };
     assert_eq!((ask.action.as_str(), ask.resources.clone()), ("edit", vec![path.clone()]));
+    assert_eq!(ask.preview.as_slice(), ["− two", "+ three"]);
     let edit = pane.items.values().find(|i| matches!(&i.kind, ItemKind::Tool { name, .. } if name == "Edit")).unwrap();
     assert!(matches!(&edit.kind, ItemKind::Tool { card: Some(ToolCard::Edit { added: 1, removed: 1, .. }), .. }));
     let key = ask.key.clone();
@@ -1052,7 +1053,11 @@ fn a_rejected_edit_leaves_the_file_and_the_turn_ends() {
 fn a_reject_with_a_reason_leaves_the_call_unrun_and_gives_the_reason_as_its_result() {
     let dir = tempfile_dir("reason");
     let model = FakeModel::start(vec![
-        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": "rm -rf build"}))], Tokens::default()),
+        fake::anthropic_turn(
+            &[],
+            &[Call("b1", "Bash", json!({"command": "rm -rf build", "timeout": 9000}))],
+            Tokens::default(),
+        ),
         answer("Understood, I'll leave the build folder."),
     ]);
     let mut pane = open(&model, &dir);
@@ -1060,6 +1065,7 @@ fn a_reject_with_a_reason_leaves_the_call_unrun_and_gives_the_reason_as_its_resu
     pane.until("asked", |p| !p.status.asks.is_empty());
     let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
     assert_eq!((ask.action.as_str(), ask.resources.clone()), ("bash", vec!["rm -rf build".to_owned()]));
+    assert_eq!(ask.preview.as_slice(), [r#""timeout": 9000"#]);
     let reason = Some("Keep the build folder".to_owned());
     assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Reject, message: reason }));
     pane.until("answered", |p| {
@@ -1308,7 +1314,7 @@ fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
     let dir = tempfile_dir("form");
     let input = json!({"questions": [
         {"question": "Which database?", "header": "Database", "multiSelect": false,
-         "options": [{"label": "SQLite", "description": "a file"}, {"label": "Postgres", "description": "a server"}]},
+         "options": [{"label": "SQLite", "description": "a file", "preview":"CREATE TABLE tiles"}, {"label": "Postgres", "description": "a server"}]},
         {"question": "Which parts?", "header": "Parts", "multiSelect": true,
          "options": [{"label": "API", "description": ""}, {"label": "UI", "description": ""}]}
     ]});
@@ -1327,6 +1333,8 @@ fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
     assert_eq!(fields.len(), 2);
     assert_eq!((fields[0].title.as_str(), fields[0].description.as_str()), ("Database", "Which database?"));
     assert!(matches!(&fields[0].kind, FieldKind::One { options, custom: true } if options[1].value == "Postgres"));
+    assert!(matches!(&fields[0].kind, FieldKind::One { options, .. }
+        if options[0].description == "a file\nPreview\nCREATE TABLE tiles" && options[0].value == "SQLite"));
     assert!(matches!(&fields[1].kind, FieldKind::Many { custom: true, .. }));
     let mut reply = serde_json::Map::new();
     reply.insert("q0".into(), json!("SQLite"));
@@ -1655,6 +1663,20 @@ fn refreshed_permission_card_updates_reason_when_rules_change() {
         "refreshed card must show fresh protected-file reason: {:?}",
         after.message
     );
+}
+
+#[test]
+fn an_immediate_prompt_waits_for_saved_search_keys() {
+    let dir = tempfile_dir("search-key-wait");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let mut pane = open(&model, &dir);
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    meter.search_loading.store(true, std::sync::atomic::Ordering::Release);
+    pane.send(1, "early", "hello");
+    assert_eq!(pane.port.inner.lock().unwrap().line.len(), 1);
+    assert!(model.model_requests().is_empty());
+    meter.search_loading.store(false, std::sync::atomic::Ordering::Release);
+    pane.until("prompt released", |_| !model.model_requests().is_empty());
 }
 
 #[test]
@@ -3906,6 +3928,64 @@ fn web_fetch_card_offers_session_and_domain_always_and_ip_literal_offers_neither
     );
 }
 
+/// A WebResearch card's choices are WebResearch's own: WebSearch still asks afterwards.
+#[test]
+fn a_web_research_card_grants_web_research_only() {
+    use claude_switch_agent::tools::{SearchKind, SearchProvider};
+    let dir = tempfile_dir("webresearch-scope");
+    let call = |id: &str, name: &str| {
+        fake::anthropic_turn(&[], &[Call(id, name, json!({"query": "rust"}))], Tokens::default())
+    };
+    let model = FakeModel::start(vec![
+        call("r1", "WebResearch"),
+        call("s1", "WebSearch"),
+        call("r2", "WebResearch"),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    // Nobody listens at these addresses: the calls fail at once, which is all this test needs.
+    let provider = |kind, base_url: &str, key: Option<&str>| SearchProvider {
+        name: format!("{kind:?}"),
+        kind,
+        base_url: base_url.into(),
+        key: key.map(Secret::new),
+    };
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.claude_home = None;
+    config.cwd = dir.to_path_buf();
+    config.search = Some(provider(SearchKind::SearXng, "http://127.0.0.1:9", None));
+    config.search_more = vec![provider(SearchKind::Brave, "http://127.0.0.1:9", Some("a-brave-key"))];
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane.send(1, "m1", "Look it up");
+    pane.until("r1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!((ask.key.id.as_str(), &ask.native_scope), ("r1", &Some(NativeScope::WebResearch)));
+    assert!(ask.for_session);
+    assert_eq!(ask.resources, ["rust"]);
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::ForSession, message: None }));
+    pane.until("s1 asks", |p| p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "s1")));
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask.native_scope, Some(NativeScope::WebSearch));
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Always, message: None }));
+    // r2 runs by the session's grant, so nothing asks again.
+    pane.until("idle", |p| {
+        assert!(!p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "r2")));
+        p.status.run == RunState::Idle
+    });
+    let inner = pane.port.inner.lock().unwrap();
+    let any = || vec![("*".to_owned(), NativeCommandMatch::Prefix)];
+    assert_eq!(*inner.meter.session_only.lock().unwrap(), vec![(NativeRuleKind::WebResearch, any(), None)]);
+    assert_eq!(*inner.meter.always.lock().unwrap(), vec![(NativeRuleKind::WebSearch, any(), None)]);
+}
 #[test]
 fn outside_folder_edit_card_offers_session_and_always_and_skips_protected_files() {
     let root = tempfile_dir("outside-edit-card");
@@ -4067,8 +4147,11 @@ fn allowing_a_build_cache_on_the_card_keeps_the_command_in_the_sandbox() {
         let Ask::Permission(card) = &mut inner.status.asks[0] else { panic!() };
         card.covers.cache = Some(cache.to_string_lossy().into_owned());
     }
+    let (comparison, answered) = reviewed::pending_test(&dir);
+    pane.port.inner.lock().unwrap().comparisons.insert(card.key.clone(), comparison);
     assert!(pane.port.send(Command::Permission { key: card.key, decision: Decision::AlwaysWide, message: None }));
     pane.until("idle after the answer", |p| p.status.run == RunState::Idle && p.status.asks.is_empty());
+    assert!(!answered(), "Allowing a cache is neither accepting nor declining the command");
     let inner = pane.port.inner.lock().unwrap();
     let allowed = claude_switch_agent::sandbox::validate_extra_writable_folder(&cache).unwrap();
     let allowed = [allowed];
@@ -4847,4 +4930,235 @@ fn a_takeover_reads_the_size_again() {
     reader.until("the size read again", |p| p.status.panels.context.tokens == Some(130_005));
     assert_eq!(reader.status.panels.context.percent, Some(65));
     assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn a_review_is_paired_only_with_the_users_accepted_answer() {
+    review_with_log(false);
+}
+
+#[test]
+fn a_review_is_prevented_by_a_damaged_review_log() {
+    review_with_log(true);
+}
+
+fn review_with_log(damaged: bool) {
+    let dir = tempfile_dir("permission-review");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("card", "Bash", json!({"command":"echo private-command"}))],
+            Tokens::default(),
+        ),
+        answer("ALLOW"),
+        answer("Done."),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("fixture-key"), "sonnet");
+    config.endpoint_id = Some("selected".into());
+    config.claude_home = None;
+    config.cwd = dir.clone();
+    config.subagent_models = vec!["small".into()];
+    config.rules.write().unwrap().approved_repositories = Some(dir.join("approved-git-repositories.json"));
+    let rules = config.rules.clone();
+    let selected = Some(("selected".to_owned(), "small".to_owned()));
+    rules.set_card_reviewer(selected.clone());
+    let session = Session::open("compare", config, Default::default(), wake.clone()).unwrap();
+    let picked = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, picked, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    if damaged {
+        std::fs::write(dir.join("review-comparisons.json"), "damaged").unwrap();
+    }
+    pane.send(1, "msg", "private prompt");
+    if damaged {
+        pane.until("log checked", |p| {
+            !p.status.asks.is_empty()
+                && (model.model_requests().len() > 1
+                    || review_log::lines(&dir).iter().any(|line| line.contains("damaged")))
+        });
+        assert_eq!(model.model_requests().len(), 1);
+        return;
+    }
+    pane.until("review requested", |p| !p.status.asks.is_empty() && model.model_requests().len() == 2);
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    let sent = model.model_requests()[1].json();
+    assert_eq!(sent["model"], "small");
+    assert!(!sent.to_string().contains("private"));
+    let revision = rules.revision();
+    rules.set_card_reviewer(None);
+    rules.set_card_reviewer(selected);
+    assert_eq!(rules.revision(), revision);
+    let mut stale = ask.key.clone();
+    stale.revision += 1;
+    assert!(pane.port.send(Command::Permission { key: stale, decision: Decision::Once, message: None }));
+    pane.until("stale answer ignored", |p| p.status.answers.processed == 1);
+    assert!(!pane.status.asks.is_empty());
+    assert!(!dir.join("review-comparisons.json").exists());
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Reject, message: None }));
+    pane.until("local comparison", |p| {
+        p.status.asks.is_empty()
+            && p.status.run == RunState::Idle
+            && review_log::lines(&dir).iter().any(|line| line.contains("reviewer would allow, you declined"))
+    });
+    assert_eq!(model.model_requests().len(), 3);
+    let record = std::fs::read_to_string(dir.join("review-comparisons.json")).unwrap();
+    assert!(!record.contains("private"));
+}
+
+#[test]
+fn a_new_file_card_shows_the_proposed_lines_and_masks_new_keys() {
+    let dir = tempfile_dir("write-preview");
+    let path = dir.join("output.txt");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path":path,"content":"first\nfixture-later\n"}))],
+            Tokens::default(),
+        ),
+        answer("Stopped."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Write the example");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
+    assert_eq!(ask.preview.as_slice(), ["+ first", "+ fixture-later", "+ "]);
+    assert!(!path.exists());
+    pane.port.inner.lock().unwrap().session.protect_key(&Secret::new("fixture-later"));
+    pane.drain();
+    let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
+    assert!(!ask.preview.join("").contains("fixture-later"));
+    assert_eq!(ask.preview[0], "+ first");
+    assert!(pane.port.send(Command::Permission { key: ask.key.clone(), decision: Decision::Reject, message: None }));
+    pane.until("done", |p| p.status.run == RunState::Idle);
+    assert!(!path.exists());
+}
+
+#[test]
+fn mcp_notifications_get_the_first_masked_resource_and_keep_other_arguments_for_review() {
+    let dir = tempfile_dir("mcp-notification");
+    let model = FakeModel::start(vec![answer("Done.")]);
+    let pane = open(&model, &dir);
+    let mut inner = pane.port.inner.lock().unwrap();
+    let sid = inner.session.id().to_owned();
+    inner.session.protect_key(&Secret::new("fixture-notification-secret"));
+    for key in ["command", "file_path", "path", "url", "query"] {
+        let mut input = json!({"extra": true});
+        input[key] = json!("inspect fixture-notification-secret");
+        inner.add_ask(&sid, key.into(), "mcp__server__run".into(), input, None);
+        let Some(Ask::Permission(card)) = inner.status.asks.last() else { panic!() };
+        assert_eq!(card.resources.len(), 1, "{key}");
+        assert!(card.resources[0].starts_with("inspect "));
+        assert!(!card.resources[0].contains("fixture-notification-secret"));
+        assert_eq!(card.preview.as_slice(), [r#""extra": true"#]);
+    }
+    // A non-string cannot displace the first usable resource.
+    let input = json!({"command": 2, "path": "/work", "url": "https://example.org"});
+    let (resources, preview) = cards::details("mcp__server__run", &input);
+    assert_eq!(resources, ["/work"]);
+    assert_eq!(preview.len(), 2);
+    assert!(preview.iter().any(|arg| arg.contains("https://example.org")));
+}
+
+#[test]
+fn tell_returns_drafts_and_cannot_confirm_another_message_or_tab() {
+    let model = FakeModel::start(vec![]);
+    let dir = crate::testing::Scratch::created("tell-tab-refusal");
+    let mut sender = open(&model, &dir);
+    let receiver = open(&model, &dir);
+    let sender_meter = sender.port.inner.lock().unwrap().meter.clone();
+    let receiver_meter = receiver.port.inner.lock().unwrap().meter.clone();
+    let mut refused = |operation: u64, text: &str| {
+        let raw = format!("/tell {text}");
+        assert!(sender.port.send(Command::Slash {
+            operation,
+            id: format!("msg-{operation}"),
+            name: "tell".into(),
+            text: text.to_owned(),
+            raw: raw.clone(),
+        }));
+        sender.drain();
+        assert_eq!(sender.put_back.pop(), Some(raw));
+    };
+    refused(1, "2 keep if closed");
+    sender_meter.peers.lock().unwrap().refresh(1, &[(2, Arc::downgrade(&receiver_meter))]);
+    refused(2, "2 original");
+    refused(3, "confirm 2 changed");
+    let replacement = open(&model, &dir);
+    let replacement_meter = replacement.port.inner.lock().unwrap().meter.clone();
+    sender_meter.peers.lock().unwrap().refresh(1, &[(2, Arc::downgrade(&replacement_meter))]);
+    refused(4, "confirm 2 original");
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn tell_that_fails_to_load_is_a_notice_and_never_a_user_command() {
+    let model = FakeModel::start(vec![]);
+    let dir = crate::testing::Scratch::created("tell-tab-unsent");
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    let session = Session::open_tab(
+        "recipient".into(),
+        config,
+        None,
+        wake.clone(),
+        Some(Arc::new(|| Err("Key store unavailable".into()))),
+    )
+    .unwrap();
+    let meter = Arc::new(Meter::default());
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, None, meter.clone(), wake);
+    let mut receiver =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: vec![], resets: 0 };
+    let mut sender = open(&model, &dir);
+    sender.port.inner.lock().unwrap().meter.peers.lock().unwrap().refresh(1, &[(2, Arc::downgrade(&meter))]);
+    for (operation, text) in [(1, "2 !echo keep-me"), (2, "confirm 2 !echo keep-me")] {
+        assert!(sender.port.send(Command::Slash {
+            operation,
+            id: format!("msg-{operation}"),
+            name: "tell".into(),
+            text: text.into(),
+            raw: format!("/tell {text}"),
+        }));
+        sender.drain();
+    }
+    receiver.until("failed tab message", |_| meter.instruction_notices().iter().any(|n| n.contains("!echo keep-me")));
+    assert!(receiver.put_back.is_empty() && receiver.status.outgoing.is_empty());
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn tell_marks_the_receiving_pane_running_until_the_reply() {
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(answer("Done.")))]);
+    let dir = crate::testing::Scratch::created("tell-tab-running");
+    let mut sender = open(&model, &dir);
+    let mut receiver = open(&model, &dir);
+    let meter = receiver.port.inner.lock().unwrap().meter.clone();
+    sender.port.inner.lock().unwrap().meter.peers.lock().unwrap().refresh(1, &[(2, Arc::downgrade(&meter))]);
+    for (operation, text) in [(1, "2 check it"), (2, "confirm 2 check it")] {
+        assert!(sender.port.send(Command::Slash {
+            operation,
+            id: format!("msg-{operation}"),
+            name: "tell".into(),
+            text: text.into(),
+            raw: format!("/tell {text}"),
+        }));
+        sender.drain();
+    }
+    receiver.until("the recipient's request", |_| !model.model_requests().is_empty());
+    receiver.drain();
+    assert_eq!(receiver.status.run, RunState::Running);
+    release.send(()).unwrap();
+    receiver.until("the recipient finished", |p| p.status.run == RunState::Idle);
 }

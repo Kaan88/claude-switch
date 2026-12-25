@@ -79,7 +79,7 @@ Want to look around first? `claude-switch --demo` starts it with made-up session
 
 Claude Switch checks for app updates when it opens. A prepared update starts the next time
 you open it, or you can choose **Restart to update** once your tabs and background work are
-finished. Change automatic updates in **Settings › Claude Code › Updates**, or check from
+finished. Change automatic updates in **Settings › Claude tabs › Updates**, or check from
 **About**.
 
 ## Learn more
@@ -100,7 +100,7 @@ The [guide](https://github.com/Kaan88/claude-switch/wiki) covers everything in d
 ### The native agent tab (experimental)
 
 **New native agent tab…** in the ⋯ menu opens a coding agent built into Claude Switch, with no
-Node or Bun process behind it. It talks to a model endpoint you add in Settings › Native agent,
+Node or Bun process behind it. It talks to a model endpoint you add in Settings › Native tabs › Models,
 such as a gateway, or your ChatGPT plan through OpenAI's sign-in. It replaced the OpenCode tabs.
 [docs/NATIVE-AGENT.md](docs/NATIVE-AGENT.md) covers its tools, settings and what it sends where.
 [docs/REMOTE.md](docs/REMOTE.md) shows how to read these tabs on your phone (off by default).
@@ -128,7 +128,7 @@ Claude Switch has no telemetry. Some things run on their own, each with a settin
 - **Update checks** (on by default): when it opens, Claude Switch looks on GitHub for its own update and
   for the newest Claude Code version that was tested with this Switch version, and installs that
   Claude Code version before your tabs open (never a downgrade). Nothing about you is sent.
-- **Usage figures** (Settings → Usage, on by default): reads each account's CLI login token and
+- **Usage figures** (Settings → General, on by default): reads each account's CLI login token and
   sends it only to Anthropic over HTTPS to ask for subscription usage. The figures are cached, the
   token is not. The endpoint is undocumented and may stop working.
 - **Handovers, Suggest names and search by meaning** send conversation excerpts to a model: by

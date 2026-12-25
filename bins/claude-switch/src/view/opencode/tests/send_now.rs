@@ -349,6 +349,7 @@ fn a_waiting_permission_disables_it_and_its_tip_says_why() {
     let now = Instant::now();
     let mut st = queued(RunState::Running, false);
     st.asks = vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "p1".into(), revision: 1 },
         subagent: None,
         action: "bash".into(),
@@ -440,4 +441,38 @@ fn a_waiting_message_whose_picture_is_gone_is_marked_and_comes_back_to_the_box_w
         let Some(Command::Send { text: sent, .. }) = port.take_commands().pop() else { panic!("sent") };
         assert_eq!(sent, PromptText { unavailable: false, ..text });
     }
+}
+
+#[test]
+fn native_queued_message_can_keep_the_current_work_running() {
+    let now = Instant::now();
+    let mut status = queued(RunState::Running, false);
+    status.can_move_foreground = true;
+    let (mut pane, port) = pane_with(status.clone(), now);
+    pane.set_native();
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let rows = pane.measure_outgoing(&mut painter, 600.0);
+    let buttons = &rows[0].buttons;
+    assert_eq!(buttons[0].label, "Send without stopping");
+    assert_eq!(buttons[1].label, SEND_NOW_LABEL);
+    assert!(buttons[1].tip.unwrap().contains("subagents"));
+    let hit = buttons[0].hit.clone();
+    let r = pane.outgoing_hit_rect(&hit).unwrap();
+    click(&mut pane, r, now);
+    assert_eq!(port.take_commands(), vec![Command::MoveForeground { id: "q1".into() }]);
+
+    // The tool can finish between drawing the button and releasing the mouse.
+    status.can_move_foreground = false;
+    port.push_status(status);
+    pane.drain();
+    pane.activate_outgoing(hit, now);
+    assert!(port.take_commands().is_empty());
+    let rows = pane.measure_outgoing(&mut painter, 600.0);
+    let buttons = &rows[0].buttons;
+    assert_eq!(buttons[0].label, "Waits for this step");
+    assert!(!buttons[0].enabled);
+    assert!(buttons[1].enabled);
 }

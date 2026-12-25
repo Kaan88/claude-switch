@@ -245,6 +245,7 @@ pub trait ChatPane {
     fn text(&mut self, _now: Instant, _text: &str) -> InputOutcome {
         InputOutcome::ignored()
     }
+    fn copied_to_clipboard(&mut self, _text: &str) {}
     fn complete_cut(&mut self, _text: &str) -> bool {
         false
     }
@@ -904,6 +905,8 @@ impl AppState {
                 HostAction::Copy(text) => {
                     if !copy(&text) {
                         self.toast("Could not copy: the clipboard did not take the text".into(), now);
+                    } else if let Some(pane) = self.tabs.get_mut(tab_id).and_then(|tab| tab.opencode_chat.as_mut()) {
+                        pane.copied_to_clipboard(&text);
                     }
                 }
                 HostAction::Cut(text) => {
@@ -927,7 +930,7 @@ impl AppState {
                         let off = if self.config.helpers.workers_on() {
                             "The Workers tab shows once one of the workers bridge's job folders exists; none was found yet."
                         } else {
-                            "The Workers tab is off: turn on \"Use claude-workers\" in Settings › OpenCode to see this job's output there."
+                            "The Workers tab is off: turn on \"Use claude-workers\" in Settings › Workers to see this job's output there."
                         };
                         self.toast(off.into(), now);
                     }

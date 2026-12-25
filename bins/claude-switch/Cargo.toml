@@ -31,11 +31,11 @@ serde_json = "1"
 # Already in the build through syntect (fancy-regex), all these features on; the find bar's patterns.
 regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "meta", "unicode", "perf"] }
 winit = { version = "=0.30.13", default-features = false }
-htmd = "0.7.0"
+htmd = "0.8.1"
 # Stream Claude Code releases over HTTPS and verify their SHA-256 before executing them.
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-jiff = "0.2.46"
+jiff = "1.1.1"
 ring = "0.17"
 base64 = "0.23"
 tempfile = "3"

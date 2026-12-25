@@ -698,3 +698,72 @@ fn tab_activity_cpu() {
         println!("Settings pause={pause} frames={frames}/{ticks} CPU={ms:.2} ms, {:.2} ms/s", ms * 20. / ticks as f64);
     }
 }
+
+#[test]
+fn full_strip_keeps_tabs_and_activity_clear_of_mode_buttons() {
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(false), Default::default());
+    st.start_demo_session();
+    let mut tabs = samples();
+    tabs.list[2].pane = st.tabs.list[0].pane.take();
+    st.tabs = tabs;
+    let claude = st.tabs.list[2].id;
+    st.tabs.set_workers_tab(true);
+    // Mix the tab kinds on one full strip. Leave the rightmost tab busy and marked.
+    for i in 0..23 {
+        st.tabs.open(
+            NewTab { label: format!("Build {i}"), color: BLUE, session: None, account: None },
+            Term::empty((10, 3)),
+        );
+    }
+    st.tabs.list[6].codex = true;
+    let running = st.tabs.list[5].opencode_chat.take();
+    let last = st.tabs.shown_mut().unwrap();
+    last.native_opening = Some("opening".into());
+    last.attention.marked = true;
+    last.opencode_chat = running;
+    let native = last.id;
+    let mut gfx = Gfx::new();
+    let mut overlaps = Vec::new();
+    for (kind, id, buttons) in [
+        ("terminal", claude, 3),
+        ("chat", claude, 2),
+        ("agent", st.tabs.list[0].id, usize::from(!st.tabs.list[0].is_native())),
+        ("native", native, 0),
+        ("shell", st.tabs.list[7].id, 0),
+        ("codex", st.tabs.list[6].id, 0),
+        ("sessions", SESSIONS, 0),
+        ("workers", WORKERS, 0),
+    ] {
+        assert!(st.tabs.activate(id));
+        st.tabs.get_mut(claude).unwrap().pane.as_mut().unwrap().chat.enabled = kind == "chat";
+        for w in [600., 960., 1120., 1440.] {
+            st.hits.clear();
+            st.hover = Some(Target::Tab(native));
+            let mut anim = Animator::new();
+            let mut bmp = Bitmap::new(w as u32, (TITLE_H + STRIP_H) as u32);
+            anim.begin_frame(Instant::now());
+            crate::topbar::draw_below_title_with(&mut st, &mut anim, &mut Painter::new(&mut bmp, &mut gfx, 1.), w);
+            anim.end_frame();
+            if let Some(dir) = std::env::var_os("CS_SHOT_DIR") {
+                bmp.write_png(&PathBuf::from(dir).join(format!("full-strip-{kind}-{w}.png"))).unwrap();
+            }
+            let controls: Vec<_> = st
+                .hits
+                .iter()
+                .filter(|(r, t)| r.y < TITLE_H + STRIP_H && !matches!(t, Target::Tab(_) | Target::TabClose(_)))
+                .collect();
+            assert_eq!(controls.len(), buttons, "{kind} at {w}");
+            let limit = controls.iter().map(|(r, _)| r.x).fold(w, f32::min);
+            let tabs = st.hits.iter().filter(|(_, t)| matches!(t, Target::Tab(_)));
+            assert_eq!(tabs.clone().count(), st.tabs.list.len() + 2);
+            for (r, t) in tabs {
+                if r.w <= 0. || r.right() > limit {
+                    overlaps.push(format!("{kind} at {w}: {t:?} ends at {}, controls start at {limit}", r.right()));
+                    break;
+                }
+            }
+            assert!(st.tabs.activity.bounds().is_none_or(|r| r.right() <= limit));
+        }
+    }
+    assert!(overlaps.is_empty(), "{}", overlaps.join("\n"));
+}

@@ -13,6 +13,12 @@ mod newest;
 mod parts;
 mod storage;
 pub(crate) mod withheld;
+
+/// Mask credentials in a command before showing it in a settings row.
+pub fn mask_command(command: &str) -> String {
+    withheld::text(command)
+}
+
 pub use finished::{Finished, Fit};
 pub use focus::{FOCUS_MAX, FocusKind, clean_focus};
 pub use newest::Newest;

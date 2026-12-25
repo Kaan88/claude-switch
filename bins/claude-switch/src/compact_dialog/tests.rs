@@ -561,6 +561,7 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
             id: "sonnet".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         cold_minutes: None,
@@ -592,6 +593,7 @@ fn a_native_endpoint_writes_the_handover_after_its_own_consent() {
             id: "sonnet[1m]".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         cold_minutes: None,
@@ -961,4 +963,29 @@ fn failed_open_then_chatgpt_covers_and_settles_original_unopened_revision() {
     assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), submitted.clone())]);
     compact::settle_opened(&roots, &submitted).unwrap();
     assert!(compact::unopened(&roots).unwrap().is_empty(), "settling retires the whole covered set");
+}
+
+#[test]
+fn signed_out_plan_is_not_a_handover_writer() {
+    let mut st = app();
+    st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+    let dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    assert_eq!(dialog.models, [CLAUDE_ENTRY, "native:gateway\tlocal"]);
+}
+
+#[test]
+fn signed_out_plan_is_not_a_handover_target() {
+    let mut st = app();
+    st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+    let dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    assert_eq!(dialog.native_targets, [("gateway".into(), "local".into())]);
+}
+
+#[test]
+fn signed_out_plan_is_not_a_reopened_handover_target() {
+    let mut st = app();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+    dialog.reopened(&st, None);
+    assert_eq!(dialog.native_targets, [("gateway".into(), "local".into())]);
 }

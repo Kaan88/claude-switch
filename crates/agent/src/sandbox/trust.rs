@@ -51,7 +51,7 @@ impl Unknown {
         };
         let names: Vec<String> = self.repositories.iter().map(name).collect();
         let named = format!(
-            "Git repositories here that are new to Switch or changed, whose settings can run programs: {}. Both Allow once and Allow for this session trust these repositories in all tabs, even after a restart, until their settings or hooks change.",
+            "Git repositories here that are new to Switch or changed, whose settings can run programs: {}. Every Yes below trusts these repositories in all tabs, even after a restart, until their settings or hooks change.",
             names.join(", ")
         );
         not_whole.map_or(named.clone(), |more| format!("{named} {more}"))

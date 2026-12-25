@@ -115,6 +115,7 @@ fn native_worktree_shots() {
                     id: "fixture".into(),
                     window: Default::default(),
                     efforts: Vec::new(),
+                    image_input: None,
                     default_effort: None,
                 }],
             }];

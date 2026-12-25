@@ -338,7 +338,7 @@ pub(crate) fn rows(st: &AppState) -> Vec<Row> {
     } else if k.workers.is_empty() {
         rows.push(note(&mut n, "No workers are set up yet."));
     } else if !st.config.helpers.workers_on() {
-        rows.push(note(&mut n, "Off: switch on \u{201c}Use claude-workers\u{201d} in Settings › OpenCode."));
+        rows.push(note(&mut n, "Off: switch on \u{201c}Use claude-workers\u{201d} in Settings › Workers."));
     }
     let account = account_words(st);
     for (i, w) in k.workers.iter().enumerate() {

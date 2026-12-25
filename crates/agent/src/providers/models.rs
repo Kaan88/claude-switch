@@ -104,7 +104,7 @@ pub(super) fn window(preset: &Preset, model: &str) -> Option<u64> {
 /// What Settings keeps of a model named `id`.
 pub(crate) fn listed(preset: &Preset, id: String) -> Listed {
     let window = window(preset, &id);
-    Listed { window, live_window: false, efforts: efforts(preset, &id), default_effort: None, id }
+    Listed { window, live_window: false, efforts: efforts(preset, &id), image_input: None, default_effort: None, id }
 }
 
 /// The provider's models, newest first where dates are known: its own list (text models that can
@@ -174,7 +174,11 @@ pub(crate) async fn list(
     let mut out: Vec<Listed> = Vec::new();
     for id in names {
         if !id.is_empty() && !out.iter().any(|l| l.id == id) {
-            out.push(listed(preset, id));
+            let mut item = listed(preset, id);
+            item.image_input = models
+                .and_then(|entries| entries.iter().find(|m| m["id"] == item.id))
+                .and_then(crate::probe::image_input);
+            out.push(item);
         }
     }
     if preset.family == Family::OpenRouter {

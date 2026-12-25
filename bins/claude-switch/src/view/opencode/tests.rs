@@ -252,7 +252,7 @@ fn thought_item(text: &str) -> Item {
     }
 }
 
-fn edit_tool_item() -> Item {
+pub(super) fn edit_tool_item() -> Item {
     Item {
         timestamp: Some("2026-12-16T10:15:06Z".into()),
         kind: ItemKind::Tool {
@@ -1539,8 +1539,8 @@ fn long_conversation_scroll_copy_links_expand_and_find_work() {
     let link_r = Rect::new(link_pt.0 - 1.0, link_pt.1 - 1.0, 2.0, 2.0);
     assert_eq!(click(&mut pane, link_r, now), Some(PaneEvent::OpenLink("https://example.com/issues/42".into())));
 
-    // Compact starts folded. Open the run before testing the individual edit disclosure.
-    assert!(pane.ui.test_edit_card_rect().is_none());
+    // The Edit is visible even when the preceding group of steps is folded.
+    assert!(pane.ui.test_edit_card_rect().is_some());
     let activity = pane.ui.test_activity_rect().expect("activity group");
     click(&mut pane, activity, now);
     draw_frame(&mut pane, &dark_pal(), 900.0, 680.0, 1.0, now);
@@ -1657,6 +1657,7 @@ fn lost_press_cancels_held_buttons_and_notifies_asks() {
     let mut st = ready_status();
     st.outgoing = vec![Outgoing { id: "u1".into(), text: "retry me".into(), state: SendState::Uncertain }];
     st.asks = vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "p1".into(), revision: 1 },
         subagent: None,
         action: "bash".into(),
@@ -1734,6 +1735,7 @@ fn permission_under_overlay(native: bool) -> (OpenCodePane, FakePort) {
     let port = FakePort::new();
     let mut st = ready_status();
     st.asks = vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         native_scope: None,
         for_session: false,
         covers: Default::default(),
@@ -1817,6 +1819,7 @@ fn asks_keyboard_isolation_and_real_card_routing() {
     let mut st = ready_status();
     let perm_key = crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "perm_1".into(), revision: 1 };
     let perm = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: perm_key.clone(),
         subagent: None,
         action: "edit".into(),
@@ -1859,7 +1862,7 @@ fn asks_keyboard_isolation_and_real_card_routing() {
         vec![Command::Permission { key: perm_key, decision: Decision::Once, message: None }]
     );
 
-    // Terminal-only form: Tab to OpenTerminal and Enter returns PaneEvent::OpenTerminal.
+    // An unavailable question can be dismissed without opening a terminal.
     st.asks = vec![Ask::Form(FormAsk {
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "frm_term".into(), revision: 1 },
         subagent: None,
@@ -1871,12 +1874,12 @@ fn asks_keyboard_isolation_and_real_card_routing() {
     pane.drain();
     draw_frame(&mut pane, &dark_pal(), 900.0, 760.0, 1.0, armed);
     let armed2 = Instant::now() + Duration::from_millis(600);
-    // Focus stops: title, Dismiss, Open in terminal.
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
     assert_eq!(pane.asks.focus, Some(super::asks::FocusTarget::FormIntro));
     pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
-    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, armed2);
-    assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2), Some(PaneEvent::OpenTerminal));
+    assert_eq!(pane.asks.focus, Some(super::asks::FocusTarget::Dismiss));
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, armed2);
+    assert!(matches!(port.take_commands().as_slice(), [Command::FormCancel { key }] if key.id == "frm_term"));
 }
 
 #[test]
@@ -2238,6 +2241,7 @@ fn opencode_pane_pictures() {
             let mut st = ready_status();
             st.run = RunState::Running;
             st.asks = vec![Ask::Permission(PermissionAsk {
+                preview: Default::default(),
                 key: crate::opencode_chat::types::AskKey {
                     session: "ses_01".into(),
                     id: "per_shot".into(),
@@ -2874,6 +2878,7 @@ fn scope_status(kind: &str) -> Status {
         _ => (1..=if kind == "six" { 6 } else { 3 }).map(|i| format!("src/module_{i}.rs")).collect(),
     };
     status.asks = vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "scope".into(), revision: 1 },
         subagent: None,
         action: if kind == "wrapped" { "shell" } else { "edit" }.into(),
@@ -3101,6 +3106,7 @@ fn outgoing_room_permission_and_strip_controls() {
             for keyboard in [false, true] {
                 let mut st = ready_status();
                 st.asks = vec![Ask::Permission(PermissionAsk {
+                    preview: Default::default(),
                     key: crate::opencode_chat::types::AskKey {
                         session: "ses_01".into(),
                         id: "edit".into(),
@@ -3589,6 +3595,7 @@ fn current_request_error_and_retained_answer_have_separate_lines() {
     let mut st = ready_status();
     let permission = |id: &str| {
         Ask::Permission(PermissionAsk {
+            preview: Default::default(),
             key: AskKey { session: "ses_01".into(), id: id.into(), revision: 1 },
             subagent: None,
             action: "edit".into(),
@@ -3723,6 +3730,7 @@ fn temporary_controls_return_navigation_to_the_child_or_root_reader() {
             }
             if matches!(control, "card" | "answer") {
                 st.asks.push(Ask::Permission(PermissionAsk {
+                    preview: Default::default(),
                     key: crate::opencode_chat::types::AskKey {
                         session: "ses_01".into(),
                         id: "ask".into(),
@@ -4386,4 +4394,123 @@ fn waiting_reports_leave_limit_and_goal_actions_available() {
     st.native_limit = None;
     st.native_goal = None;
     assert!(super::composer::state_infobar(&st, true).unwrap().message().contains("2 reports waiting"));
+}
+
+#[test]
+fn native_child_stop_is_bound_to_the_painted_run() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    use crate::view::chat::Side;
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.panels.children = Arc::new(vec![Child {
+        id: "child".into(),
+        // A project may define a regular Task in .claude/agents/workflow.md.
+        name: "workflow".into(),
+        state: ChildState::Running,
+        started: 1,
+        ..Default::default()
+    }]);
+    port.push_status(st.clone());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "root".into());
+    pane.set_native();
+    pane.drain();
+    let now = Instant::now();
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    let agents = pane.panel.tab_rect(Side::Agents).unwrap();
+    click(&mut pane, agents, now);
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    let stop = pane.panel.stop_child_rect().expect("a running subagent has a Stop button");
+    click(&mut pane, stop, now);
+    assert_eq!(port.take_commands(), vec![Command::StopChild("child".into())]);
+    Arc::make_mut(&mut st.panels.children)[0].started = 2;
+    port.push_status(st.clone());
+    pane.drain();
+    click(&mut pane, stop, now);
+    assert!(port.take_commands().is_empty(), "an old button must not stop a resumed task");
+    st.panels.viewing = Some("child".into());
+    port.push_status(st.clone());
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    assert!(pane.child_box.rect.w > 0., "the Task can receive messages too");
+    // A workflow can publish a child before its step has supplied a transcript ID.
+    assert!(st.panels.flows.is_empty());
+    Arc::make_mut(&mut st.panels.children)[0].workflow_managed = true;
+    port.push_status(st.clone());
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    assert!(pane.panel.stop_child_rect().is_none());
+    assert_eq!(pane.child_box.rect.w, 0.);
+    Arc::make_mut(&mut st.panels.children)[0].workflow_managed = false;
+    Arc::make_mut(&mut st.panels.children)[0].state = ChildState::Stopped;
+    port.push_status(st);
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    assert!(pane.panel.stop_child_rect().is_none());
+}
+
+#[test]
+fn native_child_message_keeps_refused_drafts_separate_from_parent_and_siblings() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    let port = FakePort::new();
+    let mut st = ready_status();
+    st.panels.children = Arc::new(
+        ["one", "two"]
+            .into_iter()
+            .map(|id| Child { id: id.into(), name: "general".into(), state: ChildState::Running, ..Default::default() })
+            .collect(),
+    );
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "root".into());
+    pane.set_native();
+    let now = Instant::now();
+    let open = |pane: &mut OpenCodePane, st: &Status, id: &str| {
+        let mut st = st.clone();
+        st.panels.viewing = Some(id.into());
+        port.push_status(st);
+        pane.drain();
+        draw_frame(pane, &dark_pal(), 1100., 700., 1., now);
+        let rect = pane.child_box.rect;
+        assert!(rect.w > 0.);
+        click(pane, rect, now);
+    };
+    let send = |p: &mut OpenCodePane| {
+        p.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    };
+    open(&mut pane, &st, "one");
+    pane.text("first", now);
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    let field = pane.child_box.rect;
+    let word = Rect::new(field.x + 5., field.y, 2., field.h);
+    click(&mut pane, word, now + Duration::from_millis(10));
+    click(&mut pane, word, now + Duration::from_millis(20));
+    assert_eq!(pane.child_box.field.selected_text(), "first");
+    port.set_reject_sends(true);
+    send(&mut pane);
+    port.set_reject_sends(false);
+    assert_eq!(pane.child_box.field.text(), "first");
+    open(&mut pane, &st, "two");
+    assert!(pane.child_box.field.is_empty());
+    pane.paste("/clear", None, now);
+    send(&mut pane);
+    send(&mut pane);
+    assert_eq!(port.take_commands(), vec![Command::MessageChild { id: "two".into(), text: "/clear".into() }]);
+    let (mut pending, _) = permission_under_overlay(true);
+    pending.drain();
+    st.asks = pending.status.asks.clone();
+    assert!(!st.asks.is_empty());
+    open(&mut pane, &st, "one");
+    send(&mut pane);
+    assert!(port.take_commands().is_empty(), "a message must never answer a permission");
+    assert_eq!(pane.child_box.field.text(), "first");
+    st.asks.clear();
+    st.native_switch_waiting = true;
+    open(&mut pane, &st, "one");
+    send(&mut pane);
+    assert!(port.take_commands().is_empty());
+    st.native_switch_waiting = false;
+    Arc::make_mut(&mut st.panels.children)[0].state = ChildState::Finished;
+    open(&mut pane, &st, "one");
+    send(&mut pane);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(pane.child_box.field.text(), "first");
+    assert_eq!(pane.draft(), "root");
 }

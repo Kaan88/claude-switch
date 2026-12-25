@@ -235,6 +235,7 @@ impl ChildState {
 }
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Child {
+    pub workflow_managed: bool,
     pub model: Option<super::types::ModelRef>,
     pub id: String,
     pub parent: String,

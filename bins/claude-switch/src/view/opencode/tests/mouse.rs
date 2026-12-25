@@ -96,7 +96,7 @@ fn settings(app: &mut AppState, over: Rect) {
     app.dialog = Some(dialogs::settings_page(app, Some("Appearance")));
     frame(app);
     let Some(Dialog::Settings(form)) = &app.dialog else { panic!() };
-    let row = form.category_rect(2);
+    let row = form.category_rect(3);
     assert!(over.contains(row.cx(), row.cy()));
     click(app, row, Button::Left);
     assert_eq!(app.settings_category, Some("Sessions"));

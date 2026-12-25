@@ -1,4 +1,4 @@
-//! Layout, text measurement and line wrapping for OpenCode permission and question cards.
+//! Layout, text measurement and line wrapping for native permission and question cards.
 //!
 //! Kept pure from the card's state and width so `Asks::height` and `Asks::draw` agree on every
 //! row height, scroll limit and hit target.
@@ -58,7 +58,7 @@ pub(super) const MONO_SIZE: f32 = 12.5;
 pub(super) const CHIP_SIZE: f32 = 11.5;
 
 /// Fallback text when `FormAsk::fields` is `None`.
-pub(super) const TERMINAL_ONLY_TEXT: &str = "This question cannot be answered here.";
+pub(super) const UNAVAILABLE_TEXT: &str = "This question cannot be answered here.";
 /// Warning shown on a permission card when its scope was truncated or had unreadable entries.
 pub(super) const INCOMPLETE_SCOPE_TEXT: &str =
     "The full permission scope could not be shown here. Approval is disabled; reject it.";
@@ -71,6 +71,10 @@ static NONPRINTING: LazyLock<Regex> = LazyLock::new(|| {
 
 /// Preserve readable scope text while marking characters whose appearance could hide a change.
 pub(super) fn escape_visible(text: &str) -> String {
+    escape_text(text, false)
+}
+
+fn escape_text(text: &str, code: bool) -> String {
     use std::fmt::Write as _;
 
     let mut out = String::with_capacity(text.len());
@@ -87,12 +91,12 @@ pub(super) fn escape_visible(text: &str) -> String {
         for ch in cluster.chars() {
             let after = following.next();
             match ch {
-                '\\' => out.push_str("\\\\"),
-                '"' => out.push_str("\\\""),
+                '\\' if !code => out.push_str("\\\\"),
+                '"' if !code => out.push_str("\\\""),
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
-                ' ' if !(before.is_some_and(non_space) && after.is_some_and(non_space)) => out.push('␠'),
+                ' ' if !code && !(before.is_some_and(non_space) && after.is_some_and(non_space)) => out.push('␠'),
                 ' '..='~' => {
                     has_visible_base = non_space(ch);
                     out.push(ch);
@@ -206,10 +210,12 @@ fn scope_lines(
     literal: &str,
     width: f32,
     marker_w: f32,
+    mark_edges: bool,
     mut wrap: impl FnMut(f32) -> Vec<Range<usize>>,
 ) -> (Vec<String>, bool) {
     let mut ranges = wrap(width);
-    if ranges.len() > 1
+    if mark_edges
+        && ranges.len() > 1
         && ranges.iter().any(|r| {
             let line = &literal[r.clone()];
             line.starts_with(' ') || line.ends_with(' ')
@@ -229,14 +235,14 @@ fn scope_lines(
             next = range.end;
             let line = &literal[range];
             line.char_indices()
-                .map(|(i, c)| if c == ' ' && (i == 0 || i + 1 == line.len()) { '␠' } else { c })
+                .map(|(i, c)| if mark_edges && c == ' ' && (i == 0 || i + 1 == line.len()) { '␠' } else { c })
                 .collect()
         })
         .collect();
     (lines, complete && next == literal.len())
 }
 
-/// Scope lines shown under "Always allow", one quoted pattern at a time.
+/// Scope lines shown under "Yes, and don't ask again", one quoted pattern at a time.
 pub(super) fn save_scope_text(save: &[String], width: f32, scale: f32) -> (String, bool) {
     scope_text("For this project:", save, &[], width, scale)
 }
@@ -252,7 +258,7 @@ fn scope_text(header: &str, save: &[String], exact: &[bool], width: f32, scale: 
         if exact.get(i) == Some(&true) {
             entry.push_str(" (this exact command only)");
         }
-        let (lines, fitted) = scope_lines(&entry, width, marker_w, |wrap_w| {
+        let (lines, fitted) = scope_lines(&entry, width, marker_w, true, |wrap_w| {
             text_layout(&entry, pal, pal.text, scale, wrap_w, NOTE_SIZE, false).line_ranges().collect()
         });
         complete &= fitted;
@@ -277,37 +283,69 @@ pub(super) struct WellLine {
     pub text: String,
     /// True when this line begins a new resource after the first, for a subtle row separator.
     pub item_start: bool,
+    pub change: Option<char>,
 }
 
-/// Use the painter's cluster-aware wrapping, then check the width of the lines as drawn.
+#[cfg(test)]
 pub(super) fn wrap_resources(resources: &[String], width: f32, p: &mut Painter) -> (Vec<WellLine>, bool) {
+    let (lines, complete, _) = wrap_scope(resources, &[], false, width, p);
+    (lines, complete)
+}
+
+/// Every argument is part of the required scope except the preview of a file change.
+fn wrap_scope(
+    resources: &[String],
+    preview: &[String],
+    file_change: bool,
+    width: f32,
+    p: &mut Painter,
+) -> (Vec<WellLine>, bool, usize) {
+    let mut resource_end = 0;
     let mut lines = Vec::new();
     let mut complete = width > 0.0;
     let marker_w = p.measure(Face::Mono, MONO_SIZE, "␠");
     let mut offset = 0;
-    for (index, resource) in resources.iter().enumerate() {
-        let escaped = scope_literal(resource);
-        let (wrapped, fitted) = scope_lines(&escaped, width, marker_w, |wrap_w| {
+    for (index, resource) in resources.iter().chain(preview).enumerate() {
+        let (change, escaped) = if index >= resources.len()
+            && let Some((sign @ ("+" | "−"), text)) = resource.split_once(' ')
+        {
+            let trimmed = text.trim_end_matches(' ');
+            let mut code = format!("{sign} {}", escape_text(trimmed, true));
+            code.extend(std::iter::repeat_n('␠', text.len() - trimmed.len()));
+            (sign.chars().next(), code)
+        } else {
+            (None, scope_literal(resource))
+        };
+        let (wrapped, fitted) = scope_lines(&escaped, width, marker_w, change.is_none(), |wrap_w| {
             p.paragraph_lines_wrapped(Face::Mono, MONO_SIZE, wrap_w, &escaped, [0; 3], Wrap::Anywhere)
                 .into_iter()
                 .map(|line| line.range)
                 .collect()
         });
-        complete &= fitted;
+        let required = !file_change || index < resources.len();
+        complete &= !required || fitted;
         for (i, text) in wrapped.into_iter().enumerate() {
-            complete &= p.measure(Face::Mono, MONO_SIZE, &text) <= width;
+            complete &= !required || p.measure(Face::Mono, MONO_SIZE, &text) <= width;
             let end = offset + text.chars().count();
-            lines.push(WellLine { content: offset..end, text, item_start: index != 0 && i == 0 });
+            lines.push(WellLine {
+                content: offset..end,
+                text,
+                change,
+                item_start: index != 0 && index <= resources.len() && i == 0,
+            });
             offset = end;
         }
+        if required {
+            resource_end = offset;
+        }
     }
-    (lines, complete)
+    (lines, complete, resource_end)
 }
 
 /// Summary of the measured well geometry for a permission card.
 #[derive(Clone, Debug)]
 pub(super) struct WellMetrics {
-    pub lines: Vec<WellLine>,
+    pub lines: std::sync::Arc<[WellLine]>,
     pub text_w: f32,
     pub complete: bool,
     pub content_h: f32,
@@ -315,18 +353,25 @@ pub(super) struct WellMetrics {
     pub total_h: f32,
     pub overflow: bool,
     pub resource_count: usize,
+    pub resource_end: usize,
+    /// Wrapped lines in the entire scrollable preview, including any leading resource.
+    pub preview_count: usize,
 }
 
 pub(super) fn measure_well(perm: &PermissionAsk, inner_w: f32, expanded: bool, p: &mut Painter) -> WellMetrics {
+    #[cfg(test)]
+    super::metrics_tests::WRAPS.set(super::metrics_tests::WRAPS.get() + 1);
     let text_w = inner_w - 2.0 * WELL_PAD_X - 8.0 - p.px();
-    let (lines, complete) = wrap_resources(&perm.resources, text_w, p);
+    let file_change = matches!(perm.action.as_str(), "edit" | "write");
+    let (lines, complete, resource_end) = wrap_scope(&perm.resources, &perm.preview, file_change, text_w, p);
+    let preview_count = if perm.preview.is_empty() { 0 } else { lines.len() };
     let content_h = (lines.len().max(1) as f32) * WELL_LINE + 2.0 * WELL_PAD_Y;
     let max_h = if expanded { WELL_EXPANDED_H } else { WELL_COLLAPSED_H };
     let overflow = content_h > WELL_COLLAPSED_H + 0.5;
     let viewport_h = content_h.min(max_h);
     let total_h = viewport_h + if overflow { WELL_BAR_H } else { 0.0 };
     WellMetrics {
-        lines,
+        lines: lines.into(),
         text_w,
         complete,
         content_h,
@@ -334,6 +379,8 @@ pub(super) fn measure_well(perm: &PermissionAsk, inner_w: f32, expanded: bool, p
         total_h,
         overflow,
         resource_count: perm.resources.len(),
+        resource_end,
+        preview_count,
     }
 }
 
@@ -374,7 +421,16 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
         let metrics = measure_choice(&label, &desc, text_w, scale);
         rows.push(ChoiceRow { hit, focus, label, desc, metrics });
     };
-    push(&mut rows, Hit::AllowOnce, FocusTarget::AllowOnce, "Allow once".into(), String::new());
+    let disclosure = match perm.native_scope {
+        Some(crate::opencode_chat::types::NativeScope::WebSearch) => {
+            "With SearXNG and Brave configured, a failed or empty search may retry your query with the other provider."
+        }
+        Some(crate::opencode_chat::types::NativeScope::WebResearch) => {
+            "Failed or empty Brave searches may retry through SearXNG if configured."
+        }
+        _ => "",
+    };
+    push(&mut rows, Hit::AllowOnce, FocusTarget::AllowOnce, "Yes".into(), disclosure.into());
     let mut scope_complete = true;
     if let Some(folder) = &perm.covers.cache {
         let (scope, complete) = scope_text("Folder:", std::slice::from_ref(folder), &[], text_w, scale);
@@ -399,26 +455,29 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     scope_complete &= complete;
                     desc = scope;
                 }
-                format!("Allow edits in {} for this session", escape_visible(display))
+                format!("Yes, and allow edits in {} for this session", escape_visible(display))
             }
-            (Some(NativeScope::WebSearch), _) => "Allow web search for this session".into(),
+            (Some(NativeScope::WebSearch), _) => "Yes, and allow web search for this session".into(),
+            (Some(NativeScope::WebResearch), _) => "Yes, and allow web research for this session".into(),
             (Some(NativeScope::WebFetch { domain }), _) if domain.len() <= 32 => {
-                format!("Allow {} for this session", escape_visible(domain))
+                format!("Yes, and allow {} for this session", escape_visible(domain))
             }
             (Some(NativeScope::WebFetch { domain }), _) => {
                 let (scope, complete) = scope_text("Domain:", std::slice::from_ref(domain), &[], text_w, scale);
                 scope_complete &= complete;
                 desc = scope;
-                "Allow this domain for this session".into()
+                "Yes, and allow this domain for this session".into()
             }
-            (_, Some(SessionCommand::Exact { outside: false })) => "Allow this exact command for this session".into(),
+            (_, Some(SessionCommand::Exact { outside: false })) => {
+                "Yes, and allow this exact command for this session".into()
+            }
             (_, Some(SessionCommand::Exact { outside: true })) => {
-                "Allow this exact command outside the sandbox for this session".into()
+                "Yes, and allow this exact command outside the sandbox for this session".into()
             }
             (_, Some(SessionCommand::OutsidePrefixes(prefixes))) => match prefixes.as_slice() {
                 [prefix] if prefix.len() <= 24 => {
                     format!(
-                        "Allow commands starting with {} outside the sandbox for this session",
+                        "Yes, and allow commands starting with {} outside the sandbox for this session",
                         escape_visible(prefix)
                     )
                 }
@@ -427,10 +486,10 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     scope_complete &= complete;
                     desc = scope;
                     let these = if prefixes.len() == 1 { "this" } else { "these" };
-                    format!("Allow commands starting with {these}, outside the sandbox, for this session")
+                    format!("Yes, and allow commands starting with {these}, outside the sandbox, for this session")
                 }
             },
-            _ => "Allow for this session".into(),
+            _ => "Yes, and allow for this session".into(),
         };
         // A subagent's card: the approval is the whole chat's.
         if perm.subagent.as_deref().is_some_and(|s| !s.is_empty()) {
@@ -451,23 +510,26 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                 let (scope, complete) = scope_text("For this project:", &perm.save, marks, text_w, scale);
                 scope_complete &= complete;
                 let title = match (all_exact, perm.save.len()) {
-                    (true, 1) => "Always allow this exact command",
-                    (true, _) => "Always allow these exact commands",
-                    (false, _) => "Always allow commands starting with",
+                    (true, 1) => "Yes, and don't ask again for this exact command",
+                    (true, _) => "Yes, and don't ask again for these exact commands",
+                    (false, _) => "Yes, and don't ask again for commands starting with",
                 };
                 push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, title.into(), scope);
                 push(
                     &mut rows,
                     Hit::AlwaysWide,
                     FocusTarget::AlwaysWide,
-                    "Always allow shell commands in this folder".into(),
+                    "Yes, and don't ask again for shell commands in this folder".into(),
                     String::new(),
                 );
             }
             NativeScope::OutsideShell { prefixes } => {
                 let (label, mut desc, complete) = match prefixes.as_slice() {
                     [prefix] if prefix.len() <= 24 => (
-                        format!("Always allow commands starting with {} outside the sandbox", escape_visible(prefix)),
+                        format!(
+                            "Yes, and don't ask again for commands starting with {} outside the sandbox",
+                            escape_visible(prefix)
+                        ),
                         "For this project. ".to_owned(),
                         true,
                     ),
@@ -475,7 +537,7 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                         let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
                         let these = if prefixes.len() == 1 { "this" } else { "these" };
                         (
-                            format!("Always allow commands starting with {these}, outside the sandbox"),
+                            format!("Yes, and don't ask again for commands starting with {these}, outside the sandbox"),
                             format!("{scope}\n"),
                             complete,
                         )
@@ -492,23 +554,23 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     &mut rows,
                     Hit::AlwaysAllow,
                     FocusTarget::AlwaysAllow,
-                    format!("Always allow {tool} from {server}"),
+                    format!("Yes, and don't ask again for {tool} from {server}"),
                     String::new(),
                 );
                 push(
                     &mut rows,
                     Hit::AlwaysWide,
                     FocusTarget::AlwaysWide,
-                    format!("Always allow every tool from {server}"),
+                    format!("Yes, and don't ask again for every tool from {server}"),
                     String::new(),
                 );
             }
             NativeScope::WebFetch { domain } => {
                 let (label, desc, complete) = if domain.len() <= 32 {
-                    (format!("Always allow {}", escape_visible(domain)), String::new(), true)
+                    (format!("Yes, and don't ask again for {}", escape_visible(domain)), String::new(), true)
                 } else {
                     let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
-                    ("Always allow this domain".into(), scope, complete)
+                    ("Yes, and don't ask again for this domain".into(), scope, complete)
                 };
                 scope_complete &= complete;
                 push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, label, desc);
@@ -518,7 +580,16 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     &mut rows,
                     Hit::AlwaysAllow,
                     FocusTarget::AlwaysAllow,
-                    "Always allow web search".into(),
+                    "Yes, and don't ask again for web search".into(),
+                    String::new(),
+                );
+            }
+            NativeScope::WebResearch => {
+                push(
+                    &mut rows,
+                    Hit::AlwaysAllow,
+                    FocusTarget::AlwaysAllow,
+                    "Yes, and don't ask again for web research".into(),
                     String::new(),
                 );
             }
@@ -529,22 +600,22 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     &mut rows,
                     Hit::AlwaysAllow,
                     FocusTarget::AlwaysAllow,
-                    format!("Always allow edits in {}", escape_visible(display)),
+                    format!("Yes, and don't ask again for edits in {}", escape_visible(display)),
                     scope,
                 );
             }
         }
     } else if !perm.save.is_empty() {
         let title = if perm.for_session && perm.message.as_deref().is_some_and(|m| m.contains("outside the sandbox")) {
-            "Always run outside the sandbox"
+            "Yes, and don't ask again outside the sandbox"
         } else {
-            "Always allow"
+            "Yes, and don't ask again"
         };
         let (scope, complete) = save_scope_text(&perm.save, text_w, scale);
         scope_complete &= complete;
         push(&mut rows, Hit::AlwaysAllow, FocusTarget::AlwaysAllow, title.into(), scope);
     }
-    push(&mut rows, Hit::Reject, FocusTarget::Reject, "Reject".into(), String::new());
+    push(&mut rows, Hit::Reject, FocusTarget::Reject, "No".into(), String::new());
     PermissionChoices { rows, scope_complete }
 }
 
@@ -621,7 +692,7 @@ pub(super) fn action_buttons_height(primary: &str, secondary: &str, inner_w: f32
 pub(super) fn measure_card_height(
     ask: &Ask,
     draft: Option<&FormDraft>,
-    expanded: bool,
+    well: Option<&WellMetrics>,
     status: Option<&(String, bool)>,
     width: f32,
     p: &mut Painter,
@@ -645,14 +716,13 @@ pub(super) fn measure_card_height(
             if let Some(msg) = perm.message.as_deref().filter(|m| !m.trim().is_empty()) {
                 h += text_height(msg, scale, inner_w, BODY_SIZE, false) + 8.0;
             }
-            if !perm.resources.is_empty() {
-                let well = measure_well(perm, inner_w, expanded, p);
+            if let Some(well) = well {
                 h += well.total_h + WELL_GAP;
             }
             if perm.incomplete {
                 h += text_height(INCOMPLETE_SCOPE_TEXT, scale, inner_w, NOTE_SIZE, false) + 8.0;
             }
-            h += text_height("Do you want to allow this?", scale, inner_w, CHOICE_SIZE, true) + 8.0;
+            h += text_height("Do you want to proceed?", scale, inner_w, CHOICE_SIZE, true) + 8.0;
             let choices = permission_choice_rows(perm, inner_w, scale);
             // Approval requires the entire scope and the first action on screen together.
             let approval_bottom = h + choices.rows[0].metrics.row_h;
@@ -688,7 +758,7 @@ pub(super) fn measure_form_body_height(form: &FormAsk, draft: Option<&FormDraft>
     }
     match &form.fields {
         None => {
-            h += text_height(TERMINAL_ONLY_TEXT, scale, inner_w, BODY_SIZE, false) + 12.0;
+            h += text_height(UNAVAILABLE_TEXT, scale, inner_w, BODY_SIZE, false) + 12.0;
         }
         Some(fields) => {
             for (i, field) in fields.iter().enumerate() {
@@ -717,8 +787,7 @@ pub(super) fn measure_form_footer_height(
     if let Some((text, _)) = status {
         h += text_height(text, p.scale, inner_w, NOTE_SIZE, false).max(STATUS_H) + 6.0;
     }
-    let primary = if form.fields.is_some() { "Send answer" } else { "Open in terminal" };
-    h += action_buttons_height(primary, "Dismiss", inner_w, p);
+    h += if form.fields.is_some() { action_buttons_height("Send answer", "Dismiss", inner_w, p) } else { BUTTON_H };
     h
 }
 
@@ -731,4 +800,32 @@ pub(super) fn thumb_rect(track: Rect, view_h: f32, over: f32, scroll: f32) -> Op
     let frac = (scroll / over).clamp(0.0, 1.0);
     let y = track.y + (track.h - h) * frac;
     Some(Rect::new(track.x, y, track.w, h))
+}
+
+#[test]
+fn argument_bar_counts_wrapped_lines_instead_of_arguments() {
+    use crate::opencode_chat::types::AskKey;
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::Gfx;
+
+    let mut bmp = Bitmap::new(500, 300);
+    let mut gfx = Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.);
+    let card = PermissionAsk {
+        key: AskKey { session: "ses_1".into(), id: "call".into(), revision: 1 },
+        action: "mcp__server__run".into(),
+        resources: vec!["echo".into()],
+        preview: std::sync::Arc::new(vec![format!(r#""argument": "{}""#, "x".repeat(2000))]),
+        subagent: None,
+        save: vec![],
+        message: None,
+        native_scope: None,
+        for_session: false,
+        covers: Default::default(),
+        incomplete: false,
+    };
+    let well = measure_well(&card, 440., false, &mut painter);
+    assert!(well.overflow && well.lines.len() > 8);
+    assert_eq!(well.preview_count, well.lines.len());
+    assert_eq!(well.resource_end, well.lines.last().unwrap().content.end);
 }

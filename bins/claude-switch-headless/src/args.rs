@@ -488,6 +488,7 @@ mod tests {
             "AskUserQuestion",
             "mcp__*",
             "WebSearch",
+            "WebResearch",
         ] {
             assert!(with(&["--allowedTools", bad]).is_err(), "{bad}");
         }

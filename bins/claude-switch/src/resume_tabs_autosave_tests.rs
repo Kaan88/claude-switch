@@ -175,6 +175,7 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
             id: "sonnet".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
     }];

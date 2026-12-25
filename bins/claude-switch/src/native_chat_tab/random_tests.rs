@@ -33,6 +33,8 @@ use crate::opencode_chat::types::{Ask, Command, LinkState, ModelRef, SendState, 
 use crate::source::Source;
 use crate::state::AppState;
 
+mod steering;
+
 const DEFAULT_SEED: u64 = 0x5EED_1220_C1A0_DE57;
 const DEFAULT_SEQUENCES: usize = 300;
 /// Short test-only gather delay so silence windows (`> 2x` gather delay) truly cover wakes while
@@ -500,6 +502,11 @@ fn make_handler(shared: Arc<Mutex<DynamicState>>) -> impl Fn(&Recorded) -> Reply
                 Tokens::default(),
             );
         }
+        if let Some(tag) = extract_last_tag(latest_block, "[STEER_PAIR:")
+            && shared.lock().unwrap().fired_directives.insert(format!("pair:{tag}"))
+        {
+            return steering::pair(&tag);
+        }
         if let Some(tag) = extract_last_tag(latest_block, "[SUBAGENT:")
             && shared.lock().unwrap().fired_directives.insert(format!("sub:{tag}"))
         {
@@ -594,6 +601,7 @@ fn model_info(id: &str) -> NativeModel {
         id: id.into(),
         window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     }
 }

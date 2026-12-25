@@ -502,21 +502,37 @@ fn revoke_once(revoke_url: &str, grant: &Grant, timeout: Duration) -> Result<(),
     })
 }
 
+type GrantStore = dyn Fn(&Grant, Option<&Grant>) -> Result<Option<Grant>, String> + Send + Sync;
+
+struct Rotation {
+    current: Grant,
+    // Kept until the write succeeds. A later retry compares against the
+    // persisted generation, never against a token only this process knows.
+    unsaved_from: Option<Grant>,
+}
+
+fn identity(grant: &Grant) -> Option<String> {
+    let c = claims(grant.id_token.as_deref()?);
+    let sub = c["sub"].as_str().filter(|s| !s.is_empty())?;
+    let workspace = c["https://api.openai.com/auth"]["chatgpt_account_id"].as_str().unwrap_or("");
+    Some(format!("{sub}:{workspace}"))
+}
+
 /// A signed-in account as a request's credentials: the access token, refreshed shortly before it
 /// ends (one refresh at a time), each new grant handed to `save`.
 pub struct Signed {
     account: Option<String>,
-    grant: tokio::sync::Mutex<Grant>,
+    grant: tokio::sync::Mutex<Rotation>,
     pub(crate) registration: ring::digest::Digest,
     token_url: String,
-    save: Box<dyn Fn(&Grant) + Send + Sync>,
+    store: Box<GrantStore>,
     /// Signed out: no more tokens, refreshes or saves.
     ended: std::sync::atomic::AtomicBool,
     pub(crate) budget: Option<Arc<InputBudget>>,
     pub(crate) plain_responses: crate::panics::Mutex<std::collections::HashSet<String>>,
 }
 
-const SIGNED_OUT: &str = "Signed out of ChatGPT. Sign in again in Settings › Native agent.";
+const SIGNED_OUT: &str = "Signed out of ChatGPT. Sign in again in Settings › Native tabs › Models.";
 
 impl std::fmt::Debug for Signed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -535,26 +551,48 @@ impl Signed {
         save: impl Fn(&Grant) + Send + Sync + 'static,
         budget: Option<Arc<InputBudget>>,
     ) -> Arc<Signed> {
+        Self::with_store(
+            grant,
+            token_url,
+            move |previous, pending| {
+                if let Some(new) = pending {
+                    save(new);
+                }
+                Ok(Some(pending.unwrap_or(previous).clone()))
+            },
+            budget,
+        )
+    }
+
+    /// The store compares the last saved value and optionally commits a rotation.
+    /// It returns the winning grant, or None for a removed or replaced registration.
+    pub fn with_store(
+        grant: Grant,
+        token_url: String,
+        store: impl Fn(&Grant, Option<&Grant>) -> Result<Option<Grant>, String> + Send + Sync + 'static,
+        budget: Option<Arc<InputBudget>>,
+    ) -> Arc<Signed> {
         // Dynamic registration is bound to the user and workspace and kept across refreshes.
         let registration = ring::digest::digest(
             &ring::digest::SHA256,
             serde_json::to_vec(&(&token_url, &grant.client_id)).expect("strings serialize").as_slice(),
         );
-        let account = grant.id_token.as_deref().and_then(|token| {
-            let c = claims(token);
-            let sub = c["sub"].as_str()?;
-            Some(format!("{}:{}", sub, c["https://api.openai.com/auth"]["chatgpt_account_id"].as_str().unwrap_or("")))
-        });
+        let account = identity(&grant);
         Arc::new(Signed {
             account,
             registration,
-            grant: tokio::sync::Mutex::new(grant),
+            grant: tokio::sync::Mutex::new(Rotation { current: grant, unsaved_from: None }),
             token_url,
-            save: Box::new(save),
+            store: Box::new(store),
             ended: std::sync::atomic::AtomicBool::new(false),
             budget,
             plain_responses: Default::default(),
         })
+    }
+
+    /// Credential workers compare the store against the latest completed rotation.
+    pub fn inspect<T>(&self, f: impl FnOnce(&Grant) -> T) -> T {
+        f(&self.grant.blocking_lock().current)
     }
 
     /// Ends this sign-in everywhere it is used: the tabs holding it get no more tokens, and a
@@ -572,16 +610,73 @@ impl Signed {
         self.ended.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// Ended handles retain identity only for deciding whether an existing
+    /// conversation may follow a new sign-in without a manual model choice.
+    pub fn same_account(&self, other: &Signed) -> bool {
+        self.account.as_ref().is_some_and(|id| {
+            id.split_once(':').is_some_and(|(user, workspace)| {
+                !user.trim().is_empty() && !workspace.trim().is_empty() && !workspace.contains(':')
+            }) && other.account.as_ref() == Some(id)
+        })
+    }
+
+    fn accept(&self, state: &mut Rotation, stored: Option<Grant>) -> bool {
+        if let Some(grant) = stored
+            && grant.client_id == state.current.client_id
+            && identity(&grant) == self.account
+            && !self.is_ended()
+        {
+            state.current = grant;
+            state.unsaved_from = None;
+            return true;
+        }
+        self.end();
+        false
+    }
+
+    /// Called on credential workers. A picker read must not detach a running
+    /// turn merely because a second window renewed this registration.
+    pub fn reconcile(&self) -> Result<bool, String> {
+        let mut state = self.grant.blocking_lock();
+        if self.is_ended() {
+            return Ok(false);
+        }
+        let stored = (self.store)(
+            state.unsaved_from.as_ref().unwrap_or(&state.current),
+            state.unsaved_from.as_ref().map(|_| &state.current),
+        )?;
+        Ok(self.accept(&mut state, stored))
+    }
+
+    async fn sync_store(self: &Arc<Self>, state: &mut Rotation) -> Result<bool, String> {
+        let writer = self.clone();
+        let previous = state.unsaved_from.as_ref().unwrap_or(&state.current).clone();
+        let pending = state.unsaved_from.as_ref().map(|_| state.current.clone());
+        let stored = tokio::task::spawn_blocking(move || {
+            if writer.is_ended() {
+                return Ok(None);
+            }
+            (writer.store)(&previous, pending.as_ref())
+        })
+        .await
+        .map_err(|_| "The sign-in could not be checked.")??;
+        let changed = stored.as_ref().is_some_and(|g| *g != state.current);
+        if !self.accept(state, stored) {
+            return Err(SIGNED_OUT.into());
+        }
+        Ok(changed)
+    }
+
     /// The access token, refreshed first when it ends within two minutes.
     pub async fn access(self: &Arc<Self>) -> Result<String, String> {
-        let grant = self.grant.lock().await;
+        let state = self.grant.lock().await;
         if self.is_ended() {
             return Err(SIGNED_OUT.into());
         }
-        if grant.expires_at - now() > EARLY.as_secs() as i64 {
-            return Ok(grant.access.clone());
+        if state.unsaved_from.is_none() && state.current.expires_at - now() > EARLY.as_secs() as i64 {
+            return Ok(state.current.access.clone());
         }
-        drop(grant);
+        drop(state);
         self.renew(false).await
     }
 
@@ -592,24 +687,57 @@ impl Signed {
 
     async fn renew(self: &Arc<Self>, force: bool) -> Result<String, String> {
         let signed = self.clone();
-        // Keep the lock until the rotated grant is saved, even if the caller is cancelled.
+        // Finish a rotation even if the caller is cancelled. No store lock
+        // spans the network request.
         tokio::spawn(async move {
-            let mut grant = signed.grant.lock().await;
+            let mut state = signed.grant.lock().await;
             if signed.is_ended() {
                 return Err(SIGNED_OUT.into());
             }
-            if force || grant.expires_at - now() <= EARLY.as_secs() as i64 {
-                let (url, old) = (signed.token_url.clone(), grant.clone());
-                let new = tokio::task::spawn_blocking(move || refresh_blocking(&url, &old))
+            let changed = match signed.sync_store(&mut state).await {
+                Ok(changed) => changed,
+                Err(_)
+                    if !signed.is_ended()
+                        && state.unsaved_from.is_some()
+                        && !force
+                        && state.current.expires_at > now() =>
+                {
+                    return Ok(state.current.access.clone());
+                }
+                Err(e) => return Err(e),
+            };
+            if (force && !changed) || state.current.expires_at - now() <= EARLY.as_secs() as i64 {
+                let (url, old) = (signed.token_url.clone(), state.current.clone());
+                let result = tokio::task::spawn_blocking(move || refresh_blocking(&url, &old))
                     .await
-                    .map_err(|_| "The refresh failed")??;
+                    .map_err(|_| "The refresh failed")?;
                 if signed.is_ended() {
                     return Err(SIGNED_OUT.into());
                 }
-                (signed.save)(&new);
-                *grant = new;
+                let new = match result {
+                    Ok(new) => new,
+                    Err(e) => {
+                        // A competing refresh can retire our token during the request.
+                        if signed.sync_store(&mut state).await? {
+                            return Ok(state.current.access.clone());
+                        }
+                        return Err(e);
+                    }
+                };
+                if identity(&new) != signed.account || new.client_id != state.current.client_id {
+                    signed.end();
+                    return Err(SIGNED_OUT.into());
+                }
+                let old = std::mem::replace(&mut state.current, new);
+                state.unsaved_from.get_or_insert(old);
+                // A transient save failure leaves the new refresh token in memory.
+                // Retry on the next access or credential read.
+                let _ = signed.sync_store(&mut state).await;
             }
-            Ok(grant.access.clone())
+            if signed.is_ended() {
+                return Err(SIGNED_OUT.into());
+            }
+            Ok(state.current.access.clone())
         })
         .await
         .map_err(|_| "The refresh failed")?
@@ -621,14 +749,14 @@ impl Signed {
         let grant = self.grant.blocking_lock();
         save()?;
         self.end();
-        Ok(grant.clone())
+        Ok(grant.current.clone())
     }
 
     /// Wait for any rotating refresh, then prevent new requests and return the latest grant.
     pub async fn end_with_grant(&self) -> Grant {
         let grant = self.grant.lock().await;
         self.end();
-        grant.clone()
+        grant.current.clone()
     }
 }
 

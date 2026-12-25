@@ -79,7 +79,7 @@ Hidden, for testing (meant to be combined with --demo):
   --demo-compact             Open the handover dialog
   --demo-compact-preview     Open the handover dialog's preview
   --demo-compact-long        The preview with a long transcript
-  --demo-workers             Open Settings -> OpenCode
+  --demo-workers             Open Settings -> Workers
   --demo-jobs                Show the Workers tab with made-up bridge jobs
   --demo-offscreen           Start with the window placed off screen
   --demo-stream ARGS         Make the demo tab a JSON tab over fake-claude ARGS, e.g.

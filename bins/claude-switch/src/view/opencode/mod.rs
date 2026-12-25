@@ -9,6 +9,7 @@ mod actions_tests;
 mod activity;
 mod asks;
 pub(crate) mod btw;
+mod child_box;
 mod composer;
 mod panel;
 #[cfg(test)]
@@ -77,6 +78,10 @@ const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
 const SEND_NOW_LABEL: &str = "Stop and send now";
 const SEND_NOW_TIP: &str = "Cuts off the current step, as Stop does, and starts the next turn with the waiting \
                             messages. Only while the agent is working.";
+const NATIVE_STOP_TIP: &str =
+    "Stops this turn, its foreground command, subagents and workflows, then sends the queued messages.";
+const MOVE_TIP: &str = "Run the command or subagent in the background and read queued messages at the next step.";
+const MOVE_WAIT: &str = "This step cannot move to the background. Your message waits until it finishes.";
 const SEND_NOW_NOTE: &str = "Stopping the step to send it now…";
 /// A message left waiting by Stop: OpenCode does not send it by itself, and nor does Switch.
 const HELD_LABEL: &str = "Send now";
@@ -134,6 +139,8 @@ enum OutgoingHit {
     Resend(String),
     TakeBack(String),
     DiscardDraft(String),
+    /// Leave the running command or subagent in the background.
+    MoveForeground(String),
     /// "Stop and send now" on a queued message.
     SendNow(String),
 }
@@ -199,6 +206,7 @@ enum ImeSurface {
     Composer,
     Find,
     Asks,
+    Child,
     PickerFilter,
 }
 
@@ -301,6 +309,7 @@ pub struct OpenCodePane {
     /// True while inside `ChatPane::{key, pointer_release}` so Send/TakeBack stage for host checkpointing.
     defer_checkpoint: bool,
     composer: Composer,
+    child_box: child_box::ChildBox,
     handover: Option<(Unsent, bool)>,
     browse_on_ready: bool,
     asks: Asks,
@@ -361,11 +370,16 @@ pub struct OpenCodePane {
 
 pub(crate) struct PaneUiState {
     composer: Composer,
+    child_box: child_box::ChildBox,
     pub(crate) anchor: Option<crate::view::ChatAnchor>,
     reading_offset: Option<f32>,
     find: Option<crate::view::ui::ConvFind>,
     panel: panel::PanelState,
     side_question: btw::SideQuestion,
+}
+
+fn shows_compaction(status: &Status) -> bool {
+    status.compaction.is_active() || (status.native_writing && !status.native_handover_writing)
 }
 
 impl OpenCodePane {
@@ -424,6 +438,7 @@ impl OpenCodePane {
             unadopted_unsent: Vec::new(),
             defer_checkpoint: false,
             composer: Composer::new(draft),
+            child_box: Default::default(),
             handover: None,
             browse_on_ready: false,
             asks: Asks::default(),
@@ -488,9 +503,10 @@ impl OpenCodePane {
         self.panel.native = true;
         self.revert.native = true;
         self.panel.enable_diff_comments();
-        self.ui.set_memory_rewind(false);
         self.ui.allow_shift_copy = true;
-        self.model.compact_task_notifications = true;
+        // Construction drains the first status before the tab selects native mode.
+        // Preserve restored Task links even when no further event arrives.
+        self.model.native_children = Some(self.status.panels.children.clone());
     }
 
     pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {
@@ -575,11 +591,14 @@ impl OpenCodePane {
                     changed = true;
                 }
                 Update::Status(st) => {
+                    if self.model.native_message_ids != st.native_answers {
+                        self.model.native_message_ids = st.native_answers.clone();
+                        self.model.revision += 1;
+                    }
                     self.model.set_streaming(&st.streaming);
                     let was_running = matches!(self.status.run, RunState::Running | RunState::Stopping)
-                        || self.status.compaction.is_active();
-                    let now_running =
-                        matches!(st.run, RunState::Running | RunState::Stopping) || st.compaction.is_active();
+                        || shows_compaction(&self.status);
+                    let now_running = matches!(st.run, RunState::Running | RunState::Stopping) || shows_compaction(&st);
                     if !was_running && now_running {
                         self.turn_started = Some(Instant::now());
                     } else if !now_running {
@@ -589,10 +608,14 @@ impl OpenCodePane {
                     if st.session.is_some() {
                         self.planned_session = None;
                     }
-                    if self.model.compact.as_ref() != Some(&st.panels.children) || self.model.agent != st.panels.viewing
+                    if self.model.native_children.as_ref() != Some(&st.panels.children)
+                        || self.model.agent != st.panels.viewing
                     {
                         if self.model.agent != st.panels.viewing {
                             self.lost_press();
+                            if self.native {
+                                self.child_box.switch(st.panels.viewing.as_ref());
+                            }
                             if st.panels.viewing.is_some() {
                                 self.composer.hide();
                                 let pos = self.ui.switch_chat_transcript(self.anchor(), None);
@@ -608,7 +631,7 @@ impl OpenCodePane {
                             self.conv_menu = None;
                             self.outgoing_focus = None;
                         }
-                        self.model.compact = Some(st.panels.children.clone());
+                        self.model.native_children = Some(st.panels.children.clone());
                         self.model.agent.clone_from(&st.panels.viewing);
                         self.model.revision += 1;
                     }
@@ -1008,6 +1031,7 @@ impl OpenCodePane {
             self.asks.deadline(),
             self.panel.deadline(),
             self.revert.deadline(),
+            self.child_box.input.deadline(),
             self.find_input.deadline(),
             self.working_deadline,
             self.workers.deadline(),
@@ -1050,6 +1074,11 @@ impl OpenCodePane {
         }
         changed |= self.revert.tick(now);
         self.workers.tick(now);
+        if self.child_box.input.deadline().is_some() {
+            let b = &mut self.child_box;
+            let area = b.area();
+            changed |= with_gfx(|gfx| b.input.tick(&mut b.field, gfx, area, now)).redraw();
+        }
         if self.find_field_rect.w > 0.0 {
             let area = self.find_field_area();
             if let Some(find) = self.ui.find_mut() {
@@ -1085,6 +1114,8 @@ impl OpenCodePane {
             ImeSurface::PickerFilter
         } else if self.asks.has_focus() {
             ImeSurface::Asks
+        } else if self.child_box.focused {
+            ImeSurface::Child
         } else if self.model.agent.is_some() {
             ImeSurface::Overlay
         } else {
@@ -1093,13 +1124,15 @@ impl OpenCodePane {
     }
 
     pub fn has_preedit(&self) -> bool {
-        self.composer.has_preedit()
+        self.child_box.field.preedit().is_some()
+            || self.composer.has_preedit()
             || self.asks.has_preedit()
             || self.ui.find().is_some_and(|f| f.field.preedit().is_some())
     }
 
     pub fn clear_all_preedits(&mut self) -> bool {
         let mut cleared = self.composer.clear_all_preedits();
+        cleared |= self.child_box.input.preedit(&mut self.child_box.field, None).redraw();
         cleared |= self.asks.preedit(None).is_some();
         if let Some(find) = self.ui.find_mut() {
             cleared |= self.find_input.preedit(&mut find.field, None).redraw();
@@ -1134,6 +1167,9 @@ impl OpenCodePane {
         if self.asks.has_focus() {
             return self.asks.ime_rect();
         }
+        if self.child_box.focused {
+            return Some(self.child_box.rect);
+        }
         self.composer.ime_caret()
     }
 
@@ -1163,6 +1199,7 @@ impl OpenCodePane {
             || self.welcome_pressed.take().is_some();
         changed |= self.composer.cancel();
         changed |= self.side_question.cancel();
+        changed |= self.child_box.cancel();
         changed |= self.find_input.cancel();
         changed |= self.revert.cancel_press();
         self.ui.pointer_lost();
@@ -1272,7 +1309,9 @@ impl OpenCodePane {
         };
         let panel_room = SidePanel::has_room(area);
         let composer_layout = if self.model.agent.is_some() {
-            composer::BoxLayout::default()
+            let mut layout = composer::BoxLayout::default();
+            layout.total_h = self.child_box.height(&self.status, composer_room, box_w);
+            layout
         } else {
             self.composer.measure(p, main_area, column, &self.status, composer_room, panel_room)
         };
@@ -1392,6 +1431,7 @@ impl OpenCodePane {
         let answer_covered = self.side_question.rect.contains(self.mouse.0, self.mouse.1);
         let bg_mouse = if popup || answer_covered { (-1.0, -1.0) } else { self.mouse };
 
+        self.ui.set_awaiting(self.asks.awaited(&self.model, self.status.session.as_deref()));
         let card = self.status.asks.first().filter(|_| asks_rect.h > 0.0).map(|a| mdshared_ui::anim::Id::new(a.id()));
         let visible = !self.ui.working_covered && !self.ui.overlay_open() && conv_rect.h > 0.;
         self.ui.motion.begin(now, motion && visible, &self.model, outgoing_rows.len(), card);
@@ -1460,6 +1500,12 @@ impl OpenCodePane {
                 panel_room,
                 side_w > 0.0,
             );
+        } else {
+            let (x, w) = Composer::column_box(main_area, column);
+            let frame = Rect::new(x, composer_top, w, composer_layout.total_h);
+            let focused = composer_focused && self.child_box.focused;
+            let caret = self.child_box.field.blink_caret(&mut self.anim, "child-message", self.blink, focused);
+            self.child_box.draw(p, pal, frame, &self.status, focused, caret, self.scale);
         }
         // A session that is not in this folder opens the picker. Wait for both a live link and the
         // toolbar anchor, and never interrupt a draft begun meanwhile.
@@ -1536,6 +1582,9 @@ impl OpenCodePane {
         if let Some(menu) = &mut self.conv_menu {
             menu.draw_in(p, pal, area);
         }
+        if self.child_box.input.menu_open() {
+            self.child_box.input.draw_menu(p, pal, area);
+        }
         if self.find_input.menu_open() {
             self.find_input.draw_menu(p, pal, area);
         }
@@ -1578,7 +1627,7 @@ impl OpenCodePane {
             && self.status.asks.is_empty()
             && !self.revert.is_open()
             && self.status.revert.is_none()
-            && !self.status.compaction.is_active()
+            && !shows_compaction(&self.status)
     }
 
     fn empty_conversation_line(&self) -> Option<&'static str> {
@@ -1646,7 +1695,7 @@ impl OpenCodePane {
         y += 26.0;
 
         if matches!(self.status.link, LinkState::Ready { .. }) {
-            let hint = "Write a message below. Enter sends, Shift+Enter adds a line.";
+            let hint = "Describe a task, / for commands, @ for files";
             let hint_w = p.measure(Face::Ui, 12.0, hint).min(area.w);
             p.text(Face::Ui, 12.0, area.x + (area.w - hint_w) / 2.0, y + 8.0, hint, pal.faint, hint_w + 1.0);
         }
@@ -1662,14 +1711,16 @@ impl OpenCodePane {
             let agents = panels.children.iter().filter(|c| c.state.active()).count();
             let workers = panels.workers.iter().filter(|w| w.live()).count();
             self.ui.set_running_work(agents, workers);
-            if agents == 0 && workers > 0 && self.status.run == RunState::Idle && !self.status.compaction.is_active() {
+            if agents == 0 && workers > 0 && self.status.run == RunState::Idle && !shows_compaction(&self.status) {
                 // The answer is complete, and the count needs its line.
                 idle_work = Some(if workers == 1 { "A worker is running" } else { "Workers are running" });
             }
         }
         if self.model.agent.is_some()
             || idle_work.is_some()
-            || self.status.panels.children.iter().any(|c| c.state.active()) && self.status.run == RunState::Idle
+            || !shows_compaction(&self.status)
+                && self.status.panels.children.iter().any(|c| c.state.active())
+                && self.status.run == RunState::Idle
         {
             let waiting = self.model.agent.is_none();
             let label = idle_work.unwrap_or("Waiting for subagents");
@@ -1678,7 +1729,7 @@ impl OpenCodePane {
             self.working_deadline = None;
             return;
         }
-        let compacting = self.status.compaction.is_active();
+        let compacting = shows_compaction(&self.status);
         if compacting || matches!(self.status.run, RunState::Running | RunState::Stopping) {
             let since = *self.turn_started.get_or_insert(now);
             let age = now.saturating_duration_since(since).as_secs();
@@ -1762,15 +1813,22 @@ impl OpenCodePane {
                     (why.to_owned(), false, vec![(OutgoingHit::TakeBack(item.id.clone()), "Take back")])
                 }
                 SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
-                SendState::Queued => (
-                    if self.status.sending_now { SEND_NOW_NOTE } else { "Queued: goes in after the current step" }
-                        .to_owned(),
-                    false,
-                    vec![
-                        (OutgoingHit::SendNow(item.id.clone()), SEND_NOW_LABEL),
-                        (OutgoingHit::TakeBack(item.id.clone()), "Take back"),
-                    ],
-                ),
+                SendState::Queued => {
+                    let note =
+                        if self.status.sending_now { SEND_NOW_NOTE } else { "Queued: goes in after the current step" };
+                    let mut buttons = Vec::new();
+                    if self.native {
+                        let label = if self.status.can_move_foreground {
+                            "Send without stopping"
+                        } else {
+                            "Waits for this step"
+                        };
+                        buttons.push((OutgoingHit::MoveForeground(item.id.clone()), label));
+                    }
+                    buttons.push((OutgoingHit::SendNow(item.id.clone()), SEND_NOW_LABEL));
+                    buttons.push((OutgoingHit::TakeBack(item.id.clone()), "Take back"));
+                    (note.to_owned(), false, buttons)
+                }
                 SendState::Held => (
                     if self.status.sending_now {
                         HELD_SENDING_NOTE
@@ -1840,6 +1898,17 @@ impl OpenCodePane {
                 .map(|(hit, label)| {
                     let w = (p.measure(Face::Semibold, 11.5, label) + 18.0).ceil();
                     let mut button = OutButton::new(hit, label, w);
+                    if matches!(button.hit, OutgoingHit::MoveForeground(_)) {
+                        let (enabled, tip) = send_now_button(&gate, &self.status.run, effective_state);
+                        button.enabled = enabled && self.status.can_move_foreground;
+                        button.tip = Some(if !self.status.can_move_foreground {
+                            MOVE_WAIT
+                        } else if enabled {
+                            MOVE_TIP
+                        } else {
+                            tip
+                        });
+                    }
                     if matches!(button.hit, OutgoingHit::SendNow(_)) {
                         let (enabled, tip) = send_now_button(&gate, &self.status.run, effective_state);
                         button.enabled = enabled;
@@ -2174,6 +2243,7 @@ impl OpenCodePane {
 
     fn popup_above_asks(&self) -> bool {
         self.conv_menu.is_some()
+            || self.child_box.input.menu_open()
             || self.find_input.menu_open()
             || self.composer.popup_open()
             || self.ui.overlay_open()
@@ -2554,7 +2624,6 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
-            AskEvent::Terminal => Some(PaneEvent::OpenTerminal),
             AskEvent::Redraw => Some(PaneEvent::Redraw),
         }
     }
@@ -2817,7 +2886,22 @@ impl OpenCodePane {
     }
 
     fn fork_from_menu(&self) -> Option<PaneEvent> {
-        let item = self.model.items.get(&self.ui.menu_item()?)?;
+        let id = self.ui.menu_item()?;
+        if self.conv_fork_prompt.as_deref()? != self.model.native_branch(id)? {
+            return None;
+        }
+        self.branch_at(id)
+    }
+
+    fn branch_at(&self, id: claude_switch_core::transcript::ItemId) -> Option<PaneEvent> {
+        let message = self.model.native_branch(id)?;
+        if !self.native || self.painted_ids.get(&id.offset)? != message {
+            return None;
+        }
+        let item = self.model.items.get(&id)?;
+        if matches!(item.kind, claude_switch_core::transcript::ItemKind::Assistant { .. }) {
+            return Some(PaneEvent::Fork { prompt: message.to_owned(), draft: DraftText::default() });
+        }
         let claude_switch_core::transcript::ItemKind::Prompt {
             text,
             uuid: Some(prompt),
@@ -2829,9 +2913,6 @@ impl OpenCodePane {
         else {
             return None;
         };
-        if !self.native || self.conv_fork_prompt.as_ref() != Some(prompt) {
-            return None;
-        }
         let draft = DraftText {
             prompt: PromptText {
                 full: text.clone(),
@@ -2887,6 +2968,20 @@ impl OpenCodePane {
                     } else {
                         self.composer.set_notice("Could not resend right now — try again.");
                     }
+                }
+            }
+            OutgoingHit::MoveForeground(id) => {
+                let Some(item) = self.status.outgoing.iter().find(|o| o.id == id) else { return PaneEvent::Redraw };
+                if !self.native
+                    || !self.status.can_move_foreground
+                    || item.state != SendState::Queued
+                    || self.goes_by_itself(&id).is_some()
+                    || !send_now_button(&self.send_now_gate(), &self.status.run, &item.state).0
+                {
+                    return PaneEvent::Redraw;
+                }
+                if !self.port.send(Command::MoveForeground { id }) {
+                    self.composer.set_notice("Could not send now. Your message is still queued.");
                 }
             }
             OutgoingHit::SendNow(id) => {
@@ -3055,6 +3150,9 @@ impl OpenCodePane {
         if let Some(c) = self.asks.cursor_at(x, y) {
             return c;
         }
+        if let Some(c) = self.child_box.cursor(x, y) {
+            return c;
+        }
         if let Some(c) = self.composer.cursor(x, y) {
             return c;
         }
@@ -3083,6 +3181,7 @@ impl OpenCodePane {
         let covered = self.ui.overlay_open()
             || self.panel.overlay_open()
             || self.conv_menu.is_some()
+            || self.child_box.input.menu_open()
             || self.find_input.menu_open()
             || self.asks.menu_open()
             || self.composer.popup_open()
@@ -3107,6 +3206,12 @@ impl OpenCodePane {
         }
         if let Some(menu) = &mut self.conv_menu {
             return menu.pointer(x, y).then_some(PaneEvent::Redraw);
+        }
+        if self.child_box.input.menu_open() || self.child_box.input.is_dragging() {
+            let b = &mut self.child_box;
+            let area = b.area();
+            let o = with_gfx(|gfx| b.input.pointer_move(&mut b.field, gfx, area, (x, y), now));
+            return o.redraw().then_some(PaneEvent::Redraw);
         }
         if (self.find_input.menu_open() || self.find_input.is_dragging()) && self.find_field_rect.w > 0.0 {
             let area = self.find_field_area();
@@ -3238,6 +3343,15 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
+        if self.child_box.input.menu_open() {
+            self.child_box.press((x, y), button, mods, now);
+            return Some(PaneEvent::Redraw);
+        }
+        // Let the field track successive presses for word and line selection.
+        if self.child_box.cursor(x, y) != Some(Cursor::Text) {
+            self.child_box.cancel();
+        }
+        self.child_box.focused = false;
         // 2. Find bar edit menu or find bar controls.
         if self.find_input.menu_open() {
             let area = self.find_field_area();
@@ -3338,6 +3452,12 @@ impl OpenCodePane {
             self.asks.pointer_press(x, y, button, mods, now);
         }
 
+        if self.child_box.press((x, y), button, mods, now) {
+            self.ui.blur();
+            self.ui.pointer_lost();
+            self.asks.clear_focus();
+            return Some(PaneEvent::Redraw);
+        }
         // 6. Outgoing message buttons.
         if button == Button::Left
             && let Some(hit) = self.hit_outgoing(x, y)
@@ -3382,14 +3502,14 @@ impl OpenCodePane {
                                 _ => None,
                             }
                         });
-                    if let Some(prompt) = current_prompt
-                        && self.model.agent.is_none()
+                    if current_prompt.is_some() && self.model.agent.is_none() {
+                        items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Rewind").sep());
+                    }
+                    if self.native
+                        && let Some(message) = self.ui.menu_item().and_then(|id| self.model.native_branch(id))
                     {
-                        items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Undo to here…").sep());
-                        if self.native {
-                            self.conv_fork_prompt = Some(prompt.clone());
-                            items.push(mdshared_ui::menu::Item::new(MENU_FORK, "Fork from this prompt"));
-                        }
+                        self.conv_fork_prompt = Some(message.to_owned());
+                        items.push(mdshared_ui::menu::Item::new(MENU_FORK, "Branch"));
                     }
                     let mut menu = Menu::new(items, x, y, false);
                     menu.set_high_contrast(self.high_contrast);
@@ -3429,6 +3549,9 @@ impl OpenCodePane {
         }
         if let Some(ev) = self.panel.pointer_release(x, y, button, &self.status.panels) {
             return self.handle_panel_event(ev);
+        }
+        if button == Button::Left && self.child_box.release((x, y), now, &self.status, self.port.as_ref()) {
+            return Some(PaneEvent::Redraw);
         }
         if self.find_input.is_dragging() {
             let area = self.find_field_area();
@@ -3496,6 +3619,7 @@ impl OpenCodePane {
             return match rel {
                 ui::Release::Copy(text) => Some(PaneEvent::Copy(text)),
                 ui::Release::OpenLink(url) => Some(PaneEvent::OpenLink(url)),
+                ui::Release::Branch(item_id) => self.branch_at(item_id).or(Some(PaneEvent::Redraw)),
                 ui::Release::Rewind(item_id) => {
                     self.open_revert_for_item(item_id, now);
                     Some(PaneEvent::Redraw)
@@ -3534,6 +3658,9 @@ impl OpenCodePane {
         // Open menus and pickers may lie over the side panel, so it comes after them.
         if let Some(menu) = &mut self.conv_menu {
             return menu.scroll_by(-dy).then_some(PaneEvent::Redraw);
+        }
+        if self.child_box.input.menu_open() {
+            return self.child_box.input.wheel((x, y), dy).redraw().then_some(PaneEvent::Redraw);
         }
         if self.find_input.menu_open() {
             let o = self.find_input.wheel((x, y), dy);
@@ -3613,8 +3740,8 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
         // Temporary controls take keys first without changing the underlying
-        // transcript/editor focus. A read-only child has no editor to return to.
-        if self.model.agent.is_some() {
+        // transcript/editor focus.
+        if self.model.agent.is_some() && !self.child_box.focused {
             self.ui.focused = true;
         }
         // 0. Panel modal overlays (Esc/arrows/Refresh).
@@ -3653,6 +3780,10 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
+        if self.child_box.input.menu_open() {
+            self.child_box.key(name, mods, text, repeat, &self.status, self.port.as_ref());
+            return Some(PaneEvent::Redraw);
+        }
         // 2. Composer popup (model/agent picker, slash menu, history search, or editor context menu).
         if self.composer.popup_open() {
             let outgoing_count = self.outgoing_count();
@@ -3752,6 +3883,10 @@ impl OpenCodePane {
             }
         }
 
+        if self.child_box.focused && name != Some(&KeyName::Escape) {
+            self.child_box.key(name, mods, text, repeat, &self.status, self.port.as_ref());
+            return Some(PaneEvent::Redraw);
+        }
         // 6. The editor consumes navigation even when its caret cannot move.
         if let Some(name) = name {
             if self.ui.focused
@@ -3839,6 +3974,17 @@ impl OpenCodePane {
             let ev = self.asks.key(&kp, now);
             return self.handle_ask_event(ev);
         }
+        if self.child_box.focused {
+            self.child_box.key(
+                Some(&KeyName::F(10)),
+                Mods { shift: true, ..Default::default() },
+                None,
+                false,
+                &self.status,
+                self.port.as_ref(),
+            );
+            return Some(PaneEvent::Redraw);
+        }
         if self.model.agent.is_some() {
             return None;
         }
@@ -3869,6 +4015,9 @@ impl OpenCodePane {
         if self.asks.has_focus() && !self.composer.popup_open() {
             let ev = self.asks.text(text, now);
             return self.handle_ask_event(ev);
+        }
+        if self.child_box.focused {
+            return self.child_box.input.text(&mut self.child_box.field, text).redraw().then_some(PaneEvent::Redraw);
         }
         if self.model.agent.is_some() {
             return None;
@@ -3901,6 +4050,9 @@ impl OpenCodePane {
             let ev = self.asks.paste(text, now);
             return self.handle_ask_event(ev);
         }
+        if self.child_box.focused {
+            return self.child_box.input.text(&mut self.child_box.field, text).redraw().then_some(PaneEvent::Redraw);
+        }
         if self.model.agent.is_some() {
             return None;
         }
@@ -3932,6 +4084,14 @@ impl OpenCodePane {
         if self.asks.has_focus() && !self.composer.popup_open() {
             let ev = self.asks.preedit(preedit);
             return self.handle_ask_event(ev);
+        }
+        if self.child_box.focused {
+            return self
+                .child_box
+                .input
+                .preedit(&mut self.child_box.field, preedit)
+                .redraw()
+                .then_some(PaneEvent::Redraw);
         }
         if self.model.agent.is_some() {
             return None;
@@ -4042,7 +4202,7 @@ fn action_record(text: String) -> Unsent {
 fn send_now_button(gate: &SendNowGate, run: &RunState, state: &SendState) -> (bool, &'static str) {
     use crate::opencode_chat::session::send_now::ON_ITS_WAY;
     let (fits, tip) = match state {
-        SendState::Queued => (*run == RunState::Running, SEND_NOW_TIP),
+        SendState::Queued => (*run == RunState::Running, if gate.native { NATIVE_STOP_TIP } else { SEND_NOW_TIP }),
         SendState::Held if gate.on_its_way => (false, ON_ITS_WAY),
         SendState::Held => {
             (matches!(run, RunState::Idle | RunState::Broken), if gate.native { NATIVE_HELD_TIP } else { HELD_TIP })
@@ -4234,7 +4394,9 @@ impl ChatPane for OpenCodePane {
         let find = self.ui.take_find();
         let panel = self.panel.state();
         let side_question = std::mem::take(&mut self.side_question);
-        Some(PaneUiState { composer, anchor, reading_offset, find, panel, side_question })
+        self.child_box.switch(None);
+        let child_box = std::mem::take(&mut self.child_box);
+        Some(PaneUiState { composer, child_box, anchor, reading_offset, find, panel, side_question })
     }
 
     fn restore_ui_state(&mut self, mut state: crate::view::opencode::PaneUiState, keep_composer: bool) {
@@ -4249,6 +4411,8 @@ impl ChatPane for OpenCodePane {
             state.composer.follow_folder(&self.composer);
             self.composer = state.composer;
         }
+        self.child_box = state.child_box;
+        self.child_box.switch(self.model.agent.as_ref());
         self.panel.restore_state(state.panel);
         if let Some(find) = state.find {
             self.ui.restore_find(find);
@@ -4478,6 +4642,10 @@ impl ChatPane for OpenCodePane {
         let before = self.composer.durable_draft();
         let event = OpenCodePane::text(self, text, now);
         pane_event_to_outcome(event, self.composer.durable_draft() != before, false)
+    }
+
+    fn copied_to_clipboard(&mut self, text: &str) {
+        self.ui.copied_to_clipboard(text);
     }
 
     fn complete_cut(&mut self, text: &str) -> bool {

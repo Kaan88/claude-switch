@@ -10,5 +10,10 @@ fn main() {
         hash.update(std::fs::read_to_string(path).unwrap().replace("\r\n", "\n"));
         hash.update([0]);
     }
-    println!("cargo:rustc-env=CLAUDE_CLI_ID={:x}", hash.finalize());
+    use std::fmt::Write;
+    let mut id = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(id, "{byte:02x}").unwrap();
+    }
+    println!("cargo:rustc-env=CLAUDE_CLI_ID={id}");
 }

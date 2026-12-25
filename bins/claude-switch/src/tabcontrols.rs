@@ -204,6 +204,11 @@ impl AppState {
         let Some(tab) = self.tabs.get(id) else { return };
         match item {
             crate::native_chat_tab::NATIVE_HANDOVER => self.start_native_handover(id),
+            crate::native_chat_tab::NATIVE_COPY => {
+                if let Some(session) = tab.native.as_ref().map(|native| native.session.clone()) {
+                    self.copy_native_session(now, &session);
+                }
+            }
             crate::native_chat_tab::NATIVE_COMPACT => self.ask_native_compaction(id),
             crate::native_chat_tab::NATIVE_ALL_TOOLS => self.toggle_native_all_tools(id),
             crate::native_chat_tab::NATIVE_ASK => self.set_native_mode(id, NativeMode::Ask),

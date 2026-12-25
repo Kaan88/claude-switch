@@ -13,6 +13,7 @@ fn open(model: &FakeModel, format: Format) -> (Session, mpsc::Receiver<()>) {
     let (tx, rx) = mpsc::channel();
     let tx = std::sync::Mutex::new(tx);
     let config = Config::new(format, &model.url, Secret::new("k"), "sonnet");
+    assert!(config.provider.is_none());
     let wake = Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     });
@@ -167,4 +168,65 @@ fn a_message_sent_at_a_permission_card_stays_behind_an_earlier_message() {
     s.send("third");
     until_idle(&s, &wake);
     assert_eq!(prompts(&s), vec!["first", "second", "third"]);
+}
+
+#[test]
+fn changing_the_subagent_limit_preserves_the_task_definition() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["one"], &[], Tokens::default()),
+        fake::anthropic_turn(&["two"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, Format::Anthropic);
+    for n in [2, 11] {
+        assert_eq!(s.set_subagent_limit(n), n);
+        s.send("go");
+        until_idle(&s, &wake);
+    }
+    let tasks: Vec<_> = model
+        .model_requests()
+        .iter()
+        .map(|r| r.json()["tools"].as_array().unwrap().iter().find(|t| t["name"] == "Task").unwrap().clone())
+        .collect();
+    assert_eq!(tasks.len(), 2);
+    assert_eq!(tasks[0], tasks[1]);
+}
+
+#[test]
+fn gateway_steering_does_not_attribute_parent_messages_to_the_user() {
+    let (release, gate) = mpsc::channel();
+    let say = |text| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(fake::anthropic_turn(&[], &[Call("c", "TodoWrite", todo())], Tokens::default()))),
+    ]);
+    let (s, wake) = open(&model, Format::Anthropic);
+    s.send("go");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !s.can_move_foreground() || model.model_requests().len() < 2 {
+        s.drain();
+        assert!(Instant::now() < deadline);
+        let _ = wake.recv_timeout(Duration::from_millis(50));
+    }
+    let id = s.children()[0].id.clone();
+    model.push(fake::anthropic_turn(
+        &[],
+        &[Call("m", "SendMessage", json!({"id":id,"message":"check again"}))],
+        Tokens::default(),
+    ));
+    model.push(say("waiting"));
+    let queued = s.send("change course");
+    assert!(s.move_foreground(&queued));
+    until_idle(&s, &wake);
+    model.push(say("child finished"));
+    model.push(say("done"));
+    release.send(()).unwrap();
+    until_idle(&s, &wake);
+    let messages = model.model_requests()[4].json()["messages"].to_string();
+    assert!(messages.contains("not user approval") && messages.contains("check again"), "{messages}");
+    assert!(!messages.contains("The user sent this"), "{messages}");
+    assert!(messages.contains("This arrived while you were working"));
 }

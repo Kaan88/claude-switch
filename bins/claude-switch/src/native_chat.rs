@@ -37,9 +37,14 @@ use claude_switch_core::config::{NativeCommandMatch, NativeRuleKind};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod cards;
 mod notices;
+mod peers;
+pub(crate) mod review_log;
+mod reviewed;
 
 use notices::Notice;
+mod command;
 mod flows;
 pub(crate) mod goal;
 mod kept;
@@ -142,6 +147,8 @@ pub type PendingRule = (NativeRuleKind, Vec<(String, NativeCommandMatch)>, Optio
 
 #[derive(Default)]
 pub struct Meter {
+    card_reviews: std::sync::atomic::AtomicUsize,
+    pub(crate) peers: Mutex<peers::Peers>,
     pub(crate) limit: Mutex<limit::Limit>,
     pub(crate) goal: Mutex<Option<goal::Goal>>,
     /// Carry a finished turn's deferred title through a model switch.
@@ -194,6 +201,8 @@ pub struct Meter {
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
+    /// An explicit pick after sign-out authorizes this sign-in only. Do not keep it alive.
+    pub(crate) picked_sign_in: Mutex<Weak<claude_switch_agent::chatgpt::Signed>>,
     /// A removed or replaced pick holds submissions until an explicit new choice.
     pub(crate) selection_invalid: std::sync::atomic::AtomicBool,
     /// What the session runs on, for as long as it is open.
@@ -220,8 +229,10 @@ pub struct Meter {
     opening_keys: Mutex<Vec<claude_switch_agent::Secret>>,
     /// Latest MCP tool configuration pushed while the tab was still opening on a worker.
     pending_mcp: Mutex<Option<PendingMcp>>,
-    /// Latest WebSearch provider pushed while the tab was still opening on a worker.
-    pending_search: Mutex<Option<Option<claude_switch_agent::tools::SearchProvider>>>,
+    /// Settings may change the primary provider or any fallback while the tab opens.
+    pub(crate) search_loading: std::sync::atomic::AtomicBool,
+    pending_search: Mutex<Option<crate::native_chat_tab::SearchProviders>>,
+    pending_images: Mutex<Option<std::collections::HashMap<String, bool>>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -261,6 +272,8 @@ impl Meter {
     pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
         use std::sync::atomic::Ordering;
         let Self {
+            card_reviews,
+            peers: _,              // consent ends with this pair of live tabs
             limit,                 // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
             goal, // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
             title_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
@@ -288,6 +301,7 @@ impl Meter {
             allow_folders, // carried: holds for every tab
             rules_changed: _, // dropped: recomputed for the replacement tab's folder & rules
             switch, // carried on non-Clear replacements and synced onto next.session()
+            picked_sign_in, // follows the pending explicit choice only
             selection_invalid, // carried on non-Clear replacements and synced onto next.session()
             opened: _, // dropped: next holds the destination endpoint
             destinations, // carried when pending_switch is Some so Settings replacements invalidate it
@@ -300,12 +314,15 @@ impl Meter {
             session: _, // dropped: old session is closed by reopen_file/handover_to/Clear
             opening_keys: _, // dropped: already protected on old session and merged into file redactor
             pending_mcp: _, // rebuilt from current settings for destination folder on next
-            pending_search: _, // rebuilt from current settings on next
-            idle_since, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            compacted: _, // waited for on switches/handovers; dropped on Clear
+            pending_images: _, // rebuilt for the destination endpoint
+            search_loading: _,
+            pending_search: _,     // rebuilt from current settings on next
+            idle_since,            // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            compacted: _,          // waited for on switches/handovers; dropped on Clear
             compaction_outcome: _, // waited for on switches/handovers; dropped on Clear
-            notices: _, // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
+            notices: _,            // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
         } = self;
+        next.card_reviews.store(card_reviews.load(Ordering::Relaxed), Ordering::Relaxed);
 
         // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
         let (pending_switch, pending_key, old_destinations, invalid) = if matches!(kind, ReplaceKind::Clear) {
@@ -326,6 +343,9 @@ impl Meter {
             let mut next_switch = next.switch.lock().unwrap();
             let slot = next.session.lock().unwrap();
             *next_switch = pending_switch.clone();
+            if pending_switch.is_some() {
+                *next.picked_sign_in.lock().unwrap() = std::mem::take(&mut *picked_sign_in.lock().unwrap());
+            }
             if let Some(old_dests) = old_destinations {
                 *next.destinations.lock().unwrap() = old_dests;
             }
@@ -531,14 +551,24 @@ impl Meter {
 
     /// Applies an updated WebSearch provider to an open session, or queues it for a tab still
     /// opening so its first request picks it up.
-    pub(crate) fn update_search(&self, search: Option<claude_switch_agent::tools::SearchProvider>) -> bool {
+    pub(crate) fn update_search(&self, search: crate::native_chat_tab::SearchProviders) -> bool {
         let mut pending = self.pending_search.lock().unwrap();
         let Some(session) = self.session() else {
             *pending = Some(search);
             return false;
         };
         drop(pending);
-        session.update_search(search)
+        session.set_search_providers(search.0, search.1)
+    }
+
+    pub(crate) fn update_model_images(&self, images: std::collections::HashMap<String, bool>) {
+        let mut pending = self.pending_images.lock().unwrap();
+        let Some(session) = self.session() else {
+            *pending = Some(images);
+            return;
+        };
+        drop(pending);
+        session.set_model_images(images);
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
@@ -706,7 +736,8 @@ struct Inner {
     context_read: Option<mdshared_app::job::Job<(u64, OpeningContext)>>,
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
-    /// The time limit of the picture check the line waits for.
+    /// Separate time limits for opening credentials and the picture check.
+    search_wait: Option<mdshared_app::job::Job<()>>,
     picture_wait: Option<mdshared_app::job::Job<()>>,
     /// The messages that go by themselves in this session, in the order they were sent: the one
     /// automatic sender beside the session's own queue. A message is in the line, in `switch_sends`
@@ -773,6 +804,7 @@ struct Inner {
     /// Last `LiveRules::version()` reflected in waiting cards' cached ask reasons.
     rules_version: u64,
     ask_revision: u64,
+    comparisons: std::collections::HashMap<AskKey, reviewed::Comparison>,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
     custom: Vec<CustomCommand>,
@@ -810,6 +842,16 @@ struct Inner {
     wake: Wake,
 }
 
+/// A missing current model stays available during restore and in an open tab,
+/// except when its configured ChatGPT account has signed out. A gateway may
+/// reuse the old account's name and supply models of its own.
+pub(crate) fn keep_unlisted_model(cur: &ModelRef, models: &[ModelInfo], note: Option<&str>) -> bool {
+    !models.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
+        && (note.is_none()
+            || models.iter().any(|m| m.provider == cur.provider)
+            || !crate::chatgpt_login::signed_out(&cur.provider))
+}
+
 /// Applies `models` and `note` from the live config onto `status`, preserving cached picture
 /// support per `(provider, id)` and keeping the tab's current model selected (marked unlisted) if
 /// it disappeared from its endpoint's list. Returns `true` when anything in `status` changed.
@@ -818,21 +860,18 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
         .iter()
         .map(|(_, _, info)| {
             let mut m = info.clone();
-            if m.images.is_none()
-                && let Some(prev) = status.models.iter().find(|old| old.provider == m.provider && old.id == m.id)
-            {
-                m.images = prev.images;
+            if m.images.is_none() {
+                m.images = status.catalogue_images.get(&(m.provider.clone(), m.id.clone())).copied();
             }
             m
         })
         .collect();
     let mut unlisted = false;
     if let Some(cur) = &status.model
-        && !next.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
+        && keep_unlisted_model(cur, &next, note.as_deref())
     {
         unlisted = true;
-        let images =
-            status.models.iter().find(|old| old.provider == cur.provider && old.id == cur.id).and_then(|m| m.images);
+        let images = status.catalogue_images.get(&(cur.provider.clone(), cur.id.clone())).copied();
         next.push(ModelInfo {
             provider: cur.provider.clone(),
             id: cur.id.clone(),
@@ -989,6 +1028,10 @@ impl NativePort {
             let mut pending_keys = meter.opening_keys.lock().unwrap();
             let mut pending_mcp = meter.pending_mcp.lock().unwrap();
             let mut pending_search = meter.pending_search.lock().unwrap();
+            let mut pending_images = meter.pending_images.lock().unwrap();
+            if let Some(images) = pending_images.take() {
+                session.set_model_images(images);
+            }
             for key in pending_keys.drain(..) {
                 session.protect_key(&key);
             }
@@ -997,7 +1040,7 @@ impl NativePort {
                 *meter.mcp_waiting.lock().unwrap() = Some(waiting);
             }
             if let Some(search) = pending_search.take() {
-                session.update_search(search);
+                session.set_search_providers(search.0, search.1);
             }
             if let Some(ov) = meter.window_override.lock().unwrap().take() {
                 let ver = session.set_context_window(ov);
@@ -1051,6 +1094,7 @@ impl NativePort {
         let mut inner = Inner {
             session,
             model_lookup: None,
+            search_wait: None,
             picture_wait: None,
             line: Vec::new(),
             stopping: false,
@@ -1080,6 +1124,7 @@ impl NativePort {
             rules_before: Mutex::default(),
             rules_version,
             ask_revision: 0,
+            comparisons: Default::default(),
             pictures: BTreeMap::new(),
             early: Vec::new(),
             context_window,
@@ -1162,12 +1207,23 @@ impl Port for NativePort {
         // The model the tab is on is no change that waits.
         if let Command::Model(picked) = &command
             && (inner.status.model.as_ref() != Some(picked)
+                || inner.session.chatgpt_sign_in_ended()
                 || inner.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed))
             && inner.meter.change_refused().is_some()
         {
             return false;
         }
-        inner.command(command);
+        if let Command::MessageChild { id, text } = &command {
+            if inner.viewing.as_ref() != Some(id) || inner.changing_endpoint() || !inner.session.message_child(id, text)
+            {
+                inner.notice("Message not sent. Check that the subagent is still running.");
+                drop(inner);
+                (self.wake)();
+                return false;
+            }
+        } else {
+            inner.command(command);
+        }
         drop(inner);
         (self.wake)();
         true
@@ -1443,6 +1499,25 @@ impl Inner {
         {
             return Turn::Wait(AFTER_GOAL);
         }
+        // A direct open can receive a prompt (including a handover) before the credential
+        // store replies. Wait briefly for its tools, but never strand a prompt on a locked store.
+        if self.meter.search_loading.load(std::sync::atomic::Ordering::Acquire) {
+            if self.search_wait.is_none() {
+                let wake = self.wake.clone();
+                self.search_wait = mdshared_app::job::Job::start(
+                    move || wake(),
+                    |_, _| {
+                        std::thread::sleep(Duration::from_secs(2));
+                    },
+                )
+                .ok();
+            }
+            if self.search_wait.as_ref().is_some_and(|job| job.running()) {
+                return Turn::Wait("Loading saved search keys");
+            }
+            self.meter.search_loading.store(false, std::sync::atomic::Ordering::Release);
+        }
+        self.search_wait = None;
         if text.pictures.is_empty() {
             return Turn::Go;
         }
@@ -1756,6 +1831,10 @@ impl Inner {
                 rules.web_search = true;
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
+            Some(NativeScope::WebResearch) => {
+                rules.web_research = true;
+                (NativeRuleKind::WebResearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
             Some(NativeScope::OutsideFolder { folder, .. }) => {
                 let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
                 let text = canonical.to_string_lossy().into_owned();
@@ -1808,7 +1887,7 @@ impl Inner {
         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Session-only grant for non-Bash permission cards (WebFetch domain, WebSearch) and a command too
+    /// Session-only grant for non-Bash permission cards (WebFetch, WebSearch, WebResearch) and a command too
     /// long for the settings: applies to the live session rules immediately and records into
     /// `meter.session_only` so Settings syncs keep it for the rest of this session without
     /// persisting it to disk.
@@ -1826,6 +1905,10 @@ impl Inner {
             Some(NativeScope::WebSearch) => {
                 rules.web_search = true;
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::WebResearch) => {
+                rules.web_research = true;
+                (NativeRuleKind::WebResearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
             Some(NativeScope::OutsideFolder { folder, .. }) => {
                 let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
@@ -1900,11 +1983,7 @@ impl Inner {
         if let Some(why) = &reason {
             self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
         }
-        let resources = ["command", "file_path", "path", "url", "query"]
-            .iter()
-            .find_map(|k| input[*k].as_str())
-            .map(|s| vec![s.to_owned()])
-            .unwrap_or_default();
+        let (resources, preview) = cards::details(&name, &input);
         if self.status.asks.is_empty() {
             self.rules_version = self.session.rules().version();
         }
@@ -1922,18 +2001,19 @@ impl Inner {
         let message = compose_permission_message(policy, reason.as_deref()).or_else(|| {
             (is_command && offer.card.for_session).then(|| {
                 if claude_switch_agent::tools::bash::outside(&input) {
-                    "Auto mode needs your approval to run this command outside the sandbox.".into()
+                    "Sandbox mode needs your approval to run this command outside the sandbox.".into()
                 } else {
-                    "Auto mode needs your approval before running this command.".into()
+                    "Sandbox mode needs your approval before running this command.".into()
                 }
             })
         });
         self.status.asks.push(Ask::Permission(PermissionAsk {
-            key,
+            key: key.clone(),
             subagent,
             native_scope: offer.card.native_scope,
-            action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name } else { name.to_lowercase() },
+            action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name.clone() } else { name.to_lowercase() },
             resources,
+            preview: Arc::new(preview),
             save: offer.card.save,
             for_session: offer.card.for_session,
             covers: offer.card.covers,
@@ -1941,6 +2021,12 @@ impl Inner {
             incomplete: false,
         }));
         self.status_changed = true;
+        if let Some(asking) = asking
+            && let Some(comparison) =
+                reviewed::observe(&self.meter, asking, &key.id, &name, &input, session != self.session.id())
+        {
+            self.comparisons.insert(key, comparison);
+        }
     }
 
     /// The MCP server and tool the card of `key` asks about, as the session that asked bound it.
@@ -2046,6 +2132,11 @@ impl Inner {
                 card.for_session = true;
                 card.native_scope = Some(NativeScope::WebSearch);
             }
+            "WebResearch" => {
+                card.save = vec!["*".into()];
+                card.for_session = true;
+                card.native_scope = Some(NativeScope::WebResearch);
+            }
             "Write" | "Edit" if reason.is_some_and(|why| why.starts_with("Writes outside the working folder")) => {
                 if let Some(folder) =
                     claude_switch_agent::rules::Rules::would_save_outside_folder(asking.cwd(), input, &rules.private)
@@ -2105,6 +2196,7 @@ impl Inner {
                 id: c.id.clone(),
                 parent: self.session.id().to_owned(),
                 name: c.kind.clone(),
+                workflow_managed: c.workflow_managed,
                 title: self.session.mask_text(&c.title),
                 state: match c.state {
                     SubState::Waiting => ChildState::Waiting,
@@ -2203,6 +2295,7 @@ impl Inner {
         self.ask_policy.retain(|(s, i), _| i != id || s != session);
         self.ask_reason.retain(|(s, i), _| i != id || s != session);
         self.ask_calls.retain(|(s, i), _| i != id || s != session);
+        self.comparisons.retain(|key, _| key.id != id || key.session != session);
         self.outside_asks.retain(|(s, i)| i != id || s != session);
         if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
@@ -2220,6 +2313,10 @@ impl Inner {
                 }
                 let mut text = text;
                 text.handover |= handover;
+                if !text.handover && text.full.starts_with('!') {
+                    self.box_command(id, text);
+                    return;
+                }
                 // The pane found it bound to this session's model: a pick on the same endpoint
                 // waits until it is through.
                 if handover && !self.hold_after_save.contains(&id) && !self.changing_endpoint() {
@@ -2233,6 +2330,16 @@ impl Inner {
             Command::Resend { operation, id } => {
                 self.ack(operation);
                 self.send_held(&id);
+            }
+            Command::StopChild(id) => {
+                if !self.session.stop_child(&id) {
+                    self.notice("That subagent is no longer running.");
+                }
+            }
+            Command::MoveForeground { id } => {
+                if !self.session.move_foreground(&id) {
+                    self.notice("The message waits for the current step to finish.");
+                }
             }
             Command::SendNow { id } => {
                 if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held) {
@@ -2351,6 +2458,11 @@ impl Inner {
                     self.session.answer_child_card(&key.session, &key.id, policy, answer, grant)
                 };
                 if accepted {
+                    if let Some(comparison) = self.comparisons.remove(&key)
+                        && cache.is_none()
+                    {
+                        comparison.answer(decision != Decision::Reject);
+                    }
                     if bash_for_session {
                         // Cards of the chat and its subagents that this covers go too.
                         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
@@ -2409,6 +2521,14 @@ impl Inner {
                 self.status.session_check = Some(SessionCheck { request, target });
                 self.status_changed = true;
             }
+            Command::Slash { operation, id, name, text, raw } if name.eq_ignore_ascii_case("tell") => {
+                self.ack(operation);
+                self.tell(id, &text, raw.into());
+            }
+            Command::NativeSlash { operation, id, name, text, prompt } if name.eq_ignore_ascii_case("tell") => {
+                self.ack(operation);
+                self.tell(id, &text, prompt);
+            }
             Command::Slash { operation, id, name, text, .. }
             | Command::NativeSlash { operation, id, name, text, .. }
                 if name.eq_ignore_ascii_case(SUBAGENTS) =>
@@ -2416,6 +2536,7 @@ impl Inner {
                 self.ack(operation);
                 let _ = id;
                 match text.trim().parse::<usize>() {
+                    Ok(_) if self.session.is_read_only() => self.notice("This chat is read-only."),
                     Ok(n) if n > 0 => {
                         let set = self.session.set_subagent_limit(n);
                         self.notice(&format!("Up to {set} subagents run at once in this tab."));
@@ -2456,6 +2577,12 @@ impl Inner {
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
+                if !text.handover && text.full.starts_with('!') {
+                    self.sent_behind(&id);
+                    self.notice("Finish Undo or Redo before running a command.");
+                    self.early.push(Update::PutBack { id, text });
+                    return;
+                }
                 if let Some(o) = self.status.outgoing.iter().find(|o| o.id == id)
                     && (!matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_))
                         || o.text != text)
@@ -2479,7 +2606,8 @@ impl Inner {
             Command::Model(m) => {
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
-                let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+                let ended = self.session.chatgpt_sign_in_ended();
+                let rebinding = ended || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
                 let same_endpoint =
                     !rebinding && self.status.model.as_ref().is_some_and(|old| old.provider == m.provider);
                 let queued = {
@@ -2488,7 +2616,16 @@ impl Inner {
                         self.meter.switch_key.lock().unwrap().take();
                     }
 
-                    if shown && (pending.is_some() || !rebinding) {
+                    // Picking the displayed model can explicitly authorize a different account.
+                    if ended {
+                        *self.meter.picked_sign_in.lock().unwrap() = crate::chatgpt_login::cached(&m.provider)
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            .map(Arc::downgrade)
+                            .unwrap_or_default();
+                    }
+                    if shown && !ended && (pending.is_some() || !rebinding) {
                         pending.take();
                         false
                     } else {
@@ -2622,6 +2759,10 @@ impl Inner {
         }
         let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return false };
         if matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_)) {
+            if !o.text.handover && o.text.full.starts_with('!') {
+                self.notice("Take the command back and send it from the message box.");
+                return false;
+            }
             self.send_text(o.id, o.text, None)
         } else {
             false
@@ -2742,6 +2883,14 @@ impl Inner {
         }
     }
 
+    fn transcript_warning(&mut self, text: String) {
+        self.take_instruction_notices();
+        let mut notices = self.meter.notices.lock().unwrap();
+        notices.instructions.get_or_insert_default().push(Notice::new(text));
+        drop(notices);
+        self.notices_changed = true;
+    }
+
     fn turn_event(&mut self, e: Event, loss: Option<claude_switch_agent::session::TurnLoss>) {
         if matches!(e, Event::Text { .. } | Event::Reasoning { .. } | Event::ToolCall { .. } | Event::Idle(End::Done)) {
             self.answers_again();
@@ -2809,13 +2958,7 @@ impl Inner {
                 }
             }
             Event::Declined { .. } => {}
-            Event::Warning(text) => {
-                self.take_instruction_notices();
-                let mut notices = self.meter.notices.lock().unwrap();
-                notices.instructions.get_or_insert_default().push(Notice::new(text));
-                drop(notices);
-                self.notices_changed = true;
-            }
+            Event::Warning(text) => self.transcript_warning(text),
             Event::Usage(u) | Event::OtherUsage(u) => {
                 if matches!(e, Event::Usage(_)) && self.status.retry.take().is_some() {
                     self.status_changed = true;
@@ -2889,6 +3032,13 @@ impl Inner {
                 // The queued messages the turn did not take: held for the user.
                 let mut summary = false;
                 for prompt in prompts {
+                    // A tab message has no outgoing row here. If the turn could not
+                    // save it, show its text without turning it into a user send.
+                    if prompt.id.starts_with("tab-message-") {
+                        let text = self.session.mask_text(&prompt.text);
+                        self.transcript_warning(format!("Could not deliver this message.\n{text}"));
+                        continue;
+                    }
                     if let Some(outgoing) = self.status.outgoing.iter_mut().find(|o| o.id == prompt.id) {
                         outgoing.state = SendState::Held;
                         // In the line it goes again, by Stop and send now.
@@ -3066,7 +3216,7 @@ impl Inner {
                         self.pending_overflow_notice = None;
                         Some(match kind {
                             Failure::Auth => {
-                                "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
+                                "The gateway refused the key. Check it in Settings › Native tabs › Models.".to_owned()
                             }
                             Failure::ContextFull => CONTEXT_FULL.to_owned(),
                             Failure::Exhausted => {
@@ -3271,6 +3421,7 @@ impl Inner {
             self.ask_revision += 1;
             let revision = self.ask_revision;
             let Ask::Permission(ask) = &mut self.status.asks[i] else { continue };
+            self.comparisons.remove(&ask.key);
             ask.key.revision = revision;
             if stale {
                 ask.message = expected;
@@ -3383,6 +3534,13 @@ impl Inner {
                     form.fields = form_ask(form.key.clone(), questions).fields;
                 }
                 if let Ask::Permission(card) = ask {
+                    // A newly registered key may span several preview lines.
+                    if let Some((name, original)) = self.ask_calls.get(&(card.key.session.clone(), card.key.id.clone()))
+                    {
+                        let mut masked = original.clone();
+                        self.session.mask_value(&mut masked);
+                        card.preview = Arc::new(cards::details(name, &masked).1);
+                    }
                     for resource in &mut card.resources {
                         if let std::borrow::Cow::Owned(clean) = self.session.masked(resource) {
                             *resource = clean;
@@ -3403,10 +3561,12 @@ impl Inner {
             if let Some(resolved) = resolved {
                 let mut any = false;
                 for info in &mut self.status.models {
-                    if let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
-                        && info.images != found.images
+                    if info.images.is_none()
+                        && let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
+                        && let Some(images) = found.images
                     {
-                        info.images = found.images;
+                        self.status.catalogue_images.insert((info.provider.clone(), info.id.clone()), images);
+                        info.images = Some(images);
                         any = true;
                     }
                 }
@@ -3451,9 +3611,14 @@ impl Inner {
         }
         self.refresh_bash_asks();
         self.refresh_ask_deadlines();
+        let movable = self.session.can_move_foreground();
+        if self.status.can_move_foreground != movable {
+            self.status.can_move_foreground = movable;
+            self.status_changed = true;
+        }
         let unsaved = self.session.children_unsaved();
         if unsaved && !self.children_unsaved {
-            self.notice("Could not save a subagent to this chat's history. Switch tries again with the next message.");
+            self.notice("Could not save subagent history or settings. Switch tries again with the next message.");
         }
         self.children_unsaved = unsaved;
         if self.session.take_lost_cost() {
@@ -3907,7 +4072,9 @@ impl Inner {
             ));
         }
         if lines.is_empty() {
-            lines.push("No MCP servers. Add them in Settings › Native agent, or in this folder's .mcp.json.".into());
+            lines.push(
+                "No MCP servers. Add them in Settings › Native tabs › Tools, or in this folder's .mcp.json.".into(),
+            );
         }
         self.meter.notices.lock().unwrap().mcp = lines.into_iter().map(Notice::new).collect();
         self.notices_changed = true;
@@ -3924,6 +4091,10 @@ impl Inner {
     fn load_commands(&mut self) {
         self.custom = self.session.commands(self.home.as_deref());
         let mut infos = vec![
+            CommandInfo {
+                name: "tell".into(),
+                description: "Message another open native tab. Type /tell to list tabs.".into(),
+            },
             CommandInfo { name: BTW.into(), description: "Ask a side question".into() },
             CommandInfo {
                 name: MCP.into(),
@@ -3944,7 +4115,12 @@ impl Inner {
         infos.extend(
             self.custom
                 .iter()
-                .filter(|c| c.name != SUBAGENTS && c.name != MCP && !c.name.eq_ignore_ascii_case(BTW))
+                .filter(|c| {
+                    !c.name.eq_ignore_ascii_case("tell")
+                        && c.name != SUBAGENTS
+                        && c.name != MCP
+                        && !c.name.eq_ignore_ascii_case(BTW)
+                })
                 .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
         );
         for skill in self.session.skills() {
@@ -4197,6 +4373,24 @@ impl Inner {
             items.insert(id, item);
         }
         self.pictures.retain(|id, _| known.contains(id));
+        // Live and unsaved blocks may share an offset with a stored prompt.
+        // Only publish the last answer block of a complete, tool-free message.
+        let mut answers = BTreeMap::new();
+        for blocks in shown.chunk_by(|a, b| a.message == b.message) {
+            if let Some(last) = blocks.last()
+                && last.message >= cutoff
+                && undone.is_none_or(|at| last.message < at)
+                && matches!(last.kind, ShownKind::Answer(_))
+                && !blocks.iter().any(|s| matches!(s.kind, ShownKind::Tool { .. }))
+                && let Some(message) = &last.message_id
+            {
+                answers.insert(ItemId { offset: last.message as u64 + 1, block: last.block }, message.clone());
+            }
+        }
+        if *self.status.native_answers != answers {
+            self.status.native_answers = Arc::new(answers);
+            self.status_changed = true;
+        }
         let stored = message_ids.clone();
         // The task list is the newest TodoWrite call's (its input, as Claude Code's).
         let todos = shown.iter().rev().find_map(|s| match &s.kind {
@@ -4407,7 +4601,7 @@ fn form_ask(key: AskKey, questions: &[Question]) -> FormAsk {
         subagent: None,
         title: if n == 1 { "A question for you".into() } else { format!("{n} questions for you") },
         description: String::new(),
-        fields: Some(fields),
+        fields: (n > 0).then_some(fields),
     }
 }
 

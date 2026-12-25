@@ -85,6 +85,7 @@ fn ask_key(id: &str) -> crate::opencode_chat::types::AskKey {
 
 fn sample_permission(id: &str, save: Vec<&str>) -> Ask {
     Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: ask_key(id),
         subagent: None,
         action: "shell".into(),
@@ -105,7 +106,7 @@ fn a_card_says_when_it_gives_up_and_a_touch_starts_it_again() {
     let due = |id: &str, at| AskDeadline { session: "ses_1".into(), id: id.into(), at };
     let mut asks = Asks { test_clock: Some(now), ..Default::default() };
     asks.set(&[sample_permission("p1", vec![])]);
-    assert_eq!((asks.status_line(), asks.time_command(now)), (None, None), "OpenCode's own cards wait");
+    assert_eq!((asks.status_line(), asks.time_command(now)), (None, None), "cards without a deadline wait");
     asks.set_deadlines(&[due("p1", None)]);
     assert_eq!(asks.status_line(), None);
     assert_eq!(asks.time_command(now), Some(Command::AsksShown));
@@ -468,7 +469,7 @@ fn single_choice_custom_text_overrides_option_selection() {
 }
 
 #[test]
-fn terminal_only_form_offers_open_in_terminal_and_dismiss() {
+fn unavailable_question_offers_only_dismissal() {
     let t0 = Instant::now();
     let t1 = t0 + ARM_DELAY + Duration::from_millis(50);
     let form = Ask::Form(FormAsk {
@@ -483,10 +484,8 @@ fn terminal_only_form_offers_open_in_terminal_and_dismiss() {
     let h = measure_height(&asks, 600.0);
     paint_asks(&mut asks, Rect::new(20.0, 20.0, 600.0, h), t0);
 
-    let open = hit_rect(&asks, Hit::OpenTerminal);
-    assert_eq!(click(&mut asks, open, t1), Some(AskEvent::Terminal));
-    assert!(!asks.is_pending(), "opening terminal does not lock Dismiss");
-
+    assert_eq!(asks.focus_stops(), [FocusTarget::FormIntro, FocusTarget::Dismiss]);
+    assert!(!asks.visible_hit(Hit::SendAnswer));
     let dismiss = hit_rect(&asks, Hit::Dismiss);
     assert_eq!(click(&mut asks, dismiss, t1), Some(AskEvent::Command(Command::FormCancel { key: ask_key("f_term") })));
 }
@@ -758,6 +757,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
     let resources: Vec<String> =
         (1..=200).map(|i| format!("crates/module_{i:03}/src/very_long_file_name_{i:03}.rs")).collect();
     let ask_200 = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: ask_key("p200"),
         subagent: None,
         action: "edit".into(),
@@ -806,6 +806,7 @@ fn very_long_command_and_200_resources_scroll_and_expand_without_hiding_anything
     // Very long unbroken command at narrow width wraps every character without truncation.
     let long_cmd = format!("curl -sSL https://example.com/{} --output result.json", "segment/".repeat(45));
     let ask_cmd = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: ask_key("pcmd"),
         subagent: None,
         action: "shell".into(),
@@ -885,6 +886,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
     let area = Rect::new(20.0, 20.0, 620.0, 420.0);
 
     let root_rev1 = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "ses_root".into(), id: "per_shared".into(), revision: 1 },
         subagent: None,
         action: "shell".into(),
@@ -897,6 +899,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         incomplete: false,
     });
     let root_rev2 = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "ses_root".into(), id: "per_shared".into(), revision: 2 },
         subagent: None,
         action: "shell".into(),
@@ -909,6 +912,7 @@ fn revision_or_session_change_under_held_press_cancels_and_dispatches_full_key()
         incomplete: false,
     });
     let child_same_id = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "ses_child".into(), id: "per_shared".into(), revision: 1 },
         subagent: Some("worker".into()),
         action: "shell".into(),
@@ -992,6 +996,7 @@ fn incomplete_permission_disables_approvals_escapes_control_and_bidi_and_lists_s
     // 3. When `incomplete == true`, AllowOnce and AlwaysAllow are disabled (no hit rect, not focusable,
     // and refused if triggered), while Reject remains enabled.
     let incomplete = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "ses_1".into(), id: "per_inc".into(), revision: 1 },
         subagent: None,
         action: "shell".into(),
@@ -1505,6 +1510,108 @@ fn permission_review_requires_contiguous_uncovered_paints_of_this_scope() {
     asks.card_scroll = at_action;
     paint_asks(&mut asks, area, now);
     assert!(!asks.visible_hit(Hit::AllowOnce));
+}
+
+#[test]
+fn the_front_card_marks_only_its_sessions_running_call() {
+    use claude_switch_core::transcript::{ItemId, ItemKind, ToolState};
+    let mut model = crate::view::model::Model::in_memory();
+    let mut call = super::super::tests::edit_tool_item();
+    let at = ItemId { offset: 6, block: 1 };
+    let mut asks = Asks::default();
+    asks.set(&[sample_permission("oc_edit_1", vec![])]);
+    model.items.insert(at, call.clone());
+    assert_eq!(asks.awaited(&model, Some("ses_1")), None, "the call has finished");
+    let ItemKind::Tool { state, .. } = &mut call.kind else { unreachable!() };
+    *state = ToolState::Running;
+    model.items.insert(at, call);
+    assert_eq!(asks.awaited(&model, Some("ses_1")), Some(at));
+    model.agent = Some("other".into());
+    assert_eq!(asks.awaited(&model, Some("ses_1")), None);
+    model.agent = Some("ses_1".into());
+    assert_eq!(asks.awaited(&model, Some("parent")), Some(at));
+    asks.set(&[sample_permission("next", vec![]), sample_permission("oc_edit_1", vec![])]);
+    assert_eq!(asks.awaited(&model, Some("parent")), None);
+    asks.set(&[]);
+    assert_eq!(asks.awaited(&model, Some("parent")), None);
+}
+
+#[test]
+fn a_file_preview_shows_overflow_but_only_resources_require_review() {
+    let now = Instant::now();
+    for action in ["write", "edit"] {
+        let mut asks = Asks::default();
+        let Ask::Permission(mut card) = sample_permission(action, vec![]) else { unreachable!() };
+        card.action = action.into();
+        card.resources = vec!["src/main.rs".into()];
+        card.preview = Arc::new((0..300).map(|i| format!("+     line {i}")).collect());
+        asks.set(&[Ask::Permission(card.clone())]);
+        let area = Rect::new(0.0, 0.0, 640.0, 610.0);
+        paint_asks(&mut asks, area, now);
+        assert!(asks.painted.well_over > 0.0 && asks.visible_hit(Hit::ToggleExpand));
+        assert!(asks.visible_hit(Hit::AllowOnce), "the preview is optional for {action}");
+        assert_eq!(asks.well_scroll, 0.0);
+        let yes = hit_rect(&asks, Hit::AllowOnce);
+        assert!(matches!(
+            click(&mut asks, yes, now + ARM_DELAY),
+            Some(AskEvent::Command(Command::Permission { decision: Decision::Once, .. }))
+        ));
+        card.resources.extend((0..20).map(|n| format!("src/module_{n}.rs")));
+        let mut asks = Asks::default();
+        asks.set(&[Ask::Permission(card)]);
+        paint_asks(&mut asks, area, now);
+        assert!(!asks.visible_hit(Hit::AllowOnce), "unread resources still gate approval");
+    }
+}
+
+#[test]
+fn a_file_preview_does_not_trap_paging_in_a_short_card() {
+    let now = Instant::now();
+    let mut asks = Asks::default();
+    let Ask::Permission(mut card) = sample_permission("edit", vec![]) else { unreachable!() };
+    card.action = "edit".into();
+    card.message = Some("Context\n".repeat(12));
+    card.resources = vec!["src/main.rs".into()];
+    card.preview = Arc::new((0..300).map(|i| format!("+     line {i}")).collect());
+    asks.set(&[Ask::Permission(card)]);
+    let area = Rect::new(0.0, 0.0, 640.0, 220.0);
+    paint_asks(&mut asks, area, now);
+    assert!(!asks.visible_hit(Hit::AllowOnce));
+    assert!(asks.enter_focus(true));
+    let ready = now + ARM_DELAY;
+    for _ in 0..4 {
+        asks.key(&key(KeyName::PageDown), ready);
+        paint_asks(&mut asks, area, ready);
+        if asks.visible_hit(Hit::AllowOnce) {
+            return;
+        }
+    }
+    panic!("Page Down should reach Yes without paging through 300 lines");
+}
+
+#[test]
+fn a_file_preview_preserves_indentation_and_code_but_marks_hidden_characters() {
+    let Ask::Permission(mut card) = sample_permission("edit", vec![]) else { unreachable!() };
+    card.resources = vec![r"src\main.rs".into()];
+    card.preview = Arc::new(vec![
+        r#"+     let path = "src\main.rs";  "#.into(),
+        "−     println!(\"old\");".into(),
+        "+ a\tb\u{200B}c\u{202E}d\r".into(),
+    ]);
+    let mut bmp = Bitmap::new(1, 1);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let well = layout::measure_well(&card, 620., false, &mut p);
+    let rows: Vec<_> = well.lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(
+        rows,
+        [
+            r#""src\\main.rs""#,
+            r#"+     let path = "src\main.rs";␠␠"#,
+            r#"−     println!("old");"#,
+            r"+ a\tb\u{200B}c\u{202E}d\r"
+        ]
+    );
 }
 
 #[test]
@@ -2420,6 +2527,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     use crate::opencode_chat::types::NativeScope;
 
     let fetch = PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "s1".into(), id: "wf1".into(), revision: 1 },
         subagent: None,
         native_scope: Some(NativeScope::WebFetch { domain: "docs.rs".into() }),
@@ -2437,14 +2545,15 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     assert_eq!(
         labels,
         vec![
-            ("Allow once", Hit::AllowOnce),
-            ("Allow docs.rs for this session", Hit::AllowForSession),
-            ("Always allow docs.rs", Hit::AlwaysAllow),
-            ("Reject", Hit::Reject),
+            ("Yes", Hit::AllowOnce),
+            ("Yes, and allow docs.rs for this session", Hit::AllowForSession),
+            ("Yes, and don't ask again for docs.rs", Hit::AlwaysAllow),
+            ("No", Hit::Reject),
         ]
     );
 
     let search = PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "s1".into(), id: "ws1".into(), revision: 1 },
         subagent: None,
         native_scope: Some(NativeScope::WebSearch),
@@ -2457,18 +2566,29 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         incomplete: false,
     };
     let choices = layout::permission_choice_rows(&search, 440.0, 1.0);
+    assert!(choices.rows[0].desc.contains("SearXNG") && choices.rows[0].desc.contains("Brave"));
     let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
     assert_eq!(
         labels,
         vec![
-            ("Allow once", Hit::AllowOnce),
-            ("Allow web search for this session", Hit::AllowForSession),
-            ("Always allow web search", Hit::AlwaysAllow),
-            ("Reject", Hit::Reject),
+            ("Yes", Hit::AllowOnce),
+            ("Yes, and allow web search for this session", Hit::AllowForSession),
+            ("Yes, and don't ask again for web search", Hit::AlwaysAllow),
+            ("No", Hit::Reject),
         ]
+    );
+    let research =
+        PermissionAsk { native_scope: Some(NativeScope::WebResearch), action: "webresearch".into(), ..search };
+    let choices = layout::permission_choice_rows(&research, 440.0, 1.0);
+    let labels: Vec<&str> = choices.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["Yes", "Yes, and allow web research for this session", "Yes, and don't ask again for web research", "No"],
+        "its own grant, not web search's"
     );
 
     let outside = PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "s1".into(), id: "of1".into(), revision: 1 },
         subagent: None,
         native_scope: Some(NativeScope::OutsideFolder {
@@ -2489,14 +2609,15 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     assert_eq!(
         labels,
         vec![
-            ("Allow once", Hit::AllowOnce),
-            ("Allow edits in shared-lib for this session", Hit::AllowForSession),
-            ("Always allow edits in shared-lib", Hit::AlwaysAllow),
-            ("Reject", Hit::Reject),
+            ("Yes", Hit::AllowOnce),
+            ("Yes, and allow edits in shared-lib for this session", Hit::AllowForSession),
+            ("Yes, and don't ask again for edits in shared-lib", Hit::AlwaysAllow),
+            ("No", Hit::Reject),
         ]
     );
 
     let outside_shell = PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "s1".into(), id: "os1".into(), revision: 1 },
         subagent: None,
         native_scope: Some(NativeScope::OutsideShell { prefixes: vec!["windows-ci".into()] }),
@@ -2518,10 +2639,13 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     assert_eq!(
         labels,
         vec![
-            ("Allow once", Hit::AllowOnce),
-            ("Allow commands starting with windows-ci outside the sandbox for this session", Hit::AllowForSession),
-            ("Always allow commands starting with windows-ci outside the sandbox", Hit::AlwaysAllow),
-            ("Reject", Hit::Reject),
+            ("Yes", Hit::AllowOnce),
+            (
+                "Yes, and allow commands starting with windows-ci outside the sandbox for this session",
+                Hit::AllowForSession
+            ),
+            ("Yes, and don't ask again for commands starting with windows-ci outside the sandbox", Hit::AlwaysAllow),
+            ("No", Hit::Reject),
         ]
     );
     assert_eq!(
@@ -2584,8 +2708,8 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
 
     // What is remembered or saved exactly is called exact.
     for (outside, label) in [
-        (true, "Allow this exact command outside the sandbox for this session"),
-        (false, "Allow this exact command for this session"),
+        (true, "Yes, and allow this exact command outside the sandbox for this session"),
+        (false, "Yes, and allow this exact command for this session"),
     ] {
         let mut exact = outside_shell.clone();
         exact.native_scope = Some(NativeScope::Shell);
@@ -2593,7 +2717,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         exact.covers = Covers { session: Some(SessionCommand::Exact { outside }), exact: vec![true], cache: None };
         let choices = layout::permission_choice_rows(&exact, 440.0, 1.0);
         assert_eq!(choices.rows[1].label, label);
-        assert_eq!(choices.rows[2].label, "Always allow this exact command");
+        assert_eq!(choices.rows[2].label, "Yes, and don't ask again for this exact command");
     }
     let mut mixed = outside_shell.clone();
     mixed.native_scope = Some(NativeScope::Shell);
@@ -2601,7 +2725,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
     mixed.covers = Covers { session: None, exact: vec![false, true], cache: None };
     let choices = layout::permission_choice_rows(&mixed, 440.0, 1.0);
     let always = choices.rows.iter().find(|r| r.hit == Hit::AlwaysAllow).unwrap();
-    assert_eq!(always.label, "Always allow commands starting with");
+    assert_eq!(always.label, "Yes, and don't ask again for commands starting with");
     assert_eq!(always.desc.matches("(this exact command only)").count(), 1, "{}", always.desc);
 }
 
@@ -2609,6 +2733,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
 fn asks_set_deduplicates_duplicate_prompts_for_one_call() {
     let mut asks = Asks::default();
     let p1 = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "s1".into(), id: "call-1".into(), revision: 1 },
         subagent: None,
         native_scope: None,
@@ -2621,6 +2746,7 @@ fn asks_set_deduplicates_duplicate_prompts_for_one_call() {
         incomplete: false,
     });
     let p1_dup = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "s1".into(), id: "call-1".into(), revision: 2 },
         subagent: None,
         native_scope: None,
@@ -2633,6 +2759,7 @@ fn asks_set_deduplicates_duplicate_prompts_for_one_call() {
         incomplete: false,
     });
     let p2 = Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: AskKey { session: "s1".into(), id: "call-2".into(), revision: 3 },
         subagent: None,
         native_scope: None,
@@ -2689,4 +2816,107 @@ fn detached_answers_can_be_reviewed_and_discarded_before_restart() {
     app.discard_opencode_answers(id, &text);
     assert!(!app.native_tab_menu_items(id).iter().any(|item| item.id == review));
     app.switch_restart_allowed().unwrap();
+}
+
+#[test]
+fn short_card_pages_through_every_required_path_above_a_long_preview() {
+    let now = Instant::now();
+    let ready = now + ARM_DELAY;
+    let area = Rect::new(0.0, 0.0, 640.0, 220.0);
+    for rows in 1..=14 {
+        let mut asks = Asks::default();
+        let Ask::Permission(mut card) = sample_permission("edit", vec![]) else { unreachable!() };
+        card.action = "edit".into();
+        card.message = Some("Context\n".repeat(rows));
+        card.resources = (0..15).map(|n| format!("src/module_{n}.rs")).collect();
+        card.preview = Arc::new((0..300).map(|i| format!("+     line {i}")).collect());
+        asks.set(&[Ask::Permission(card)]);
+        paint_asks(&mut asks, area, now);
+        assert!(asks.enter_focus(true));
+        for _ in 0..22 {
+            asks.key(&key(KeyName::PageDown), ready);
+            paint_asks(&mut asks, area, ready);
+            if asks.visible_hit(Hit::AllowOnce) {
+                break;
+            }
+        }
+        assert!(asks.visible_hit(Hit::AllowOnce), "skipped a path with {rows} lines of context");
+    }
+}
+
+fn review_long_call(action: &str, keyboard: bool, command_is_resource: bool) {
+    let now = Instant::now();
+    let ready = now + ARM_DELAY;
+    let area = Rect::new(0., 0., 640., 220.);
+    let Ask::Permission(mut card) = sample_permission(action, vec![]) else { unreachable!() };
+    card.action = action.into();
+    card.message = None;
+    let command = "echo ".repeat(400);
+    if command_is_resource {
+        card.resources = vec![command];
+        if action == "bash" {
+            card.preview = Arc::new(vec![r#""outside_sandbox": true"#.into()]);
+        }
+    } else {
+        card.resources.clear();
+        card.preview = Arc::new(vec![format!(r#""command": "{command}""#)]);
+    }
+    let mut asks = Asks { native: true, ..Default::default() };
+    asks.set(&[Ask::Permission(card)]);
+    paint_asks(&mut asks, area, now);
+    let lines = asks.well_cache.borrow().as_ref().unwrap().metrics.lines.clone();
+    assert!(lines.len() > 8);
+    let end = lines.last().unwrap().content.end;
+    assert!(!asks.visible_hit(Hit::AllowOnce));
+    if keyboard {
+        assert!(asks.enter_focus(true));
+    }
+    for _ in 0..60 {
+        if keyboard {
+            asks.key(&key(KeyName::PageDown), ready);
+        } else {
+            asks.wheel(area.cx(), area.cy(), -48.);
+        }
+        paint_asks(&mut asks, area, ready);
+        if asks.visible_hit(Hit::AllowOnce) {
+            assert!(asks.permission_review.resources.covers(end), "Yes before the last {action} argument was reviewed");
+            let yes = hit_rect(&asks, Hit::AllowOnce);
+            assert!(matches!(
+                click(&mut asks, yes, ready),
+                Some(AskEvent::Command(Command::Permission { decision: Decision::Once, .. }))
+            ));
+            return;
+        }
+    }
+    panic!("could not review the whole {action} call and reach Yes");
+}
+
+#[test]
+fn long_mcp_argument_requires_review_by_keyboard() {
+    review_long_call("mcp__server__run", true, false);
+}
+
+#[test]
+fn long_mcp_argument_requires_review_by_wheel() {
+    review_long_call("mcp__server__run", false, false);
+}
+
+#[test]
+fn bash_outside_sandbox_requires_review_by_keyboard() {
+    review_long_call("bash", true, true);
+}
+
+#[test]
+fn bash_outside_sandbox_requires_review_by_wheel() {
+    review_long_call("bash", false, true);
+}
+
+#[test]
+fn long_mcp_command_resource_requires_review_by_keyboard() {
+    review_long_call("mcp__server__run", true, true);
+}
+
+#[test]
+fn long_mcp_command_resource_requires_review_by_wheel() {
+    review_long_call("mcp__server__run", false, true);
 }

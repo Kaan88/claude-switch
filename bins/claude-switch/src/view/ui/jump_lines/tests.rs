@@ -194,7 +194,7 @@ fn one_mark_per_message_sent_at_the_right_edge_and_a_click_scrolls_to_it() {
     assert_eq!(v.ui.jump.current, Some(points.len() - 1));
     // Pointing shows the first line.
     let (x, y) = points[2];
-    assert_eq!(v.ui.jump_tip_at(x, y).map(|(line, _)| line), Some("question 2"));
+    assert_eq!(v.ui.jump_tip_at(x, y).map(|(line, _)| line), Some("question 2\nits second line"));
     // A click: the message stands at the top of the view, and it is the one in view.
     v.click(&mut m, (x, y));
     let top = v.ui.rows.iter().find(|r| r.id == Id::Message(ItemId { offset: 500, block: 0 })).unwrap().top;
@@ -291,4 +291,72 @@ fn with_many_marks_each_point_is_in_one_box_so_tooltip_and_click_agree() {
             assert!(b.contains(4.0, ys[i]), "a mark's own line is in its box");
         }
     }
+}
+
+#[test]
+fn jump_preview_includes_more_than_the_first_line_and_counts_pictures() {
+    let mut m = conversation(6);
+    let id = ItemId { offset: 500, block: 0 };
+    if let ItemKind::Prompt { pictures, .. } = &mut m.items.get_mut(&id).unwrap().kind {
+        pictures.push(claude_switch_core::transcript::Picture::inline("image/png", vec![1]));
+    }
+    let mut view = View::new(420.);
+    view.draw(&mut m, (-1., -1.));
+    let point = view.ui.jump_mark_points()[2];
+    view.draw(&mut m, point);
+    let preview = view.ui.jump_tip_at(point.0, point.1).unwrap().0;
+    assert!(preview.contains("its second line") && preview.contains("1 picture"), "{preview}");
+    assert_eq!(view.ui.jump_mark_points()[2], point);
+}
+
+#[test]
+fn hovered_marks_keep_growing_as_an_answer_streams_and_earlier_messages_arrive() {
+    let mut m = conversation(4);
+    let mut v = View::new(420.);
+    v.draw(&mut m, (-1., -1.));
+    let point = v.ui.jump_mark_points()[0];
+    let mut bmp = Bitmap::new(700, 420);
+    let start = Instant::now();
+    let mut previous = 0.;
+    for frame in 0..3 {
+        let now = start + std::time::Duration::from_millis(frame * 16);
+        let builds = v.ui.jump.builds;
+        add(
+            &mut m,
+            800,
+            ItemKind::Assistant { markdown: "More text. ".repeat(100 + frame as usize * 10), thought: false },
+        );
+        v.ui.motion.begin(now, true, &m, 0, None);
+        v.ui.draw(
+            &mut Painter::new(&mut bmp, &mut v.gfx, 1.),
+            &mdshared_ui::theme::DARK,
+            v.area,
+            &mut m,
+            point,
+            now,
+            true,
+        );
+        assert!(v.ui.jump.builds > builds);
+        let mark = &v.ui.jump.marks[0];
+        assert_eq!(mark.id.offset, 100);
+        if frame > 0 {
+            assert!(mark.growth > previous, "hover restarted at frame {frame}");
+        }
+        previous = mark.growth;
+    }
+    // A page inserts a new mark before the hovered one. No animation time
+    // passes, so the previous growth must stay on the same message.
+    let now = start + std::time::Duration::from_millis(32);
+    prompt(&mut m, 50, "An earlier question", false);
+    v.ui.motion.begin(now, true, &m, 0, None);
+    v.ui.draw(&mut Painter::new(&mut bmp, &mut v.gfx, 1.), &mdshared_ui::theme::DARK, v.area, &mut m, point, now, true);
+    assert_eq!(v.ui.jump.marks[0].growth, 0.);
+    assert_eq!(v.ui.jump.marks[1].id.offset, 100);
+    assert_eq!(v.ui.jump.marks[1].growth, previous);
+
+    // Another transcript can reuse the same offsets.
+    m.generation += 1;
+    v.ui.motion.begin(now, true, &m, 0, None);
+    v.ui.draw(&mut Painter::new(&mut bmp, &mut v.gfx, 1.), &mdshared_ui::theme::DARK, v.area, &mut m, point, now, true);
+    assert!(v.ui.jump.marks.iter().all(|mark| mark.growth == 0.));
 }

@@ -51,28 +51,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - **The scrollbar of the model picker cannot be dragged** (owner, 2026-12-22). It is the toolkit's: its menu draws one and takes no
   press on it. The toolkit branch `menu-scrollbar` is unfinished. The wheel's direction is fixed (#206).
 
-- **With many tabs open the rightmost tab hides the toggles** at the right end of the tab strip, in a native tab (owner,
-  2026-12-24, with pictures). To see it: open tabs until the strip is full. The strip is drawn in `tabs.rs`; the cause is
-  not found yet.
-
-- **ChatGPT's models stay in the picker after signing out** (native tabs; owner, 2026-12-25, with a picture; seen in m7, not for
-  the exe being built then). Sign out deletes the sign-in, but the endpoint and its saved models stay in the settings. The picker
-  lists them without asking whether anyone is signed in, and its refresh ends in "Couldn't refresh models (ChatGPT)"
-  (`native_page.rs` `sign_out`, `native_chat_tab/model_refresh.rs`). To do:
-  - While signed out, show one line "Sign in to ChatGPT" in place of the models and the note, and start no refresh.
-  - Keep the endpoint in Settings, so that signing in again brings the models back.
-  - Test: sign out, open the picker; sign in again, open it.
-
-- **A removed ChatGPT endpoint was there again later** (owner, 2026-12-25: sure that he had removed it all before; a second
-  Remove worked). Cause not found and not reproduced. To look at: Remove returns early when the saved key entry cannot be cleared
-  (`native_page.rs`, `REMOVE` and `remove_own_key`), and whether a refused or older settings save, another window or a model
-  refresh can write the endpoint back. A Remove that fails has to say so.
-- **The `/subagents` limit is lost when a chat is closed** (native tabs; owner, 2026-12-24). To see it: set `/subagents 10`,
-  close the chat and open it again: the limit is 4. Cause: only the command calls `set_subagent_limit` (`native_chat.rs`), and
-  every session starts at `DEFAULT_LIMIT` (`crates/agent/src/subagents.rs`). To do:
-  - Save the limit with the chat and restore it on reopening, before any subagent starts.
-  - Add a setting for the default in new chats.
-  - Test: set 10, close, reopen, still 10.
 
 ### Asked for by the owner
 
@@ -90,12 +68,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   work in a worktree by path; commits only the worktree's own reflog knows keep it; files Git ignores are counted and named
   in the question; no repository inside it, below `target` neither; and one real worktree moved by hand on Windows.
 
-- **Brave as a second search service in native tabs** (built on `feat/brave-search`; needs a review and a full run) (owner, 2026-12-22). `crates/agent/src/tools/search.rs` has Brave's web
-  search as one of the providers, one used at a time. SearXNG stays first. To add: Brave takes over when SearXNG fails or finds
-  nothing, and a separate tool searches and reads in one step through Brave's LLM context API, for when the model would otherwise
-  fetch several pages. Limit its output (a call returns about 41 KB). On 429 say so and go back to SearXNG. The key is masked in
-  Settings and never logged.
-
 - **Worker jobs through the gateway instead of the workers bridge** (owner, 2026-12-22, "if all well"). First one Sol job as a
   native subagent, checking: edits in a worktree without repeated questions, a long job, Stop, closing Switch, and whether a
   read-only review can be enforced. Then all Sol, Astra and Neon jobs (Neon: owner, 2026-12-22). The bridge is switched off for
@@ -103,23 +75,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 
 - **Spending limits well, one item left from the study of 2026-12-20.** Group routine reports in the workers bridge.
   Failures, questions and blockers still need immediate delivery, including during a handover.
-
-- **Go over Settings as a whole with the owner** (layout A picked by the owner, 2026-12-22; to be built after the OpenCode tabs are gone) (owner, 2026-12-20): "it probably needs reorganization and redesign." Not to be
-  started alone. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what applies to Claude
-  tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
-  search, rules, MCP servers, instructions, skills, waits).
-
-- **Steer a native tab without cutting off its work** (owner, 2026-12-23: "if possible, non distruptive steering support").
-  A message sent during a turn already reaches the model between two steps. While a long tool runs it waits for that tool,
-  and the only way past it, "Stop and send now", ends the tool: the owner's question cut off a trial of several minutes, whose
-  result came back as "Tool call was interrupted before completing". To do:
-  - Offer "Send without stopping" on a waiting message, before "Stop and send now". It moves the running command to the
-    background, as a command that reaches its timeout is moved already. The model gets that as the call's result, reads
-    the message in the next step and is told when the command ends. Claude Code does the same (Ctrl+X Ctrl+S).
-  - Do the same for a subagent the turn waits for. A call that cannot go to the background keeps running, and the
-    button says that the message waits for it.
-  - Say on "Stop and send now" what it will end.
-  - Test: the command finishes, its result arrives once, and the message arrives once and in order.
 
 - **Jump lines: animate on hover and show a glimpse of the message** (owner, 2026-12-23, for later). The marks at the right
   edge of a chat, one per message of the user's (`view/ui/jump_lines.rs`). To do:
@@ -142,35 +97,20 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 
 "Do all items related to native tabs now" (owner, 2026-12-20). Milestones M1 to M5 are merged. What is left:
 
-- **A native chat's automatic title can grow stale.** Rename it when its subject clearly changes. Leave a title the user gave it alone.
-
 - **Permissions** ("too many prompts", owner). Stages 1 to 3 are merged (#187, #188).
   - Still to be confirmed by the owner: that stage 3 ended his two complaints of 2026-12-22, several questions for one long
     multi-line command, and "Allow for this session" that did not say what it covers.
-  - Stage 5, Reviewed mode: the sandbox first, and a model decides only about what has to leave it; it starts with a phase that
-    only logs. Not started.
 - **The interface audit against Claude tabs** (owner, 2026-12-21: "also do audit items properly"): 78 findings. 17 are merged
   (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
-  - **New plan** (2026-12-23, `notes/audit-fable-1223.md` on the owner's PC): native tabs move onto the Claude chat's message rows,
-    transcript decoder and Details pages, with Claude's wording; only the message bar and the permission cards stay their own. It
-    replaces the order below. The Workers tab's facts go into the side panel. Links and opening a subagent (11, 54) are
-    merged (#209).
-  - Transcript, 14 not started: what a permission card shows, with diffs (5); actions and times on answers in between (9);
-    detailed timeline (10); running and finished times (30, 31); patches and tool details (32); waiting,
-    denied and interrupted calls (34-36); Undo under a prompt (44); "copied" said too early (50); branch after an answer (53);
-    pictures from tools (55); who a queued prompt was from (56).
-  - Panels, 13 not started: files of the whole session (16); shells one can look into (17); cost and reasoning (29); goal and limit
+  - Share the transcript decoder and Details pages. Move worker facts into the chat.
+  - Panels to check include files of the whole session (16); shells one can look into (17); cost and reasoning (29); goal and limit
     details (39, 40); from a task to its place (58); tasks after an undo (59); the first panel shown (60); a shell sent to the
-    background (62); background MCP calls (63); recovery of a failed MCP server (64); outputs (65); unfinished work from the
-    tab menu (67).
+    background (62); background MCP calls (63); recovery of a failed MCP server (64); outputs (65).
   - Larger parts, 7 not started: shell commands from the box (52); Send now (57); a message to a running subagent (61); topics and
     suggested names (72); related sessions (73); plan mode (76); a compaction point per tab (77).
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
   - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
     `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
-- **Subagents** (owner, 2026-12-22 and 23), not started: message a running subagent, which reads it after its current step; stop one;
-  message another open tab. With no free place a new subagent is refused at once instead of waiting in a queue
-  (`crates/agent/src/subagents.rs`).
 - **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25), not started. Switch sends no
   service tier today. To do:
   - Find out from the signed-in model list, or from Codex's source, which models have a fast tier, how a request asks for it
@@ -180,7 +120,7 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - The subagent's card shows that it ran fast, also after a restart and a resume.
   - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
 - **Plan mode with a plan both sides can edit** (owner, 2026-12-22), not started.
-- **Pictures through the gateway, and models that take none:** #186.
+- Measure one real task in a single chat, with subagents and as a workflow. Low usage is a requirement.
 - **Remote mode: native tabs from the phone. PUT OFF by the owner** (2026-12-24: "it's pretty useless right now ... defer this
   feature"). Start nothing here until he asks. R1, read only, is in main (#201), off by default. #213 with six more fixes stays an
   unmerged draft (28d0d07). Known fault: where a Cloudflare Access rule bypasses the sign-in, as at the owner's home, Cloudflare
@@ -220,9 +160,19 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 
 ## Completed follow-ups
 
+- Permissions stage 5, log-only phase. A named reviewer can compare suggestions with decisions
+  on this PC. Covered by scripted cards and local log tests. No live paid reviewer check.
+  Any phase that decides permissions remains separate.
+
 - Native wake probes skip history verification without news. Covered with a real saved session and a verification counter. No Windows window trial.
 
 - Native Undo now distinguishes non-Unicode link destinations and refuses unrecordable names before writing. Tested on Unix. Windows window testing remains open.
+- Native chats share full message rows, file and Task links, Rewind and Branch actions and jump
+  previews with Claude chats. Approval cards keep native scopes and show changes or arguments.
+  Copy waits for the clipboard. An interactive Windows check is still open.
+
+- Settings layout A groups Claude and native controls, searches across pages and opens provider details separately.
+  The page inventory and offscreen images cover both themes. A live Windows window remains unchecked.
 
 - **Remove OpenCode tabs** (#232). Removed the tab compatibility probe, recorder and converter.
   Mixed snapshots and missing pictures tested on Linux, including secondary windows. No live Windows trial.
@@ -230,6 +180,18 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 - Permissions stage 4 and the sandbox site list. Regression coverage includes repository approvals,
   worktree protection, delete scope, redirected grants and proxy shutdown. The Windows VM suite
   remains with the owner and Windows auto mode stays locked. No live registry downloads checked.
+
+- Brave fallback, separate WebResearch permission and model-specific picture support (#186).
+  Checked with local provider fixtures and captured tool requests. No paid search or live gateway test.
+- D1 (#235) keeps crowded tabs clear of view controls, hides signed-out ChatGPT models, reports
+  endpoint removal conflicts, updates automatic titles locally and reads history for model changes
+  on a worker. The original report of a returning endpoint was not reproduced exactly. No live
+  ChatGPT account, Windows window or release was used.
+
+- Native subagent limits survive reopen. Full tabs refuse new Tasks while workflows wait.
+  Stop or message one Task, move a foreground wait into the background, send a confirmed
+  message to another idle tab, or run a command with `!`. Checked with scripted models
+  and session files. No live provider or interactive Windows check.
 
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live

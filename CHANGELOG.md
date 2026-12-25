@@ -2,15 +2,30 @@
 
 ## Unreleased
 
+- Reviewed mode can now compare your permission choices with a model’s suggestions on this PC. It starts off. The optional reviews use paid calls and never decide whether a tool runs.
+
 - Idle native tabs skip the history check when no background news is waiting.
 
 - Native Undo and Redo leave a redirected folder alone even when two names look identical. Writes to a link whose target name cannot be saved now stop safely.
+- Native chats now show full message rows, linked file names and approval previews. Use **Rewind** on a prompt or **Branch** on a prompt or saved answer. In either kind of chat, hover over the marks on the right to preview messages.
+
+- Settings opens on General and lets you search across pages. Claude and native tabs have separate groups.
+  Open a native provider to manage its models. Test the OpenCode summary writer under Handovers and the worker bridge under Workers.
 
 - OpenCode tabs have been removed. Save any unsent OpenCode drafts before updating. Switch skips those tabs silently and keeps previously converted native chats. OpenCode can still write summaries and search answers and run workers.
 - Native tabs let you review and discard unfinished answers from the tab menu before restarting for an update.
 
 - Native Sandbox mode protects Git metadata, worktrees and project settings. It asks before Git runs outside against new repositories and before deletes whose scope is uncertain. You can grant a build cache separately.
 - On macOS, sandboxed commands with full network access off can reach known package and Git sites and up to 64 exact hosts you add. Linux keeps the network off in that mode. Windows Sandbox mode stays locked.
+
+- A SearXNG search can fall back to Brave. WebResearch searches and reads pages in one call with its own permission. Removing the Brave key updates open native tabs.
+- Native tabs and subagents use the endpoint’s picture support for each model. Text-only models receive a note in place of image data.
+- Crowded tabs stay clear of the view buttons. Very narrow tabs show a status dot.
+- Signing out hides ChatGPT models until you sign back in. Settings reports a failed endpoint removal.
+- A native chat can update its automatic title when the subject changes. Choosing a different model reads long conversations in the background.
+- Native chats remember their subagent limit. Set the default in Settings, stop or message
+  one Task, and send a queued message while a command or Task continues in the background.
+  Use `/tell` to message another open tab and `!` to run a command with the usual permissions.
 
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
 

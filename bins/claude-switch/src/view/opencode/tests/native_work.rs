@@ -37,6 +37,8 @@ fn open_unsaved(model: &FakeModel, dir: &Path, size: (f32, f32), unsaved: Option
     config.system_prompt = "Test.".into();
     config.claude_home = None;
     let session = Session::open_file("s", config, &dir.join("s.jsonl"), wake.clone()).unwrap();
+    // An automatic title request could consume the scripted response for the next Task.
+    session.history_file().unwrap().set_title("Native work").unwrap();
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
     session.fail_history_on(unsaved);
     let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake.clone());
@@ -158,10 +160,10 @@ fn paths_in_a_native_tab_are_links_under_the_same_rules_as_a_claude_chat() {
         tab.pane.wheel(200.0, 200.0, 0.0, 9000.0, Instant::now());
         tab.draw();
         assert!(tab.pane.ui.test_link_point(&made).is_none());
-        let group = tab.pane.ui.test_activity_rect().unwrap();
-        tab.click(group);
+        assert!(tab.pane.ui.test_activity_rect().is_none(), "a single Read stands alone");
         let row = tab.pane.ui.test_edit_card_rect().unwrap();
-        tab.click(row);
+        // The file name opens the file. Click the verb to expand the output.
+        tab.click(at((row.x + 8., row.cy())));
         let link = tab.pane.ui.test_link_point(&made).unwrap();
         assert_eq!(tab.pane.cursor(link.0, link.1), mdshared_ui::cursor::Cursor::Hand);
 
@@ -377,6 +379,7 @@ fn a_click_on_a_task_row_opens_its_own_subagent_also_after_a_reopen() {
         tab.send("m1", "Go");
         let done = |p: &OpenCodePane| p.status.run == RunState::Idle && says(p, "All done.");
         tab.until("done", done);
+
         let check = |tab: &mut Tab| {
             let rows = tab.pane.ui.test_agent_rects();
             assert_eq!(rows.len(), 2, "the one that never started opens nothing");
@@ -417,6 +420,7 @@ fn a_click_on_a_task_row_opens_its_own_subagent_also_after_a_reopen() {
         tab.pane.wheel(200.0, 200.0, 0.0, 9000.0, Instant::now());
         tab.draw();
         let rows = tab.pane.ui.test_agent_rects();
+        assert!(rows.len() >= 2, "both original task rows remain clickable after reopen at {size:?}");
         tab.click(rows[1].0);
         assert_eq!(tab.pane.model.agent.as_deref(), Some(second.as_str()));
         tab.until("its file", |p| says(p, "Do the second") && says(p, "More done."));
@@ -640,8 +644,8 @@ fn the_open_list_keeps_text_pastes_and_menus_from_the_composer() {
 }
 
 #[test]
-fn a_subagent_that_waits_for_its_place_says_so_until_it_starts() {
-    let dir = Scratch::created("cs-native-waiting");
+fn a_task_over_the_limit_names_the_running_child_without_queuing_another() {
+    let dir = Scratch::created("cs-native-at-limit");
     let (gate, held) = mpsc::channel();
     let model = FakeModel::start(vec![
         fake::anthropic_turn(
@@ -650,7 +654,6 @@ fn a_subagent_that_waits_for_its_place_says_so_until_it_starts() {
             Tokens::default(),
         ),
         Reply::Gate(held, Box::new(answer("Child done."))),
-        answer("Child done."),
         answer("All done."),
     ]);
     let mut tab = open(&model, &dir, WIDE);
@@ -662,16 +665,25 @@ fn a_subagent_that_waits_for_its_place_says_so_until_it_starts() {
         raw: "/subagents 1".into(),
     }));
     tab.send("m1", "Go");
-    let state = crate::opencode_chat::panels::ChildState::Waiting;
-    tab.until("one waits", |p| p.status.panels.children.iter().any(|c| c.state == state));
-    let id = tab.pane.status.panels.children.iter().find(|c| c.state == state).unwrap().id.clone();
-    assert!(tab.pane.port.send(Command::ViewChild(Some(id))));
-    let waits = |p: &OpenCodePane| {
-        p.model.items.values().any(|i| matches!(&i.kind, ItemKind::Notice { text, .. } if text.contains("waits")))
-    };
-    tab.until("its page says it waits", waits);
+    tab.until("the first child runs", |p| {
+        p.status
+            .panels
+            .children
+            .iter()
+            .any(|c| c.title == "First" && c.state == crate::opencode_chat::panels::ChildState::Running)
+    });
+    assert_eq!(tab.pane.status.panels.children.len(), 1);
     drop(gate);
-    tab.until("its conversation", |p| says(p, "Child done.") && !waits(p));
+    tab.until("the turn goes on", |p| says(p, "All done."));
+    assert_eq!(tab.pane.ui.test_agent_rects().len(), 1);
+    assert!(
+        tab.pane.model.items.values().any(|item| {
+            matches!(&item.kind, ItemKind::Tool {
+            name, state: ToolState::Failed, subagent: None, card: Some(ToolCard::Shell { result, .. }), ..
+        } if name == "Task" && result.iter().any(|line| line.contains("Not started: 1 of 1") && line.contains("First")))
+        }),
+        "the failed Task should say which child occupies the slot"
+    );
     tab.close();
 }
 
@@ -685,8 +697,9 @@ fn a_subagent_that_cannot_be_saved_to_the_history_is_said() {
     ]);
     let mut tab = open_unsaved(&model, &dir, WIDE, Some("native-child"));
     tab.send("m1", "Go");
-    let said =
-        |p: &OpenCodePane| p.status.notice.as_deref().is_some_and(|n| n.starts_with("Could not save a subagent"));
+    let said = |p: &OpenCodePane| {
+        p.status.notice.as_deref().is_some_and(|n| n.starts_with("Could not save subagent history or settings"))
+    };
     tab.until("the notice", said);
     tab.until("the turn goes on", |p| says(p, "All done."));
     tab.close();

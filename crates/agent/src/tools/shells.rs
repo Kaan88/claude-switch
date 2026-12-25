@@ -23,6 +23,7 @@ use crate::redact::{OutputMask, Redactor};
 use rmcp::model::JsonObject;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 use super::bash::{self, tree};
@@ -87,6 +88,8 @@ pub struct Shells {
     undone_turns: Mutex<std::collections::HashSet<String>>,
     list: Mutex<Vec<Arc<Background>>>,
     next: AtomicU64,
+    /// A move request applies to the live wait and sibling Tasks in the same step.
+    foreground: Mutex<ForegroundStep>,
     /// Told when something starts or ends.
     notify: Mutex<Option<Notify>>,
     /// Tests: how late a new command's output collector starts to read.
@@ -1396,7 +1399,78 @@ pub(crate) fn spawn(
     Ok(shell)
 }
 
+pub(crate) enum WaitingFor {
+    Command,
+    Task,
+}
+
+#[derive(Default)]
+struct ForegroundStep {
+    launch: Option<String>,
+    move_tasks: bool,
+    moved: watch::Sender<bool>,
+}
+
+/// Only a live foreground wait can be moved. Dropping the future (Stop, close or a panic)
+/// also removes the offer from the pane.
+pub(crate) struct Foreground<'a> {
+    shells: &'a Shells,
+    signal: Option<watch::Receiver<bool>>,
+}
+
+impl Foreground<'_> {
+    pub(crate) async fn changed(&mut self) -> Result<(), watch::error::RecvError> {
+        self.signal.as_mut().unwrap().wait_for(|moved| *moved).await.map(|_| ())
+    }
+}
+
+impl Drop for Foreground<'_> {
+    fn drop(&mut self) {
+        self.signal.take();
+        self.shells.notify();
+    }
+}
+
 impl Shells {
+    pub(crate) fn foreground(
+        &self,
+        kind: WaitingFor,
+        conversation: Option<&oi_kit_provider_types::conversation::Conversation>,
+    ) -> Foreground<'_> {
+        // The local launch stamp is fresh even if a provider reuses its message ID.
+        let launch = conversation
+            .and_then(|c| c.messages().iter().rfind(|m| m.role == rmcp::model::Role::Assistant))
+            .and_then(crate::news::launch);
+        let mut step = self.foreground.held();
+        if launch.is_none() || step.launch != launch {
+            step.launch = launch;
+            step.move_tasks = false;
+        }
+        // Sibling Tasks already run together. Commands start serially and may depend
+        // on the previous command's result, so each command needs a separate press.
+        let (sender, signal) = watch::channel(matches!(kind, WaitingFor::Task) && step.move_tasks);
+        step.moved = sender;
+        let wait = Foreground { shells: self, signal: Some(signal) };
+        drop(step);
+        self.notify();
+        wait
+    }
+
+    pub(crate) fn can_move_foreground(&self) -> bool {
+        let step = self.foreground.held();
+        step.moved.receiver_count() > 0 && !*step.moved.borrow()
+    }
+
+    pub(crate) fn move_foreground(&self) -> bool {
+        let mut step = self.foreground.held();
+        let moved = *step.moved.borrow();
+        if moved || step.moved.send(true).is_err() {
+            return false;
+        }
+        step.move_tasks = true;
+        true
+    }
+
     pub fn set_notify(&self, notify: Notify) {
         *self.notify.held() = Some(notify);
     }
@@ -2159,11 +2233,11 @@ impl Shells {
         Ok(format!("{STARTED}{id}. Read its output with BashOutput and end it with KillShell.{hear}"))
     }
 
-    /// Takes over a command that reached its time limit in the foreground.
+    /// Takes over a foreground command at its time limit or at the user's request (no timeout).
     pub(crate) fn take_over(
         self: &Arc<Self>,
         shell: &Arc<Background>,
-        waited: Duration,
+        waited: impl Into<Option<Duration>>,
         limit: Duration,
         step: Option<&crate::store::Loaded>,
         cancel: Option<&CancellationToken>,
@@ -2188,10 +2262,13 @@ impl Shells {
             step.reads().read(shell.call(), &id, range.end, false);
         }
         let so_far = if so_far.trim().is_empty() { "(no output yet)".to_owned() } else { so_far };
+        let reason = match waited.into() {
+            Some(timeout) => format!("did not finish in {} seconds and ", timeout.as_secs()),
+            None => String::new(),
+        };
         format!(
-            "{so_far}\n\nThe command did not finish in {} seconds and {MOVED}{id}. It goes on there: do not start it \
+            "{so_far}\n\nThe command {reason}{MOVED}{id}. It goes on there: do not start it \
              again. {WILL_HEAR} BashOutput reads what it writes, KillShell ends it, and it is ended after {}.",
-            waited.as_secs(),
             crate::news::duration(limit)
         )
     }
@@ -2732,7 +2809,7 @@ impl Handler for KillShell {
         "KillShell"
     }
     fn description(&self) -> &'static str {
-        "Ends a background shell and everything it started, by its ID."
+        "Ends a background shell and everything it started, or stops a running Task by background or subagent ID."
     }
     fn schema(&self) -> Value {
         json!({
@@ -2752,7 +2829,7 @@ impl Handler for KillShell {
             return Err("The result waits for a message from the user.".into());
         }
         if shell.is_agent() {
-            return Err("KillShell cannot stop a subagent.".into());
+            return Err("No running Task with this ID can be stopped here.".into());
         }
         if !cx.shells.terminate(&shell) {
             if shell.ending().is_none() {

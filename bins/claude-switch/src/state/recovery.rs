@@ -10,6 +10,11 @@ pub(crate) struct ConfigJob {
 }
 
 impl AppState {
+    pub(crate) fn reviewer_saved(&self) -> bool {
+        !self.config_damaged
+            && self.config.native_agent.card_reviewer == self.config_baseline.native_agent.card_reviewer
+    }
+
     pub fn apply_committed_usage(&mut self, enabled: bool) {
         self.config.show_usage = enabled;
         self.config_baseline.show_usage = enabled;
@@ -94,6 +99,8 @@ impl AppState {
             let (file, damaged) = source.load_config();
             if !damaged {
                 taken.native_agent = file.native_agent;
+            } else {
+                taken.native_agent.card_reviewer = None;
             }
             Ok(taken)
         });
@@ -145,9 +152,34 @@ impl AppState {
         }
     }
 
+    pub(crate) fn endpoint_removal_failed(&mut self, message: String) {
+        self.native_settings_error("The endpoint was not removed", message);
+    }
+
+    pub(crate) fn native_settings_error(&mut self, title: &'static str, message: String) {
+        self.error(title, message);
+        // Settings covers the usual message bar, even at the smallest width.
+        self.info_over_dialog.title = Some(title);
+    }
+
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
         let remote = self.config.remote.clone();
         let endpoints = self.config.native_agent.endpoints.clone();
+        let removed: Vec<_> = self
+            .config_baseline
+            .native_agent
+            .endpoints
+            .iter()
+            .filter(|old| !endpoints.iter().any(|e| e.name == old.name))
+            .map(|old| old.name.clone())
+            .collect();
+        let report = |st: &mut Self, message| {
+            if st.config.native_agent.endpoints.iter().any(|e| removed.contains(&e.name)) {
+                st.endpoint_removal_failed(message);
+            } else {
+                st.error("The settings were not saved", message);
+            }
+        };
         let done = match done {
             Some(done) => done,
             None => Err(Box::new((
@@ -181,7 +213,7 @@ impl AppState {
                     self.sync_worker_accounts();
                 }
                 if let Some(error) = refused {
-                    self.error("The settings were not saved", error.to_string());
+                    report(self, error.to_string());
                 }
                 if edited {
                     self.save_config();
@@ -212,16 +244,34 @@ impl AppState {
                 }
                 if again {
                     if let Some(error) = refused {
-                        self.error("The settings were not saved", error.to_string());
+                        report(self, error.to_string());
                     }
                     if edited {
                         self.save_config();
                     }
                 } else {
-                    self.error("The settings were not saved", error.to_string());
+                    let message = match refused {
+                        Some(later) => format!("{later}\n{error}"),
+                        None => error.to_string(),
+                    };
+                    report(self, message);
+                    // Remove may already have signed out or queued key removal while the
+                    // earlier save ran. Persist a removal that survived the three-way merge
+                    // before exit, without repeating the refused change or looping on I/O.
+                    if edited
+                        && self
+                            .config_baseline
+                            .native_agent
+                            .endpoints
+                            .iter()
+                            .any(|old| !self.config.native_agent.endpoints.iter().any(|e| e.name == old.name))
+                    {
+                        self.save_config();
+                    }
                 }
             }
         }
+        self.sync_card_reviewers();
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
         crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
         self.native_endpoints_changed(&endpoints);
@@ -278,7 +328,7 @@ impl AppState {
         {
             self.error(
                 "Worker accounts were not synced",
-                format!("{error} Use Settings → OpenCode → Sync bridge account settings to retry."),
+                format!("{error} Use Settings › Workers › Sync bridge account settings to retry."),
             );
         }
     }

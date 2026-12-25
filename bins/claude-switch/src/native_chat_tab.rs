@@ -301,37 +301,45 @@ pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<Str
     }
 }
 
-/// The search provider WebSearch uses (M5 L9), with its key from the credential store or its
-/// variable. A key that cannot be read leaves the provider without one: the tool says so when
-/// called, and the tab still opens.
-pub(crate) fn search_provider(
-    source: &crate::source::Source,
-    agent: &claude_switch_core::config::NativeAgent,
-) -> Option<claude_switch_agent::tools::SearchProvider> {
-    use claude_switch_agent::tools::SearchKind as Kind;
+/// The key store is read by the opening worker. Settings updates this snapshot after a save
+/// or removal, including for providers that are only used as fallbacks.
+pub(crate) type SearchKeys = HashMap<String, Option<claude_switch_agent::Secret>>;
+pub(crate) type SearchProviders =
+    (Option<claude_switch_agent::tools::SearchProvider>, Vec<claude_switch_agent::tools::SearchProvider>);
+
+fn load_search_keys(source: &crate::source::Source, agent: &claude_switch_core::config::NativeAgent) -> SearchKeys {
+    let crate::source::Source::Real(roots) = source else { return SearchKeys::new() };
+    agent
+        .search
+        .iter()
+        .filter(|p| p.kind != claude_switch_core::config::SearchKind::SearXng)
+        .map(|p| {
+            let name = claude_switch_core::config::search_secret(&p.name);
+            let key = claude_switch_core::secret::read_unbound(roots, &name).ok().flatten();
+            (name, key.map(claude_switch_agent::Secret::new))
+        })
+        .collect()
+}
+
+fn search_providers(agent: &claude_switch_core::config::NativeAgent, keys: &SearchKeys) -> SearchProviders {
+    use claude_switch_agent::tools::{SearchKind as Kind, SearchProvider};
     use claude_switch_core::config::SearchKind;
-    let p = agent.search_provider()?;
-    let key = match (&p.key_env, source) {
-        (Some(var), _) => std::env::var(var).ok(),
-        (None, crate::source::Source::Real(roots)) => {
-            claude_switch_core::secret::read_unbound(roots, &claude_switch_core::config::search_secret(&p.name))
-                .ok()
-                .flatten()
-        }
-        (None, crate::source::Source::Demo) => None,
+    let resolve = |p: &claude_switch_core::config::SearchProvider| {
+        let kind = match p.kind {
+            SearchKind::SearXng => Kind::SearXng,
+            SearchKind::Brave => Kind::Brave,
+            SearchKind::Tavily => Kind::Tavily,
+            SearchKind::Exa => Kind::Exa,
+        };
+        let key = match &p.key_env {
+            Some(var) => std::env::var(var).ok().map(claude_switch_agent::Secret::new),
+            None => keys.get(&claude_switch_core::config::search_secret(&p.name)).cloned().flatten(),
+        };
+        SearchProvider { name: p.name.clone(), kind, base_url: p.base_url.clone(), key }
     };
-    let kind = match p.kind {
-        SearchKind::SearXng => Kind::SearXng,
-        SearchKind::Brave => Kind::Brave,
-        SearchKind::Tavily => Kind::Tavily,
-        SearchKind::Exa => Kind::Exa,
-    };
-    Some(claude_switch_agent::tools::SearchProvider {
-        name: p.name.clone(),
-        kind,
-        base_url: p.base_url.clone(),
-        key: key.map(claude_switch_agent::Secret::new),
-    })
+    let Some(primary) = agent.search_provider() else { return (None, Vec::new()) };
+    let more = agent.search.iter().filter(|p| p.name != primary.name).map(resolve).collect();
+    (Some(resolve(primary)), more)
 }
 
 /// The agent's settings for `e` and `model` with its credentials: the key, or the ChatGPT
@@ -355,7 +363,7 @@ fn window_config(
 ) -> Result<claude_switch_agent::Config, String> {
     config_with(source, e, model, effort, |_, e| {
         crate::chatgpt_login::cached(&e.name)?
-            .ok_or_else(|| "Sign in to ChatGPT in Settings › Native agent first.".into())
+            .ok_or_else(|| "Sign in to ChatGPT in Settings › Native tabs › Models first.".into())
     })
 }
 
@@ -388,7 +396,7 @@ fn check_endpoint_address(e: &Endpoint) -> Result<(), String> {
         let origin = claude_switch_agent::providers::origin;
         if origin(&address) != origin(&e.base_url) {
             return Err(format!(
-                "{} was added for {}, and its address is now {address}. Remove it in Settings › Native agent and add \
+                "{} was added for {}, and its address is now {address}. Remove it in Settings › Native tabs › Models and add \
                  it again.",
                 e.name, e.base_url
             ));
@@ -415,6 +423,10 @@ pub(crate) fn agent_config(e: &Endpoint, key: String, model: &str) -> claude_swi
     agent_config_at(e, key, model, None)
 }
 
+fn model_images(endpoint: &Endpoint) -> HashMap<String, bool> {
+    endpoint.models.iter().filter_map(|m| Some((m.id.clone(), m.image_input?))).collect()
+}
+
 /// [`agent_config`] at an effort level picked in the model picker.
 pub(crate) fn agent_config_at(
     e: &Endpoint,
@@ -436,6 +448,7 @@ pub(crate) fn agent_config_at(
     c.endpoint_id = Some(e.identity_fingerprint());
     c.context_window = claude_switch_agent::providers::model_window(None, e, model);
     // A subagent may run on another model of the same endpoint (E10).
+    c.model_images = model_images(e);
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).collect();
     c.subagent_windows = claude_switch_agent::providers::other_model_windows(None, e, model);
     c.subagent_efforts = e.efforts();
@@ -457,9 +470,32 @@ pub(crate) fn keeps_cache(e: &Endpoint) -> bool {
     e.provider.as_ref().map_or_else(|| e.caches_between_turns(), marks)
 }
 
+/// Keep the original list for saved identities. Picks only use endpoints whose
+/// last credential check has not confirmed a sign-out.
+pub(crate) fn available_endpoints(endpoints: &[Endpoint]) -> impl Iterator<Item = &Endpoint> {
+    endpoints.iter().filter(|e| !model_refresh::signed_out(e))
+}
+
+/// Prefer the old chat's model where it is still available, otherwise offer every usable model.
+pub(crate) fn endpoint_choices(endpoints: &[Endpoint], preferred_model: Option<&str>) -> Vec<(String, String)> {
+    let mut matching: Vec<(String, String)> = Vec::new();
+    if let Some(m) = preferred_model {
+        for e in available_endpoints(endpoints) {
+            if e.models.iter().any(|x| x.id == m) {
+                matching.push((e.name.clone(), m.to_owned()));
+            }
+        }
+    }
+    if !matching.is_empty() {
+        return matching;
+    }
+    available_endpoints(endpoints).flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
+}
+
 /// The endpoint and model a new tab uses: the first endpoint that has a model read.
 fn default_model(st: &AppState) -> Option<(String, String)> {
-    st.config.native_agent.endpoints.iter().find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone())))
+    available_endpoints(&st.config.native_agent.endpoints)
+        .find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone())))
 }
 
 impl AppState {
@@ -525,6 +561,7 @@ impl AppState {
                     rules.add_web_domain(&r.pattern);
                 }
                 NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WebResearch => rules.web_research |= r.pattern == "*",
                 NativeRuleKind::WriteFolder => {
                     rules.add_saved_folder(Path::new(&r.pattern));
                 }
@@ -551,6 +588,7 @@ impl AppState {
                 .filter_map(|site| claude_switch_agent::sandbox::allowlist::validate_site_entry(site).ok())
                 .collect();
         }
+        rules.card_reviewer = native_agent.card_reviewer_for(&native.endpoint);
         rules.approved_repositories = private_folders.first().map(|dir| dir.join("approved-git-repositories.json"));
         (rules, uncertain)
     }
@@ -565,7 +603,11 @@ impl AppState {
         native: &NativeTab,
     ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
         let private = self.native_private_folders();
-        Self::build_native_rules_from(&self.config.native_agent, folder, native, &private)
+        let (mut rules, uncertain) = Self::build_native_rules_from(&self.config.native_agent, folder, native, &private);
+        if !self.reviewer_saved() {
+            rules.card_reviewer = None;
+        }
+        (rules, uncertain)
     }
 
     #[cfg(test)]
@@ -605,7 +647,7 @@ impl AppState {
         self.warn(
             "Switched off uncertain saved command rules",
             format!(
-                "Switched off saved command rule(s) that were too broad to enforce automatically: {}. Review or remove them in Settings › Native agent.",
+                "Switched off saved command rule(s) that were too broad to enforce automatically: {}. Review or remove them in Settings › Native tabs › Permissions.",
                 newly_disabled.join(", ")
             ),
         );
@@ -643,6 +685,7 @@ impl AppState {
                     rules.add_web_domain(&r.pattern);
                 }
                 NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WebResearch => rules.web_research |= r.pattern == "*",
                 NativeRuleKind::WriteFolder => {
                     rules.add_saved_folder(Path::new(&r.pattern));
                 }
@@ -739,6 +782,19 @@ impl AppState {
         }
     }
 
+    /// A review preference cannot grant a tool permission or settle a waiting card.
+    pub(crate) fn sync_card_reviewers(&self) {
+        let agent = &self.config.native_agent;
+        for live in self.native_lives.values() {
+            let reviewer = live
+                .endpoint
+                .as_ref()
+                .and_then(|opened| agent.endpoints.iter().find(|current| opened.fits(current)))
+                .and_then(|e| agent.card_reviewer_for(&e.name));
+            live.rules.set_card_reviewer(if self.reviewer_saved() { reviewer } else { None });
+        }
+    }
+
     /// Gives every open native tab its rules again, after `from` changed them. Cards that came back
     /// with a conversation are released only in the tab the user changed them in, and only where
     /// that is what allows them (`Session::rules_changed_by_user`): another tab may be out of sight.
@@ -824,45 +880,73 @@ impl AppState {
         (specs, waiting)
     }
 
-    /// Resolves the active WebSearch provider using a cached credential read when the active
-    /// provider name and `key_env` have not changed, avoiding repeated UI-thread credential reads.
-    fn search_provider_cached(&mut self) -> Option<claude_switch_agent::tools::SearchProvider> {
-        use claude_switch_agent::tools::SearchKind as Kind;
-        use claude_switch_core::config::SearchKind;
-        let p = self.config.native_agent.search_provider()?.clone();
-        let key = match &self.search_key_cache {
-            Some((name, key_env, cached)) if *name == p.name && *key_env == p.key_env => cached.clone(),
-            _ => {
-                let loaded = match (&p.key_env, &self.source) {
-                    (Some(var), _) => std::env::var(var).ok(),
-                    (None, crate::source::Source::Real(roots)) => claude_switch_core::secret::read_unbound(
-                        roots,
-                        &claude_switch_core::config::search_secret(&p.name),
-                    )
-                    .ok()
-                    .flatten(),
-                    (None, crate::source::Source::Demo) => None,
-                };
-                self.search_key_cache = Some((p.name.clone(), p.key_env.clone(), loaded.clone()));
-                loaded
-            }
-        };
-        let kind = match p.kind {
-            SearchKind::SearXng => Kind::SearXng,
-            SearchKind::Brave => Kind::Brave,
-            SearchKind::Tavily => Kind::Tavily,
-            SearchKind::Exa => Kind::Exa,
-        };
-        Some(claude_switch_agent::tools::SearchProvider {
-            name: p.name,
-            kind,
-            base_url: p.base_url,
-            key: key.map(claude_switch_agent::Secret::new),
-        })
+    fn search_providers_cached(&mut self) -> SearchProviders {
+        if self.config.native_agent.search.is_empty() {
+            return (None, Vec::new());
+        }
+        let keys = self.search_key_cache.get_or_insert_default();
+        // Direct opens and handovers bypass the regular opening worker. Read missing
+        // credentials once, without delaying the window or re-reading edited keys.
+        if self.search_key_job.is_none()
+            && !self.source.is_demo()
+            && self.config.native_agent.search.iter().any(|p| {
+                p.kind != claude_switch_core::config::SearchKind::SearXng
+                    && p.key_env.is_none()
+                    && !keys.contains_key(&claude_switch_core::config::search_secret(&p.name))
+            })
+        {
+            let source = self.source.clone();
+            let agent = self.config.native_agent.clone();
+            let wake = self.opencode_chat_wake();
+            self.search_key_job = Job::start(move || wake(), move |_, _| load_search_keys(&source, &agent)).ok();
+        }
+        search_providers(&self.config.native_agent, self.search_key_cache.get_or_insert_default())
     }
 
-    pub(crate) fn invalidate_search_key_cache(&mut self) {
-        self.search_key_cache = None;
+    fn merge_search_keys(&mut self, keys: SearchKeys) {
+        // A replacement or removal made in Settings while reading takes precedence.
+        let cache = self.search_key_cache.get_or_insert_default();
+        for (name, key) in keys {
+            cache.entry(name).or_insert(key);
+        }
+        self.sync_native_search();
+    }
+
+    fn take_search_keys(&mut self) {
+        let Some(job) = &self.search_key_job else { return };
+        match crate::state::poll_job(job) {
+            crate::state::PollJob::Pending => {}
+            crate::state::PollJob::Panicked => self.search_key_job = None,
+            crate::state::PollJob::Done(keys) => {
+                self.search_key_job = None;
+                self.merge_search_keys(keys);
+            }
+        }
+    }
+
+    pub(crate) fn search_key_changed(&mut self, name: &str, value: Option<&str>) {
+        for p in &self.config.native_agent.search {
+            let secret = claude_switch_core::config::search_secret(&p.name);
+            if claude_switch_core::secret::same_entry(&secret, name) {
+                self.search_key_cache
+                    .get_or_insert_default()
+                    .insert(secret, value.map(claude_switch_agent::Secret::new));
+            }
+        }
+    }
+
+    /// A removed provider's key is gone from the store. The provider is no longer in the settings,
+    /// so [`Self::search_key_changed`] would not find it, and one added under the same name would
+    /// be given the old key.
+    pub(crate) fn search_key_gone(&mut self, name: &str) {
+        let cache = self.search_key_cache.get_or_insert_default();
+        for (secret, key) in cache.iter_mut() {
+            if claude_switch_core::secret::same_entry(secret, name) {
+                *key = None;
+            }
+        }
+        // A read under way that began before the removal must not bring it back.
+        cache.entry(name.to_owned()).or_insert(None);
     }
 
     /// Applies changed MCP settings to every open or opening native tab from its next request
@@ -894,11 +978,12 @@ impl AppState {
         if self.native_lives.is_empty() {
             return;
         }
-        let search = self.search_provider_cached();
+        let search = self.search_providers_cached();
         let mut woke = false;
         for live in self.native_lives.values() {
-            if live.meter.update_search(search.clone()) {
-                woke = true;
+            woke |= live.meter.update_search(search.clone());
+            if self.search_key_job.is_none() {
+                woke |= live.meter.search_loading.swap(false, std::sync::atomic::Ordering::AcqRel);
             }
         }
         if woke {
@@ -1094,7 +1179,7 @@ impl AppState {
     /// provider, effort levels are the variants.
     pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
         let mut out = Vec::new();
-        for e in &self.config.native_agent.endpoints {
+        for e in available_endpoints(&self.config.native_agent.endpoints) {
             let mut plain = agent_config_at(e, String::new(), "", None);
             let catalogue = plain.catalogue().to_owned();
             let custom = plain.provider.is_none();
@@ -1110,7 +1195,7 @@ impl AppState {
                         name: m.id.clone(),
                         variants: m.efforts.clone(),
                         default_variant,
-                        images: None,
+                        images: m.image_input,
                     },
                 ));
             }
@@ -1163,12 +1248,28 @@ impl AppState {
                 }
                 continue;
             }
+            // Leave the choice, drafts and writer on the old pane. On wake every
+            // admission check above runs again before the destination is used.
+            if let Some(file) = live.meter.session().and_then(|s| s.history_file())
+                && !file.prepare_reopen(self.opencode_chat_wake())
+            {
+                continue;
+            }
             if let Some(m) = choice.take() {
                 due.push((*id, m));
             }
         }
         for (id, m) in due {
-            if let Err(why) = self.switch_native_model(id, m) {
+            if let Err(why) = self.switch_native_model(id, m.clone()) {
+                if let Some(live) = self.native_lives.get(&id)
+                    && live.meter.session().and_then(|s| s.history_file()).is_some_and(|f| f.replay_changed())
+                {
+                    // The old writer saved a late result. Re-enter through the
+                    // normal idle, credential and destination checks on wake.
+                    *live.meter.switch.lock().unwrap() = Some(m);
+                    self.opencode_chat_wake()();
+                    continue;
+                }
                 if let Some(live) = self.native_lives.get(&id) {
                     live.meter.switch_key.lock().unwrap().take();
                 }
@@ -1216,10 +1317,19 @@ impl AppState {
             return Err("The demo keeps one model.".into());
         }
         let endpoint = self.endpoint(&m.provider)?;
-        if !mcp_only && !endpoint.models.iter().any(|x| x.id == m.id) {
+        let session = self.native_session(id).ok_or("The tab is still getting ready.")?;
+        // Re-authentication can precede the model list refresh. Preserve the
+        // existing choice and its schedule even when the model is unlisted.
+        let rebind = endpoint.chatgpt
+            && session.chatgpt_sign_in_ended()
+            && self
+                .tabs
+                .get(id)
+                .and_then(|t| t.native.as_ref())
+                .is_some_and(|n| n.endpoint == m.provider && n.model == m.id && n.effort == m.variant);
+        if !mcp_only && !rebind && !endpoint.models.iter().any(|x| x.id == m.id) {
             return Err(format!("{} has no model {} now.", endpoint.name, m.id));
         }
-        let session = self.native_session(id).ok_or("The tab is still getting ready.")?;
         // Leave the writer and pane in place until the new endpoint passes
         // validation. Re-enter through the normal idle and checkpoint gates.
         let wake = self.opencode_chat_wake();
@@ -1267,7 +1377,7 @@ impl AppState {
         let carried_cost =
             tab.opencode_chat.as_ref().and_then(|old| old.attention_status()).map(|s| s.panels.context.clone());
         let native = NativeTab {
-            scheduled: if mcp_only { old.scheduled.clone() } else { None },
+            scheduled: if mcp_only || rebind { old.scheduled.clone() } else { None },
             endpoint: endpoint.name.clone(),
             model: m.id.clone(),
             effort: m.variant.clone(),
@@ -1427,12 +1537,20 @@ impl AppState {
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
         self.native_lives.insert(id, live);
+        self.refresh_tab_addresses();
         if recheck_wake && let Some(session) = next_session {
             session.recheck_wake();
         }
         self.autosave_soon(Instant::now());
         self.opencode_chat_wake()();
         Ok(())
+    }
+
+    fn refresh_tab_addresses(&self) {
+        let open: Vec<_> = self.native_lives.iter().map(|(&id, live)| (id, Arc::downgrade(&live.meter))).collect();
+        for (&id, live) in &self.native_lives {
+            live.meter.peers.lock().unwrap().refresh(id, &open);
+        }
     }
 
     pub(crate) fn native_session(&self, id: u64) -> Option<Arc<claude_switch_agent::Session>> {
@@ -1473,6 +1591,7 @@ impl AppState {
         {
             self.close_native_session_handle(session);
         }
+        self.refresh_tab_addresses();
     }
 
     /// Closes every open native tab's session on app exit or update restart, cancelling in-flight
@@ -1496,6 +1615,7 @@ impl AppState {
         let session = {
             let mut switch = live.meter.switch.lock().unwrap();
             *switch = None;
+            *live.meter.picked_sign_in.lock().unwrap() = Default::default();
             live.meter.switch_key.lock().unwrap().take();
             live.meter.session()
         };
@@ -1835,7 +1955,7 @@ impl AppState {
             Some(saved) => saved,
             None => {
                 let (endpoint, model) =
-                    default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?;
+                    default_model(self).ok_or("No endpoint of Settings › Native tabs › Models has a model read.")?;
                 NativeTab {
                     scheduled: None,
                     session: crate::opencode_chat::new_session_id(),
@@ -1913,6 +2033,7 @@ impl AppState {
             }
         }
         self.native_lives.insert(id, live);
+        self.refresh_tab_addresses();
         Ok(id)
     }
 
@@ -1931,7 +2052,7 @@ impl AppState {
     ) -> Result<u64, String> {
         let (endpoint, model) = match target {
             Some(pair) => pair,
-            None => default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?,
+            None => default_model(self).ok_or("No endpoint of Settings › Native tabs › Models has a model read.")?,
         };
         let new_id = crate::opencode_chat::new_session_id();
         let effective_cwd = self.effective_native_folder(&session.id, &session.cwd);
@@ -2302,6 +2423,7 @@ pub(crate) enum NativeOpenIssue {
 }
 
 struct NativeOpenReady {
+    search_keys: SearchKeys,
     resolved: ResolvedNativeOpen,
     session: claude_switch_agent::Session,
     endpoint: Endpoint,
@@ -2634,28 +2756,15 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
                 history: loaded_history,
             });
         }
-        return Err(NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into()));
+        return Err(NativeOpenIssue::Refused(
+            "No endpoint of Settings › Native tabs › Models has a model read.".into(),
+        ));
     }
 
-    let all_candidates = |preferred_model: Option<&str>| -> Vec<(String, String)> {
-        let mut matching: Vec<(String, String)> = Vec::new();
-        if let Some(m) = preferred_model {
-            for e in endpoints {
-                if e.models.iter().any(|x| x.id == m) {
-                    matching.push((e.name.clone(), m.to_owned()));
-                }
-            }
-        }
-        if !matching.is_empty() {
-            return matching;
-        }
-        endpoints.iter().flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
-    };
-
     let ask = |reason: String, preferred: Option<&str>| -> NativeOpenIssue {
-        let candidates = all_candidates(preferred);
+        let candidates = endpoint_choices(endpoints, preferred);
         if candidates.is_empty() {
-            NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into())
+            NativeOpenIssue::Refused("No endpoint of Settings › Native tabs › Models has a model read.".into())
         } else {
             NativeOpenIssue::AskEndpoint {
                 reason,
@@ -2755,7 +2864,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
 
     if let Some(m) = model.as_deref() {
         let matching: Vec<_> = endpoints.iter().filter(|e| e.models.iter().any(|x| x.id == m)).collect();
-        if matching.len() == 1 {
+        if matching.len() == 1 && !model_refresh::signed_out(matching[0]) {
             return Ok(ResolvedNativeOpen {
                 file: exact_file,
                 stamp,
@@ -2771,12 +2880,12 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
                 "Multiple endpoints offer \u{201c}{m}\u{201d} and this history has no recorded endpoint. Choose one:"
             )
         } else {
-            format!("No configured endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
+            format!("No available endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
         };
         return Err(ask(reason, Some(m)));
     }
     let with_models: Vec<_> = endpoints.iter().filter(|e| !e.models.is_empty()).collect();
-    if with_models.len() == 1 {
+    if with_models.len() == 1 && !model_refresh::signed_out(with_models[0]) {
         return Ok(ResolvedNativeOpen {
             file: exact_file,
             stamp,
@@ -2788,7 +2897,9 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
         });
     }
     if with_models.is_empty() {
-        return Err(NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into()));
+        return Err(NativeOpenIssue::Refused(
+            "No endpoint of Settings › Native tabs › Models has a model read.".into(),
+        ));
     }
     Err(ask("This history has no recorded endpoint. Choose an endpoint:".into(), None))
 }
@@ -3252,7 +3363,10 @@ impl AppState {
             demo_meta: None,
             verify_recorded_endpoint,
         };
-        let native_agent_cfg = self.config.native_agent.clone();
+        let mut native_agent_cfg = self.config.native_agent.clone();
+        if !self.reviewer_saved() {
+            native_agent_cfg.card_reviewer = None;
+        }
         let prompt_suggestions_pref = self.config.chat.prompt_suggestions;
         let global_instructions = crate::dialogs::native_global(&self.config.native_instructions);
         let env_remove = self.native_env_remove();
@@ -3298,7 +3412,7 @@ impl AppState {
             let Some(endpoint) = native_agent_cfg.endpoints.iter().find(|e| e.name == resolved.endpoint).cloned()
             else {
                 return NativeOpenWorkerResult::Refused(format!(
-                    "The endpoint {} is no longer in Settings › Native agent.",
+                    "The endpoint {} is no longer in Settings › Native tabs › Models.",
                     resolved.endpoint
                 ));
             };
@@ -3333,6 +3447,7 @@ impl AppState {
                 }
             };
             config.context_window = effective_window_from(&native_agent_cfg, &endpoint, &nat.model);
+            config.subagent_limit = native_agent_cfg.new_chat_subagent_limit();
             config.subagent_windows = subagent_windows(&native_agent_cfg, &endpoint, &nat.model);
             config.cwd = resolved.folder.clone();
             let (built_rules, uncertain_rules) =
@@ -3358,7 +3473,8 @@ impl AppState {
             let mcp_grant_folders = native_agent_cfg.preload_mcp_grant_folders();
             let (run, _) = native_agent_cfg.mcp_for_preloaded(folder_id.as_deref(), &project_mcp, &mcp_grant_folders);
             config.mcp_servers = Self::mcp_specs_from(&native_agent_cfg.mcp, run);
-            config.search = search_provider(&source, &native_agent_cfg);
+            let search_keys = load_search_keys(&source, &native_agent_cfg);
+            (config.search, config.search_more) = search_providers(&native_agent_cfg, &search_keys);
 
             let opened =
                 ModelRef { provider: endpoint.name.clone(), id: nat.model.clone(), variant: nat.effort.clone() };
@@ -3414,6 +3530,7 @@ impl AppState {
             }
             *meter.limit.lock().unwrap() = limits;
             NativeOpenWorkerResult::Ready(Box::new(NativeOpenReady {
+                search_keys,
                 resolved,
                 session,
                 endpoint,
@@ -3624,6 +3741,7 @@ impl AppState {
         match result {
             NativeOpenWorkerResult::Ready(ready) => {
                 let NativeOpenReady {
+                    search_keys,
                     resolved,
                     session,
                     endpoint,
@@ -3639,6 +3757,7 @@ impl AppState {
                     session.close();
                     return;
                 }
+                self.merge_search_keys(search_keys);
                 self.note_disabled_uncertain_rules(&resolved.folder, uncertain_rules);
                 let opening = self.opening_mode(&session_id, template.as_ref(), restore_entry.as_deref());
                 let known = opening.known;
@@ -3796,6 +3915,7 @@ impl AppState {
                     tab.attention.restore_requests(native_requests);
                 }
                 self.native_lives.insert(tab_id, live);
+                self.refresh_tab_addresses();
                 // The rules, too, are current already (reconcile_native_session_before_publish).
                 if !known {
                     self.owe_open_notice();
@@ -4270,19 +4390,28 @@ impl AppState {
                     ..Default::default()
                 })
             })
-            .ok_or_else(|| format!("The endpoint {name} is no longer in Settings › Native agent."))
+            .ok_or_else(|| format!("The endpoint {name} is no longer in Settings › Native tabs › Models."))
     }
 
     /// The endpoint a tab opened on, as Settings has it now; an error when it is gone or another
     /// one stands in its place ([`Endpoint::fits`]).
     fn bound_endpoint(&self, live: &Live) -> Result<&Endpoint, String> {
         let opened = live.endpoint.as_ref().ok_or(crate::native_chat::ENDPOINT_CHANGED)?;
-        self.config
+        let endpoint = self
+            .config
             .native_agent
             .endpoints
             .iter()
             .find(|e| e.fits(opened))
-            .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
+            .ok_or(crate::native_chat::ENDPOINT_CHANGED)?;
+        if endpoint.chatgpt
+            && let Some(session) = live.meter.session()
+            && session.chatgpt_sign_in_ended()
+            && !crate::chatgpt_login::cached(&endpoint.name)?.is_some_and(|next| session.same_chatgpt_account(&next))
+        {
+            return Err("Choose a model in this tab to use the new ChatGPT sign-in.".into());
+        }
+        Ok(endpoint)
     }
 
     pub(crate) fn native_key_saved(&mut self, name: &str, origin: &str, key: &str) {
@@ -4437,7 +4566,21 @@ impl AppState {
         } else {
             window_config(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
+        // The account can change again while the tab waits for idle or its history checkpoint.
+        // Check the *actual* destination credential before handing over the history writer.
+        if let Some(old) = previous
+            && old.chatgpt_sign_in_ended()
+            && let Some(next) = &config.signed
+            && !old.same_chatgpt_account(next)
+            && !self
+                .live_of(old)
+                .and_then(|live| live.meter.picked_sign_in.lock().unwrap().upgrade())
+                .is_some_and(|picked| Arc::ptr_eq(&picked, next))
+        {
+            return Err("Choose a model in this tab to use the new ChatGPT sign-in.".into());
+        }
         config.context_window = self.effective_window_for(&endpoint, &native.model);
+        config.subagent_limit = self.config.native_agent.new_chat_subagent_limit();
         config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, &native.model);
         config.cwd = folder.to_path_buf();
         #[cfg(test)]
@@ -4465,12 +4608,13 @@ impl AppState {
         self.import_native_mcp();
         let (mcp_servers, waiting) = self.native_mcp_for(folder);
         config.mcp_servers = mcp_servers;
-        config.search = search_provider(&self.source, &self.config.native_agent);
+        (config.search, config.search_more) = self.search_providers_cached();
         let wake = self.opencode_chat_wake();
         let opened =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let choices = &self.config.native_agent.endpoints;
         let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, opened, choices));
+        meter.search_loading.store(self.search_key_job.is_some(), std::sync::atomic::Ordering::Release);
         meter.prompt_suggestions.store(self.config.chat.prompt_suggestions, std::sync::atomic::Ordering::Relaxed);
         let session_wake: claude_switch_agent::Wake = wake.clone();
         // Summaries between model calls come from the tab's writer in Settings, read when due.
@@ -4666,6 +4810,13 @@ impl AppState {
             Item::new(NATIVE_COMPACT, "Compact this conversation").enabled(ready && !writing && !self.source.is_demo()),
             Item::new(NATIVE_HANDOVER, "Hand over to a new session")
                 .enabled(ready && !writing && !self.source.is_demo()),
+            Item::new(NATIVE_COPY, "Open a copy").enabled(
+                !writing
+                    && self.compact.copy_job.is_none()
+                    && native.is_some_and(|n| {
+                        self.by_id.get(&n.session).and_then(|&i| self.sessions.get(i)).is_some_and(|s| s.is_native())
+                    }),
+            ),
             Item::new(NATIVE_MOVE_FOLDER, "Continue in another folder…").enabled(ready && folder.is_some() && !writing),
             Item::new(crate::tabcontrols::OPEN_FOLDER, "Open working folder")
                 .enabled(self.tab_folder(id).is_some())
@@ -5728,6 +5879,7 @@ impl AppState {
     /// once, or compacted in place, when the context passes it or the model says the conversation
     /// is full.
     pub(crate) fn check_native_points(&mut self, now: Instant) {
+        self.take_search_keys();
         self.take_native_open_jobs(now);
         self.apply_native_window_edits(now);
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));
@@ -5919,12 +6071,21 @@ impl AppState {
             .min()
     }
 
+    fn sync_native_images(&self, id: u64) {
+        let Some(live) = self.native_lives.get(&id) else { return };
+        let Some(opened) = live.endpoint.as_ref() else { return };
+        if let Some(current) = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)) {
+            live.meter.update_model_images(model_images(current));
+        }
+    }
+
     /// Pushes the live config's model list and refresh note into one open native tab.
     pub(crate) fn sync_native_tab_models(&mut self, tab_id: u64) -> bool {
         if !self.tabs.get(tab_id).is_some_and(|t| t.is_native()) {
             return false;
         }
         let models = self.native_models();
+        self.sync_native_images(tab_id);
         let note = self.native_model_refresh_note();
         self.tabs
             .get_mut(tab_id)
@@ -5934,6 +6095,11 @@ impl AppState {
 
     /// Pushes the live config's model list and refresh note into every open native tab.
     pub(crate) fn sync_open_native_models(&mut self) -> bool {
+        // Account updates arrive here. Never retry a refused reopen on each frame.
+        for (&id, live) in &self.native_lives {
+            self.sync_native_images(id);
+            self.queue_chatgpt_rebind(id, live);
+        }
         let models = self.native_models();
         let note = self.native_model_refresh_note();
         let mut changed = false;
@@ -5953,6 +6119,7 @@ impl AppState {
     /// one whose wait grew longer gets a later deadline for the window's next timer.
     pub(crate) fn native_endpoints_changed(&mut self, before: &[Endpoint]) {
         if self.config.native_agent.endpoints != before {
+            self.sync_card_reviewers();
             if self.config.native_agent.prune_learned_windows() && !self.config_damaged {
                 self.save_config();
             }
@@ -6004,6 +6171,9 @@ impl AppState {
         mcp_grant_folders: &std::collections::HashMap<String, Option<String>>,
     ) -> (Option<u64>, Vec<(String, String, String)>) {
         let current_ep = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)).cloned();
+        if let Some(current) = &current_ep {
+            meter.update_model_images(model_images(current));
+        }
         if current_ep.is_none() && !self.source.is_demo() {
             meter.endpoint_changed.store(true, std::sync::atomic::Ordering::Release);
             session.selection_invalid(true);
@@ -6015,8 +6185,10 @@ impl AppState {
         *meter.window_override.lock().unwrap() = Some(window);
         let (mcp_specs, waiting_mcp) = self.native_mcp_for_preloaded(folder_key, project_mcp, mcp_grant_folders);
         session.update_mcp(mcp_specs);
-        let search = self.search_provider_cached();
-        session.update_search(search);
+        let search = self.search_providers_cached();
+        session.set_search_providers(search.0.clone(), search.1.clone());
+        // Replace any partial update queued before the opening worker returned the saved keys.
+        meter.update_search(search);
         meter.prompt_suggestions.store(self.config.chat.prompt_suggestions, std::sync::atomic::Ordering::Relaxed);
         let (built_rules, uncertain_rules) = self.native_rules_checked(folder, native);
         self.note_disabled_uncertain_rules(folder, uncertain_rules);
@@ -6202,6 +6374,7 @@ fn wait_in_background(bridge: &mut claude_switch_agent::mcp::ServerSpec) {
 /// "Hand over to a new session" in a native tab's menu.
 pub(crate) const NATIVE_HANDOVER: u32 = 100_030;
 /// "Compact this conversation" in a native tab's menu.
+pub(crate) const NATIVE_COPY: u32 = 100_062;
 pub(crate) const NATIVE_COMPACT: u32 = 100_032;
 pub(crate) const NATIVE_ALL_TOOLS: u32 = 100_039;
 /// The tab's modes ([`NativeMode`]); `NATIVE_AUTO` is Sandbox.
@@ -6312,5 +6485,37 @@ fn past(point: HardPoint, tokens: u64, window: Option<u64>) -> bool {
 
 #[cfg(test)]
 mod random_tests;
+
+#[cfg(test)]
+pub(crate) fn signed_out_first() -> Vec<Endpoint> {
+    let scratch = crate::testing::Scratch::created("signed-out-choices");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+    let name = keys.endpoint("plan");
+    assert!(crate::chatgpt_login::read(&roots, &name).unwrap().is_none());
+    let model = |id: &str| vec![claude_switch_core::config::NativeModel { id: id.into(), ..Default::default() }];
+    vec![
+        Endpoint { name, chatgpt: true, models: model("plan-model"), ..Default::default() },
+        Endpoint { name: "gateway".into(), models: model("local"), ..Default::default() },
+    ]
+}
+
+#[test]
+fn signed_out_plan_cannot_be_the_new_tab_default() {
+    let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = signed_out_first();
+    assert_eq!(default_model(&st), Some(("gateway".into(), "local".into())));
+    st.config.native_agent.endpoints.pop();
+    assert_eq!(default_model(&st), None);
+}
+
+#[test]
+fn signed_out_plan_is_not_offered_for_an_old_chat() {
+    let endpoints = signed_out_first();
+    for preferred in [Some("plan-model"), None] {
+        assert_eq!(endpoint_choices(&endpoints, preferred), [("gateway".into(), "local".into())]);
+    }
+}
+
 #[cfg(test)]
 mod tests;

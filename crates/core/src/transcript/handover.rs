@@ -724,7 +724,7 @@ fn record(steps: &mut Steps, unread: &mut Notices, notices: bool, at: u64, kind:
                         "Read" => "Read",
                         "Bash" | "PowerShell" => "Shell",
                         "Grep" | "Glob" => "Search",
-                        "WebFetch" | "WebSearch" => "Web",
+                        "WebFetch" | "WebSearch" | "WebResearch" => "Web",
                         name if delegates(name) => "Delegate",
                         _ => "Other",
                     };

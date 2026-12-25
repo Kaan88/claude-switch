@@ -1,6 +1,6 @@
 //! Settings › Claude Code › Status: what `/status` and `/stats` show that can be read from the
-//! account's files without running Claude Code (`claude_switch_core::cc_status`). Usage has its
-//! own page; this one links to it. Read when the page opens and when another account is chosen.
+//! account's files without running Claude Code (`claude_switch_core::cc_status`). This page links
+//! to plan usage in General. Read when the page opens and when another account is chosen.
 use super::{AppState, Dialog, Row};
 use claude_switch_core::cc_status::{self, MODEL_SESSIONS, SignIn, Stats, Status};
 use mdshared_ui::settings::Value;
@@ -149,7 +149,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         }
     }
     rows.push(Row::header("Usage"));
-    rows.push(Row::action(OPEN_USAGE, "Plan usage is on the Usage page", "Open"));
+    rows.push(Row::action(OPEN_USAGE, "Plan usage is in General", "Open"));
     rows
 }
 
