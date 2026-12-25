@@ -806,7 +806,7 @@ fn choices_changed(st: &AppState, id: u32, current: &[String]) -> bool {
         .form
         .rows()
         .iter()
-        .any(|row| matches!(row, Row::Choice{id:row_id,options,..} if *row_id==id && options==current))
+        .any(|row| matches!(row, Row::Choice { id: row_id, options, .. } if *row_id == id && options == current))
 }
 
 /// What a settings form's event gave.

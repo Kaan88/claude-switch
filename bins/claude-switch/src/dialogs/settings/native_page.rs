@@ -301,19 +301,15 @@ fn reviewers(st: &AppState) -> Vec<(String, String)> {
     crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None)
 }
 
-fn reviewer_choices(st: &AppState, models: &[(String, String)]) -> (Vec<String>, usize) {
+fn reviewer_choices(st: &AppState, models: &[(String, String)]) -> Vec<String> {
     let mut labels = vec!["Tab’s model".to_owned()];
     labels.extend(models.iter().map(|(e, m)| format!("{e} · {m}")));
-    let selected = st.config.native_agent.goal_reviewer.as_ref().map_or(0, |r| {
-        models.iter().position(|x| x == r).map_or_else(
-            || {
-                labels.push(format!("{} · {} (unavailable)", r.0, r.1));
-                labels.len() - 1
-            },
-            |i| i + 1,
-        )
-    });
-    (labels, selected)
+    if let Some(saved) = &st.config.native_agent.goal_reviewer
+        && !models.contains(saved)
+    {
+        labels.push(format!("{} · {} (unavailable)", saved.0, saved.1));
+    }
+    labels
 }
 
 /// Whether auto mode is offered on this build at all (not locked behind Windows rollout approval).
@@ -336,8 +332,17 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
 pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let page = &st.native_page;
     let models = reviewers(st);
-    let (labels, selected) = reviewer_choices(st, &models);
+    let labels = reviewer_choices(st, &models);
     let names: Vec<_> = labels.iter().map(String::as_str).collect();
+    let selected = st.config.native_agent.goal_reviewer.as_ref().map_or(0, |r| {
+        models.iter().position(|x| x == r).map_or_else(
+            || {
+                // A saved reviewer absent from the list is shown last, as unavailable.
+                names.len() - 1
+            },
+            |i| i + 1,
+        )
+    });
     let mut rows = Vec::new();
     for e in st.config.native_agent.endpoints.iter().take(SHOWN_ENDPOINTS) {
         let Some(&i) = page.endpoint_slots.get(&e.name) else { continue };
@@ -1231,7 +1236,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (ADD_CHATGPT, None) => add_chatgpt(st),
         (GOAL_REVIEWER, Some(Value::Choice(c))) => {
             let models = reviewers(st);
-            if super::choices_changed(st, GOAL_REVIEWER, &reviewer_choices(st, &models).0) {
+            if super::choices_changed(st, GOAL_REVIEWER, &reviewer_choices(st, &models)) {
                 refresh(st);
                 return;
             }
