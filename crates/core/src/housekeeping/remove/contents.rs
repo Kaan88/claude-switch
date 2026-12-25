@@ -13,17 +13,17 @@ const UNKNOWN: &str = "Switch could not check every file in the worktree.";
 const DIRTY: &str = "The worktree has changes or files that Git does not track.";
 const REPO: &str = "The worktree holds another Git repository.";
 
-fn readable(name: &str) -> bool {
+pub(super) fn readable(name: &str) -> bool {
     !name.chars().any(|c| {
         c.is_control()
             || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
     })
 }
 
-type Inventory = BTreeMap<PathBuf, (bool, u64, std::time::SystemTime)>;
+pub(super) type Inventory = BTreeMap<PathBuf, (bool, u64, std::time::SystemTime)>;
 
 /// Include the marker and directories in the rest period. Do not prune ignored build output.
-fn inventory(root: &Path) -> Result<Inventory, String> {
+pub(super) fn inventory(root: &Path) -> Result<Inventory, String> {
     let read = |_: io::Error| UNKNOWN;
     let base = fs::symlink_metadata(root).map_err(read)?;
     if !base.is_dir() || is_link(&base) {
@@ -79,7 +79,7 @@ fn inventory(root: &Path) -> Result<Inventory, String> {
 }
 
 // An editor can change an already checked file while Git and the blob reads finish.
-fn unchanged(path: &Path, before: &Inventory) -> Result<(), String> {
+pub(super) fn unchanged(path: &Path, before: &Inventory) -> Result<(), String> {
     if &inventory(path)? != before {
         return Err("The worktree changed during the check.".into());
     }
@@ -167,6 +167,9 @@ pub(super) fn inspect(path: &Path) -> Result<Vec<PathBuf>, String> {
     }
     if names.len() > 50 || names.iter().map(|p| p.to_string_lossy().chars().count()).sum::<usize>() > 3000 {
         return Err("Too many ignored files to name in one question.".into());
+    }
+    if query(&["ls-files", "-vz", "--stage"])? != index {
+        return Err(DIRTY.into());
     }
     unchanged(path, &before)?;
     Ok(names.into_iter().collect())

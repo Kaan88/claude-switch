@@ -86,6 +86,7 @@ pub struct Worktree {
     pub busy: bool,
     /// A failure to read commit history.
     pub history_error: Option<String>,
+    pub head: String,
     /// The inventory worker alone prepares the exact choice shown for confirmation.
     pub removal: Option<Result<remove::Removal, String>>,
 }
@@ -206,8 +207,21 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
             Ok(mut list) => {
                 if cfg!(windows) {
                     for w in &mut list {
-                        if !w.gone && !w.busy && !w.locked && !w.prunable && w.history_error.is_none() && w.merged == Some(true) && w.unpushed == 0 {
-                            w.removal = Some(remove::preview(&w.repo, &w.path, places));
+                        if !w.gone
+                            && !w.busy
+                            && !w.locked
+                            && !w.prunable
+                            && w.history_error.is_none()
+                            && w.merged == Some(true)
+                            && w.unpushed == 0
+                        {
+                            w.removal = Some(remove::preview(&w.repo, &w.path, places).and_then(|choice| {
+                                let latest=listed_worktrees(&w.repo).map_err(|e| e.to_string())?;
+                                if latest[0].branch != w.base || !latest.iter().skip(1).any(|entry| entry.path == w.path && entry.head == w.head && entry.branch == w.branch && !entry.locked && !entry.prunable) {
+                                    return Err("The worktree changed during the scan.".into());
+                                }
+                                Ok(choice)
+                            }));
                         }
                     }
                 }
@@ -688,7 +702,9 @@ fn read_worktree(repo: &Path, base: Option<String>, l: Listed, busy: &Busy) -> W
         prunable: l.prunable,
         gone,
         size: 0,
-        history_error: None, removal: None,
+        history_error: None,
+        head: l.head.clone(),
+        removal: None,
     };
     w.history_error = read_commit_state(&mut w, &l.head).err().map(|e| e.to_string());
     w

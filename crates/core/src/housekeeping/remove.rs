@@ -15,14 +15,20 @@ use crate::delete::{Bin, Held};
 use crate::marks::Marks;
 use crate::{Config, Roots};
 
-mod registration;
 mod contents;
+mod registration;
 
 /// One thing a row stands for.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Removal {
     Build(PathBuf),
-    Worktree { repo: PathBuf, path: PathBuf, identity: String, registration: String, ignored: Vec<PathBuf> },
+    Worktree {
+        repo: PathBuf,
+        path: PathBuf,
+        identity: String,
+        registration: String,
+        ignored: Vec<PathBuf>,
+    },
     /// A folder with nothing but the `.git` file of a worktree Git no longer knows.
     Former {
         repo: PathBuf,
@@ -226,6 +232,7 @@ pub fn remove(
             }
             let verify = || {
                 go_on()?;
+                let before = contents::inventory(path)?;
                 if &preview(repo, path, &in_use()?)? != item {
                     return Err("The worktree changed since the scan.".into());
                 }
@@ -233,6 +240,7 @@ pub fn remove(
                 if &registration::verify(repo, path)? != registration {
                     return Err("The Git registration changed.".into());
                 }
+                contents::unchanged(path, &before)?;
                 go_on()
             };
             verify()?;
@@ -252,15 +260,21 @@ pub fn remove(
 
 fn idle(repo: &Path, path: &Path, places: &Places) -> Result<(), String> {
     let busy = Busy::new(&places.busy);
-    if places.home.is_none() || holds_home(path, places.home.as_deref()) ||
-       places.busy.iter().any(|b| !b.is_absolute() || canonical(b).is_none()) ||
-       busy.holds(repo) || busy.holds(path) {
+    if places.home.is_none()
+        || holds_home(path, places.home.as_deref())
+        || places.busy.iter().any(|b| !b.is_absolute() || canonical(b).is_none())
+        || busy.holds(repo)
+        || busy.holds(path)
+    {
         return Err("Switch could not confirm that the repository and worktree are idle.".into());
     }
     Ok(())
 }
 
 pub(super) fn preview(repo: &Path, path: &Path, places: &Places) -> Result<Removal, String> {
+    if !path.to_str().is_some_and(contents::readable) || !repo.to_str().is_some_and(contents::readable) {
+        return Err("The folder name cannot be shown safely.".into());
+    }
     idle(repo, path, places)?;
     let held = folder(path)?;
     let identity = held.identity();

@@ -708,6 +708,7 @@ fn demo() -> Found {
         size,
         busy: false,
         history_error: None,
+        head: String::new(),
         removal: None,
     };
     let build =

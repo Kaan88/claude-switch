@@ -409,6 +409,11 @@ fn worktree_assessment(w: &Worktree) -> (Safety, String) {
         return (Safety::LikelySafe, "Folder gone · stale Git registration can be pruned".into());
     }
 
+    match &w.removal {
+        Some(Ok(Removal::Worktree { ignored, .. })) => return (Safety::LikelySafe, format!("Clean, merged and pushed. {} ignored files.", ignored.len())),
+        Some(Err(why)) => return (Safety::Keep, why.clone()),
+        _ => {}
+    }
     let mut parts: Vec<String> = Vec::new();
     if w.busy {
         parts.push("In use".into());
@@ -646,7 +651,8 @@ mod tests {
             gone: false,
             size,
             busy: false,
-            history_error: None, removal: None,
+            history_error: None, head: String::new(),
+            removal: None,
         }
     }
 

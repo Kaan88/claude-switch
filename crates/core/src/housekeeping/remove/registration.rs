@@ -62,7 +62,7 @@ fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce()) -> Result<String
         return Err(Error::other("the worktree is locked, prunable or listed twice"));
     }
     let branch = tree.branch.as_deref().ok_or_else(|| Error::other("the worktree has no branch"))?;
-    if branch == base || !object(&tree.head, tree.head.len()) {
+    if !super::contents::readable(branch) || branch == base || !object(&tree.head, tree.head.len()) {
         return Err(Error::other("invalid branch or commit"));
     }
     let here = git(
