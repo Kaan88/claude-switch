@@ -2785,3 +2785,29 @@ fn detached_answers_can_be_reviewed_and_discarded_before_restart() {
     assert!(!app.native_tab_menu_items(id).iter().any(|item| item.id == review));
     app.switch_restart_allowed().unwrap();
 }
+
+#[test]
+fn short_card_pages_through_every_required_path_above_a_long_preview() {
+    let now = Instant::now();
+    let ready = now + ARM_DELAY;
+    let area = Rect::new(0.0, 0.0, 640.0, 220.0);
+    for rows in 1..=14 {
+        let mut asks = Asks::default();
+        let Ask::Permission(mut card) = sample_permission("edit", vec![]) else { unreachable!() };
+        card.action = "edit".into();
+        card.message = Some("Context\n".repeat(rows));
+        card.resources = (0..15).map(|n| format!("src/module_{n}.rs")).collect();
+        card.preview = Arc::new((0..300).map(|i| format!("+     line {i}")).collect());
+        asks.set(&[Ask::Permission(card)]);
+        paint_asks(&mut asks, area, now);
+        assert!(asks.enter_focus(true));
+        for _ in 0..22 {
+            asks.key(&key(KeyName::PageDown), ready);
+            paint_asks(&mut asks, area, ready);
+            if asks.visible_hit(Hit::AllowOnce) {
+                break;
+            }
+        }
+        assert!(asks.visible_hit(Hit::AllowOnce), "skipped a path with {rows} lines of context");
+    }
+}
