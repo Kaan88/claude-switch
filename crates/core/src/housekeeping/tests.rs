@@ -1654,7 +1654,7 @@ fn a_session_only_protects_its_registered_checkout_and_the_repository_root() {
     let Some(main) = repo(&t.0) else { return };
     run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
     let trees = main.join(".claude/worktrees");
-    for branch in ["selected","other"] {
+    for branch in ["selected", "other"] {
         run(&main, &["worktree", "add", "-qb", branch, trees.join(branch).to_str().unwrap()]);
     }
     let selected = trees.join("selected");
@@ -1688,6 +1688,7 @@ fn cancelling_a_git_wait_interrupts_the_open_pipe() {
         cmd.args(["-c", "echo yes >started; sleep 5"]);
         cmd
     };
-    let result = timed::output_checked(command.current_dir(&t.0), std::time::Duration::from_secs(3), &|| marker.exists());
+    let result =
+        timed::output_checked(command.current_dir(&t.0), std::time::Duration::from_secs(3), &|| marker.exists());
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
 }

@@ -592,7 +592,11 @@ fn git_command() -> Command {
 }
 
 fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
-    git_output(git_command().arg("-C").arg(dir).args(args))
+    git_checked(dir, args, &|| false)
+}
+
+fn git_checked(dir: &Path, args: &[&str], cancelled: &dyn Fn() -> bool) -> io::Result<String> {
+    git_result(timed::output_checked(git_command().arg("-C").arg(dir).args(args), timed::GIT_LIMIT, cancelled)?)
 }
 
 fn check_git_version() -> io::Result<()> {
@@ -621,7 +625,10 @@ fn supports_git(output: &str) -> bool {
 }
 
 fn git_output(command: &mut Command) -> io::Result<String> {
-    let out = timed::output(command, timed::GIT_LIMIT)?;
+    git_result(timed::output(command, timed::GIT_LIMIT)?)
+}
+
+fn git_result(out: std::process::Output) -> io::Result<String> {
     if out.status.success() && out.stderr.is_empty() {
         String::from_utf8(out.stdout).map_err(io::Error::other)
     } else {
@@ -673,7 +680,11 @@ fn parse_list(text: &str) -> io::Result<Vec<Listed>> {
 }
 
 fn listed_worktrees(repo: &Path) -> io::Result<Vec<Listed>> {
-    let listed = parse_list(&git(repo, &["worktree", "list", "--porcelain", "-z"])?)?;
+    listed_worktrees_checked(repo, &|| false)
+}
+
+fn listed_worktrees_checked(repo: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Vec<Listed>> {
+    let listed = parse_list(&git_checked(repo, &["worktree", "list", "--porcelain", "-z"], cancelled)?)?;
     if listed.first().is_none_or(|main| key(&main.path) != key(repo)) {
         return Err(io::Error::other("git listed a different main worktree"));
     }

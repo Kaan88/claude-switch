@@ -232,14 +232,18 @@ pub fn remove(
             }
             let verify = || {
                 go_on()?;
-                let before = contents::inventory(path)?;
-                if &preview(repo, path, &in_use()?)? != item {
+                let before = contents::inventory(path, cancelled)?;
+                if &preview_checked(repo, path, &in_use()?, cancelled)? != item {
                     return Err("The worktree changed since the scan.".into());
                 }
-                idle(repo, path, &in_use()?)?;
-                let latest =
-                    registration::inspect(repo, path, || contents::unchanged(path, &before).map_err(io::Error::other))
-                        .map_err(|e| format!("The worktree could not be verified ({e})."))?;
+                idle(repo, path, &in_use()?, cancelled)?;
+                let latest = registration::inspect(
+                    repo,
+                    path,
+                    || contents::unchanged(path, &before, cancelled).map_err(io::Error::other),
+                    cancelled,
+                )
+                .map_err(|e| format!("The worktree could not be verified ({e})."))?;
                 if &latest != registration {
                     return Err("The Git registration changed.".into());
                 }
@@ -260,29 +264,69 @@ pub fn remove(
     }
 }
 
-fn idle(repo: &Path, path: &Path, places: &Places) -> Result<(), String> {
-    let busy = Busy::new(&places.busy);
-    if places.home.is_none()
-        || holds_home(path, places.home.as_deref())
-        || places.busy.iter().any(|b| !b.is_absolute() || canonical(b).is_none())
-        || busy.holds(repo)
-        || busy.holds(path)
-    {
-        return Err("Switch could not confirm that the repository and worktree are idle.".into());
+fn idle(repo: &Path, path: &Path, places: &Places, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if places.home.is_none() || holds_home(path, places.home.as_deref()) {
+        return Err("Switch could not rule out moving the home folder.".into());
+    }
+    let mut siblings = None;
+    for busy in &places.busy {
+        check_cancelled(cancelled)?;
+        let unknown = "Switch could not locate an open session's working folder.";
+        if !busy.is_absolute() {
+            return Err(unknown.into());
+        }
+        // A stale tab outside the selected checkout does not use a real folder.
+        // Missing descendants of the selected checkout still protect it.
+        if within(busy, path) {
+            return Err("A session or tab works in the selected worktree.".into());
+        }
+        match std::fs::symlink_metadata(busy) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(unknown.into()),
+            Ok(_) => {}
+        }
+        let folder = canonical(busy).filter(|p| p.is_dir()).ok_or(unknown)?;
+        if within(&folder, path) {
+            return Err("A session or tab works in the selected worktree.".into());
+        }
+        if !within(&folder, repo) {
+            continue;
+        }
+        // A linked checkout often lives inside the main checkout. Only Git's
+        // registered roots can establish that a tab belongs to a sibling.
+        if siblings.is_none() {
+            let listed = super::listed_worktrees_checked(repo, cancelled)
+                .map_err(|_| "Git could not identify the other worktrees.")?;
+            siblings = Some(listed);
+        }
+        let other = siblings.iter().flatten().skip(1).any(|tree| {
+            !tree.prunable
+                && !within(&tree.path, path)
+                && !within(path, &tree.path)
+                && canonical(&tree.path).is_some_and(|root| root == tree.path && folder.starts_with(root))
+        });
+        if !other {
+            return Err("A session or tab works in the main repository.".into());
+        }
     }
     Ok(())
 }
 
 pub(super) fn preview(repo: &Path, path: &Path, places: &Places) -> Result<Removal, String> {
+    preview_checked(repo, path, places, &|| false)
+}
+
+fn preview_checked(repo: &Path, path: &Path, places: &Places, cancelled: &dyn Fn() -> bool) -> Result<Removal, String> {
+    check_cancelled(cancelled)?;
     if !path.to_str().is_some_and(contents::readable) || !repo.to_str().is_some_and(contents::readable) {
         return Err("The folder name cannot be shown safely.".into());
     }
-    idle(repo, path, places)?;
+    idle(repo, path, places, cancelled)?;
     let held = folder(path)?;
     let identity = held.identity();
-    let registration = registration::verify(repo, path)?;
-    let ignored = contents::inspect(path)?;
-    if folder(path)?.identity() != identity || registration::verify(repo, path)? != registration {
+    let registration = registration::verify(repo, path, cancelled)?;
+    let ignored = contents::inspect(path, cancelled)?;
+    if folder(path)?.identity() != identity || registration::verify(repo, path, cancelled)? != registration {
         return Err("The worktree changed during the check.".into());
     }
     Ok(Removal::Worktree { repo: repo.to_owned(), path: path.to_owned(), identity, registration, ignored })

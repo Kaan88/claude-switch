@@ -398,7 +398,11 @@ fn worktree_stays(w: &Worktree) -> String {
     } else {
         "Its commits are merged and pushed."
     };
-    format!("{state} Switch only lists worktrees that cannot safely go.")
+    if cfg!(windows) {
+        format!("{state} Switch only lists worktrees that cannot safely go.")
+    } else {
+        format!("{state} Switch only lists worktrees here. Moving worktrees is available only on Windows.")
+    }
 }
 
 fn worktree_assessment(w: &Worktree) -> (Safety, String) {

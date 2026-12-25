@@ -13,6 +13,18 @@ pub(super) const GIT_LIMIT: Duration = Duration::from_secs(30);
 const MOST: u64 = 64 * 1024 * 1024;
 
 pub(super) fn output(command: &mut Command, limit: Duration) -> io::Result<Output> {
+    output_checked(command, limit, &|| false)
+}
+
+pub(super) fn output_checked(
+    command: &mut Command,
+    limit: Duration,
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Output> {
+    let stopped = || io::Error::new(io::ErrorKind::Interrupted, "Git stopped because Housekeeping was cancelled");
+    if cancelled() {
+        return Err(stopped());
+    }
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(command, 0);
@@ -26,11 +38,28 @@ pub(super) fn output(command: &mut Command, limit: Duration) -> io::Result<Outpu
         }
     };
     let (out, err) = (reader(child.stdout.take()), reader(child.stderr.take()));
+    let mut interrupted = false;
     let ended = (|| {
         let left = || deadline.saturating_duration_since(Instant::now());
-        let stdout = out.recv_timeout(left()).ok()?;
-        let stderr = err.recv_timeout(left()).ok()?;
+        // A child may keep either pipe open without writing until the full timeout.
+        let mut receive = |pipe: &mpsc::Receiver<io::Result<Vec<u8>>>| loop {
+            if cancelled() {
+                interrupted = true;
+                return None;
+            }
+            match pipe.recv_timeout(left().min(Duration::from_millis(25))) {
+                Ok(bytes) => return Some(bytes),
+                Err(mpsc::RecvTimeoutError::Timeout) if !left().is_zero() => {}
+                Err(_) => return None,
+            }
+        };
+        let stdout = receive(&out)?;
+        let stderr = receive(&err)?;
         loop {
+            if cancelled() {
+                interrupted = true;
+                return None;
+            }
             if let Some(status) = child.try_wait().transpose() {
                 return Some((stdout, stderr, status));
             }
@@ -45,6 +74,9 @@ pub(super) fn output(command: &mut Command, limit: Duration) -> io::Result<Outpu
         let _ = child.kill();
         // Reaped elsewhere: a process stuck in the system may not end at once.
         std::thread::spawn(move || child.wait());
+        if interrupted {
+            return Err(stopped());
+        }
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
             format!("Git did not answer in {} seconds and was stopped", limit.as_secs()),
@@ -131,8 +163,4 @@ fn ended(child: &Child) -> bool {
     use std::os::windows::io::AsRawHandle as _;
     // SAFETY: the child's handle is live.
     unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(child.as_raw_handle(), 0) == 0 }
-}
-
-pub(super) fn output_checked(command: &mut Command, limit: Duration, _cancelled: &dyn Fn() -> bool) -> io::Result<Output> {
-    output(command,limit)
 }
