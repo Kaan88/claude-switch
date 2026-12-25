@@ -127,6 +127,20 @@ impl fmt::Debug for RequestGuard {
     }
 }
 
+/// Asked before each model call of a workflow's agent, where the call budget is asked. A reason
+/// ends the agent's turn there, before anything is sent, as the budget's end does. It is told how
+/// many of the session's model calls have given token counts so far: every call before this one
+/// has ended, so the rest gave none. And it is told the size in tokens of the request this call
+/// sends, the conversation so far included: what the call is taken for if it gives no counts.
+#[derive(Clone)]
+pub(crate) struct CallGate(pub std::sync::Arc<dyn Fn(u32, u64) -> Result<(), String> + Send + Sync>);
+
+impl fmt::Debug for CallGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CallGate")
+    }
+}
+
 /// The smallest `max_tokens` sent: below 32000 the gateway cuts the visible answer at about four
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
@@ -247,6 +261,9 @@ pub struct Config {
     pub(crate) capture_scope: Option<Vec<uuid::Uuid>>,
     pub(crate) command_output: Option<crate::redact::CommandOutput>,
     pub(crate) parent_undo: Option<(std::sync::Arc<crate::undo::Undo>, String)>,
+    /// A workflow's agent: its step's limit of model calls and its run's limits, asked before
+    /// each call ([`crate::subagents::Lean`]).
+    pub(crate) call_gate: Option<CallGate>,
     /// A ChatGPT sign-in: requests carry its access token, refreshed as needed, in place of
     /// `api_key` (roadmap M4 A9).
     pub signed: Option<std::sync::Arc<crate::chatgpt::Signed>>,
@@ -259,6 +276,12 @@ pub struct Config {
     /// The other providers in Settings: WebSearch falls back to one of them, and WebResearch is
     /// offered when one is Brave with a key.
     pub search_more: Vec<crate::tools::SearchProvider>,
+    /// The user turned workflows on for the chat ([`crate::workflows`]): the model starts one by
+    /// itself when the work is wide enough. Off: only when the user asks for one.
+    pub workflows: bool,
+    /// Tests: how long a Workflow call waits for its run before the run goes on in the background.
+    #[cfg(any(test, feature = "fake"))]
+    pub workflow_wait: Option<std::time::Duration>,
     /// Tests: a provider's requests go to this address instead of its own.
     #[cfg(any(test, feature = "fake"))]
     pub reroute: Option<String>,
@@ -333,11 +356,15 @@ impl Config {
             capture_scope: None,
             command_output: None,
             parent_undo: None,
+            call_gate: None,
             signed: None,
             chatgpt_turn: None,
             refused_reasoning: None,
             search: None,
             search_more: Vec::new(),
+            workflows: false,
+            #[cfg(any(test, feature = "fake"))]
+            workflow_wait: None,
             #[cfg(any(test, feature = "fake"))]
             reroute: None,
             #[cfg(any(test, feature = "fake"))]

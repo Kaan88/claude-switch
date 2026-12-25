@@ -2769,3 +2769,41 @@ fn idle_offer_guards_the_button_and_send_now_but_allows_compact() {
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert!(matches!(port.take_commands().as_slice(), [Command::Compact { .. }]));
 }
+
+/// A native chat's effort menu ends with Workflows, where a Claude tab's has Ultracode: checked
+/// while the agent may start workflows by itself, and choosing it tells the session.
+#[test]
+fn the_native_effort_menu_turns_workflows_on_and_off_for_the_chat() {
+    let open = |status: &Status| {
+        let (mut pane, port) = make_native_pane(status.clone());
+        draw_at(&mut pane, 1100, 640, true);
+        let r = pane.composer.hit_rect(ToolbarHit::Effort).unwrap();
+        let _ = pane.pointer_press(r.cx(), r.cy(), Button::Left, 1, Mods::default(), Instant::now());
+        assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Effort));
+        draw_at(&mut pane, 1100, 640, true);
+        (pane, port)
+    };
+    let mut status = native_status();
+    // A status that says nothing of it (OpenCode's, or a native one before its session does).
+    let (pane, _) = open(&status);
+    let levels = pane.composer.picker_menu_items(0);
+    assert_eq!(levels.len(), 5, "{levels:?}");
+    assert!(!levels.iter().any(|(label, _)| *label == "Workflows"));
+    for on in [false, true] {
+        status.native_workflows = Some(on);
+        let (mut pane, port) = open(&status);
+        let items = pane.composer.picker_menu_items(0);
+        assert_eq!(items[..5], levels[..], "the levels stay as they are");
+        assert_eq!(items[5], ("Workflows", on));
+        let (row, label) = pane.composer.picker_row(5);
+        assert_eq!(label, "Workflows");
+        let _ = pane.pointer_press(row.cx(), row.cy(), Button::Left, 1, Mods::default(), Instant::now());
+        assert_eq!(port.take_commands(), [Command::Workflows(!on)], "it asks for the other state");
+        assert_eq!(pane.composer.picker_kind(), None);
+    }
+    // A model without effort levels still has the switch.
+    status.models[0].variants.clear();
+    status.model.as_mut().unwrap().variant = None;
+    let (pane, _) = open(&status);
+    assert_eq!(pane.composer.picker_menu_items(0), [("No effort levels for this model", false), ("Workflows", true)]);
+}
