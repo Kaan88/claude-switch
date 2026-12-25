@@ -805,6 +805,70 @@ mod tests {
         assert!(st.native_model_refresh.is_stale(&moved, at_ten + Duration::from_secs(1)));
     }
 
+    fn active_plan(tag: &str) -> (AppState, claude_switch_core::Roots, crate::testing::Scratch, Endpoint, u64) {
+        let (mut st, roots, scratch) = real_app(tag, Vec::new());
+        let name = claude_switch_core::secret::testing::Keys::new(&roots).endpoint("plan");
+        let ep = Endpoint {
+            name: name.clone(),
+            chatgpt: true,
+            base_url: claude_switch_agent::chatgpt::API.into(),
+            format: NativeFormat::Responses,
+            models: vec![NativeModel { id: "current-gpt".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        crate::chatgpt_login::tests::save_account(&roots, &name);
+        crate::chatgpt_login::signed(&st.source, &ep).unwrap();
+        st.config.native_agent.add_endpoint(ep.clone());
+        let tab = open_tab(&mut st, &roots.home);
+        st.note_native_models_read(&ep, Instant::now());
+        (st, roots, scratch, ep, tab)
+    }
+
+    #[test]
+    fn picker_observes_another_process_signing_out_and_back_in() {
+        use claude_switch_core::{config::chatgpt_secret, secret};
+        let (mut st, roots, _scratch, ep, tab) = active_plan("picker-account");
+        let now = Instant::now();
+        // Only change the store, as another process would. No shared cache updates.
+        secret::remove_long(&roots, &chatgpt_secret(&ep.name)).unwrap();
+        open_model_picker(&mut st, tab, now);
+        wait_refreshes(&mut st, now);
+        assert_eq!(picker_rows(&st, tab), vec![("Sign in to ChatGPT".into(), false)]);
+        crate::chatgpt_login::tests::save_account(&roots, &ep.name);
+        st.refresh_stale_native_models(now);
+        wait_refreshes(&mut st, now);
+        assert!(picker_rows(&st, tab).iter().any(|(name, _)| name == "current-gpt"));
+        secret::remove_long(&roots, &chatgpt_secret(&ep.name)).unwrap();
+    }
+
+    #[test]
+    fn signing_in_again_rebinds_the_open_session_without_losing_its_draft() {
+        use claude_switch_core::{config::chatgpt_secret, secret};
+        let (mut st, roots, _scratch, ep, tab) = active_plan("rebind-account");
+        let old = st.native_session(tab).unwrap();
+        let path = old.history_path();
+        let now = Instant::now();
+        let _ = st.tabs.get_mut(tab).unwrap().opencode_chat.as_mut().unwrap().paste(now, "keep this draft", None);
+        secret::remove_long(&roots, &chatgpt_secret(&ep.name)).unwrap();
+        crate::chatgpt_login::logout(&roots, &ep.name).unwrap();
+        crate::chatgpt_login::tests::save_account(&roots, &ep.name);
+        crate::chatgpt_login::signed(&st.source, &ep).unwrap();
+        st.sync_open_native_models();
+        let until = Instant::now() + Duration::from_secs(10);
+        while Arc::ptr_eq(&old, &st.native_session(tab).unwrap()) {
+            st.drain_opencode_chats(Instant::now());
+            st.check_native_points(Instant::now());
+            assert!(Instant::now() < until, "open tab kept its ended sign-in");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        wait_tab_ready(&mut st, tab);
+        assert_eq!(st.native_session(tab).unwrap().history_path(), path);
+        assert_eq!(
+            st.tabs.get(tab).unwrap().opencode_chat.as_ref().unwrap().draft().unwrap().prompt.full,
+            "keep this draft"
+        );
+        secret::remove_long(&roots, &chatgpt_secret(&ep.name)).unwrap();
+    }
     #[test]
     fn signed_out_chatgpt_replaces_saved_models_and_does_not_retry() {
         let fake = FakeModel::start(Vec::new());
