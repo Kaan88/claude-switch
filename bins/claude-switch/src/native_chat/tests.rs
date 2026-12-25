@@ -4878,3 +4878,29 @@ fn tell_that_fails_to_load_is_a_notice_and_never_a_user_command() {
     assert!(receiver.put_back.is_empty() && receiver.status.outgoing.is_empty());
     assert!(model.model_requests().is_empty());
 }
+
+#[test]
+fn tell_marks_the_receiving_pane_running_until_the_reply() {
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![Reply::Gate(gate, Box::new(answer("Done.")))]);
+    let dir = crate::testing::Scratch::created("tell-tab-running");
+    let mut sender = open(&model, &dir);
+    let mut receiver = open(&model, &dir);
+    let meter = receiver.port.inner.lock().unwrap().meter.clone();
+    sender.port.inner.lock().unwrap().meter.peers.lock().unwrap().refresh(1, &[(2, Arc::downgrade(&meter))]);
+    for (operation, text) in [(1, "2 check it"), (2, "confirm 2 check it")] {
+        assert!(sender.port.send(Command::Slash {
+            operation,
+            id: format!("msg-{operation}"),
+            name: "tell".into(),
+            text: text.into(),
+            raw: format!("/tell {text}"),
+        }));
+        sender.drain();
+    }
+    receiver.until("the recipient's request", |_| !model.model_requests().is_empty());
+    receiver.drain();
+    assert_eq!(receiver.status.run, RunState::Running);
+    release.send(()).unwrap();
+    receiver.until("the recipient finished", |p| p.status.run == RunState::Idle);
+}
