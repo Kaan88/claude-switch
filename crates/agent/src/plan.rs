@@ -211,6 +211,31 @@ mod tests {
     }
 
     #[test]
+    fn plan_expanded_by_late_key_masking_stays_unsaved_until_shortened() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chat.jsonl");
+        let open = || History::open(&path, "chat", dir.path(), "one", Default::default()).unwrap().0;
+        let file = Arc::new(open());
+        let doc = Document::new(Some(&file));
+        let busy = file.in_use_for_test();
+        let key = "test-123";
+        doc.edit(0, format!("{key}{}", "x".repeat(MAX_BYTES - key.len()))).unwrap();
+        file.shared().held().add(&crate::Secret::new(key));
+        drop(busy);
+
+        assert!(file.replace_writer("two", dir.path(), None, None, Default::default(), |h, _| Ok(h)).is_err());
+        let pending = doc.snapshot();
+        assert!(!pending.saved);
+        assert!(pending.text.len() > MAX_BYTES);
+        doc.edit(pending.revision, "shortened".into()).unwrap();
+        file.close_writer();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains(key));
+        assert_eq!(saved.matches("native-plan").count(), 1);
+        assert_eq!(*open().plan.held(), Plan { revision: 2, text: "shortened".into(), saved: true });
+    }
+
+    #[test]
     fn plan_masks_a_key_formed_at_an_edit_boundary() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("chat.jsonl");
