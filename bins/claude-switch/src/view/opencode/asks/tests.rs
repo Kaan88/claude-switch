@@ -1570,6 +1570,7 @@ fn a_file_preview_does_not_trap_paging_in_a_short_card() {
     let mut asks = Asks::default();
     let Ask::Permission(mut card) = sample_permission("edit", vec![]) else { unreachable!() };
     card.action = "edit".into();
+    card.message = Some("Context\n".repeat(12));
     card.resources = vec!["src/main.rs".into()];
     card.preview = Arc::new((0..300).map(|i| format!("+     line {i}")).collect());
     asks.set(&[Ask::Permission(card)]);
