@@ -673,7 +673,7 @@ impl OpenCodePane {
                         || self.status.native_models_note != st.native_models_note;
                     let held = self.holds_messages();
                     self.status = *st;
-                    self.plan.sync(&self.status);
+                    self.plan.sync(&self.status, self.port.as_ref());
                     if held {
                         self.settle_target_notice();
                     }
@@ -4466,7 +4466,7 @@ impl ChatPane for OpenCodePane {
         }
         if keep_composer {
             self.plan = state.plan;
-            self.plan.sync(&self.status);
+            self.plan.sync(&self.status, self.port.as_ref());
         }
         self.child_box = state.child_box;
         self.child_box.switch(self.model.agent.as_ref());
