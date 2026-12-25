@@ -1658,6 +1658,20 @@ fn refreshed_permission_card_updates_reason_when_rules_change() {
 }
 
 #[test]
+fn an_immediate_prompt_waits_for_saved_search_keys() {
+    let dir = tempfile_dir("search-key-wait");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let mut pane = open(&model, &dir);
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    meter.search_loading.store(true, std::sync::atomic::Ordering::Release);
+    pane.send(1, "early", "hello");
+    assert_eq!(pane.port.inner.lock().unwrap().line.len(), 1);
+    assert!(model.model_requests().is_empty());
+    meter.search_loading.store(false, std::sync::atomic::Ordering::Release);
+    pane.until("prompt released", |_| !model.model_requests().is_empty());
+}
+
+#[test]
 fn a_picture_waits_for_model_support_and_stays_unsent_on_timeout() {
     let dir = tempfile_dir("picture-wait");
     let model = FakeModel::start(vec![]);
@@ -3906,6 +3920,64 @@ fn web_fetch_card_offers_session_and_domain_always_and_ip_literal_offers_neither
     );
 }
 
+/// A WebResearch card's choices are WebResearch's own: WebSearch still asks afterwards.
+#[test]
+fn a_web_research_card_grants_web_research_only() {
+    use claude_switch_agent::tools::{SearchKind, SearchProvider};
+    let dir = tempfile_dir("webresearch-scope");
+    let call = |id: &str, name: &str| {
+        fake::anthropic_turn(&[], &[Call(id, name, json!({"query": "rust"}))], Tokens::default())
+    };
+    let model = FakeModel::start(vec![
+        call("r1", "WebResearch"),
+        call("s1", "WebSearch"),
+        call("r2", "WebResearch"),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    });
+    // Nobody listens at these addresses: the calls fail at once, which is all this test needs.
+    let provider = |kind, base_url: &str, key: Option<&str>| SearchProvider {
+        name: format!("{kind:?}"),
+        kind,
+        base_url: base_url.into(),
+        key: key.map(Secret::new),
+    };
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), "sonnet");
+    config.claude_home = None;
+    config.cwd = dir.to_path_buf();
+    config.search = Some(provider(SearchKind::SearXng, "http://127.0.0.1:9", None));
+    config.search_more = vec![provider(SearchKind::Brave, "http://127.0.0.1:9", Some("a-brave-key"))];
+    let session = Session::open("native-1", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane.send(1, "m1", "Look it up");
+    pane.until("r1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!((ask.key.id.as_str(), &ask.native_scope), ("r1", &Some(NativeScope::WebResearch)));
+    assert!(ask.for_session);
+    assert_eq!(ask.resources, ["rust"]);
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::ForSession, message: None }));
+    pane.until("s1 asks", |p| p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "s1")));
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(ask.native_scope, Some(NativeScope::WebSearch));
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Always, message: None }));
+    // r2 runs by the session's grant, so nothing asks again.
+    pane.until("idle", |p| {
+        assert!(!p.status.asks.iter().any(|a| matches!(a, Ask::Permission(card) if card.key.id == "r2")));
+        p.status.run == RunState::Idle
+    });
+    let inner = pane.port.inner.lock().unwrap();
+    let any = || vec![("*".to_owned(), NativeCommandMatch::Prefix)];
+    assert_eq!(*inner.meter.session_only.lock().unwrap(), vec![(NativeRuleKind::WebResearch, any(), None)]);
+    assert_eq!(*inner.meter.always.lock().unwrap(), vec![(NativeRuleKind::WebSearch, any(), None)]);
+}
 #[test]
 fn outside_folder_edit_card_offers_session_and_always_and_skips_protected_files() {
     let root = tempfile_dir("outside-edit-card");
@@ -4067,8 +4139,11 @@ fn allowing_a_build_cache_on_the_card_keeps_the_command_in_the_sandbox() {
         let Ask::Permission(card) = &mut inner.status.asks[0] else { panic!() };
         card.covers.cache = Some(cache.to_string_lossy().into_owned());
     }
+    let (comparison, answered) = reviewed::pending_test(&dir);
+    pane.port.inner.lock().unwrap().comparisons.insert(card.key.clone(), comparison);
     assert!(pane.port.send(Command::Permission { key: card.key, decision: Decision::AlwaysWide, message: None }));
     pane.until("idle after the answer", |p| p.status.run == RunState::Idle && p.status.asks.is_empty());
+    assert!(!answered(), "Allowing a cache is neither accepting nor declining the command");
     let inner = pane.port.inner.lock().unwrap();
     let allowed = claude_switch_agent::sandbox::validate_extra_writable_folder(&cache).unwrap();
     let allowed = [allowed];
@@ -4847,4 +4922,83 @@ fn a_takeover_reads_the_size_again() {
     reader.until("the size read again", |p| p.status.panels.context.tokens == Some(130_005));
     assert_eq!(reader.status.panels.context.percent, Some(65));
     assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn a_review_is_paired_only_with_the_users_accepted_answer() {
+    review_with_log(false);
+}
+
+#[test]
+fn a_review_is_prevented_by_a_damaged_review_log() {
+    review_with_log(true);
+}
+
+fn review_with_log(damaged: bool) {
+    let dir = tempfile_dir("permission-review");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("card", "Bash", json!({"command":"echo private-command"}))],
+            Tokens::default(),
+        ),
+        answer("ALLOW"),
+        answer("Done."),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("fixture-key"), "sonnet");
+    config.endpoint_id = Some("selected".into());
+    config.claude_home = None;
+    config.cwd = dir.clone();
+    config.subagent_models = vec!["small".into()];
+    config.rules.write().unwrap().approved_repositories = Some(dir.join("approved-git-repositories.json"));
+    let rules = config.rules.clone();
+    let selected = Some(("selected".to_owned(), "small".to_owned()));
+    rules.set_card_reviewer(selected.clone());
+    let session = Session::open("compare", config, Default::default(), wake.clone()).unwrap();
+    let picked = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, picked, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    if damaged {
+        std::fs::write(dir.join("review-comparisons.json"), "damaged").unwrap();
+    }
+    pane.send(1, "msg", "private prompt");
+    if damaged {
+        pane.until("log checked", |p| {
+            !p.status.asks.is_empty()
+                && (model.model_requests().len() > 1
+                    || review_log::lines(&dir).iter().any(|line| line.contains("damaged")))
+        });
+        assert_eq!(model.model_requests().len(), 1);
+        return;
+    }
+    pane.until("review requested", |p| !p.status.asks.is_empty() && model.model_requests().len() == 2);
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    let sent = model.model_requests()[1].json();
+    assert_eq!(sent["model"], "small");
+    assert!(!sent.to_string().contains("private"));
+    let revision = rules.revision();
+    rules.set_card_reviewer(None);
+    rules.set_card_reviewer(selected);
+    assert_eq!(rules.revision(), revision);
+    let mut stale = ask.key.clone();
+    stale.revision += 1;
+    assert!(pane.port.send(Command::Permission { key: stale, decision: Decision::Once, message: None }));
+    pane.until("stale answer ignored", |p| p.status.answers.processed == 1);
+    assert!(!pane.status.asks.is_empty());
+    assert!(!dir.join("review-comparisons.json").exists());
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Reject, message: None }));
+    pane.until("local comparison", |p| {
+        p.status.asks.is_empty()
+            && p.status.run == RunState::Idle
+            && review_log::lines(&dir).iter().any(|line| line.contains("reviewer would allow, you declined"))
+    });
+    assert_eq!(model.model_requests().len(), 3);
+    let record = std::fs::read_to_string(dir.join("review-comparisons.json")).unwrap();
+    assert!(!record.contains("private"));
 }

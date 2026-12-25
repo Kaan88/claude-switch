@@ -100,6 +100,9 @@ fn words(name: &str) -> Words {
         "Glob" => w(Kind::Search, "Listed", "Listing", "list", true),
         "WebFetch" => w(Kind::Web, "Fetched", "Fetching", "fetch", false),
         "WebSearch" => w(Kind::Web, "Searched the web for", "Searching the web for", "search the web for", false),
+        "WebResearch" => {
+            w(Kind::Web, "Researched the web for", "Researching the web for", "research the web for", false)
+        }
         "Agent" | "Task" => w(Kind::Agent, "Agent", "Agent", "start agent", false),
         "TodoWrite" | "TaskCreate" | "TaskUpdate" | "mcp__ccd_turn__update_plan" => Words {
             bare: true,

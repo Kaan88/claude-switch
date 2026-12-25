@@ -131,6 +131,8 @@ pub struct Model {
     /// list), when it publishes one. Kept apart from an explicit choice: on "Default" no effort is
     /// sent and the picker shows this level. `None`: the endpoint reports none (old files too).
     pub default_effort: Option<String>,
+    /// Explicit input support for this exact endpoint and model. None keeps catalogue behavior.
+    pub image_input: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -409,6 +411,8 @@ pub enum RuleKind {
     WebDomain,
     /// WebSearch calls in this project.
     WebSearch,
+    /// WebResearch calls in this project.
+    WebResearch,
     /// Write and Edit in an extra folder outside the project (canonical path, and below).
     WriteFolder,
 }
@@ -593,6 +597,8 @@ pub struct OutsideRule {
 pub struct NativeAgent {
     /// Endpoint and model for tool-free goal reviews. None follows the tab.
     pub goal_reviewer: Option<(String, String)>,
+    /// Opt-in, advisory card review. Bound to the endpoint name, its identity and the exact model.
+    pub card_reviewer: Option<(String, String, String)>,
     pub endpoints: Vec<Endpoint>,
     /// Context limits learned from provider refusals, stored apart from `Model.window`.
     pub learned_windows: Vec<LearnedWindow>,
@@ -830,7 +836,13 @@ pub(super) fn read_models(v: &Value) -> Vec<Model> {
             .collect();
         // Absent in old files; only a level the agent knows is kept.
         let default_effort = m["defaultEffort"].as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned);
-        models.push(Model { id: id.to_owned(), window, efforts, default_effort });
+        models.push(Model {
+            id: id.to_owned(),
+            window,
+            efforts,
+            default_effort,
+            image_input: m["imageInput"].as_bool(),
+        });
     }
     models
 }
@@ -842,7 +854,7 @@ pub(super) fn models_json(models: &[Model]) -> Value {
             json!({
                 "id": m.id, "contextWindow": m.window.legacy(), "manualWindow": m.window.typed.is_some(),
                 "reportedWindow": m.window.reported, "clearedWindow": m.window.cleared, "efforts": m.efforts,
-                "defaultEffort": m.default_effort
+                "defaultEffort": m.default_effort, "imageInput": m.image_input
             })
         })
         .collect()
@@ -893,6 +905,7 @@ impl NativeAgent {
                 Some("path") => RuleKind::Path,
                 Some("webDomain") => RuleKind::WebDomain,
                 Some("webSearch") => RuleKind::WebSearch,
+                Some("webResearch") => RuleKind::WebResearch,
                 Some("writeFolder") => RuleKind::WriteFolder,
                 _ => continue,
             };
@@ -1060,11 +1073,35 @@ impl NativeAgent {
             chatgpt_host_id,
             search,
             search_default,
+            card_reviewer: v["cardReviewer"].as_array().filter(|entry| entry.len() == 3).and_then(|entry| {
+                let name = entry[0].as_str()?;
+                let identity = entry[1].as_str()?;
+                let model = entry[2].as_str()?;
+                (!name.is_empty()
+                    && !name.chars().any(char::is_control)
+                    && identity.len() == 64
+                    && identity.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !model.is_empty()
+                    && model.len() <= 256
+                    && !model.chars().any(char::is_control))
+                .then(|| (name.to_owned(), identity.to_owned(), model.to_owned()))
+            }),
             goal_reviewer: v["goalReviewer"][0]
                 .as_str()
                 .zip(v["goalReviewer"][1].as_str())
                 .map(|(e, m)| (e.into(), m.into())),
         }
+    }
+
+    /// Never redirect a paid review to a replacement endpoint or an unlisted model.
+    pub fn card_reviewer_for(&self, name: &str) -> Option<(String, String)> {
+        let (selected, identity, model) = self.card_reviewer.as_ref()?;
+        if name != selected {
+            return None;
+        }
+        let endpoint = self.endpoints.iter().find(|e| e.name == name)?;
+        (endpoint.identity_fingerprint() == *identity && endpoint.models.iter().any(|m| m.id == *model))
+            .then(|| (identity.clone(), model.clone()))
     }
 
     pub fn unlisted_window(&self, endpoint: &Endpoint, model: &str) -> Option<ModelWindow> {
@@ -1340,6 +1377,7 @@ impl NativeAgent {
                     RuleKind::Path => "path",
                     RuleKind::WebDomain => "webDomain",
                     RuleKind::WebSearch => "webSearch",
+                    RuleKind::WebResearch => "webResearch",
                     RuleKind::WriteFolder => "writeFolder",
                 };
                 let mut obj = json!({"folder": r.folder, "kind": kind, "pattern": r.pattern});
@@ -1403,6 +1441,7 @@ impl NativeAgent {
             "mcpImported": self.mcp_imported, "openNotice": self.open_notice, "mcpAllowed": allowed,
             "chatgptHostId": self.chatgpt_host_id,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
+            "cardReviewer": self.card_reviewer,
         })
     }
 }
@@ -1587,6 +1626,33 @@ mod tests {
     }
 
     #[test]
+    fn card_reviews_are_opt_in_and_stay_bound_to_the_selected_destination() {
+        assert!(NativeAgent::read(&json!({})).card_reviewer.is_none());
+        assert!(NativeAgent::read(&json!({"cardReviewer": ["Display name", "m"]})).card_reviewer.is_none());
+        let mut agent = NativeAgent::default();
+        let ep = Endpoint {
+            name: "Work".into(),
+            base_url: "https://example.org".into(),
+            models: vec![Model { id: "m".into(), ..Model::default() }],
+            ..Endpoint::default()
+        };
+        let identity = ep.identity_fingerprint();
+        assert!(NativeAgent::read(&json!({"cardReviewer": [identity, "m"]})).card_reviewer.is_none());
+        agent.card_reviewer = Some((ep.name.clone(), identity.clone(), "m".into()));
+        agent.endpoints.push(ep.clone());
+        agent.endpoints.push(Endpoint { name: "Other".into(), ..ep });
+        let mut loaded = NativeAgent::read(&agent.json());
+        assert_eq!(loaded.endpoints.len(), 2);
+        assert_eq!(loaded.endpoints[0].identity_fingerprint(), loaded.endpoints[1].identity_fingerprint());
+        assert_eq!(loaded.card_reviewer_for("Work"), Some((identity, "m".into())));
+        assert_eq!(loaded.card_reviewer_for("Other"), None);
+        loaded.endpoints[0].base_url = "https://other.example.org".into();
+        assert_eq!(loaded.card_reviewer_for("Work"), None);
+        agent.endpoints[0].models.clear();
+        assert_eq!(agent.card_reviewer_for("Work"), None);
+    }
+
+    #[test]
     fn endpoints_round_trip_and_damaged_entries_are_dropped() {
         let saved = NativeAgent {
             endpoints: vec![
@@ -1601,6 +1667,7 @@ mod tests {
                         id: "sonnet[1m]".into(),
                         window: crate::config::ModelWindow { typed: Some(1_000_000), ..Default::default() },
                         efforts: vec!["low".into(), "max".into()],
+                        image_input: Some(false),
                         default_effort: Some("high".into()),
                     }],
                     cold_minutes: Some(55),
@@ -1617,6 +1684,7 @@ mod tests {
                         id: "gpt-6.2-sol".into(),
                         window: Default::default(),
                         efforts: Vec::new(),
+                        image_input: None,
                         default_effort: None,
                     }],
                     cold_minutes: None,
@@ -1659,7 +1727,13 @@ mod tests {
         assert_eq!(read.endpoints[0].cold_minutes, None, "outside 1 to 240 is unset");
         assert_eq!(
             read.endpoints[0].models,
-            vec![Model { id: "m".into(), window: Default::default(), efforts: Vec::new(), default_effort: None }]
+            vec![Model {
+                id: "m".into(),
+                window: Default::default(),
+                efforts: Vec::new(),
+                image_input: None,
+                default_effort: None
+            }]
         );
     }
 
@@ -1788,6 +1862,15 @@ mod tests {
                     folder: Some(folder.into()),
                     folder_id: work_id.clone(),
                     kind: RuleKind::WebSearch,
+                    pattern: "*".into(),
+                    match_kind: CommandMatch::Prefix,
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
+                    kind: RuleKind::WebResearch,
                     pattern: "*".into(),
                     match_kind: CommandMatch::Prefix,
                     fingerprint: None,

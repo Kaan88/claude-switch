@@ -159,6 +159,7 @@ mod tests {
                 id: "m".into(),
                 window: crate::config::ModelWindow { typed: Some(8_000), ..Default::default() },
                 efforts: vec!["low".into()],
+                image_input: None,
                 default_effort: None,
             }],
             provider: Some(Provider {

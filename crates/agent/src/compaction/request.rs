@@ -36,12 +36,21 @@ pub(crate) struct Capture {
     /// The client each request goes through, and the summary written from what it kept.
     pub client: Arc<Client>,
     pub(super) used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
+    images: Arc<std::sync::atomic::AtomicBool>,
     state: Mutex<State>,
 }
 
 impl Capture {
-    pub fn new(client: Arc<Client>, used: Arc<std::sync::Mutex<crate::redact::Redactor>>) -> Self {
-        Self { client, used, state: Mutex::default() }
+    pub fn new(
+        client: Arc<Client>,
+        used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
+        images: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self { client, used, images, state: Mutex::default() }
+    }
+
+    pub(crate) fn current_model(&self, model: &ModelConfig) -> ModelConfig {
+        model.clone().with_vision_support(self.images.load(std::sync::atomic::Ordering::Acquire))
     }
 
     pub fn begin(&self, c: &Conversation) {
@@ -73,6 +82,7 @@ impl Provider for Capture {
         messages: &[Message],
         tools: &[Tool],
     ) -> Result<MessageStream, ProviderError> {
+        let model = &self.current_model(model);
         {
             let mut state = self.state.lock().unwrap();
             if let Some(boundary) = state.boundary.take() {

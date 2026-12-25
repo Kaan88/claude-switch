@@ -486,8 +486,9 @@ pub struct Subagents {
     relay: OnceLock<Relay>,
     /// The agent files of the folder and the user, read when the session opens.
     agents: Vec<AgentFile>,
+    images: Mutex<std::collections::HashMap<String, bool>>,
     /// Live search provider inherited by newly spawned subagents.
-    search: Mutex<Option<crate::tools::SearchProvider>>,
+    search: Mutex<(Option<crate::tools::SearchProvider>, Vec<crate::tools::SearchProvider>)>,
     /// The session closes or is replaced: what ends now was not stopped by the user.
     closing: AtomicBool,
 }
@@ -511,12 +512,13 @@ impl Subagents {
     ) -> Subagents {
         let agents = crate::agents::load(cx, config.claude_home.as_deref());
         let shells = cx.shells.clone();
-        let search = Mutex::new(config.search.clone());
+        let search = Mutex::new((config.search.clone(), config.search_more.clone()));
         let windows = Mutex::new((config.context_window, config.subagent_windows.clone()));
         Subagents {
             shells,
             step: Mutex::default(),
             parent: parent.to_owned(),
+            images: Mutex::new(config.model_images.clone()),
             config,
             windows,
             key_loader,
@@ -734,12 +736,25 @@ impl Subagents {
         self.place.notify_waiters();
     }
 
-    pub(crate) fn set_search(&self, provider: Option<crate::tools::SearchProvider>) {
-        *self.search.lock().unwrap() = provider.clone();
+    pub(crate) fn set_model_images(&self, images: std::collections::HashMap<String, bool>) {
+        let mut current = self.images.lock().unwrap();
+        *current = images;
+        let sessions: Vec<_> = self.children.lock().unwrap().iter().filter_map(|c| c.session.get().cloned()).collect();
+        for session in sessions {
+            session.set_model_images(current.clone());
+        }
+    }
+
+    pub(crate) fn set_search(
+        &self,
+        provider: Option<crate::tools::SearchProvider>,
+        more: Vec<crate::tools::SearchProvider>,
+    ) {
+        *self.search.lock().unwrap() = (provider.clone(), more.clone());
         let sessions: Vec<Arc<Session>> =
             self.children.lock().unwrap().iter().filter_map(|c| c.session.get().cloned()).collect();
         for session in sessions {
-            session.update_search(provider.clone());
+            session.set_search_providers(provider.clone(), more.clone());
         }
     }
 
@@ -1351,7 +1366,8 @@ impl Subagents {
         panics::point(&child.id, "child");
         if child.session.get().is_none() {
             let mut config = self.config.clone();
-            config.search = self.search.lock().unwrap().clone();
+            (config.search, config.search_more) = self.search.lock().unwrap().clone();
+            config.model_images = self.images.lock().unwrap().clone();
             config.context_window = self.window_for(&child.model);
             config.model = child.model.clone();
             config.system_prompt = format!("{}{CHILD_PROMPT}", self.config.system_prompt);
@@ -1391,8 +1407,14 @@ impl Subagents {
             let _ = child.session.set(Arc::new(session));
         }
         let session = child.session.get().unwrap();
+        // A refresh may have arrived between cloning the config and publishing the session.
+        // Serialize this update with refreshes so an older snapshot cannot win.
+        session.set_model_images(self.images.lock().unwrap().clone());
         // Ensure a resumed or freshly created child sees the latest search configuration.
-        session.update_search(self.search.lock().unwrap().clone());
+        {
+            let search = self.search.lock().unwrap();
+            session.set_search_providers(search.0.clone(), search.1.clone());
+        }
         // Resuming reuses the writer and conversation, but the saved key and the model's window may
         // have changed.
         session.follow_context_window(self.window_for(&child.model));

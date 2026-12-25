@@ -2457,6 +2457,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         incomplete: false,
     };
     let choices = layout::permission_choice_rows(&search, 440.0, 1.0);
+    assert!(choices.rows[0].desc.contains("SearXNG") && choices.rows[0].desc.contains("Brave"));
     let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
     assert_eq!(
         labels,
@@ -2466,6 +2467,15 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
             ("Always allow web search", Hit::AlwaysAllow),
             ("Reject", Hit::Reject),
         ]
+    );
+    let research =
+        PermissionAsk { native_scope: Some(NativeScope::WebResearch), action: "webresearch".into(), ..search };
+    let choices = layout::permission_choice_rows(&research, 440.0, 1.0);
+    let labels: Vec<&str> = choices.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(
+        labels,
+        ["Allow once", "Allow web research for this session", "Always allow web research", "Reject"],
+        "its own grant, not web search's"
     );
 
     let outside = PermissionAsk {

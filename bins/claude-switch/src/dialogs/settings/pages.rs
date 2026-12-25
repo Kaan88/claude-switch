@@ -1395,6 +1395,7 @@ mod tests {
                 id: id.into(),
                 window: claude_switch_core::config::ModelWindow { reported: w, ..Default::default() },
                 efforts: Vec::new(),
+                image_input: None,
                 default_effort: None,
             };
             st.config.native_agent.endpoints = vec![
@@ -1530,6 +1531,7 @@ mod tests {
                         id: "glm-5".into(),
                         window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
                         efforts: Vec::new(),
+                        image_input: None,
                         default_effort: None,
                     }],
                     provider: Some(Provider { id: id.into(), ..Provider::default() }),

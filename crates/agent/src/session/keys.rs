@@ -87,7 +87,8 @@ impl Inner {
             crate::provider::build_for_session(&self.config_with(config.api_key.clone()), &self.id)
                 .map_err(|_| "Handover held. Could not create the model client. Check Settings and send again.")?,
         );
-        let capture = Arc::new(Capture::new(client.clone(), self.used.clone()));
+        let capture =
+            Arc::new(Capture::new(client.clone(), self.used.clone(), self.tools.context().read_images.clone()));
         let mut keys = self.keys.lock().unwrap();
         if !self.calls.credentials.current(&keys) || keys.now.as_ref() != Some(&config.api_key) {
             return Err("Handover held because the destination changed. Review it before sending.");
@@ -137,7 +138,8 @@ impl Inner {
                 crate::provider::build_for_session(&self.config_with(key.clone()), &self.id)
                     .map_err(|e| e.to_string())?,
             );
-            let capture = Arc::new(Capture::new(client.clone(), self.used.clone()));
+            let capture =
+                Arc::new(Capture::new(client.clone(), self.used.clone(), self.tools.context().read_images.clone()));
             let mut keys = self.keys.lock().unwrap();
             self.settled(&mut keys);
             if keys.epoch != epoch {

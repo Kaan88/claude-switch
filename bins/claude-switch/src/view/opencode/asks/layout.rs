@@ -374,7 +374,16 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
         let metrics = measure_choice(&label, &desc, text_w, scale);
         rows.push(ChoiceRow { hit, focus, label, desc, metrics });
     };
-    push(&mut rows, Hit::AllowOnce, FocusTarget::AllowOnce, "Allow once".into(), String::new());
+    let disclosure = match perm.native_scope {
+        Some(crate::opencode_chat::types::NativeScope::WebSearch) => {
+            "With SearXNG and Brave configured, a failed or empty search may retry your query with the other provider."
+        }
+        Some(crate::opencode_chat::types::NativeScope::WebResearch) => {
+            "Failed or empty Brave searches may retry through SearXNG if configured."
+        }
+        _ => "",
+    };
+    push(&mut rows, Hit::AllowOnce, FocusTarget::AllowOnce, "Allow once".into(), disclosure.into());
     let mut scope_complete = true;
     if let Some(folder) = &perm.covers.cache {
         let (scope, complete) = scope_text("Folder:", std::slice::from_ref(folder), &[], text_w, scale);
@@ -402,6 +411,7 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                 format!("Allow edits in {} for this session", escape_visible(display))
             }
             (Some(NativeScope::WebSearch), _) => "Allow web search for this session".into(),
+            (Some(NativeScope::WebResearch), _) => "Allow web research for this session".into(),
             (Some(NativeScope::WebFetch { domain }), _) if domain.len() <= 32 => {
                 format!("Allow {} for this session", escape_visible(domain))
             }
@@ -519,6 +529,15 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     Hit::AlwaysAllow,
                     FocusTarget::AlwaysAllow,
                     "Always allow web search".into(),
+                    String::new(),
+                );
+            }
+            NativeScope::WebResearch => {
+                push(
+                    &mut rows,
+                    Hit::AlwaysAllow,
+                    FocusTarget::AlwaysAllow,
+                    "Always allow web research".into(),
                     String::new(),
                 );
             }

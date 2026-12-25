@@ -25,7 +25,11 @@ fn the_model_list_is_read_in_both_formats() {
         assert!(ids.contains(&"sonnet[1m]") && ids.contains(&"claude-opus-4-5"), "{format:?}: {models:?}");
         let request = &model.requests()[0];
         assert_eq!(request.method, "GET");
-        assert!(request.path.ends_with("/models"), "{}", request.path);
+        assert!(
+            request.path.ends_with(if format == Format::Anthropic { "/models?limit=1000" } else { "/models" }),
+            "{}",
+            request.path
+        );
         match format {
             Format::Anthropic => assert_eq!(request.header("x-api-key"), Some(KEY)),
             Format::OpenAi | Format::Responses => {
@@ -51,6 +55,7 @@ fn a_model_the_catalogue_knows_gets_its_window() {
             window: None,
             live_window: false,
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None
         }
     );
@@ -121,6 +126,7 @@ fn a_window_the_endpoint_gives_wins() {
             window: Some(1_000_000),
             live_window: true,
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None
         }
     );
@@ -131,6 +137,7 @@ fn a_window_the_endpoint_gives_wins() {
             window: Some(400_000),
             live_window: true,
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None
         }
     );
@@ -232,4 +239,25 @@ fn complete_sends_the_system_text_and_no_tools() {
     let body = model.model_requests()[0].json();
     assert!(body.to_string().contains("Summarize only.") && body.to_string().contains("the evidence"), "{body}");
     assert!(body.get("tools").is_none_or(|t| t.as_array().is_none_or(|a| a.is_empty())), "{body}");
+}
+
+#[test]
+fn explicit_image_support_belongs_to_the_exact_route() {
+    let server = FakeModel::start(vec![]);
+    server.set_models(
+        200,
+        json!({"data":[
+            {"id":"sonnet","capabilities":{"image_input":{"supported":false}}},
+            {"id":"other:sonnet","capabilities":{"image_input":{"supported":true}}},
+            {"id":"unknown"}
+        ]}),
+    );
+    let mut cfg = config(Format::Anthropic, &server.url);
+    let models = probe::models(&cfg).unwrap();
+    assert_eq!(models.iter().map(|m| m.image_input).collect::<Vec<_>>(), [Some(false), Some(true), None]);
+    cfg.model_images = models.into_iter().filter_map(|m| Some((m.id, m.image_input?))).collect();
+    cfg.model = "sonnet".into();
+    assert!(!cfg.supports_pictures());
+    cfg.model = "other:sonnet".into();
+    assert!(cfg.supports_pictures());
 }

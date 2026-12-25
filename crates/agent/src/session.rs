@@ -1524,7 +1524,9 @@ impl Session {
             None => Arc::new(std::sync::Mutex::new(crate::redact::Redactor::new(&config.api_key))),
         };
         // A search provider's error may repeat it.
-        if let Some(key) = config.search.as_ref().and_then(|search| search.key.as_ref()) {
+        for key in
+            config.search.iter().chain(&config.search_more).filter_map(|p| p.key.as_ref()).filter(|key| !key.is_empty())
+        {
             used.held().add(key);
         }
         calls.credentials.join(&used);
@@ -1568,6 +1570,7 @@ impl Session {
         if writable {
             undo.forget_staged_unless(|id| history.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
+        let images = Arc::new(AtomicBool::new(config.supports_pictures()));
         let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
             let window = store_window.lock().unwrap().value;
             crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
@@ -1578,7 +1581,7 @@ impl Session {
         let mut cx = cx
             .with_session_id(id.clone(), config.child)
             .with_capture_scope(scope)
-            .with_read_images(config.supports_pictures())
+            .with_read_images(images.clone())
             .with_undo(undo.clone())
             .with_session_approvals(config.session_approvals.get_or_insert_with(Default::default).clone())
             .with_wake(config.wake)
@@ -1587,8 +1590,9 @@ impl Session {
         let command_output = config.command_output.get_or_insert_with(Default::default);
         command_output.include(&used.held());
         command_output.remember_key(&config.api_key);
-        if let Some(key) = config.search.as_ref().and_then(|p| p.key.as_ref()).filter(|k| !k.is_empty()) {
-            used.lock().unwrap().add(key);
+        for key in
+            config.search.iter().chain(&config.search_more).filter_map(|p| p.key.as_ref()).filter(|key| !key.is_empty())
+        {
             command_output.remember_key(key);
         }
         cx.command_output = command_output.clone();
@@ -1658,7 +1662,7 @@ impl Session {
             tools = tools.with_workflows(w.clone());
         }
         tools = tools.with_skills(skills);
-        tools = tools.with_search(config.search.clone());
+        tools.set_search(config.search.clone(), &config.search_more);
         tools = tools.without(&config.tools_without).settled();
         let tools = Arc::new(tools);
         {
@@ -1766,7 +1770,9 @@ impl Session {
             config,
             cwd_id,
             keys: Mutex::new(crate::session::keys::Keys {
-                capture: client.clone().map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone()))),
+                capture: client
+                    .clone()
+                    .map(|client| Arc::new(crate::compaction::Capture::new(client, used.clone(), images.clone()))),
                 client,
                 ..Default::default()
             }),
@@ -2601,14 +2607,22 @@ impl Session {
     /// Updates the session's WebSearch provider from the next request. Returns `false` when the
     /// setting is unchanged so the tool list stays identical (prompt cache).
     pub fn update_search(&self, provider: Option<crate::tools::SearchProvider>) -> bool {
-        if let Some(key) = provider.as_ref().and_then(|p| p.key.as_ref()).filter(|k| !k.is_empty()) {
-            self.inner.used.lock().unwrap().add(key);
-            self.inner.tools.context().command_output.remember_key(key);
+        self.set_search_providers(provider, Vec::new())
+    }
+
+    /// Replace the primary and fallback together, including those of existing subagents.
+    pub fn set_search_providers(
+        &self,
+        provider: Option<crate::tools::SearchProvider>,
+        more: Vec<crate::tools::SearchProvider>,
+    ) -> bool {
+        for key in provider.iter().chain(&more).filter_map(|p| p.key.as_ref()).filter(|key| !key.is_empty()) {
+            self.protect_key(key);
         }
         if let Some(s) = &self.inner.subagents {
-            s.set_search(provider.clone());
+            s.set_search(provider.clone(), more.clone());
         }
-        self.inner.tools.set_search(provider)
+        self.inner.tools.set_search(provider, &more)
     }
 
     /// Updates the session's MCP servers from the next request. Returns `false` when the list is
@@ -3719,7 +3733,17 @@ impl Session {
 
     /// Whether the selected model can receive pictures.
     pub fn supports_images(&self) -> bool {
-        self.inner.client().is_ok_and(|client| client.model.supports_vision == Some(true))
+        self.inner.tools.context().read_images.load(Ordering::Acquire)
+    }
+
+    /// Refresh this endpoint's exact route reports for subsequent requests, including children.
+    pub fn set_model_images(&self, images: std::collections::HashMap<String, bool>) {
+        let config = &self.inner.config;
+        let supported = images.get(&config.model).copied().unwrap_or_else(|| config.catalogue_pictures());
+        self.inner.tools.context().read_images.store(supported, Ordering::Release);
+        if let Some(children) = &self.inner.subagents {
+            children.set_model_images(images);
+        }
     }
 
     /// The folder its tools run in.
@@ -3944,7 +3968,7 @@ impl Session {
             move || {
                 panics::point(&inner.id, "side");
                 let (config, capture) = inner.summary_client()?;
-                let model = capture.client.model.clone();
+                let model = capture.current_model(&capture.client.model);
                 Ok((config, model, inner.redactor()))
             },
             move || {

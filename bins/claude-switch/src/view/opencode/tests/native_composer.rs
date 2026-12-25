@@ -286,6 +286,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
             id: "claude-sonnet-5-5".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["low".into(), "medium".into(), "high".into()],
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -849,6 +850,7 @@ fn the_mode_button_says_when_a_rule_allows_everything() {
             id: "sonnet".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -1352,6 +1354,7 @@ fn native_goal_commands_in_composer_context_menu_and_command_palette() {
             id: "claude-sonnet-5-5".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["low".into(), "medium".into(), "high".into()],
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -1415,6 +1418,7 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
                 id: "sonnet".into(),
                 window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
+                image_input: None,
                 default_effort: None,
             }],
             ..Default::default()
@@ -2317,6 +2321,7 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
             id: "claude-sonnet-5-5".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["medium".into()],
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()

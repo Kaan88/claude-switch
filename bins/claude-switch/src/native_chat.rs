@@ -38,6 +38,8 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 mod notices;
+pub(crate) mod review_log;
+mod reviewed;
 
 use notices::Notice;
 mod flows;
@@ -142,6 +144,7 @@ pub type PendingRule = (NativeRuleKind, Vec<(String, NativeCommandMatch)>, Optio
 
 #[derive(Default)]
 pub struct Meter {
+    card_reviews: std::sync::atomic::AtomicUsize,
     pub(crate) limit: Mutex<limit::Limit>,
     pub(crate) goal: Mutex<Option<goal::Goal>>,
     /// Carry a finished turn's deferred title through a model switch.
@@ -220,8 +223,10 @@ pub struct Meter {
     opening_keys: Mutex<Vec<claude_switch_agent::Secret>>,
     /// Latest MCP tool configuration pushed while the tab was still opening on a worker.
     pending_mcp: Mutex<Option<PendingMcp>>,
-    /// Latest WebSearch provider pushed while the tab was still opening on a worker.
-    pending_search: Mutex<Option<Option<claude_switch_agent::tools::SearchProvider>>>,
+    /// Settings may change the primary provider or any fallback while the tab opens.
+    pub(crate) search_loading: std::sync::atomic::AtomicBool,
+    pending_search: Mutex<Option<crate::native_chat_tab::SearchProviders>>,
+    pending_images: Mutex<Option<std::collections::HashMap<String, bool>>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -261,6 +266,7 @@ impl Meter {
     pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
         use std::sync::atomic::Ordering;
         let Self {
+            card_reviews,
             limit,                 // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
             goal, // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
             title_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
@@ -300,12 +306,15 @@ impl Meter {
             session: _, // dropped: old session is closed by reopen_file/handover_to/Clear
             opening_keys: _, // dropped: already protected on old session and merged into file redactor
             pending_mcp: _, // rebuilt from current settings for destination folder on next
-            pending_search: _, // rebuilt from current settings on next
-            idle_since, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            compacted: _, // waited for on switches/handovers; dropped on Clear
+            pending_images: _, // rebuilt for the destination endpoint
+            search_loading: _,
+            pending_search: _,     // rebuilt from current settings on next
+            idle_since,            // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            compacted: _,          // waited for on switches/handovers; dropped on Clear
             compaction_outcome: _, // waited for on switches/handovers; dropped on Clear
-            notices: _, // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
+            notices: _,            // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
         } = self;
+        next.card_reviews.store(card_reviews.load(Ordering::Relaxed), Ordering::Relaxed);
 
         // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
         let (pending_switch, pending_key, old_destinations, invalid) = if matches!(kind, ReplaceKind::Clear) {
@@ -531,14 +540,24 @@ impl Meter {
 
     /// Applies an updated WebSearch provider to an open session, or queues it for a tab still
     /// opening so its first request picks it up.
-    pub(crate) fn update_search(&self, search: Option<claude_switch_agent::tools::SearchProvider>) -> bool {
+    pub(crate) fn update_search(&self, search: crate::native_chat_tab::SearchProviders) -> bool {
         let mut pending = self.pending_search.lock().unwrap();
         let Some(session) = self.session() else {
             *pending = Some(search);
             return false;
         };
         drop(pending);
-        session.update_search(search)
+        session.set_search_providers(search.0, search.1)
+    }
+
+    pub(crate) fn update_model_images(&self, images: std::collections::HashMap<String, bool>) {
+        let mut pending = self.pending_images.lock().unwrap();
+        let Some(session) = self.session() else {
+            *pending = Some(images);
+            return;
+        };
+        drop(pending);
+        session.set_model_images(images);
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
@@ -706,7 +725,8 @@ struct Inner {
     context_read: Option<mdshared_app::job::Job<(u64, OpeningContext)>>,
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
-    /// The time limit of the picture check the line waits for.
+    /// Separate time limits for opening credentials and the picture check.
+    search_wait: Option<mdshared_app::job::Job<()>>,
     picture_wait: Option<mdshared_app::job::Job<()>>,
     /// The messages that go by themselves in this session, in the order they were sent: the one
     /// automatic sender beside the session's own queue. A message is in the line, in `switch_sends`
@@ -773,6 +793,7 @@ struct Inner {
     /// Last `LiveRules::version()` reflected in waiting cards' cached ask reasons.
     rules_version: u64,
     ask_revision: u64,
+    comparisons: std::collections::HashMap<AskKey, reviewed::Comparison>,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
     custom: Vec<CustomCommand>,
@@ -818,10 +839,8 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
         .iter()
         .map(|(_, _, info)| {
             let mut m = info.clone();
-            if m.images.is_none()
-                && let Some(prev) = status.models.iter().find(|old| old.provider == m.provider && old.id == m.id)
-            {
-                m.images = prev.images;
+            if m.images.is_none() {
+                m.images = status.catalogue_images.get(&(m.provider.clone(), m.id.clone())).copied();
             }
             m
         })
@@ -831,8 +850,7 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
         && !next.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
     {
         unlisted = true;
-        let images =
-            status.models.iter().find(|old| old.provider == cur.provider && old.id == cur.id).and_then(|m| m.images);
+        let images = status.catalogue_images.get(&(cur.provider.clone(), cur.id.clone())).copied();
         next.push(ModelInfo {
             provider: cur.provider.clone(),
             id: cur.id.clone(),
@@ -989,6 +1007,10 @@ impl NativePort {
             let mut pending_keys = meter.opening_keys.lock().unwrap();
             let mut pending_mcp = meter.pending_mcp.lock().unwrap();
             let mut pending_search = meter.pending_search.lock().unwrap();
+            let mut pending_images = meter.pending_images.lock().unwrap();
+            if let Some(images) = pending_images.take() {
+                session.set_model_images(images);
+            }
             for key in pending_keys.drain(..) {
                 session.protect_key(&key);
             }
@@ -997,7 +1019,7 @@ impl NativePort {
                 *meter.mcp_waiting.lock().unwrap() = Some(waiting);
             }
             if let Some(search) = pending_search.take() {
-                session.update_search(search);
+                session.set_search_providers(search.0, search.1);
             }
             if let Some(ov) = meter.window_override.lock().unwrap().take() {
                 let ver = session.set_context_window(ov);
@@ -1051,6 +1073,7 @@ impl NativePort {
         let mut inner = Inner {
             session,
             model_lookup: None,
+            search_wait: None,
             picture_wait: None,
             line: Vec::new(),
             stopping: false,
@@ -1080,6 +1103,7 @@ impl NativePort {
             rules_before: Mutex::default(),
             rules_version,
             ask_revision: 0,
+            comparisons: Default::default(),
             pictures: BTreeMap::new(),
             early: Vec::new(),
             context_window,
@@ -1443,6 +1467,25 @@ impl Inner {
         {
             return Turn::Wait(AFTER_GOAL);
         }
+        // A direct open can receive a prompt (including a handover) before the credential
+        // store replies. Wait briefly for its tools, but never strand a prompt on a locked store.
+        if self.meter.search_loading.load(std::sync::atomic::Ordering::Acquire) {
+            if self.search_wait.is_none() {
+                let wake = self.wake.clone();
+                self.search_wait = mdshared_app::job::Job::start(
+                    move || wake(),
+                    |_, _| {
+                        std::thread::sleep(Duration::from_secs(2));
+                    },
+                )
+                .ok();
+            }
+            if self.search_wait.as_ref().is_some_and(|job| job.running()) {
+                return Turn::Wait("Loading saved search keys");
+            }
+            self.meter.search_loading.store(false, std::sync::atomic::Ordering::Release);
+        }
+        self.search_wait = None;
         if text.pictures.is_empty() {
             return Turn::Go;
         }
@@ -1756,6 +1799,10 @@ impl Inner {
                 rules.web_search = true;
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
+            Some(NativeScope::WebResearch) => {
+                rules.web_research = true;
+                (NativeRuleKind::WebResearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
             Some(NativeScope::OutsideFolder { folder, .. }) => {
                 let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
                 let text = canonical.to_string_lossy().into_owned();
@@ -1808,7 +1855,7 @@ impl Inner {
         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Session-only grant for non-Bash permission cards (WebFetch domain, WebSearch) and a command too
+    /// Session-only grant for non-Bash permission cards (WebFetch, WebSearch, WebResearch) and a command too
     /// long for the settings: applies to the live session rules immediately and records into
     /// `meter.session_only` so Settings syncs keep it for the rest of this session without
     /// persisting it to disk.
@@ -1826,6 +1873,10 @@ impl Inner {
             Some(NativeScope::WebSearch) => {
                 rules.web_search = true;
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::WebResearch) => {
+                rules.web_research = true;
+                (NativeRuleKind::WebResearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
             Some(NativeScope::OutsideFolder { folder, .. }) => {
                 let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
@@ -1929,10 +1980,10 @@ impl Inner {
             })
         });
         self.status.asks.push(Ask::Permission(PermissionAsk {
-            key,
+            key: key.clone(),
             subagent,
             native_scope: offer.card.native_scope,
-            action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name } else { name.to_lowercase() },
+            action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name.clone() } else { name.to_lowercase() },
             resources,
             save: offer.card.save,
             for_session: offer.card.for_session,
@@ -1941,6 +1992,12 @@ impl Inner {
             incomplete: false,
         }));
         self.status_changed = true;
+        if let Some(asking) = asking
+            && let Some(comparison) =
+                reviewed::observe(&self.meter, asking, &key.id, &name, &input, session != self.session.id())
+        {
+            self.comparisons.insert(key, comparison);
+        }
     }
 
     /// The MCP server and tool the card of `key` asks about, as the session that asked bound it.
@@ -2045,6 +2102,11 @@ impl Inner {
                 card.save = vec!["*".into()];
                 card.for_session = true;
                 card.native_scope = Some(NativeScope::WebSearch);
+            }
+            "WebResearch" => {
+                card.save = vec!["*".into()];
+                card.for_session = true;
+                card.native_scope = Some(NativeScope::WebResearch);
             }
             "Write" | "Edit" if reason.is_some_and(|why| why.starts_with("Writes outside the working folder")) => {
                 if let Some(folder) =
@@ -2203,6 +2265,7 @@ impl Inner {
         self.ask_policy.retain(|(s, i), _| i != id || s != session);
         self.ask_reason.retain(|(s, i), _| i != id || s != session);
         self.ask_calls.retain(|(s, i), _| i != id || s != session);
+        self.comparisons.retain(|key, _| key.id != id || key.session != session);
         self.outside_asks.retain(|(s, i)| i != id || s != session);
         if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
@@ -2351,6 +2414,11 @@ impl Inner {
                     self.session.answer_child_card(&key.session, &key.id, policy, answer, grant)
                 };
                 if accepted {
+                    if let Some(comparison) = self.comparisons.remove(&key)
+                        && cache.is_none()
+                    {
+                        comparison.answer(decision != Decision::Reject);
+                    }
                     if bash_for_session {
                         // Cards of the chat and its subagents that this covers go too.
                         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
@@ -3271,6 +3339,7 @@ impl Inner {
             self.ask_revision += 1;
             let revision = self.ask_revision;
             let Ask::Permission(ask) = &mut self.status.asks[i] else { continue };
+            self.comparisons.remove(&ask.key);
             ask.key.revision = revision;
             if stale {
                 ask.message = expected;
@@ -3403,10 +3472,12 @@ impl Inner {
             if let Some(resolved) = resolved {
                 let mut any = false;
                 for info in &mut self.status.models {
-                    if let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
-                        && info.images != found.images
+                    if info.images.is_none()
+                        && let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
+                        && let Some(images) = found.images
                     {
-                        info.images = found.images;
+                        self.status.catalogue_images.insert((info.provider.clone(), info.id.clone()), images);
+                        info.images = Some(images);
                         any = true;
                     }
                 }

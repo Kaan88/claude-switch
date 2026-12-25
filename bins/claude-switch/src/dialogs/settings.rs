@@ -54,7 +54,13 @@ pub(crate) fn merge_native_models(
     read: claude_switch_agent::probe::ModelRead,
 ) -> bool {
     let endpoint = &cfg.endpoints[index];
-    let merged = native_providers::read_again(endpoint, read.models);
+    let mut merged = native_providers::read_again(endpoint, read.models);
+    // A failed read says nothing new about what this endpoint accepts.
+    if read.fallback {
+        for model in &mut merged {
+            model.image_input = endpoint.models.iter().find(|old| old.id == model.id).and_then(|old| old.image_input);
+        }
+    }
     let mut changed = endpoint.models != merged;
     if changed {
         cfg.replace_models(index, merged);
@@ -1382,6 +1388,7 @@ mod tests {
                 native_page::ADD,
                 native_page::ADD_CHATGPT,
                 native_page::GOAL_REVIEWER,
+                native_page::CARD_REVIEWER,
                 native_page::AUTO_TAB,
                 native_page::AUTO_WRITABLE_ADD,
                 native_page::AUTO_EXTRA_SITE_INPUT,

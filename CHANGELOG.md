@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reviewed mode can now compare your permission choices with a model’s suggestions on this PC. It starts off. The optional reviews use paid calls and never decide whether a tool runs.
+
 - Idle native tabs skip the history check when no background news is waiting.
 
 - Native Undo and Redo leave a redirected folder alone even when two names look identical. Writes to a link whose target name cannot be saved now stop safely.
@@ -11,6 +13,9 @@
 
 - Native Sandbox mode protects Git metadata, worktrees and project settings. It asks before Git runs outside against new repositories and before deletes whose scope is uncertain. You can grant a build cache separately.
 - On macOS, sandboxed commands with full network access off can reach known package and Git sites and up to 64 exact hosts you add. Linux keeps the network off in that mode. Windows Sandbox mode stays locked.
+
+- A SearXNG search can fall back to Brave. WebResearch searches and reads pages in one call with its own permission. Removing the Brave key updates open native tabs.
+- Native tabs and subagents use the endpoint’s picture support for each model. Text-only models receive a note in place of image data.
 
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
 

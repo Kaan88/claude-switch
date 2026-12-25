@@ -594,6 +594,7 @@ fn model_info(id: &str) -> NativeModel {
         id: id.into(),
         window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     }
 }

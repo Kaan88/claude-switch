@@ -187,6 +187,8 @@ pub struct Config {
     pub api_key: Secret,
     /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...).
     pub model: String,
+    /// Capabilities of the selected endpoint, including models used by subagents.
+    pub model_images: std::collections::HashMap<String, bool>,
     /// The id of an oi-kit catalogue provider. A custom endpoint has no provider id.
     pub catalogue_provider: Option<String>,
     /// The model's context window in tokens, from the catalogue or Settings (D8).
@@ -288,6 +290,9 @@ pub struct Config {
     pub(crate) refused_reasoning: Option<std::sync::Arc<crate::provider::RefusedReasoning>>,
     /// The search provider WebSearch uses; none: no WebSearch (M5 L9).
     pub search: Option<crate::tools::SearchProvider>,
+    /// The other providers in Settings: WebSearch falls back to one of them, and WebResearch is
+    /// offered when one is Brave with a key.
+    pub search_more: Vec<crate::tools::SearchProvider>,
     /// The user turned workflows on for the chat ([`crate::workflows`]): the model starts one by
     /// itself when the work is wide enough. Off: only when the user asks for one.
     pub workflows: bool,
@@ -304,6 +309,13 @@ pub struct Config {
 
 impl Config {
     pub fn supports_pictures(&self) -> bool {
+        if let Some(&supported) = self.model_images.get(&self.model) {
+            return supported;
+        }
+        self.catalogue_pictures()
+    }
+
+    pub(crate) fn catalogue_pictures(&self) -> bool {
         crate::probe::picture_support(
             self.catalogue_provider.as_deref().unwrap_or_else(|| self.catalogue()),
             &self.model,
@@ -319,6 +331,7 @@ impl Config {
             base_url: base_url.into(),
             api_key,
             model: model.into(),
+            model_images: Default::default(),
             catalogue_provider: None,
             context_window: None,
             compaction: None,
@@ -365,6 +378,7 @@ impl Config {
             chatgpt_turn: None,
             refused_reasoning: None,
             search: None,
+            search_more: Vec::new(),
             workflows: false,
             #[cfg(any(test, feature = "fake"))]
             workflow_wait: None,
