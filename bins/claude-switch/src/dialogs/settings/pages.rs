@@ -7,8 +7,11 @@
 //! animator decides whether anything moves: the app's Reduce motion, Windows' reduced-motion
 //! setting and high contrast all make the switch instant.
 
+mod search;
+
 use super::{
-    AppState, Form, SettingsEvent, appearance, page_form, pages, peek, terminal_appearance, theme_editor::Editor, tiles,
+    AppState, Form, SettingsEvent, appearance, native_page, page_form, pages, peek, terminal_appearance,
+    theme_editor::Editor, tiles,
 };
 use crate::windowlook::Cards;
 use mdshared_ui::anim::{Animator, PageEffect, PageTransition, fluent};
@@ -42,13 +45,39 @@ const SHADOW_ROOM: f32 = 16.0;
 /// How far a sub-page's name is indented in the rail.
 const SUB_INDENT: f32 = 12.0;
 
-/// A page's name in the rail: a sub-page ("Claude Code › Advanced") shows its own part,
-/// indented under its parent, which comes just before it.
-fn rail_label(name: &str) -> (&str, f32) {
-    match name.split_once(" › ") {
-        Some((_, sub)) => (sub, SUB_INDENT),
-        None => (name, 0.0),
+fn is_note(id: u32) -> bool {
+    crate::workers_page::is_plain(id) || native_page::is_note(id)
+}
+
+fn group(name: &str) -> Option<&'static str> {
+    match name {
+        super::CHAT
+        | super::CLAUDE_CODE
+        | super::cc_advanced::ADVANCED
+        | super::cc_status::STATUS
+        | super::cc_updates::UPDATES => Some("Claude tabs"),
+        super::NATIVE_AGENT | native_page::PERMISSIONS | native_page::TOOLS | native_page::INSTRUCTIONS => {
+            Some("Native tabs")
+        }
+        _ => None,
     }
+}
+
+fn rail_label(name: &str) -> (&str, f32) {
+    let label = match name {
+        super::NATIVE_AGENT => "Models",
+        native_page::PERMISSIONS => "Permissions",
+        native_page::TOOLS => "Tools",
+        native_page::INSTRUCTIONS => "Instructions",
+        super::cc_status::STATUS => "Status and MCP",
+        _ => name.split_once(" › ").map_or(name, |(_, sub)| sub),
+    };
+    (label, if group(name).is_some() { SUB_INDENT } else { 0. })
+}
+
+struct Entry {
+    page: usize,
+    parent: Option<&'static str>,
 }
 
 #[derive(Default)]
@@ -56,29 +85,49 @@ struct Layout {
     rail: Rect,
     row: f32,
     viewport: Rect,
+    entries: Vec<Entry>,
+    scale: f32,
 }
 
 impl Layout {
-    fn new(window: Rect) -> Self {
+    fn new(window: Rect, active: Option<&str>, scale: f32) -> Self {
+        let mut entries = Vec::new();
+        let mut previous = None;
+        for (page, &(name, _)) in pages().iter().enumerate() {
+            let parent = group(name);
+            if parent.is_some() && parent != previous {
+                entries.push(Entry { page, parent });
+            }
+            previous = parent;
+            if parent.is_none() || parent == active {
+                entries.push(Entry { page, parent: None });
+            }
+        }
         let width = (window.w - 2.0 * SIDE).min(NAV_W + GAP + MAX_PAGE_W);
         let x = window.x + ((window.w - width) / 2.0).round();
         let height = window.h.min(MAX_PAGE_H + 2.0 * TOP);
         let y = window.y + ((window.h - height) / 2.0).round();
-        // Rows close up a little in a short window rather than run off its bottom.
-        let room = (window.bottom() - (y + TOP) - NAV_TOP - 12.0 - 2.0) / pages().len() as f32;
+        let room = (window.bottom() - (y + TOP) - NAV_TOP - 14.0) / entries.len() as f32;
         let row = room.floor().clamp(NAV_ROW_MIN, NAV_ROW);
-        let rail = Rect::new(x, y + TOP, NAV_W, NAV_TOP + pages().len() as f32 * row + 12.0);
+        let rail = Rect::new(x, y + TOP, NAV_W, NAV_TOP + entries.len() as f32 * row + 12.0);
         let viewport = Rect::new(rail.right() + GAP - SIDE, y, width - NAV_W - GAP + 2.0 * SIDE, height);
-        Self { rail, row, viewport }
+        Self { rail, row, viewport, entries, scale }
     }
-
+    fn rect(&self, slot: usize) -> Rect {
+        Rect::new(self.rail.x + 8.0, self.rail.y + NAV_TOP + slot as f32 * self.row, self.rail.w - 16.0, self.row)
+    }
+    #[cfg(test)]
     fn category(&self, index: usize) -> Rect {
-        Rect::new(self.rail.x + 8.0, self.rail.y + NAV_TOP + index as f32 * self.row, self.rail.w - 16.0, self.row)
+        let slot = self
+            .entries
+            .iter()
+            .rposition(|e| e.page == index)
+            .or_else(|| self.entries.iter().position(|e| e.parent.is_some() && e.parent == group(pages()[index].0)))
+            .unwrap();
+        self.rect(slot)
     }
-
     fn hit(&self, x: f32, y: f32) -> Option<usize> {
-        (self.rail.w > 0.0).then_some(())?;
-        (0..pages().len()).find(|&i| self.category(i).contains(x, y))
+        (0..self.entries.len()).find(|&slot| self.rect(slot).contains(x, y))
     }
 }
 
@@ -111,6 +160,7 @@ pub struct Settings {
     index: usize,
     pub(in super::super) form: Form,
     pub(super) editor: Option<Editor>,
+    search: search::Search,
     rail_focus: bool,
     key_used: bool,
     hover: Option<usize>,
@@ -138,6 +188,7 @@ impl Settings {
             index,
             form: page_form(st, index),
             editor: None,
+            search: Default::default(),
             rail_focus: true,
             key_used: false,
             hover: None,
@@ -157,7 +208,10 @@ impl Settings {
     }
 
     pub(super) fn show_page(&mut self, st: &AppState, index: usize) {
-        if index != self.index {
+        let jump = self.search.jump.take().filter(|(page, _)| *page == index);
+        self.search = Default::default();
+        self.search.jump = jump;
+        if index != self.index || jump.is_some() || self.form.footer_action_rect().w > 0. {
             let old = std::mem::replace(&mut self.form, page_form(st, index));
             // A switch over a switch starts from the page that was being left first.
             if self.leaving.is_none() {
@@ -170,8 +224,14 @@ impl Settings {
     }
 
     fn place(&mut self, p: &mut Painter, window: Rect) -> Rect {
-        self.layout = Layout::new(window);
-        fit(&mut self.form, p, self.layout.viewport)
+        self.layout =
+            Layout::new(window, if self.search.results.is_some() { None } else { group(self.category()) }, p.scale);
+        let viewport = fit(self.search.results.as_mut().unwrap_or(&mut self.form), p, self.layout.viewport);
+        if let Some((_, row)) = self.search.jump.take() {
+            self.rail_focus = !row.is_some_and(|id| self.form.focus_row(id));
+            self.key_used = true;
+        }
+        viewport
     }
 
     /// Where the page switch blends: every page's viewport, its shadow and nothing outside the
@@ -221,16 +281,17 @@ impl Settings {
         if self.category() == super::TERMINAL {
             terminal_appearance::sync(&mut self.form, &st.config.appearance, st.high_contrast, p.frost_key().is_some());
         }
+        self.search.update(st);
         let viewport = self.place(p, window);
         cards.dim(p, pal, window, presence);
         let rail = self.layout.rail;
         let rail_shadow = shadow * if pal.dark { 1.0 } else { mdshared_ui::gfx::LIGHT_SHADOW };
         p.soft_shadow(rail, radius, &mdshared_ui::gfx::Shade::POPUP, rail_shadow);
         p.frame(rail, radius, pal.popup, pal.popup_line);
-        p.text(Face::Semibold, 17.0, rail.x + 18.0, rail.y + 33.0, "Settings", pal.text, rail.w - 36.0);
-        for (i, &(label, _)) in pages().iter().enumerate() {
-            let rect = self.layout.category(i).inset(1.0);
-            let selected = i == self.index;
+        self.search.draw_field(p, st, &self.layout, anim);
+        for (slot, entry) in self.layout.entries.iter().enumerate() {
+            let rect = self.layout.rect(slot).inset(1.);
+            let selected = entry.page == self.index && entry.parent.is_none() && self.search.results.is_none();
             if selected {
                 if self.rail_focus && self.key_used {
                     p.frame(rect, 6.0, pal.on, pal.accent);
@@ -238,10 +299,22 @@ impl Settings {
                     p.rbox(rect, 6.0, pal.on);
                 }
                 p.rbox(Rect::new(rect.x + 4.0, rect.cy() - 8.0, 3.0, 16.0), 1.5, pal.accent);
-            } else if self.hover == Some(i) {
+            } else if self.hover == Some(slot) {
                 p.rbox(rect, 6.0, pal.hover);
             }
-            let (label, indent) = rail_label(label);
+            let (label, indent) = if let Some(parent) = entry.parent {
+                let open = group(self.category()) == Some(parent) && self.search.results.is_none();
+                p.icon(
+                    if open { mdshared_ui::glyph::DOWN } else { mdshared_ui::glyph::RIGHT },
+                    11.,
+                    rect.right() - 11.,
+                    rect.cy(),
+                    pal.muted,
+                );
+                (parent, 0.)
+            } else {
+                rail_label(pages()[entry.page].0)
+            };
             p.text(
                 Face::Ui,
                 13.0,
@@ -261,9 +334,16 @@ impl Settings {
             form.set_style(style);
             form.set_high_contrast(st.high_contrast);
         }
+        if let Some(results) = &mut self.search.results {
+            results.set_style(style);
+            results.set_high_contrast(st.high_contrast);
+            draw_form(results, p, st, viewport, false, anim, "Search");
+            self.peek.button = peek::draw_button(p, pal, results.rect(), &self.peek);
+            return;
+        }
         self.begin_switch(p, st, region, anim);
         let category = self.category();
-        draw_form(&mut self.form, p, st, viewport, true, anim, category);
+        draw_form(&mut self.form, p, st, viewport, !self.search.focused, anim, category);
         if let Some(editor) = &self.editor {
             let note = editor.note(&self.form);
             let r = Rect::new(rail.x, rail.bottom() + 8.0, rail.w, 60.0);
@@ -350,7 +430,9 @@ impl Settings {
         self.has_palettes().then(|| tiles::hit(&self.form, x, y)).flatten()
     }
     fn has_palettes(&self) -> bool {
-        self.editor.is_none() && (self.index == 0 || self.category() == super::TERMINAL)
+        self.search.results.is_none()
+            && self.editor.is_none()
+            && matches!(self.category(), "Appearance" | super::TERMINAL)
     }
 
     pub(crate) fn key(
@@ -362,6 +444,33 @@ impl Settings {
     ) -> SettingsEvent {
         if self.peeking() {
             return SettingsEvent::Form(Outcome::None);
+        }
+        if !self.form.popup_open() {
+            if mods.ctrl && matches!(key, KeyName::Char('f' | 'F')) {
+                self.search.focused = true;
+                self.search.field.select_all();
+                self.rail_focus = false;
+                return SettingsEvent::Form(Outcome::Redraw);
+            }
+            if self.search.focused
+                && self.search.field.is_empty()
+                && matches!(key, KeyName::Tab | KeyName::Down | KeyName::Enter)
+            {
+                self.search.focused = false;
+                self.rail_focus = true;
+                return SettingsEvent::Form(Outcome::Redraw);
+            }
+            if self.search.focused || self.search.results.is_some() {
+                if *key == KeyName::Escape {
+                    self.rail_focus = true;
+                }
+                return self.search.key(key, mods, text);
+            }
+            if self.rail_focus && *key == KeyName::Up && self.index == 0 {
+                self.search.focused = true;
+                self.rail_focus = false;
+                return SettingsEvent::Form(Outcome::Redraw);
+            }
         }
         if *key == KeyName::Space && !(mods.ctrl || mods.alt || mods.shift) && self.space_peeks() {
             // A peek would swallow the release that ends a drag.
@@ -421,7 +530,7 @@ impl Settings {
 
     fn first_row(&self) -> Option<u32> {
         // Notes and read-only values are not stops.
-        self.form.rows().iter().filter_map(|row| row.id()).find(|&id| !crate::workers_page::is_plain(id))
+        self.form.rows().iter().filter_map(|row| row.id()).find(|&id| !is_note(id))
     }
 
     fn enter_form(&mut self, reverse: bool) {
@@ -461,6 +570,12 @@ impl Settings {
         gfx: &mut Gfx,
         scale: f32,
     ) -> SettingsEvent {
+        if !self.peeking() && !self.form.popup_open() && self.layout.search_box().contains(x, y) {
+            self.rail_focus = false;
+            self.search.focused = true;
+            self.search.input.press(&mut self.search.field, gfx, self.layout.search_area(), (x, y), mods, now);
+            return SettingsEvent::Form(Outcome::Redraw);
+        }
         self.press_with(x, y, |form| form.pointer_press((x, y), mods, clicks, now, gfx, scale))
     }
 
@@ -472,6 +587,7 @@ impl Settings {
             self.peek.by = Some(peek::By::Mouse);
             return SettingsEvent::Form(Outcome::Redraw);
         }
+        self.search.focused = false;
         self.pressed = None;
         self.key_used = false;
         self.swatch_pressed = self.swatch_at(x, y);
@@ -484,7 +600,7 @@ impl Settings {
             // Between the cards: the grid row's own dropdown is under them and stays shut.
             return SettingsEvent::Form(Outcome::None);
         }
-        let outcome = press(&mut self.form);
+        let outcome = press(self.search.results.as_mut().unwrap_or(&mut self.form));
         self.form_held = true;
         if self.layout.rail.contains(x, y) && outcome == Outcome::Closed {
             // The native form dismisses its open dropdown or picker first, returning
@@ -493,6 +609,10 @@ impl Settings {
             self.rail_focus = true;
             SettingsEvent::Form(Outcome::Redraw)
         } else {
+            if self.search.results.is_some() {
+                self.rail_focus = false;
+                return self.search.event(outcome);
+            }
             if self.form.rect().contains(x, y) {
                 self.rail_focus = false;
             }
@@ -518,7 +638,11 @@ impl Settings {
         if let Some(index) = self.pressed.take()
             && self.layout.hit(x, y) == Some(index)
         {
-            return SettingsEvent::Page(index);
+            return SettingsEvent::Page(self.layout.entries[index].page);
+        }
+        if let Some(results) = &mut self.search.results {
+            let out = results.release(x, y);
+            return self.search.event(out);
         }
         SettingsEvent::Form(self.form.release(x, y))
     }
@@ -528,7 +652,8 @@ impl Settings {
         self.swatch_pressed = None;
         self.form_held = false;
         self.cancel_peek();
-        SettingsEvent::Form(self.form.cancel())
+        self.search.input.cancel();
+        SettingsEvent::Form(self.search.results.as_mut().unwrap_or(&mut self.form).cancel())
     }
 
     pub(crate) fn pointer_move(&mut self, x: f32, y: f32) -> bool {
@@ -542,7 +667,7 @@ impl Settings {
         let swatch_changed = std::mem::replace(&mut self.swatch_hover, swatch) != swatch;
         let changed = (std::mem::replace(&mut self.hover, hover) != hover) | swatch_changed;
         let (x, y) = if self.has_palettes() && !self.form_held { tiles::hover_point(&self.form, x, y) } else { (x, y) };
-        self.form.pointer_move(x, y) || changed || peek_changed
+        self.search.results.as_mut().unwrap_or(&mut self.form).pointer_move(x, y) || changed || peek_changed
     }
 
     /// Whether a colour row's picker is open.
@@ -553,7 +678,11 @@ impl Settings {
     /// The text row under the pointer, for the I-beam and the edit menu. The toolkit decides:
     /// only an uncovered, editable text area counts, never one under an open dropdown or picker.
     pub(crate) fn text_row_at(&self, x: f32, y: f32) -> Option<u32> {
+        if !self.peeking() && !self.form.popup_open() && self.layout.search_box().contains(x, y) {
+            return Some(search::FIELD);
+        }
         if self.peeking()
+            || self.search.results.is_some()
             || self.layout.rail.contains(x, y)
             || !matches!(self.form.pointer_cursor_at(x, y), Some(Cursor::Text))
         {
@@ -567,26 +696,39 @@ impl Settings {
 
     /// A move while a text drag started by [`Self::pointer_press`] is held. True to redraw.
     pub(crate) fn text_motion(&mut self, x: f32, y: f32, now: Instant, gfx: &mut Gfx) -> bool {
+        if self.search.input.is_dragging() {
+            return self
+                .search
+                .input
+                .pointer_move(&mut self.search.field, gfx, self.layout.search_area(), (x, y), now)
+                .redraw();
+        }
         !matches!(self.form.pointer_motion((x, y), Mods::default(), now, gfx), Outcome::None | Outcome::Unused)
     }
 
     /// The button went up on a held text drag.
     pub(crate) fn text_release(&mut self, x: f32, y: f32, now: Instant, gfx: &mut Gfx) -> SettingsEvent {
         self.form_held = false;
+        if self.search.input.is_dragging() {
+            self.search.input.release(&mut self.search.field, gfx, self.layout.search_area(), (x, y), now);
+            return SettingsEvent::Form(Outcome::Redraw);
+        }
         SettingsEvent::Form(self.form.pointer_release((x, y), now, gfx))
     }
 
     /// When a held text drag next scrolls its row, if it rests past an end.
     pub(crate) fn text_deadline(&self) -> Option<Instant> {
-        self.form.text_scroll_deadline()
+        self.search.input.deadline().or_else(|| self.form.text_scroll_deadline())
     }
 
     pub(crate) fn text_tick(&mut self, now: Instant, gfx: &mut Gfx) -> bool {
-        self.form.tick_text_scroll(now, gfx)
+        self.search.input.tick(&mut self.search.field, gfx, self.layout.search_area(), now).redraw()
+            || self.form.tick_text_scroll(now, gfx)
     }
 
     /// Lost focus or another button: the drag ends and the next click is a first one.
     pub(crate) fn cancel_text(&mut self) {
+        self.search.input.cancel();
         self.form.cancel_text_pointer();
     }
 
@@ -594,7 +736,11 @@ impl Settings {
     /// Cut, Copy, Paste and Select all. Secret rows get Cut, Copy, Undo and Redo disabled.
     /// `None` off a text row or while a popup is open.
     pub(crate) fn text_menu(&mut self, x: f32, y: f32) -> Option<Vec<Item<MenuAction>>> {
-        self.text_row_at(x, y)?;
+        self.search.focused = self.text_row_at(x, y)? == search::FIELD;
+        if self.search.focused {
+            self.rail_focus = false;
+            return Some(self.search.field.edit_menu());
+        }
         let items = self.form.edit_menu(Some((x, y)))?;
         self.rail_focus = false;
         Some(items)
@@ -602,13 +748,25 @@ impl Settings {
 
     /// The text row with the keyboard, if one has it.
     pub(crate) fn focused_text_id(&self) -> Option<u32> {
-        if self.rail_focus || self.peeking() { None } else { self.form.focused_text_id() }
+        if self.rail_focus || self.peeking() {
+            None
+        } else if self.search.focused {
+            Some(search::FIELD)
+        } else if self.search.results.is_some() {
+            None
+        } else {
+            self.form.focused_text_id()
+        }
     }
 
     /// The Menu key or Shift+F10 in a text row: its edit menu and where it stands (under the
     /// row's box, at its left edge).
     pub(crate) fn focused_text_menu(&mut self) -> Option<(EditMenu, (f32, f32))> {
         let id = self.focused_text_id()?;
+        if id == search::FIELD {
+            let r = self.layout.search_box();
+            return Some((self.search.field.edit_menu(), (r.x, r.bottom())));
+        }
         let i = self.form.rows().iter().position(|row| row.id() == Some(id))?;
         let rect = self.form.control_rect(i);
         let items = self.form.edit_menu(None)?;
@@ -617,12 +775,16 @@ impl Settings {
 
     /// A chosen edit menu action, on the row the menu was opened for.
     pub(crate) fn text_action(&mut self, action: MenuAction) -> SettingsEvent {
+        if self.search.focused {
+            self.search.field.apply_edit_action(action);
+            return SettingsEvent::Form(Outcome::Redraw);
+        }
         SettingsEvent::Form(self.form.apply_edit_action(action))
     }
 
     pub(in super::super) fn wheel(&mut self, x: f32, y: f32, dy: f32) {
         if !self.peeking() && !self.layout.rail.contains(x, y) {
-            self.form.wheel(x, y, dy);
+            self.search.results.as_mut().unwrap_or(&mut self.form).wheel(x, y, dy);
         }
     }
 }
@@ -631,6 +793,9 @@ impl Settings {
 mod tests {
     use super::*;
     use crate::source::Source;
+    fn appearance_index() -> usize {
+        super::super::page_index("Appearance")
+    }
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::Gfx;
     use mdshared_ui::settings::Row;
@@ -663,10 +828,10 @@ mod tests {
                     .iter()
                     .enumerate()
                     .filter_map(|(i, row)| row.id().map(|id| (i, id)))
-                    .filter(|&(_, id)| !crate::workers_page::is_plain(id))
+                    .filter(|&(_, id)| !is_note(id))
                     .collect();
                 // Plain notes have one line and no control: their words fit the row.
-                for row in settings.form.rows().iter().filter(|r| r.id().is_some_and(crate::workers_page::is_plain)) {
+                for row in settings.form.rows().iter().filter(|r| r.id().is_some_and(is_note)) {
                     if let Row::Toggle { label: note, .. } = row {
                         assert!(p.measure(Face::Ui, 13.0, note) <= body.w - 36.0, "{label}: {note}");
                     }
@@ -715,11 +880,12 @@ mod tests {
         let mut gfx = Gfx::new();
         let mut bitmap = Bitmap::new(760, 480);
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
-        let mut settings = Settings::new(&st, 0);
+        let mut settings = Settings::new(&st, appearance_index());
         let viewport = settings.place(&mut p, MIN_WINDOW);
         settings.form.layout(&mut p, viewport);
-        let first = settings.layout.category(0);
-        let second = settings.layout.category(1);
+        let first = settings.layout.category(appearance_index());
+        let other = super::super::page_index(super::super::TERMINAL);
+        let second = settings.layout.category(other);
         let mods = Mods::default();
 
         let swatch_index =
@@ -741,7 +907,7 @@ mod tests {
         settings.press(second.cx(), second.cy(), mods, 1);
         assert!(matches!(settings.release(first.cx(), first.cy()), SettingsEvent::Form(_)));
         settings.press(second.cx(), second.cy(), mods, 1);
-        assert!(matches!(settings.release(second.cx(), second.cy()), SettingsEvent::Page(1)));
+        assert!(matches!(settings.release(second.cx(), second.cy()), SettingsEvent::Page(i) if i==other));
     }
     #[test]
     fn losing_focus_lets_go_of_the_colour_square_and_keeps_the_picker_open() {
@@ -749,7 +915,7 @@ mod tests {
         let mut gfx = Gfx::new();
         let mut bitmap = Bitmap::new(760, 480);
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
-        let mut settings = Settings::new(&st, 0);
+        let mut settings = Settings::new(&st, appearance_index());
         let viewport = settings.place(&mut p, MIN_WINDOW);
         settings.form.layout(&mut p, viewport);
         let mods = Mods::default();
@@ -779,7 +945,7 @@ mod tests {
         let mut gfx = Gfx::new();
         let mut bitmap = Bitmap::new(760, 480);
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
-        let mut settings = Settings::new(&st, 0);
+        let mut settings = Settings::new(&st, appearance_index());
         let viewport = settings.place(&mut p, MIN_WINDOW);
         settings.form.layout(&mut p, viewport);
         let mods = Mods::default();
@@ -821,7 +987,8 @@ mod tests {
         // An outside press on the rail applies and does not open that page.
         settings.form.set_value(id, mdshared_ui::settings::Value::Text("#123456".into()));
         open(&mut settings, &mut p);
-        let second = settings.layout.category(1);
+        let other = super::super::page_index(super::super::TERMINAL);
+        let second = settings.layout.category(other);
         assert!(matches!(
             settings.press(second.cx(), second.cy(), mods, 1),
             SettingsEvent::Form(Outcome::Changed { .. })
@@ -854,11 +1021,12 @@ mod tests {
                 anim.set_policy(policy);
             }
             anim.set_system_reduced(reduced);
-            let mut settings = Settings::new(&st, 0);
+            let mut settings = Settings::new(&st, appearance_index());
             frame(&mut settings, &mut anim, t0);
-            settings.show_page(&st, 1);
+            let other = super::super::page_index(super::super::TERMINAL);
+            settings.show_page(&st, other);
             let during = frame(&mut settings, &mut anim, t0 + Duration::from_millis(40));
-            let mut plain = Settings::new(&st, 1);
+            let mut plain = Settings::new(&st, other);
             let new_page = frame(&mut plain, &mut Animator::new(), t0);
             let moves = policy.is_none() && !reduced;
             assert_eq!(settings.switching(), moves);
@@ -887,6 +1055,7 @@ mod tests {
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
         let index = pages().iter().position(|(name, _)| *name == super::super::HANDOVERS).unwrap();
         let mut settings = Settings::new(&st, index);
+        settings.form = Form::new("Summary texts", super::super::focus_texts(&st)).single_page().undo(true);
         let window = Rect::new(0.0, 0.0, 900.0, 700.0);
         let viewport = settings.place(&mut p, window);
         settings.form.layout(&mut p, viewport);
@@ -931,6 +1100,9 @@ mod tests {
 
         // An open dropdown covers the text rows: no I-beam, no edit menu.
         // Enter opens a dropdown choice (a segmented one picks its next option instead).
+        settings.form = page_form(&st, index);
+        let viewport = settings.place(&mut p, window);
+        settings.form.layout(&mut p, viewport);
         let choices: Vec<u32> = settings
             .form
             .rows()
@@ -1050,7 +1222,7 @@ mod tests {
         for (dark, name) in [(true, "dark"), (false, "light")] {
             let (mut st, _now) = peek_state(dark);
             for scale in [1.0, 1.5] {
-                let mut s = Settings::new(&st, 0);
+                let mut s = Settings::new(&st, appearance_index());
                 let mut anim = Animator::new();
                 let t0 = Instant::now();
                 let (open, _) = peek_frame(&mut st, &mut s, &mut anim, t0, scale);
@@ -1145,7 +1317,7 @@ mod tests {
                 anim.set_policy(policy);
             }
             anim.set_system_reduced(reduced);
-            let mut s = Settings::new(&st, 0);
+            let mut s = Settings::new(&st, appearance_index());
             let t0 = Instant::now();
             peek_frame(&mut st, &mut s, &mut anim, t0, 1.0);
             let b = s.peek.button;
@@ -1166,7 +1338,7 @@ mod tests {
         let mut gfx = Gfx::new();
         let mut bitmap = Bitmap::new(1000, 700);
         let mut p = Painter::new(&mut bitmap, &mut gfx, 1.0);
-        let mut s = Settings::new(&st, 0);
+        let mut s = Settings::new(&st, appearance_index());
         let mut anim = Animator::new();
         anim.begin_frame(Instant::now());
         s.draw(&mut p, &st, PEEK_WINDOW, 1.0, &mut anim);
@@ -1236,7 +1408,7 @@ mod tests {
             let (mut st, _now) = peek_state(dark);
             st.config.appearance.backdrop = backdrop.into();
             let key = mdshared_ui::frost::key_colour(st.pal());
-            let mut s = Settings::new(&st, 0);
+            let mut s = Settings::new(&st, appearance_index());
             let mut anim = Animator::new();
             let t0 = Instant::now();
             let (open, _) = peek_frame(&mut st, &mut s, &mut anim, t0, 1.0);
@@ -1421,6 +1593,7 @@ mod tests {
                     provider: None,
                 },
             ];
+            native_page::show_provider(&mut st, 0);
             super::super::native_page::type_key_for_pictures(&mut st, "Claude", "sk-never-drawn");
             let theme = if dark { "dark" } else { "light" };
             native_page_fits(&mut gfx, &mut st, &format!("native-agent-{theme}"), 5);
@@ -1447,7 +1620,7 @@ mod tests {
             page.draw(&mut p, st, win, 1.0, &mut anim);
             for (row, item) in page.form.rows().iter().enumerate() {
                 if let Row::Toggle { id, label, .. } = item
-                    && crate::workers_page::is_plain(*id)
+                    && is_note(*id)
                 {
                     let room = page.form.body_rect().w - 36.0;
                     assert!(p.measure(Face::Ui, 13.0, label) <= room, "{w}: {label}");
@@ -1512,6 +1685,7 @@ mod tests {
             let theme = if dark { "dark" } else { "light" };
             for provider in ["Groq", "LM Studio", "Azure AI Foundry", "AI/ML API", "Snowflake Cortex", "ChatGPT plan"] {
                 let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
+                native_page::show_add(&mut st);
                 pick_for_pictures(&mut st, provider);
                 let name = provider.to_lowercase().replace([' ', '/'], "-");
                 native_page_fits(&mut gfx, &mut st, &format!("provider-{name}-{theme}"), 1);
@@ -1536,7 +1710,10 @@ mod tests {
                     ..Endpoint::default()
                 });
             }
-            native_page_fits(&mut gfx, &mut st, &format!("provider-endpoints-{theme}"), 3);
+            for i in 0..st.config.native_agent.endpoints.len() {
+                native_page::show_provider(&mut st, i);
+                native_page_fits(&mut gfx, &mut st, &format!("provider-endpoints-{i}-{theme}"), 3);
+            }
         }
     }
 }

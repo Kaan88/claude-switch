@@ -1,0 +1,361 @@
+//! Keep the search box and its results separate from the live page and its settings IDs.
+use super::*;
+use mdshared_ui::settings::Row;
+use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit, FieldInput, TextField};
+
+pub(super) const FIELD: u32 = u32::MAX;
+
+pub(super) struct Search {
+    pub field: TextField,
+    pub input: FieldInput,
+    pub focused: bool,
+    pub results: Option<Form>,
+    pub jump: Option<(usize, Option<u32>)>,
+    targets: Vec<(usize, Option<u32>)>,
+    query: String,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Self {
+            field: crate::fieldmouse::undoable(),
+            input: FieldInput::new().undo_rows(true),
+            focused: false,
+            results: None,
+            jump: None,
+            targets: Vec::new(),
+            query: String::new(),
+        }
+    }
+}
+
+impl Layout {
+    pub(super) fn search_box(&self) -> Rect {
+        Rect::new(self.rail.x + 9., self.rail.y + 10., self.rail.w - 18., 29.)
+    }
+
+    pub(super) fn search_area(&self) -> FieldArea {
+        let r = self.search_box();
+        FieldArea::new(
+            r,
+            FieldHit { area: Rect::new(r.x + 23., r.y, r.w - 28., r.h), face: Face::Ui, size: 12., scale: self.scale },
+        )
+    }
+}
+
+impl Search {
+    pub fn draw_field(&mut self, p: &mut Painter, st: &AppState, layout: &Layout, anim: &mut Animator) {
+        let pal = st.pal();
+        let r = layout.search_box();
+        p.frame(r, 5., pal.bar, if self.focused { pal.accent } else { pal.popup_line });
+        p.icon(mdshared_ui::glyph::SEARCH, 13., r.x + 13., r.cy(), pal.muted);
+        let colors = FieldColors { text: pal.text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
+        self.field.draw_blinking(
+            p,
+            anim,
+            "settings-search",
+            st.blink,
+            layout.search_area().text().area,
+            Face::Ui,
+            12.,
+            &colors,
+            "Search settings",
+            self.focused,
+        );
+    }
+
+    pub fn update(&mut self, st: &AppState) {
+        let query = self.field.text().trim().to_lowercase();
+        if query == self.query {
+            return;
+        }
+        self.query = query;
+        self.targets.clear();
+        if self.query.is_empty() {
+            self.results = None;
+            return;
+        }
+        let mut rows = Vec::new();
+        let mut descriptions = Vec::new();
+        let mut heading = None;
+        // Only names and descriptions are searchable. Never read a text field's value.
+        for (page, &(name, build)) in pages().iter().enumerate() {
+            let title = rail_label(name).0;
+            let scope = group(name).unwrap_or(title);
+            let native = native_page::is_native(name);
+            let entries = if native { native_page::index_rows(st, name) } else { build(st) };
+            for row in entries {
+                let id = row.id();
+                if id.is_some_and(is_note) {
+                    continue;
+                }
+                let (label, help) = match row {
+                    Row::Toggle { label, help, .. }
+                    | Row::Choice { label, help, .. }
+                    | Row::Text { label, help, .. }
+                    | Row::Number { label, help, .. } => (label, help),
+                    Row::Action { label, .. } => (label, String::new()),
+                    Row::Header(label) if native => (label, String::new()),
+                    Row::Header(_) => continue,
+                };
+                if label.is_empty() {
+                    continue;
+                }
+                let aliases = match id {
+                    Some(super::super::EDIT_FOCUS) => "summary text focus coordination non-code",
+                    Some(super::super::EDIT_CHIPS) => "compact own commands reorder chips",
+                    _ => "",
+                };
+                let text = format!("{scope} {title} {label} {help} {aliases}").to_lowercase();
+                if !self.query.split_whitespace().all(|word| text.contains(word)) {
+                    continue;
+                }
+                if heading != Some(scope) {
+                    heading = Some(scope);
+                    rows.push(Row::header(scope));
+                }
+                self.targets.push((page, id));
+                let key = self.targets.len() as u32;
+                rows.push(Row::action(key, label, "Go to"));
+                descriptions.push((key, if scope == title { title.to_owned() } else { format!("{scope} › {title}") }));
+            }
+        }
+        let count = self.targets.len();
+        let summary = match count {
+            0 => "No settings match.".into(),
+            1 => "1 setting matches.".into(),
+            n => format!("{n} settings match."),
+        };
+        rows.insert(0, Row::header(summary));
+        let mut form = Form::new("Search", rows).single_page();
+        for (id, path) in descriptions {
+            form.describe_action(id, path);
+        }
+        if count > 0 {
+            form.focus_row(1);
+        }
+        self.results = Some(form);
+    }
+
+    pub fn event(&mut self, outcome: Outcome) -> SettingsEvent {
+        if let Outcome::Action(id) = outcome {
+            if let Some(&(page, row)) = self.targets.get(id as usize - 1) {
+                self.jump = Some((page, row));
+                return SettingsEvent::Page(page);
+            }
+            return SettingsEvent::Form(Outcome::Redraw);
+        }
+        SettingsEvent::Form(outcome)
+    }
+
+    pub fn key(&mut self, key: &KeyName, mods: Mods, text: Option<&str>) -> SettingsEvent {
+        if *key == KeyName::Escape {
+            *self = Self::default();
+        } else if let Some(form) = self.results.as_mut()
+            && matches!(key, KeyName::Enter | KeyName::Down | KeyName::Up | KeyName::Tab)
+        {
+            if *key == KeyName::Enter {
+                if let Some(id) = form.focus_id() {
+                    return self.event(Outcome::Action(id));
+                }
+                if form.focus_on_close() && !self.focused {
+                    return SettingsEvent::Form(Outcome::Closed);
+                }
+                return SettingsEvent::Form(Outcome::Redraw);
+            }
+            if self.focused && matches!(key, KeyName::Tab | KeyName::Down) {
+                self.focused = false;
+                form.focus_row(1);
+            } else {
+                self.focused = false;
+                let backward = *key == KeyName::Up || mods.shift;
+                if (backward && form.focus_id() == Some(1)) || (!backward && form.focus_on_close()) {
+                    self.focused = true;
+                } else {
+                    let o = form.key(&KeyName::Tab, Mods { shift: backward, ..Mods::default() }, None);
+                    return self.event(o);
+                }
+            }
+        } else if self.focused {
+            self.field.handle_key(key, mods, text, true);
+        } else if let Some(form) = &mut self.results {
+            let outcome = form.key(key, mods, text);
+            return self.event(outcome);
+        }
+        SettingsEvent::Form(Outcome::Redraw)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::Source;
+    use mdshared_text::Bitmap;
+    use std::time::Duration;
+
+    fn frame(st: &AppState, page: &mut Settings, gfx: &mut Gfx, width: u32, height: u32) -> Bitmap {
+        let mut bmp = Bitmap::new(width, height);
+        let mut anim = Animator::new();
+        anim.begin_frame(Instant::now());
+        page.draw(
+            &mut Painter::new(&mut bmp, gfx, 1.),
+            st,
+            Rect::new(0., 0., width as f32, height as f32),
+            1.,
+            &mut anim,
+        );
+        anim.end_frame();
+        bmp
+    }
+
+    #[test]
+    fn settings_search_edits_drag_menu_escape_and_enter_go_to_the_setting() {
+        let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+        st.config.build_folders = vec!["not-a-search-term".into()];
+        let mut page = Settings::new(&st, super::super::super::page_index(super::super::super::GENERAL));
+        let mut gfx = Gfx::new();
+        let mods = Mods::default();
+        let now = Instant::now();
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        let r = page.layout.search_box();
+        let (x, y) = (r.x + 28., r.cy());
+        assert_eq!(page.text_row_at(x, y), Some(FIELD));
+        page.pointer_press(x, y, mods, 1, now, &mut gfx, 1.);
+        page.text_release(x, y, now, &mut gfx);
+        assert_eq!(page.focused_text_id(), Some(FIELD));
+        page.key(&st.config, &KeyName::Char('b'), mods, Some("build folders"));
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        assert!(!page.peeking());
+        let time = now + Duration::from_secs(1);
+        page.pointer_press(x, y, mods, 1, time, &mut gfx, 1.);
+        page.text_motion(r.right() + 10., y, time, &mut gfx);
+        assert!(page.search.field.has_selection());
+        page.cancel_text();
+        assert!(!page.search.input.is_dragging());
+        assert!(page.text_menu(x, y).unwrap().iter().any(|i| i.id == MenuAction::Copy && i.enabled));
+        page.key(&st.config, &KeyName::Escape, mods, None);
+        assert!(page.search.results.is_none() && page.rail_focus);
+        page.key(&st.config, &KeyName::Char('f'), Mods { ctrl: true, ..mods }, None);
+        page.key(&st.config, &KeyName::Char('n'), mods, Some("not-a-search-term"));
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        assert!(page.search.targets.is_empty(), "values must stay private");
+        page.key(&st.config, &KeyName::Char('f'), Mods { ctrl: true, ..mods }, None);
+        page.key(&st.config, &KeyName::Char('b'), mods, Some("build folders"));
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        page.key(&st.config, &KeyName::Down, mods, None);
+        let SettingsEvent::Page(dest) = page.key(&st.config, &KeyName::Enter, mods, None) else {
+            panic!("missing result")
+        };
+        page.show_page(&st, dest);
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        assert_eq!(page.category(), super::super::super::SESSIONS);
+        assert_eq!(page.form.focus_id(), Some(super::super::super::SET_BUILD_FOLDERS));
+        assert!(page.search.results.is_none());
+    }
+
+    #[test]
+    fn active_group_is_expanded_and_a_click_on_another_group_opens_it() {
+        let st = AppState::new(Source::Demo, Some(false), Default::default());
+        let mut gfx = Gfx::new();
+        let mut page = Settings::new(&st, pages().iter().position(|(n, _)| *n == super::super::super::CHAT).unwrap());
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        let slot = page.layout.entries.iter().position(|e| e.parent == Some("Native tabs")).unwrap();
+        let r = page.layout.rect(slot);
+        page.press(r.cx(), r.cy(), Mods::default(), 1);
+        let SettingsEvent::Page(dest) = page.release(r.cx(), r.cy()) else { panic!("group click") };
+        page.show_page(&st, dest);
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        assert_eq!(page.category(), super::super::super::NATIVE_AGENT);
+        for e in &page.layout.entries {
+            if e.parent.is_none() {
+                assert_ne!(group(pages()[e.page].0), Some("Claude tabs"));
+            }
+        }
+    }
+
+    #[test]
+    fn every_settings_page_and_search_in_both_themes() {
+        use crate::dialogs::{
+            Dialog,
+            settings::{
+                CHAT, EDIT_CHIPS, EDIT_FOCUS, GENERAL, HANDOVERS, NATIVE_AGENT, native_page, page_index, prepare_page,
+                settings_event,
+            },
+        };
+        use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
+        let Some(dir) = std::env::var_os("CS_SETTINGS_SHOTS").map(std::path::PathBuf::from) else { return };
+        let mut gfx = Gfx::new();
+        for (theme, dark) in [("dark", true), ("light", false)] {
+            let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
+            st.config.native_agent.endpoints = [
+                "Office gateway",
+                "Personal gateway",
+                "Local models",
+                "Test gateway",
+                "Work",
+                "Home",
+                "Development",
+                "QA",
+                "Staging",
+                "Review",
+                "Research",
+            ]
+            .into_iter()
+            .map(|name| Endpoint {
+                name: name.into(),
+                base_url: "https://gateway.example.org/v1".into(),
+                format: NativeFormat::Anthropic,
+                models: ["sonnet", "opus", "haiku", "sonnet[1m]"]
+                    .into_iter()
+                    .map(|id| NativeModel {
+                        id: id.into(),
+                        window: claude_switch_core::config::ModelWindow {
+                            reported: Some(200_000),
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            })
+            .collect();
+            for label in
+                pages().iter().map(|p| p.0).chain(["Search", "Chips", "Focus texts", "Provider detail", "Add provider"])
+            {
+                native_page::reset_panel(&mut st);
+                let page_name = match label {
+                    "Search" => GENERAL,
+                    "Chips" => CHAT,
+                    "Focus texts" => HANDOVERS,
+                    "Provider detail" | "Add provider" => NATIVE_AGENT,
+                    _ => label,
+                };
+                let index = page_index(page_name);
+                prepare_page(&mut st, index);
+                match label {
+                    "Provider detail" => native_page::show_provider(&mut st, 0),
+                    "Add provider" => native_page::show_add(&mut st),
+                    _ => {}
+                }
+                let slug = label.replace(" › ", "-").replace(' ', "-").to_lowercase();
+                for (w, h) in [(760, 480), (1280, 800)] {
+                    let mut page = Settings::new(&st, index);
+                    if matches!(label, "Chips" | "Focus texts") {
+                        st.dialog = Some(Dialog::Settings(Box::new(page)));
+                        let action = if label == "Chips" { EDIT_CHIPS } else { EDIT_FOCUS };
+                        settings_event(&mut st, SettingsEvent::Form(Outcome::Action(action)));
+                        let Some(Dialog::Settings(editor)) = st.dialog.take() else { panic!("editor did not open") };
+                        page = *editor;
+                    }
+                    if label == "Search" {
+                        page.search.focused = true;
+                        page.search.field.set_text("idle");
+                    }
+                    let bmp = frame(&st, &mut page, &mut gfx, w, h);
+                    let path = dir.join(format!("layout-a-{slug}-{theme}-{w}.png"));
+                    bmp.write_png(&path).unwrap();
+                }
+            }
+        }
+    }
+}
