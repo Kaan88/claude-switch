@@ -163,6 +163,8 @@ const CHANGE_DEFAULT: u32 = 40;
 const PAGE_BACK: u32 = 41;
 const PAGE_FORWARD: u32 = 42;
 const PROFILE: u32 = 50;
+/// The line with the new tab's name, under the folder list.
+const TAB_NAME_H: f32 = 26.0;
 
 struct Discovery {
     profiles: Vec<Profile>,
@@ -485,21 +487,29 @@ impl NewSession {
         let state = self.terminal.as_mut().expect("terminal");
         let editing = state.draft.is_some();
         let wide = !editing && w >= 600.0;
-        let compact = !wide && h < 565.0;
-        let pitch = if compact { 27.0 } else { 40.0 };
-        let button_h = if compact { 25.0 } else { 34.0 };
+        let compact = !wide && h < 600.0;
+        let (pitch, button_h, top_pad, gap, bottom) =
+            if compact { (27.0, 25.0, 72.0, 26.0, 8.0) } else { (40.0, 34.0, 81.0, 32.0, 20.0) };
+        let top_pad = if editing { 81.0 } else { top_pad };
         let pager_h = button_h + 6.0;
-        let top_pad = 66.0;
-        let usable = h - 44.0 - top_pad - DIALOG_FOOTER;
-        let folder_fixed = button_h * 3.0 + 65.0;
-        let available = if wide || editing { usable } else { usable - folder_fixed - list::ROW_H - 14.0 };
+        // `dialog_card` keeps 48 of the window's height clear.
+        let usable = h - 48.0 - top_pad - bottom - DIALOG_FOOTER;
+        // The folder field, the list's label, the tab's name and Change default.
+        let folder_fixed = button_h * 2.0 + LIST_LABEL_H + TAB_NAME_H + 8.0;
+        let available = if wide {
+            usable
+        } else if editing {
+            usable - pager_h - 12.0
+        } else {
+            usable - folder_fixed - list::ROW_H - gap
+        };
         let count = state.profiles.len();
         let fits = ((available / pitch).floor() as usize).clamp(2, 6);
         state.page = if count > fits { (((available - pager_h) / pitch).floor() as usize).clamp(2, 6) } else { fits };
         state.reveal();
         let paged = count > state.page;
         let profile_h = count.min(state.page).max(1) as f32 * pitch + if paged { pager_h } else { 0.0 };
-        let room = usable - folder_fixed - if wide { 0.0 } else { profile_h + 14.0 };
+        let room = usable - folder_fixed - if wide { 0.0 } else { profile_h + gap };
         let list_h = self.list.height(room);
         let folder_h = folder_fixed + list_h;
         let content = if editing {
@@ -507,9 +517,9 @@ impl NewSession {
         } else if wide {
             profile_h.max(folder_h)
         } else {
-            profile_h + 14.0 + folder_h
+            profile_h + gap + folder_h
         };
-        let card = dialog_card(if editing { 460.0 } else { 680.0 }, top_pad + content + DIALOG_FOOTER, w, h);
+        let card = dialog_card(if editing { 460.0 } else { 680.0 }, top_pad + content + bottom + DIALOG_FOOTER, w, h);
         let footer = d.card(p, card);
         d.title(p, card, if editing { "Change default shell" } else { "New terminal" });
         let x = card.x + DIALOG_PAD;
@@ -519,19 +529,17 @@ impl NewSession {
         let default_id = state.pinned();
         let fallback = !state.default.is_empty() && !state.profiles.iter().any(|p| p.id == state.default);
         let pal = d.pal;
-        p.text(Face::Ui, 12.0, x, y - 11.0, "Choose a profile", pal.muted, col);
+        p.text(Face::Ui, 12.0, x, y - LABEL_UP, "Choose a profile", pal.muted, col);
         for (slot, profile) in state.profiles.iter().skip(state.top).take(state.page).enumerate() {
             let i = slot + state.top;
             let row = Rect::new(x, y + slot as f32 * pitch, col, pitch - 4.0);
             let selected = state.draft.map_or(i == state.selected, |draft| draft == Some(i));
             d.button(p, row, "", false, PROFILE + slot as u32);
-            if selected {
-                p.frame(row, 5.0, pal.selection, pal.accent);
-            }
+            let ink = if selected { d.mark_chosen(p, row, PROFILE + slot as u32) } else { pal.text };
             let badge = if i == default_id { if fallback { "Fallback" } else { "Default" } } else { "" };
             let badge_w = if badge.is_empty() { 0.0 } else { 12.0 + p.measure(Face::Ui, 11.0, badge) };
             let label = profile.label();
-            p.text(Face::Semibold, 13.0, row.x + 9.0, row.cy(), &label, pal.text, row.w - 18.0 - badge_w);
+            p.text(Face::Semibold, 13.0, row.x + 9.0, row.cy(), &label, ink, row.w - 18.0 - badge_w);
             if !badge.is_empty() {
                 p.text_right(Face::Ui, 11.0, row.right() - 9.0, row.cy(), badge, pal.muted);
             }
@@ -557,32 +565,22 @@ impl NewSession {
         let default_at = if editing {
             Rect::new(x, y + profile_h + 4.0, col, button_h)
         } else {
-            let (fx, fy) = if wide { (x + col + 24.0, y) } else { (x, y + profile_h + 14.0) };
+            let (fx, fy) = if wide { (x + col + 24.0, y) } else { (x, y + profile_h + gap) };
             let name = state.profiles.get(state.selected).map(Profile::label).unwrap_or_default();
             self.draw_folder(d, p, Rect::new(fx, fy, col, button_h), list_h);
             let tab = self.current_folder().filter(|_| !name.is_empty()).map_or(name.clone(), |path| {
                 let folder = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
                 format!("{name} · {folder}")
             });
-            let at = fy + button_h + 28.0 + list_h + 8.0;
-            p.text(Face::Ui, 12.0, fx, at + 7.0, "Tab name", pal.muted, col);
-            let preview = Rect::new(fx, at + 17.0, col, button_h);
-            p.frame(preview, 5.0, pal.field, pal.line);
-            p.text_center(Face::Ui, 13.0, preview.inset(8.0), &tab, pal.text);
-            Rect::new(fx, preview.bottom() + 6.0, col, button_h)
+            // Said, not asked for: the name follows the two choices.
+            let at = fy + button_h + LIST_LABEL_H + list_h;
+            let label_w = p.text(Face::Ui, 12.0, fx, at + 17.0, "Tab name", pal.muted, col) + 10.0;
+            p.text(Face::Ui, 13.0, fx + label_w, at + 17.0, &tab, pal.text, col - label_w);
+            Rect::new(fx, at + TAB_NAME_H + 8.0, col, button_h)
         };
         if count > 0 {
-            d.button(
-                p,
-                default_at,
-                if editing { "Use automatic default" } else { "Change default…" },
-                false,
-                CHANGE_DEFAULT,
-            );
-        }
-        if automatic {
-            p.frame(default_at, 5.0, pal.selection, pal.accent);
-            p.text_center(Face::Semibold, 13.0, default_at, "Use automatic default", pal.text);
+            let label = if editing { "Use automatic default" } else { "Change default…" };
+            d.choice(p, default_at, label, automatic, CHANGE_DEFAULT);
         }
         if self.focus == DEFAULT_FOCUS && count > 0 {
             mdshared_ui::focus::draw_ring(p, &pal, default_at, 5.0);
@@ -608,7 +606,7 @@ impl NewSession {
         };
         d.footer_disabled(p, footer, &buttons, disabled);
         if editing && let Some(error) = &self.launch_error {
-            p.text(Face::Ui, 12.0, x, footer.y - 10.0, error, pal.danger, col);
+            p.text(Face::Ui, 12.0, x, footer.y - 10.0, error, d.danger_ink(), col);
         }
         if let Some((r, _)) =
             d.hits.iter().rev().find(|(_, t)| {
@@ -766,10 +764,17 @@ mod tests {
     fn windows_and_unix_terminal_layouts_fit_in_both_themes() {
         let mut st = app();
         let dir = std::env::var_os("CS_DIALOG_TEST_SHOTS").map(PathBuf::from);
-        for (kind, win) in [("windows", true), ("unix", false)] {
-            picker(&mut st).terminal = Some(Terminal::with_profiles(samples(win), ""));
+        for (kind, win, default) in [("windows", true, false), ("unix", false, false), ("default", true, true)] {
+            let mut state = Terminal::with_profiles(samples(win), "");
+            state.draft = default.then_some(None);
+            picker(&mut st).terminal = Some(state);
             for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
-                for (size, w, h) in [("normal", 680.0, 490.0), ("narrow", 368.0, 693.0), ("short", 368.0, 480.0)] {
+                for (size, w, h) in [
+                    ("normal", 680.0, 490.0),
+                    ("narrow", 368.0, 693.0),
+                    ("short", 368.0, 480.0),
+                    ("wide-short", 760.0, 480.0),
+                ] {
                     for scale in [1.0, 1.5, 2.0] {
                         let mut pixels = Bitmap::new((w * scale) as u32, (h * scale) as u32);
                         let mut gfx = Gfx::new();
@@ -780,12 +785,18 @@ mod tests {
                             picker(&mut st).draw(&mut Draw::for_test(&mut hits, pal), &mut p, w, h);
                         }
                         let hit = |id| hits.iter().find(|(_, target)| *target == Target::Dialog(id)).unwrap().0;
-                        assert!(hit(FIELD).bottom() < hit(CHANGE_DEFAULT).y);
-                        assert!(hit(CHANGE_DEFAULT).bottom() < hit(OK).y);
-                        assert!(if w >= 600.0 {
-                            hit(PROFILE).right() < hit(FIELD).x
+
+                        // The footer bar starts 20 above its buttons.
+                        assert!(
+                            hit(CHANGE_DEFAULT).bottom() + 8.0 <= hit(OK).y - 20.0,
+                            "{kind} {size}: touches the bar"
+                        );
+                        assert!(if default {
+                            hit(PROFILE).bottom() < hit(CHANGE_DEFAULT).y
+                        } else if w >= 600.0 {
+                            hit(PROFILE).right() < hit(FIELD).x && hit(FIELD).bottom() < hit(CHANGE_DEFAULT).y
                         } else {
-                            hit(PROFILE).bottom() < hit(FIELD).y
+                            hit(PROFILE).bottom() < hit(FIELD).y && hit(FIELD).bottom() < hit(CHANGE_DEFAULT).y
                         });
                         for (r, target) in hits {
                             assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= w && r.bottom() <= h, "{target:?}: {r:?}");

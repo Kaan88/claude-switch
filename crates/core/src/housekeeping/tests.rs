@@ -89,6 +89,20 @@ fn new_worktrees_use_the_projects_location_and_never_replace_an_existing_checkou
 }
 
 #[test]
+fn an_unused_new_worktree_is_taken_back_and_one_with_work_in_it_is_kept() {
+    let t = TempDir::new("hk-worktree-undo");
+    let Some(main) = repo(&t.0) else { return };
+    let unused = add_worktree(&main, "unused").unwrap();
+    undo_worktree(&main, "unused", &unused).unwrap();
+    assert!(!unused.path.exists());
+    assert!(run(&main, &["branch", "--list", "worktree-unused"]).is_empty());
+    let used = add_worktree(&main, "used").unwrap();
+    put(&used.path.join("draft.txt"), "uncommitted");
+    assert!(undo_worktree(&main, "used", &used).is_err());
+    assert!(used.path.join("draft.txt").is_file());
+}
+
+#[test]
 fn new_worktrees_report_gitlinks_without_fetching_submodules() {
     let t = TempDir::new("hk-worktree-submodule");
     let Some(main) = repo(&t.0) else { return };

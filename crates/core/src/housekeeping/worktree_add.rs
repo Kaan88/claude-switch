@@ -1,7 +1,7 @@
 //! Create a Git worktree in the project's existing worktree location. The inventory discovers
 //! it like any other Git checkout, and creation never removes or replaces an existing worktree.
 
-use super::{Path, PathBuf, check_path, git_command, git_failure, io, listed_worktrees};
+use super::{Path, PathBuf, check_path, git, git_command, git_failure, git_output, io, listed_worktrees};
 
 pub fn check_worktree_name(name: &str) -> Result<(), &'static str> {
     if name.is_empty()
@@ -87,4 +87,13 @@ pub fn add_worktree(source: &Path, name: &str) -> io::Result<CreatedWorktree> {
         _ => target.join(".gitmodules").is_file(),
     };
     Ok(CreatedWorktree { path: target, has_submodules })
+}
+
+/// Takes back the worktree [`add_worktree`] just made for `source` as `name`, when nothing was
+/// started in it. Never forced: Git keeps a checkout with changes and a branch with new commits.
+pub fn undo_worktree(source: &Path, name: &str, created: &CreatedWorktree) -> io::Result<()> {
+    check_worktree_name(name).map_err(io::Error::other)?;
+    git_output(git_command().arg("-C").arg(source).args(["worktree", "remove"]).arg(&created.path))?;
+    git(source, &["branch", "-d", &format!("worktree-{name}")])?;
+    Ok(())
 }

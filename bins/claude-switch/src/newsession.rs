@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use claude_switch_core::App;
 use claude_switch_core::config::ChatEngine;
+use claude_switch_core::housekeeping::{CreatedWorktree, add_worktree, undo_worktree};
 use claude_switch_core::sessions::folder_key;
 use mdshared_app::job::{Cancel, Job};
-use mdshared_ui::gfx::{Face, Painter, Rect};
+use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
 use mdshared_ui::textfield::{FieldColors, FieldHit, TextField};
@@ -43,6 +44,13 @@ const BROWSE_FOCUS: u8 = 7;
 const START: u8 = 8;
 const CLOSE: u8 = 9;
 const WORKTREE_BOX: u32 = 24;
+/// What a new worktree starts from (`add_worktree`: the folder's checked-out commit).
+const WORKTREE_NOTE: &str = "From the last commit, not your uncommitted work.";
+const WORKTREE_NOTE_H: f32 = 21.0;
+/// From a control's top up to the middle of its label, clear of the control's focus ring.
+const LABEL_UP: f32 = 13.0;
+/// From the folder field's bottom to the recent folders, with their label.
+const LIST_LABEL_H: f32 = 28.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -67,13 +75,60 @@ impl Kind {
     }
 }
 
+/// The room for the account's label under the kinds, beside the rows' `pitch`.
+fn account_gap(pitch: f32) -> f32 {
+    if pitch > 40.0 { 21.0 } else { 15.0 }
+}
+
 struct FolderCheck {
-    creating: bool,
+    /// What the job is doing, for the line above the recent folders.
+    note: &'static str,
     job: Job<FolderOutcome>,
 }
 
+/// A worktree made for this start. Dropped before a session took it (the window was closed or its
+/// choices changed while Git worked), it is taken back.
+struct NewWorktree {
+    project: PathBuf,
+    name: String,
+    made: Option<CreatedWorktree>,
+}
+
+impl NewWorktree {
+    fn make(project: &Path, name: String) -> Result<Self, String> {
+        let made = add_worktree(project, &name).map_err(|e| worktree_refusal(&e.to_string()))?;
+        Ok(Self { project: project.to_owned(), name, made: Some(made) })
+    }
+}
+
+impl Drop for NewWorktree {
+    fn drop(&mut self) {
+        if let Some(made) = self.made.take() {
+            let (project, name) = (std::mem::take(&mut self.project), std::mem::take(&mut self.name));
+            // Off the window thread. Left where it is if that fails: Housekeeping lists it.
+            std::thread::spawn(move || undo_worktree(&project, &name, &made));
+        }
+    }
+}
+
+/// Why Git made no worktree, in the window's words where its own say too little.
+fn worktree_refusal(said: &str) -> String {
+    if said.contains("not a git repository") {
+        "This folder is not a Git repository, so it cannot have a worktree.".into()
+    } else if said.contains("invalid reference: HEAD") || said.contains("not a valid object name") {
+        "This repository has no commit yet. A worktree starts from one.".into()
+    } else {
+        format!("Could not create the worktree: {said}")
+    }
+}
+
+const SUBMODULES: &str =
+    "The new worktree has no submodules yet. To fetch them, run: git submodule update --init --recursive";
+
 enum FolderOutcome {
     Ready(PathBuf),
+    Worktree(NewWorktree),
+    WorktreeRefused(String),
     Creatable(PathBuf),
     Missing,
     CreateFailed(PathBuf, String),
@@ -283,6 +338,27 @@ impl AppState {
                     self.dialog = Some(Dialog::NewSession(picker));
                 }
             }
+            FolderOutcome::Worktree(mut tree) => {
+                picker.cancel_browse();
+                match (picker.accounts.get(picker.account), tree.made.take()) {
+                    (Some((slug, _)), Some(made)) => {
+                        let json = picker.json_wanted();
+                        self.new_session_with_options(now, App::Cli, slug, &tree.project, json, Some(&made.path));
+                        if made.has_submodules {
+                            self.toast(SUBMODULES.into(), now);
+                        }
+                    }
+                    (_, made) => {
+                        tree.made = made;
+                        self.dialog = Some(Dialog::NewSession(picker));
+                    }
+                }
+            }
+            FolderOutcome::WorktreeRefused(why) => {
+                picker.launch_error = Some(why);
+                picker.focus = WORKTREE;
+                self.dialog = Some(Dialog::NewSession(picker));
+            }
             FolderOutcome::Creatable(path) => {
                 picker.create = Some(path);
                 picker.error = Some(OFFER);
@@ -346,6 +422,8 @@ struct FolderAsk {
     path: PathBuf,
     creating: bool,
     explicit_full: bool,
+    /// The name of the worktree to make from the folder.
+    worktree: Option<String>,
 }
 
 fn check_folder_with(
@@ -355,7 +433,7 @@ fn check_folder_with(
     is_dir: impl FnOnce(&Path) -> bool,
     is_creatable: impl FnOnce(&Path) -> bool,
 ) -> FolderOutcome {
-    let FolderAsk { path, creating, explicit_full } = ask;
+    let FolderAsk { path, creating, explicit_full, worktree } = ask;
     if cancel.cancelled() {
         return FolderOutcome::Cancelled;
     }
@@ -366,7 +444,8 @@ fn check_folder_with(
         return FolderOutcome::Cancelled;
     }
     if is_dir(&path) {
-        return FolderOutcome::Ready(path);
+        let Some(name) = worktree.filter(|_| !cancel.cancelled()) else { return FolderOutcome::Ready(path) };
+        return NewWorktree::make(&path, name).map_or_else(FolderOutcome::WorktreeRefused, FolderOutcome::Worktree);
     }
     if cancel.cancelled() {
         return FolderOutcome::Cancelled;
@@ -463,11 +542,11 @@ impl NewSession {
         let cwd = resolved.as_deref().unwrap_or_else(|| Path::new(self.field.text().trim()));
         let key = folder_key(cwd);
         if self.folder_key.as_ref() != Some(&key) {
-            let (slug, app) = st.folder_open(cwd, App::Cli);
+            let (slug, _) = st.folder_open(cwd, App::Cli);
             self.account = self.accounts.iter().position(|(a, _)| a == slug).unwrap_or(0);
-            // A Desktop default is not applied here: a new session in the desktop app has no
-            // folder, so the folder cannot choose it.
-            if app == App::Cli {
+            // Only a saved default chooses the app, and only the CLI: a new session in the desktop
+            // app has no folder, so the folder cannot choose Desktop.
+            if st.marks.folder_default_parts(&key).is_some_and(|(_, app)| app == App::Cli) {
                 self.app = App::Cli;
             }
             self.remembered = st.marks.folder_default(&key).is_some_and(|(a, _)| a == slug);
@@ -482,27 +561,35 @@ impl NewSession {
         }
         let wide = w >= 600.0;
         let claude = self.kind == Kind::Claude;
-        let options_h = if claude { 224.0 } else { 122.0 };
         // At narrow widths the folder and kind stack. Reserve their controls before giving
         // the recent list its rows, so the footer stays reachable in a short window.
-        let compact = !wide && h < 505.0;
-        let pitch = if compact { 31.0 } else { 41.0 };
-        let button_h = pitch - 6.0;
-        let options_h = if compact { options_h - if claude { 52.0 } else { 22.0 } } else { options_h };
-        let folder_h = 62.0 + button_h;
-        let available = h - 34.0 - 58.0 - DIALOG_FOOTER;
-        let list_height = self.list.height(available - folder_h - if wide { 0.0 } else { options_h + 12.0 });
+        // `head`: from the card's top to the first controls, whose labels sit [`LABEL_UP`] above them.
+        let (pitch, button_h, head, gap, bottom) = if wide || h >= 580.0 {
+            (41.0, 35.0, 81.0, 32.0, 20.0)
+        } else if h >= 510.0 {
+            (31.0, 25.0, 77.0, 30.0, 10.0)
+        } else {
+            (28.0, 24.0, 72.0, 28.0, 8.0)
+        };
+        // The kinds, then the account and its label, the app, the ticks and the worktree's line.
+        let rows = if claude { 3 + usize::from(self.json_offered) } else { 1 };
+        let options_h =
+            button_h + account_gap(pitch) + rows as f32 * pitch + if claude { WORKTREE_NOTE_H } else { 0.0 };
+        let folder_h = button_h + LIST_LABEL_H;
+        // `dialog_card` keeps 48 of the window's height clear.
+        let available = h - 48.0 - head - bottom - DIALOG_FOOTER;
+        let list_height = self.list.height(available - folder_h - if wide { 0.0 } else { gap + options_h });
         let body_h =
-            if wide { (folder_h + list_height).max(options_h) } else { folder_h + list_height + 12.0 + options_h };
-        let card = dialog_card(680.0, 58.0 + body_h + DIALOG_FOOTER, w, h);
+            if wide { (folder_h + list_height).max(options_h) } else { folder_h + list_height + gap + options_h };
+        let card = dialog_card(680.0, head + body_h + bottom + DIALOG_FOOTER, w, h);
         let footer = d.card(p, card);
         d.title(p, card, "New session");
         let x = card.x + DIALOG_PAD;
         let content_w = card.w - 2.0 * DIALOG_PAD;
         let width = if wide { (content_w - 24.0) / 2.0 } else { content_w };
-        let top = card.y + 59.0;
+        let top = card.y + head;
         self.draw_folder(d, p, Rect::new(x, top, width, button_h), list_height);
-        let (ox, oy) = if wide { (x + width + 24.0, top) } else { (x, top + folder_h + list_height + 12.0) };
+        let (ox, oy) = if wide { (x + width + 24.0, top) } else { (x, top + folder_h + list_height + gap) };
         self.draw_options(d, p, Rect::new(ox, oy, width, button_h), pitch);
         let label = if self.kind == Kind::Native && self.models.is_empty() {
             "Set up endpoint…"
@@ -533,7 +620,7 @@ impl NewSession {
         let pal = d.pal;
         let unused = self.folder_unused();
         let label = if unused { "Folder · Desktop asks for its own" } else { "Folder" };
-        p.text(Face::Ui, 12.0, row.x, row.y - 11.0, label, pal.muted, row.w);
+        p.text(Face::Ui, 12.0, row.x, row.y - LABEL_UP, label, pal.muted, row.w);
         let fr = Rect::new(row.x, row.y, row.w - BROWSE_W - 6.0, row.h);
         d.button(p, Rect::new(fr.right() + 6.0, fr.y, BROWSE_W, fr.h), "Browse…", false, BROWSE);
         if self.focus == BROWSE_FOCUS {
@@ -542,15 +629,18 @@ impl NewSession {
         let typing = self.focus == FOLDER;
         p.frame(fr, 5.0, pal.field, if typing { pal.accent } else { pal.line });
         let colors = FieldColors { text: pal.text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
-        self.field.draw(p, fr.inset(7.0), Face::Ui, 13.0, &colors, "Search recent folders…", typing, true);
-        self.hit = crate::fieldmouse::hit(p, fr.inset(7.0), 13.0);
+        let inner = crate::fieldmouse::text_area(fr);
+        self.field.draw(p, inner, Face::Ui, 13.0, &colors, "Search recent folders…", typing, true);
+        self.hit = crate::fieldmouse::hit(p, inner, 13.0);
         d.hits.push((fr, Target::Dialog(FIELD)));
         let y = fr.bottom() + 17.0;
+        // A reason longer than the line takes its room from the list.
+        let mut extra = 0.0;
         if let Some(error) = self.launch_error.as_deref().or(self.error) {
-            p.text(Face::Ui, 12.0, row.x, y, error, pal.danger, row.w);
+            let tall = p.paragraph_wrapped(Face::Ui, 12.0, row.x, y - 8.0, row.w, error, d.danger_ink(), Wrap::Words);
+            extra = (tall - 17.0).max(0.0);
         } else if let Some(check) = &self.checking {
-            let note = if check.creating { "Creating folder…" } else { "Checking folder…" };
-            p.text(Face::Ui, 12.0, row.x, y, note, pal.muted, row.w);
+            p.text(Face::Ui, 12.0, row.x, y, check.note, pal.muted, row.w);
         } else {
             p.text(Face::Ui, 12.0, row.x, y, "Recent folders", pal.muted, row.w);
             if let Some(count) = self.list.count() {
@@ -558,18 +648,24 @@ impl NewSession {
             }
         }
         let chosen = self.current_folder().map_or_else(String::new, |p| folder_key(&p));
-        self.list.draw(d, p, Rect::new(row.x, y + 11.0, row.w, list_height), &chosen, self.focus == LIST);
+        if list_height - extra >= list::ROW_H {
+            let area = Rect::new(row.x, y + 11.0 + extra, row.w, self.list.height(list_height - extra));
+            self.list.draw(d, p, area, &chosen, self.focus == LIST);
+        }
     }
 
     fn draw_options(&self, d: &mut Draw<'_>, p: &mut Painter, mut row: Rect, pitch: f32) {
         let pal = d.pal;
-        p.text(Face::Ui, 12.0, row.x, row.y - 11.0, "Session kind", pal.muted, row.w);
+        p.text(Face::Ui, 12.0, row.x, row.y - LABEL_UP, "Session kind", pal.muted, row.w);
         let third = (row.w - 12.0) / 3.0;
         for (i, kind) in Kind::ALL.into_iter().enumerate() {
             let r = Rect::new(row.x + i as f32 * (third + 6.0), row.y, third, row.h);
-            self.choice_button(d, p, r, kind.label(), self.kind == kind, kind.id(), KIND);
+            d.choice(p, r, kind.label(), self.kind == kind, kind.id());
+            if self.kind == kind {
+                self.focus_ring(d, p, r, KIND);
+            }
         }
-        row.y += pitch + 15.0;
+        row.y += pitch + account_gap(pitch);
         match self.kind {
             Kind::Codex => {
                 p.paragraph_wrapped(
@@ -580,7 +676,7 @@ impl NewSession {
                     row.w,
                     "Uses your Codex CLI setup in a terminal tab. No Claude account is used.",
                     pal.muted,
-                    mdshared_ui::gfx::Wrap::Words,
+                    Wrap::Words,
                 );
                 return;
             }
@@ -593,7 +689,7 @@ impl NewSession {
                     row.w,
                     "Add an endpoint and read its models in Native tabs settings first.",
                     pal.muted,
-                    mdshared_ui::gfx::Wrap::Words,
+                    Wrap::Words,
                 );
                 return;
             }
@@ -628,27 +724,22 @@ impl NewSession {
         }
         row.y += pitch;
         draw_app(d, p, row, self.app, self.desktop_missing);
-        if self.focus == APP {
-            mdshared_ui::focus::draw_ring(p, &pal, row, 5.0);
-        }
+        self.focus_ring(d, p, row, APP);
         if self.json_enabled() {
             row.y += pitch;
-            self.choice_button(d, p, row, "Open in JSON mode", self.json, JSON_BOX, JSON);
+            d.tick_row(p, row, "Open in JSON mode", self.json, true, JSON_BOX);
+            self.focus_ring(d, p, row, JSON);
         }
         if !self.folder_unused() {
             row.y += pitch;
-            self.choice_button(d, p, row, "Use a new worktree", self.worktree, WORKTREE_BOX, WORKTREE);
+            d.tick_row(p, row, "Use a new worktree", self.worktree, true, WORKTREE_BOX);
+            self.focus_ring(d, p, row, WORKTREE);
+            p.text(Face::Ui, 12.0, row.x, row.bottom() + 13.0, WORKTREE_NOTE, pal.muted, row.w);
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn choice_button(&self, d: &mut Draw<'_>, p: &mut Painter, r: Rect, label: &str, chosen: bool, id: u32, stop: u8) {
-        d.button(p, r, label, false, id);
-        if chosen {
-            p.frame(r, 5.0, d.pal.selection, d.pal.accent);
-            p.text_center(Face::Semibold, 13.0, r.inset(4.0), label, d.pal.text);
-        }
-        if self.focus == stop && (stop != KIND || chosen) {
+    fn focus_ring(&self, d: &Draw<'_>, p: &mut Painter, r: Rect, stop: u8) {
+        if self.focus == stop {
             mdshared_ui::focus::draw_ring(p, &d.pal, r, 5.0);
         }
     }
@@ -660,6 +751,10 @@ impl NewSession {
 
     fn json_enabled(&self) -> bool {
         self.kind == Kind::Claude && self.json_offered && self.app == App::Cli
+    }
+
+    fn worktree_wanted(&self) -> bool {
+        self.worktree && self.terminal.is_none() && self.kind == Kind::Claude && self.app == App::Cli
     }
 
     fn json_wanted(&self) -> bool {
@@ -743,7 +838,9 @@ impl NewSession {
             Kind::Codex => st.open_codex_tab(cwd, None).map(|_| ()),
             Kind::Claude => {
                 let Some((slug, _)) = self.accounts.get(self.account) else { return true };
-                st.new_session_with_options(now, self.app, slug, cwd, self.json_wanted(), self.worktree);
+                // Only the demo comes here with a worktree wanted: it makes none and says what it would do.
+                let tree = self.worktree_wanted().then(|| cwd.join(".claude").join("worktrees").join("demo"));
+                st.new_session_with_options(now, self.app, slug, cwd, self.json_wanted(), tree.as_deref());
                 Ok(())
             }
         };
@@ -767,14 +864,18 @@ impl NewSession {
         R: FnOnce(&Path) -> bool + Send + 'static,
     {
         self.error = None;
-        let creating = ask.creating;
+        let note = match (&ask.worktree, ask.creating) {
+            (Some(_), _) => "Creating worktree…",
+            (None, true) => "Creating folder…",
+            (None, false) => "Checking folder…",
+        };
         match Job::start(st.wake_fn(), move |cancel, _| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 check_folder_with(ask, cancel, create_dir, is_dir, is_creatable)
             }))
             .unwrap_or(FolderOutcome::Missing)
         }) {
-            Ok(job) => self.checking = Some(FolderCheck { creating, job }),
+            Ok(job) => self.checking = Some(FolderCheck { note, job }),
             Err(e) => self.launch_error = Some(format!("Could not check the folder: {e}")),
         }
     }
@@ -800,7 +901,7 @@ impl NewSession {
                 self.cancel_browse();
                 // Nothing is checked or created: the desktop app chooses the folder.
                 if let Some((slug, _)) = self.accounts.get(self.account) {
-                    st.new_session_with_options(now, App::Desktop, slug, &st.source.home(), false, false);
+                    st.new_session_with_options(now, App::Desktop, slug, &st.source.home(), false, None);
                 }
                 return false;
             }
@@ -831,10 +932,21 @@ impl NewSession {
                             return true;
                         }
                     };
+                    let mut worktree = None;
+                    if self.worktree_wanted() {
+                        let Some((slug, _)) = self.accounts.get(self.account) else { return true };
+                        // What refuses the start is said before Git makes anything.
+                        if let Err(why) = st.source.new_session(&st.config, slug, App::Cli, &path) {
+                            self.launch_error = Some(why.to_string());
+                            return true;
+                        }
+                        let id = crate::opencode_chat::new_session_id();
+                        worktree = Some(format!("claude-{}", &id[id.len() - 6..]));
+                    }
                     let creating = self.create.take().is_some_and(|c| c == path);
                     self.start_check_with(
                         st,
-                        FolderAsk { path, creating, explicit_full },
+                        FolderAsk { path, creating, explicit_full, worktree },
                         |p| std::fs::create_dir_all(p),
                         Path::is_dir,
                         creatable,

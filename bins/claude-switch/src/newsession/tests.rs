@@ -107,19 +107,65 @@ fn redesigned_session_fits_both_themes_and_widths() {
     let mut st = state_with(&numbered(16));
     let shots = std::env::var_os("CS_DIALOG_TEST_SHOTS").map(PathBuf::from);
     for (theme, pal) in [("light", theme::LIGHT), ("dark", theme::DARK)] {
-        for (width, size) in [("normal", (680.0, 480.0)), ("narrow", (368.0, 560.0))] {
+        for (width, size) in [
+            ("normal", (680.0, 480.0)),
+            ("wide-short", (760.0, 480.0)),
+            ("narrow", (368.0, 560.0)),
+            ("tall-narrow", (368.0, 700.0)),
+            ("short", (368.0, 480.0)),
+        ] {
             for scale in [1.0, 1.5, 2.0] {
+                if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+                    picker.worktree = theme == "dark";
+                    picker.launch_error = (width == "wide-short")
+                        .then(|| "This folder is not a Git repository, so it cannot have a worktree.".into());
+                }
                 let (bitmap, hits) = paint_theme(&mut st, size, scale, pal);
                 let field = hit(&hits, FIELD).unwrap();
                 let kind = hit(&hits, Kind::Claude.id()).unwrap();
                 let start = hit(&hits, OK).unwrap();
-                assert!(if width == "normal" { kind.x >= field.right() } else { kind.y >= field.bottom() });
-                assert!(hit(&hits, WORKTREE_BOX).unwrap().bottom() <= start.y);
+                assert!(if size.0 >= 600.0 { kind.x >= field.right() } else { kind.y >= field.bottom() });
+                // Its line stays clear of the footer, which starts 20 above the buttons.
+                let below = hit(&hits, WORKTREE_BOX).unwrap().bottom() + WORKTREE_NOTE_H;
+                assert!(below + 4.0 <= start.y - 20.0, "{width}: {below} {start:?}");
+                if size.0 < 600.0 {
+                    let rows = row_hits(&hits);
+                    assert!(!rows.is_empty() && rows.iter().all(|(r, _)| r.bottom() + 16.0 <= kind.y), "{width}");
+                }
                 if scale == 1.0
                     && let Some(folder) = &shots
                 {
                     bitmap.write_png(&folder.join(format!("new-session-{theme}-{width}.png"))).unwrap();
                 }
+            }
+        }
+    }
+}
+
+/// The other kinds, and a reason that needs two lines, in the smallest window.
+#[test]
+fn every_kind_and_a_long_reason_fit_the_smallest_window() {
+    let mut st = state_with(&numbered(16));
+    let shots = std::env::var_os("CS_DIALOG_TEST_SHOTS").map(PathBuf::from);
+    for (theme, pal) in [("light", theme::LIGHT), ("dark", theme::DARK)] {
+        for (name, kind, size) in [
+            ("native", Kind::Native, (368.0, 480.0)),
+            ("codex", Kind::Codex, (368.0, 480.0)),
+            ("codex-wide", Kind::Codex, (680.0, 480.0)),
+            ("reason", Kind::Claude, (368.0, 480.0)),
+        ] {
+            st.dialog = Some(Dialog::NewSession(Box::new(NewSession::for_kind(&st, kind))));
+            if let Some(Dialog::NewSession(picker)) = &mut st.dialog
+                && name == "reason"
+            {
+                picker.launch_error = Some("This folder is not a Git repository, so it cannot have a worktree.".into());
+            }
+            let (bitmap, hits) = paint_theme(&mut st, size, 1.0, pal);
+            let (field, start) = (hit(&hits, FIELD).unwrap(), hit(&hits, OK).unwrap());
+            assert!(crate::fieldmouse::text_area(field).h >= 19.0, "the path is cut off");
+            assert!(start.bottom() <= size.1 && hit(&hits, kind.id()).unwrap().bottom() < start.y);
+            if let Some(folder) = &shots {
+                bitmap.write_png(&folder.join(format!("new-session-{theme}-{name}.png"))).unwrap();
             }
         }
     }
@@ -798,7 +844,7 @@ fn real_start_validates_probes_and_creates_folders_off_the_window_thread() {
     if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
         picker.start_check_with(
             &mut st,
-            FolderAsk { path: target.clone(), creating: false, explicit_full: true },
+            FolderAsk { path: target.clone(), creating: false, explicit_full: true, worktree: None },
             |_| unreachable!(),
             move |_| {
                 worker_tx.send(std::thread::current().id()).unwrap();
@@ -835,7 +881,7 @@ fn real_start_validates_probes_and_creates_folders_off_the_window_thread() {
 
     // Confirm creation: Start runs create_dir_all on the worker, then launches.
     dialogs::click(&mut st, now, OK, 0.0);
-    assert!(picker(&st).checking.as_ref().is_some_and(|c| c.creating));
+    assert!(picker(&st).checking.as_ref().is_some_and(|c| c.note.contains("Creating")));
     settle_new_session(&mut st, now);
     assert!(created.is_dir(), "the worker created the folder");
     assert!(st.dialog.is_none() && st.info.is_none(), "dialog closed after creating and launching");
@@ -845,7 +891,7 @@ fn real_start_validates_probes_and_creates_folders_off_the_window_thread() {
     if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
         picker.start_check_with(
             &mut st,
-            FolderAsk { path: scratch.join("cant-make"), creating: true, explicit_full: true },
+            FolderAsk { path: scratch.join("cant-make"), creating: true, explicit_full: true, worktree: None },
             |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")),
             |_| false,
             |_| false,
@@ -893,7 +939,7 @@ fn changing_controls_or_browsing_cancels_pending_check_and_browse_probes_off_thr
         if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
             picker.start_check_with(
                 st,
-                FolderAsk { path: target, creating: false, explicit_full: true },
+                FolderAsk { path: target, creating: false, explicit_full: true, worktree: None },
                 |_| Ok(()),
                 move |_| {
                     let _ = wait.recv();
@@ -1014,7 +1060,7 @@ fn a_cancelled_creation_worker_does_not_call_create_dir_all() {
             entered_tx.send(()).unwrap();
             let _ = release_rx.recv();
             check_folder_with(
-                FolderAsk { path: target_for_worker, creating: true, explicit_full: true },
+                FolderAsk { path: target_for_worker, creating: true, explicit_full: true, worktree: None },
                 cancel,
                 move |p| {
                     called_flag.store(true, Ordering::SeqCst);
@@ -1040,4 +1086,156 @@ fn a_cancelled_creation_worker_does_not_call_create_dir_all() {
     assert!(matches!(outcome, FolderOutcome::Cancelled));
     assert!(!called.load(Ordering::SeqCst), "create_dir_all was never invoked after cancel");
     assert!(!target.exists(), "directory was not created on disk");
+}
+
+/// Finding: a folder without a saved default must not change the app the command or user chose.
+#[test]
+fn a_folder_without_a_saved_default_keeps_the_app_that_was_chosen() {
+    let mut st = state_with(&numbered(4));
+    let now = Instant::now();
+    st.dialog = Some(Dialog::NewSession(Box::new(NewSession::desktop(&st))));
+    assert_eq!(picker(&st).app, App::Desktop, "New session in the desktop app");
+    dialogs::click(&mut st, now, ROW + 1, 0.0);
+    assert_eq!(picker(&st).app, App::Desktop, "a recent folder with nothing saved changes nothing");
+    let saved = PathBuf::from(&numbered(4)[2]);
+    st.remember_folder_open(&saved, "work", App::Cli);
+    dialogs::click(&mut st, now, ROW + 2, 0.0);
+    assert_eq!(picker(&st).app, App::Cli, "a saved default still applies");
+}
+
+/// A repository with one commit at `root`/project, untouched by this machine's Git settings.
+#[cfg(windows)]
+fn project_repo(root: &Path) -> PathBuf {
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    for args in [&["init", "--quiet"][..], &["commit", "--quiet", "--allow-empty", "-m", "first"]] {
+        let mut command = std::process::Command::new("git");
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(name);
+            }
+        }
+        let out = command
+            .current_dir(&project)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "NUL")
+            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=NUL"])
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    project
+}
+
+/// Ticks "Use a new worktree" and presses Start. A stand-in runs where Claude Code would.
+#[cfg(windows)]
+fn start_in_worktree(st: &mut AppState, folder: &Path, json: bool) {
+    let now = Instant::now();
+    st.config.embedded_terminal = true;
+    st.new_session_folder_picked(folder);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    if json {
+        dialogs::click(st, now, JSON_BOX, 0.0);
+    }
+    dialogs::click(st, now, WORKTREE_BOX, 0.0);
+    dialogs::click(st, now, OK, 0.0);
+    settle_new_session(st, now);
+}
+
+#[cfg(windows)]
+fn assert_new_worktree(tree: &Path, project: &Path) {
+    let place = project.join(".claude").join("worktrees").canonicalize().expect("the project's worktree folder");
+    assert_eq!(tree.canonicalize().unwrap().parent(), Some(place.as_path()), "{}", tree.display());
+    assert!(tree.join(".git").is_file(), "a linked worktree");
+}
+
+#[test]
+#[cfg(windows)]
+fn a_new_worktree_opens_an_ordinary_claude_tab_that_comes_back_after_a_restart() {
+    use crate::resume_tabs;
+    let scratch = crate::testing::Scratch::created("cs-new-worktree-cli");
+    let project = project_repo(&scratch);
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &project, false);
+    assert!(st.dialog.is_none() && st.info.is_none(), "started without an error");
+    let tab = st.tabs.shown_mut().expect("the new tab");
+    assert!(tab.pane.is_some(), "a Claude tab with its Chat layout, not a bare terminal");
+    let tree = tab.cwd.clone().expect("the session's folder");
+    assert_new_worktree(&tree, &project);
+    assert_eq!(crate::termapp::RESTORE_TEST_CWD.with(|cwd| cwd.take()).as_deref(), Some(tree.as_path()));
+    let draft = crate::view::chat::Draft { text: "Not sent yet".into(), ..Default::default() };
+    assert!(tab.pane.as_mut().unwrap().chat.restore_draft(draft.clone()));
+    assert_eq!(st.marks.folder_default(&folder_key(&project)), Some(("main", App::Cli)), "the project's default");
+    assert_eq!(st.marks.folder_default(&folder_key(&tree)), None);
+
+    // A restart: the saved tab comes back in the same worktree, and no second one is made.
+    let text = resume_tabs::saved_text(&st.tabs);
+    let mut next = real_dialog(&scratch);
+    next.dialog = None;
+    next.config.embedded_terminal = true;
+    let file = resume_tabs::saved_tabs_path_for_test(&next.source).unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+    next.scanned = true;
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    resume_tabs::restore_from_saved_file(&mut next);
+    next.settle_profile_jobs(Instant::now());
+    let tab = next.tabs.shown().expect("the tab is back");
+    assert_eq!(tab.cwd.as_deref(), Some(tree.as_path()));
+    assert_eq!(tab.pane.as_ref().unwrap().chat.draft(), Some(draft));
+    assert_eq!(std::fs::read_dir(tree.parent().unwrap()).unwrap().count(), 1);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+}
+
+#[test]
+#[cfg(windows)]
+fn a_new_worktree_opens_in_json_mode() {
+    let scratch = crate::testing::Scratch::created("cs-new-worktree-json");
+    let project = project_repo(&scratch);
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &project, true);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    assert!(st.dialog.is_none() && st.info.is_none(), "started without an error");
+    let tab = st.tabs.shown().expect("the new tab");
+    assert!(tab.stream.as_ref().is_some_and(|s| s.once), "JSON mode, for this opening");
+    assert_new_worktree(tab.cwd.as_deref().unwrap(), &project);
+    assert!(st.streams.spawned.as_ref().is_some_and(|l| l.args.iter().all(|a| a != "--worktree")));
+}
+
+/// The window closed, or its choices changed, while Git made the worktree: nobody will use it.
+#[test]
+#[cfg(windows)]
+fn a_worktree_made_for_a_start_that_was_given_up_is_taken_back() {
+    let scratch = crate::testing::Scratch::created("cs-new-worktree-undo");
+    let project = project_repo(&scratch);
+    let tree = NewWorktree::make(&project, "claude-unused".into()).unwrap();
+    let path = tree.made.as_ref().unwrap().path.clone();
+    assert!(path.is_dir());
+    drop(tree);
+    let end = Instant::now() + Duration::from_secs(10);
+    while path.exists() {
+        assert!(Instant::now() < end, "the unused worktree was left behind");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn a_worktree_that_cannot_be_made_keeps_the_window_with_its_choices_and_says_why() {
+    let scratch = crate::testing::Scratch::created("cs-new-worktree-none");
+    let plain = scratch.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &plain, true);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    assert!(st.tabs.list.is_empty(), "nothing started");
+    let picker = picker(&st);
+    assert!(picker.worktree && picker.json, "the choices are kept");
+    assert_eq!(picker.field.text(), plain.to_string_lossy());
+    assert!(
+        picker.launch_error.as_deref().is_some_and(|e| e.contains("not a Git repository")),
+        "{:?}",
+        picker.launch_error
+    );
 }

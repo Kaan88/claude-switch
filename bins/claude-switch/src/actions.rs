@@ -1937,9 +1937,13 @@ impl AppState {
     /// Settings › Chat says, and not remembered; the folder default keeps only account and app.
     #[cfg(test)]
     pub fn new_session_now(&mut self, now: Instant, app: App, account: &str, cwd: &Path, json: bool) {
-        self.new_session_with_options(now, app, account, cwd, json, false);
+        self.new_session_with_options(now, app, account, cwd, json, None);
     }
 
+    /// As [`Self::new_session_now`]. `worktree`: a checkout just made from `cwd`, where Claude Code
+    /// runs. It is started there like in any other folder, never with its own `--worktree`: the
+    /// tab's folder is then the session's, which Chat, handovers and reopening go by. The default
+    /// is remembered for `cwd`, the folder that was chosen.
     pub(crate) fn new_session_with_options(
         &mut self,
         now: Instant,
@@ -1947,40 +1951,44 @@ impl AppState {
         account: &str,
         cwd: &Path,
         json: bool,
-        worktree: bool,
+        worktree: Option<&Path>,
     ) {
         let (retry_account, retry_folder) = (account.to_owned(), cwd.to_owned());
-        let key = Some(crate::launch_profiles::LaunchKey::NewSession(retry_account.clone(), retry_folder.clone()));
+        let retry_worktree = worktree.map(Path::to_owned);
+        let launch_folder = worktree.unwrap_or(cwd);
+        let key = Some(crate::launch_profiles::LaunchKey::NewSession(retry_account.clone(), launch_folder.to_owned()));
         if app == App::Cli
             && self.defer_for_launch(Some(account), key, move |st, now| {
-                st.new_session_with_options(now, app, &retry_account, &retry_folder, json, worktree)
+                st.new_session_with_options(now, app, &retry_account, &retry_folder, json, retry_worktree.as_deref())
             })
         {
             return;
         }
         let approval = (app == App::Cli).then(|| self.resume_approval("", account, None));
-        let l = match self.source.new_session(&self.config, account, app, cwd) {
+        let l = match self.source.new_session(&self.config, account, app, launch_folder) {
             Ok(l) => l,
             Err(r) => return self.refused("Not started", r),
         };
         let slug = account;
         let account = account.to_owned();
         let cwd = cwd.to_owned();
+        let in_worktree = worktree.is_some();
         let start = move |st: &mut Self, now| {
             let mut l = l;
             let account = account.as_str();
             let cwd = cwd.as_path();
             let json = json && app == App::Cli;
-            if worktree && app == App::Cli {
-                l.args.push("--worktree".into());
-            }
             if app == App::Cli && !st.cli_in_tabs() && !st.source.is_demo() {
                 match crate::compact_open::session_id() {
                     Ok(id) => l.args.extend(["--session-id".into(), id]),
                     Err(error) => return st.error("Not started", error),
                 }
             }
-            let folder = cwd.file_name().map_or_else(|| cwd.display().to_string(), |n| n.to_string_lossy().into());
+            let mut folder =
+                cwd.file_name().map_or_else(|| cwd.display().to_string(), |n| n.to_string_lossy().into_owned());
+            if in_worktree {
+                folder = format!("a new worktree of {folder}");
+            }
             let where_ = crate::folder_defaults::app_label(app);
             let name = st.account_name(account);
             let desktop = app == App::Desktop;
