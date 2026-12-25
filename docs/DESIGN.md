@@ -4951,7 +4951,11 @@ move or the sentence that says why the row is only reported.
   A configuration that cannot be read, or that uses `include`, keeps every build folder while
   something works there. What a user put deeper down by hand is not recognized, and the question says so.
 - **Git worktrees** on Windows can go to the Recycle Bin when both the repository and the linked
-  checkout are idle. The worker checks a full day of rest throughout the tree, reads tracked bytes
+  checkout are idle. A tab inside a sibling checkout is exempt only with a matching Git marker and
+  backlink. A missing folder outside the selected checkout does not keep it busy. Uncertain paths
+  still block the move. An empty regular `MERGE_RR` left by Git is harmless. Any contents or a link
+  keep the checkout. The worker checks cancellation between file chunks and while waiting for Git.
+  The worker checks a full day of rest throughout the tree, reads tracked bytes
   against Git blobs, and names every ignored file in the question. It keeps links, nested repositories,
   oversized lists, unknown layouts and files that require checkout transformations. Remote-tracking
   branches are the local evidence of a push. No fetch runs. A private reflog commit needs another ref.

@@ -3,7 +3,8 @@
 ## Unreleased
 
 - On Windows, Housekeeping can move clean, idle Git worktrees to the Recycle Bin after showing which
-  ignored files will move with them. It keeps worktrees with uncertain history or recent changes.
+  ignored files will move with them. A tab in a different registered checkout no longer blocks the
+  whole repository. Switch explains when Git converts line endings and keeps the checkout.
 
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
 

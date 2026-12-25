@@ -223,7 +223,8 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 ## Completed follow-ups
 
 - Housekeeping checks idle Windows worktrees and lists ignored files before removal. A real Windows move
-  and restore are still outstanding. Other systems only list registered worktrees.
+  and restore are still outstanding. Covered sibling sessions, Git rerere markers, checkout conversions
+  and cancelling file and Git waits. Other systems only list registered worktrees.
 
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live
