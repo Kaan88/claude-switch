@@ -65,6 +65,7 @@ impl Rules {
             if shell == Shell::Bash
                 && analysis.dangerous.is_none()
                 && command.words.first().is_some_and(|w| program_name(w) == "rm")
+                && !unresolved_option(command)
                 && (index > 0 || command.raw_words.iter().any(|word| word.contains('$')))
             {
                 deletes += 1;
@@ -210,6 +211,30 @@ fn joined_lists(script: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// An unquoted expansion may supply options until the explicit end of options.
+/// The analysis has already replaced variables whose values are known.
+fn unresolved_option(command: &AnalyzedCommand) -> bool {
+    command.words.iter().zip(&command.raw_words).skip(1).take_while(|(word, _)| *word != "--").any(|(word, raw)| {
+        if !word.contains('$') {
+            return false;
+        }
+        let mut quote = None;
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(q), c) if q == c => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (None | Some('"'), '\\') => {
+                    chars.next();
+                }
+                (None, '$') => return true,
+                _ => {}
+            }
+        }
+        false
+    })
 }
 
 fn needs_check(shell: Shell, command: &AnalyzedCommand) -> bool {
