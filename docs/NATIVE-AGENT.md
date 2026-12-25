@@ -574,7 +574,8 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   from the parent grant no permissions. If a message arrives during a final answer, the
   report keeps both that answer and the follow-up. A child message draft stays in the open pane.
 - **Send without stopping** moves a foreground command or Task into the background. The agent
-  also starts later Task calls from that same step in the background. It reads queued text
+  also starts later Task calls from that same step in the background. Each later foreground Bash command
+  waits for completion unless you move it separately or it times out. The agent reads queued text
   at its next step and receives the result when the work ends. For other
   calls the message waits. **Stop and send now** also stops the tab's subagents and workflows.
 - Type `/tell` to list open native tabs in this window. Use `/tell NUMBER message` to wake an

@@ -2255,6 +2255,7 @@ fn read<R: Read + Seek>(
                 if has_count && m.metadata.operation_note("native", "context").is_none() {
                     m.metadata.set_operation_note("native", "context", Value::Null);
                 }
+                crate::session::command::restore_local_call(conversation.messages().last(), &mut m);
                 counted.push(has_count);
                 conversation.push(m);
                 if record["type"] == "assistant" {
