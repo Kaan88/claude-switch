@@ -4936,3 +4936,93 @@ fn native_plan_editor_refreshes_masked_text_without_dropping_edits() {
     assert_eq!(pane.plan.field().text(), "Edited [masked]");
     assert!(!pane.plan.field().can_undo());
 }
+
+fn editor_update(pane: &mut OpenCodePane, port: &FakePort, revision: u64, text: &str) {
+    let mut st = ready_status();
+    st.native_plan = Some(claude_switch_agent::plan::Plan { revision, text: text.into(), saved: true });
+    port.push_status(st);
+    pane.drain();
+    draw_frame(pane, &dark_pal(), 1050., 720., 1., Instant::now());
+}
+
+#[test]
+fn native_plan_editor_preserves_focus_undo_and_edits_during_save() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    pane.set_native();
+    let now = Instant::now();
+    let text = "a long plan\n".repeat(100);
+    editor_update(&mut pane, &port, 1, &text);
+    let field = pane.plan.editor_rect();
+    click(&mut pane, field, now);
+    pane.plan.field_mut().set_caret(text.len());
+    pane.text("edit", now);
+    let save = |pane: &mut OpenCodePane| {
+        draw_frame(pane, &dark_pal(), 1050., 720., 1., now);
+        let r = pane.plan.button("Save plan", &pane.status).unwrap();
+        click(pane, r, now);
+    };
+    save(&mut pane);
+    let visible = |pane: &mut OpenCodePane| {
+        let area = mdshared_ui::textarea::Area::new(pane.plan.editor_rect(), Face::Ui, 14., 1.);
+        pane.plan.field_mut().visible_range(&mut Gfx::new(), area)
+    };
+    let scrolled = visible(&mut pane);
+    assert!(scrolled.start > 0);
+    let caret = pane.plan.field().caret();
+    let saved = pane.plan.field().text().to_owned();
+    editor_update(&mut pane, &port, 2, &saved);
+    assert!(pane.plan.focused && pane.plan.field().can_undo());
+    assert_eq!(pane.plan.field().caret(), caret);
+    assert_eq!(visible(&mut pane), scrolled);
+    pane.text(" more", now);
+    save(&mut pane);
+    let saved = pane.plan.field().text().to_owned();
+    pane.text(" later", now);
+    editor_update(&mut pane, &port, 3, &saved);
+    assert_eq!(pane.plan.field().text(), format!("{saved} later"));
+    assert!(pane.plan.button("Save plan", &pane.status).is_some());
+    assert_eq!(pane.draft(), "draft");
+}
+
+#[test]
+fn native_plan_editor_keys_and_all_allowed_start_buttons() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    pane.set_native();
+    pane.composer.native_prefs.all_tools = true;
+    let now = Instant::now();
+    editor_update(&mut pane, &port, 1, "Plan");
+    let press = |p: &mut OpenCodePane, name| p.key(Some(&name), Mods::default(), None, false, now);
+    press(&mut pane, KeyName::F(7));
+    assert!(pane.plan.focused);
+    editor_update(&mut pane, &port, 2, "Changed");
+    assert!(pane.plan.focused);
+    pane.text("x", now);
+    let saved = pane.plan.field().text().to_owned();
+    pane.key(Some(&KeyName::Char('s')), Mods { ctrl: true, ..Default::default() }, None, false, now);
+    assert_eq!(port.take_commands(), vec![Command::SavePlan { revision: 2, text: saved.clone() }]);
+    editor_update(&mut pane, &port, 3, &saved);
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Enter);
+    pane.text("More detail", now);
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Enter);
+    assert_eq!(port.take_commands(), vec![Command::RejectPlan { revision: 3, reason: "More detail".into() }]);
+    press(&mut pane, KeyName::F(7));
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Tab);
+    assert_eq!(press(&mut pane, KeyName::Enter), Some(PaneEvent::Redraw));
+    draw_frame(&mut pane, &dark_pal(), 1050., 720., 1., now);
+    for label in ["Start · Ask · all allowed", "Start · Edits · all allowed"] {
+        assert!(pane.plan.button(label, &pane.status).is_some());
+    }
+    press(&mut pane, KeyName::Tab);
+    assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, true, now), Some(PaneEvent::Redraw));
+    assert_eq!(
+        press(&mut pane, KeyName::Enter),
+        Some(PaneEvent::AcceptPlan { revision: 3, mode: super::NativeMode::Ask })
+    );
+    assert_eq!(pane.draft(), "draft");
+}

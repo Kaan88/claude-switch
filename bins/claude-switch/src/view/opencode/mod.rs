@@ -3882,6 +3882,17 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
+        if name == Some(&KeyName::F(7)) && mods.none() && self.status.native_plan.is_some() && self.plan.enter_editor()
+        {
+            self.ui.blur();
+            self.ui.pointer_lost();
+            return Some(PaneEvent::Redraw);
+        }
+        if self.plan.focused {
+            let key = KeyPress { name: name.cloned(), mods, text: text.map(str::to_owned), repeat };
+            return self.plan.focused_key(&key, &self.status, self.port.as_ref());
+        }
+
         let takes_next_prompt = tab
             && !mods.shift
             && self.model.agent.is_none()
@@ -3919,10 +3930,6 @@ impl OpenCodePane {
             }
         }
 
-        if self.plan.focused {
-            self.plan.key(name, mods, text, repeat);
-            return Some(PaneEvent::Redraw);
-        }
         if self.child_box.focused && name != Some(&KeyName::Escape) {
             self.child_box.key(name, mods, text, repeat, &self.status, self.port.as_ref());
             return Some(PaneEvent::Redraw);
@@ -4060,6 +4067,9 @@ impl OpenCodePane {
             let ev = self.asks.text(text, now);
             return self.handle_ask_event(ev);
         }
+        if self.plan.focused && !self.plan.editing() {
+            return Some(PaneEvent::Redraw);
+        }
         if self.plan.focused {
             return self.plan.field_mut().text_input(text).redraw().then_some(PaneEvent::Redraw);
         }
@@ -4096,6 +4106,9 @@ impl OpenCodePane {
         if self.asks.has_focus() && !self.composer.popup_open() {
             let ev = self.asks.paste(text, now);
             return self.handle_ask_event(ev);
+        }
+        if self.plan.focused && !self.plan.editing() {
+            return Some(PaneEvent::Redraw);
         }
         if self.plan.focused {
             return self.plan.field_mut().text_input(text).redraw().then_some(PaneEvent::Redraw);
@@ -4134,6 +4147,9 @@ impl OpenCodePane {
         if self.asks.has_focus() && !self.composer.popup_open() {
             let ev = self.asks.preedit(preedit);
             return self.handle_ask_event(ev);
+        }
+        if self.plan.focused && !self.plan.editing() {
+            return Some(PaneEvent::Redraw);
         }
         if self.plan.focused {
             return self.plan.field_mut().preedit_input(preedit).redraw().then_some(PaneEvent::Redraw);
@@ -4436,6 +4452,7 @@ impl ChatPane for OpenCodePane {
     }
 
     fn sync_composer_prefs(&mut self, prefs: NativeComposerPrefs) {
+        self.plan.sync_rules(prefs.all_tools);
         self.composer.native_prefs = prefs;
     }
 

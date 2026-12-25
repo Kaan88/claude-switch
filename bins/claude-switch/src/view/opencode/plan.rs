@@ -22,6 +22,9 @@ enum Act {
 pub(super) struct Card {
     revision: Option<u64>,
     original: String,
+    submitted: Option<String>,
+    all_tools: bool,
+    button_focus: Option<Act>,
     doc: TextArea,
     draft: Option<TextArea>,
     reason: TextArea,
@@ -52,17 +55,28 @@ impl Card {
     pub(super) fn has_draft(&self) -> bool {
         self.dirty() || self.draft.is_some() || !self.reason.is_empty() || self.reason.preedit().is_some()
     }
+    pub(super) fn sync_rules(&mut self, all_tools: bool) {
+        if self.all_tools != all_tools {
+            self.all_tools = all_tools;
+            self.accepting = false;
+            self.held = None;
+            self.button_focus = None;
+        }
+    }
     fn dirty(&self) -> bool {
         self.doc.text() != self.original || self.doc.preedit().is_some()
     }
     fn load(&mut self, revision: u64, text: &str) {
         self.revision = Some(revision);
         self.original = text.into();
+        let caret = self.doc.caret().0;
         self.doc = editor(text).read_only(self.draft.is_some());
+        if self.focused {
+            self.doc.set_caret(caret.min(text.len()));
+        }
         self.accepting = false;
-        self.rejecting = false;
+        self.button_focus = None;
         self.held = None;
-        self.focused = false;
     }
     fn mask(field: &mut TextArea, port: &dyn Port) {
         if !field.is_empty() {
@@ -84,10 +98,23 @@ impl Card {
             Self::mask(draft, port);
         }
         self.original = port.mask_plan_text(&self.original);
+        if let Some(text) = &mut self.submitted {
+            *text = port.mask_plan_text(text);
+        }
         if self.revision != Some(plan.revision) || (!self.dirty() && self.original != plan.text) {
             self.held = None;
             self.accepting = false;
-            if !self.dirty() || self.doc.text() == plan.text {
+            self.button_focus = None;
+            // Acknowledge the submitted snapshot, not the potentially newer text
+            // in the editor. Keeping the TextArea also keeps undo, caret and scroll.
+            let submitted = self.submitted.take();
+            if self.doc.text() == plan.text
+                || (submitted.as_ref() == Some(&plan.text)
+                    && self.revision.and_then(|r| r.checked_add(1)) == Some(plan.revision))
+            {
+                self.revision = Some(plan.revision);
+                self.original.clone_from(&plan.text);
+            } else if !self.dirty() {
                 self.load(plan.revision, &plan.text);
             }
         }
@@ -98,6 +125,7 @@ impl Card {
     fn hide(&mut self) {
         self.cancel();
         self.focused = false;
+        self.button_focus = None;
         self.frame = Rect::default();
         self.area = None;
         self.caret = None;
@@ -137,8 +165,11 @@ impl Card {
         if self.accepting {
             vec![
                 (Act::Back, "Back"),
-                (Act::Start(NativeMode::Ask), "Start · Ask"),
-                (Act::Start(NativeMode::Edits), "Start · Edits"),
+                (Act::Start(NativeMode::Ask), if self.all_tools { "Start · Ask · all allowed" } else { "Start · Ask" }),
+                (
+                    Act::Start(NativeMode::Edits),
+                    if self.all_tools { "Start · Edits · all allowed" } else { "Start · Edits" },
+                ),
             ]
         } else {
             vec![(Act::Reject, "Request changes"), (Act::Accept, "Accept plan")]
@@ -178,6 +209,7 @@ impl Card {
         }
     }
     pub(super) fn press(&mut self, pos: (f32, f32), button: Button, mods: Mods, now: Instant) -> bool {
+        self.button_focus = None;
         let menu = self.field().menu_open();
         if !menu && !self.contains(pos) {
             self.cancel();
@@ -229,6 +261,12 @@ impl Card {
         {
             return Some(PaneEvent::Redraw);
         }
+        self.activate(act, status, port)
+    }
+    fn activate(&mut self, act: Act, status: &Status, port: &dyn Port) -> Option<PaneEvent> {
+        let plan = status.native_plan.as_ref()?;
+        let revision = plan.revision;
+        self.button_focus = None;
         match act {
             Act::Fold => {
                 self.folded = !self.folded;
@@ -237,8 +275,11 @@ impl Card {
             Act::Save => {
                 // A refusal leaves the draft editable. Only a matching status update
                 // confirms a successful save and advances the local revision.
-                if !port.send(Command::SavePlan { revision, text: self.doc.text().to_owned() }) {
-                    self.focused = true;
+                self.focused = true;
+                let text = self.doc.text().to_owned();
+                if port.send(Command::SavePlan { revision, text: text.clone() }) && text != self.original {
+                    self.submitted = Some(text);
+                    let _ = self.doc.end_undo_step();
                 }
             }
             Act::Latest => {
@@ -275,13 +316,64 @@ impl Card {
             }
             Act::Accept => {
                 self.accepting = true;
-                self.focused = false;
+                self.focused = true;
+                self.button_focus = Some(Act::Back);
             }
             Act::Start(mode) => {
                 self.accepting = false;
+                self.focused = false;
                 return Some(PaneEvent::AcceptPlan { revision, mode });
             }
         }
+        Some(PaneEvent::Redraw)
+    }
+    pub(super) fn enter_editor(&mut self) -> bool {
+        if self.frame.h <= 0. {
+            return false;
+        }
+        self.folded = false;
+        self.focused = true;
+        self.accepting = false;
+        self.button_focus = None;
+        true
+    }
+    pub(super) fn editing(&self) -> bool {
+        self.focused && self.button_focus.is_none()
+    }
+    pub(super) fn focused_key(&mut self, key: &KeyPress, status: &Status, port: &dyn Port) -> Option<PaneEvent> {
+        let name = key.name.as_ref();
+        let mods = key.mods;
+        if self.field().preedit().is_none() {
+            let actions = self.actions(status);
+            let index = actions.iter().position(|(act, _)| Some(*act) == self.button_focus);
+            if name == Some(&KeyName::Tab) && !mods.ctrl && !mods.alt {
+                let next = match (index, mods.shift) {
+                    (Some(i), true) => i.checked_sub(1),
+                    (Some(i), false) => Some(i + 1),
+                    (None, true) => actions.len().checked_sub(1),
+                    (None, false) => Some(0),
+                };
+                self.button_focus = next.and_then(|i| actions.get(i)).map(|a| a.0);
+                return Some(PaneEvent::Redraw);
+            }
+            if matches!(name, Some(KeyName::Char('s' | 'S'))) && mods.ctrl && !mods.alt && !mods.shift {
+                if !key.repeat && actions.iter().any(|a| a.0 == Act::Save) {
+                    return self.activate(Act::Save, status, port);
+                }
+                return Some(PaneEvent::Redraw);
+            }
+            if self.button_focus.is_some() && name != Some(&KeyName::Escape) {
+                if !key.repeat
+                    && mods.none()
+                    && matches!(name, Some(KeyName::Enter | KeyName::Space))
+                    && let Some(i) = index
+                {
+                    return self.activate(actions[i].0, status, port);
+                }
+                return Some(PaneEvent::Redraw);
+            }
+        }
+        self.key(name, mods, key.text.as_deref(), key.repeat);
         Some(PaneEvent::Redraw)
     }
     pub(super) fn key(&mut self, name: Option<&KeyName>, mods: Mods, text: Option<&str>, repeat: bool) {
@@ -289,6 +381,7 @@ impl Card {
         match name {
             Some(KeyName::Escape) if !self.field().menu_open() => {
                 self.focused = false;
+                self.button_focus = None;
                 self.accepting = false;
                 self.rejecting = false;
             }
@@ -343,28 +436,45 @@ impl OpenCodePane {
             b.hide();
             return main;
         };
+        b.sync_rules(self.composer.native_prefs.all_tools);
         if b.focused {
             Card::mask(b.field_mut(), self.port.as_ref());
         }
         let (x, w) = Composer::column_box(main, self.ui.column_for(main.x, main.w));
-        let h = if b.folded { 34. } else { (main.h * 0.36).clamp(132., 340.) };
+        let actions = b.actions(&self.status);
+        if !actions.iter().any(|a| Some(a.0) == b.button_focus) {
+            b.button_focus = None;
+        }
+        let stacked = actions.len() > 1 && w < if b.accepting && b.all_tools { 525. } else { 305. };
+        let footer = if actions.is_empty() {
+            0.
+        } else if stacked {
+            32. * actions.len() as f32 + 5.
+        } else {
+            37.
+        };
+        let h = if b.folded { 34. } else { (main.h * 0.36).clamp(132_f32.max(footer + 74.), 340.) };
         let frame = Rect::new(x, main.y + 4., w, h);
         b.frame = frame;
         b.hits.clear();
         p.frame(frame, 7., pal.pane, look::edge(pal));
         let fold = Rect::new(x, frame.y, w, 32.);
-        p.text(Face::Semibold, 14., x + 12., fold.cy(), &b.title(&self.status), pal.text, w - 86.);
+        let help =
+            if w >= 570. { if b.focused { "Tab · Actions    Esc · Chat" } else { "F7 · Edit plan" } } else { "" };
+        let reserve = if help.is_empty() { 0. } else { 170. };
+        p.text(Face::Semibold, 14., x + 12., fold.cy(), &b.title(&self.status), pal.text, w - 86. - reserve);
+        if !help.is_empty() {
+            p.text(Face::Ui, 12., frame.right() - 70. - reserve, fold.cy(), help, pal.text, reserve);
+        }
         p.text(Face::Ui, 13., frame.right() - 58., fold.cy(), if b.folded { "Show" } else { "Hide" }, pal.accent, 52.);
         b.hits.push((fold, Act::Fold, doc.revision));
         b.area = None;
         b.caret = None;
         if !b.folded {
-            let actions = b.actions(&self.status);
-            let footer = if actions.is_empty() { 0. } else { 37. };
             let rect = Rect::new(x + 12., frame.y + 33., w - 24., h - 40. - footer);
             let area = Area::new(rect, Face::Ui, 14., p.scale);
             b.area = Some(area);
-            let focused = focused && b.focused && !popup && !self.asks.has_focus() && self.outgoing_focus.is_none();
+            let focused = focused && b.editing() && !popup && !self.asks.has_focus() && self.outgoing_focus.is_none();
             let hint =
                 if b.rejecting { "Describe the changes you want" } else { "Write a plan here or ask the agent below" };
             let field = b.field_mut();
@@ -381,12 +491,22 @@ impl OpenCodePane {
             field.draw_bars(p, pal, area, rect.contains(self.mouse.0, self.mouse.1));
             b.caret = at;
             if !actions.is_empty() {
-                let width = ((w - 16.) / actions.len() as f32).min(215.);
+                let width = if stacked { w - 16. } else { ((w - 16.) / actions.len() as f32).min(215.) };
                 let start = frame.right() - 8. - width * actions.len() as f32;
                 for (i, (act, label)) in actions.into_iter().enumerate() {
-                    let r = Rect::new(start + i as f32 * width + 2., frame.bottom() - 35., width - 4., 28.);
+                    let r = if stacked {
+                        Rect::new(x + 10., frame.bottom() - footer + 2. + i as f32 * 32., width - 4., 28.)
+                    } else {
+                        Rect::new(start + i as f32 * width + 2., frame.bottom() - 35., width - 4., 28.)
+                    };
                     let held = b.held == Some((act, doc.revision));
-                    p.frame(r, 5., if held { pal.hover } else { pal.bar }, look::edge(pal));
+                    let selected = b.focused && b.button_focus == Some(act);
+                    p.frame(
+                        r,
+                        5.,
+                        if held || selected { pal.hover } else { pal.bar },
+                        if selected { pal.accent } else { look::edge(pal) },
+                    );
                     p.text_center(Face::Semibold, 12., r, label, pal.accent);
                     b.hits.push((r, act, doc.revision));
                 }
