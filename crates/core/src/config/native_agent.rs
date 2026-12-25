@@ -1619,8 +1619,11 @@ mod tests {
             ..Endpoint::default()
         };
         agent.card_reviewer = Some((ep.identity_fingerprint(), "m".into()));
-        agent.endpoints.push(ep);
+        agent.endpoints.push(ep.clone());
+        agent.endpoints.push(Endpoint { name: "Other".into(), ..ep });
         let mut loaded = NativeAgent::read(&agent.json());
+        assert_eq!(loaded.endpoints.len(), 2);
+        assert_eq!(loaded.endpoints[0].identity_fingerprint(), loaded.endpoints[1].identity_fingerprint());
         assert_eq!(loaded.card_reviewer_for("Work"), agent.card_reviewer);
         assert_eq!(loaded.card_reviewer_for("Other"), None);
         loaded.endpoints[0].base_url = "https://other.example.org".into();

@@ -2440,12 +2440,14 @@ mod tests {
         let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
         opened(&mut st, &[tab]);
         let rules = st.native_live_rules(tab).unwrap();
+        let revision = rules.revision();
         assert!(rules.read().unwrap().card_reviewer.is_none());
         apply(&mut st, CARD_REVIEWER, Some(Value::Choice(1)));
         let fingerprint = st.config.native_agent.endpoints[0].identity_fingerprint();
         assert_eq!(rules.read().unwrap().card_reviewer, Some((fingerprint, "sonnet".into())));
         apply(&mut st, CARD_REVIEWER, Some(Value::Choice(0)));
         assert!(rules.read().unwrap().card_reviewer.is_none());
+        assert_eq!(rules.revision(), revision, "Logging does not change tool permissions");
         assert!(model.model_requests().is_empty());
     }
 
