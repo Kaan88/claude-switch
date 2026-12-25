@@ -157,8 +157,8 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
 
 ## Completed follow-ups
 
-- **Native interface audit:** hover shows goal rounds or what it waits for, and usage-limit reset or continuation
-  (39, 40; `app/pointer.rs:207`, `native_chat/goal.rs:349`). Undo and Redo rebuild Tasks from the effective transcript
+- **Native interface audit:** hover shows goal rounds or what it waits for, usage-limit reset or continuation,
+  and when a compaction or handover summary is being written (39, 40). Undo and Redo rebuild Tasks from the effective transcript
   (59; `native_chat.rs:3982,4438`). Details opens on Tasks first when there are tasks and keeps the
   page the user chose (60); background MCP calls use the Shells rows and their output and Stop controls
   (63; `native_chat.rs:4315`, `view/opencode/panel/details.rs:61`).

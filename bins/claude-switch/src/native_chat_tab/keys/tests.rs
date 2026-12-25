@@ -3635,6 +3635,7 @@ fn cancel_native_handover_stops_in_flight_handover_summary() {
     f.st.drain_opencode_chats(Instant::now());
     let shown = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
     assert!(shown.native_handover_writing && shown.native_writing, "the tab says so");
+    assert!(f.st.native_tab_tip(id).unwrap().contains("Writing the handover"));
 
     // Cancel while the handover summary is actively writing. Its worker holds the session: it ends
     // although the model still has not answered.
