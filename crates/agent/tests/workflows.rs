@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
 use claude_switch_agent::subagents::ChildState;
 use claude_switch_agent::workflows::{FlowState, StepState};
-use claude_switch_agent::{Answer, Config, Event, Format, Secret, Session};
+use claude_switch_agent::{Answer, Config, Effort, Event, Format, Secret, Session};
 use oi_kit_provider_types::conversation::Conversation;
 use serde_json::{Value, json};
 
@@ -1646,5 +1646,24 @@ fn undoing_the_turn_a_run_went_on_in_ends_what_its_finished_agents_left_running(
     assert!(!dir.join("escaped").exists(), "the command was not ended");
     assert_eq!((s.workflows()[0].id.as_str(), s.workflows()[0].state), (id.as_str(), FlowState::Done));
     drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_whose_step_names_no_effort_shows_the_chats() {
+    let dir = scratch("effort");
+    let plan = json!({"steps": [{"id": "ask", "agent": {"prompt": "Say the word."}}]});
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("Done.")], |_| say("swordfish"));
+    let (s, wake) = open(&model, &dir, |config| config.effort = Some(Effort::High));
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    // Its card says the level it runs at, as a Task's child's does: the chat's own.
+    let children = s.children();
+    assert_eq!((children.len(), children[0].effort), (1, Some(Effort::High)));
+    // What is sent for it is as the chat's own requests have it.
+    let (chat, agents) = requests(&model);
+    for field in ["thinking", "output_config"] {
+        assert_eq!(agents[0][field], chat[0][field], "{field}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
