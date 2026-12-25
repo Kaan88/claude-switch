@@ -1538,6 +1538,8 @@ impl BarTone {
 enum StatTone {
     Normal,
     Muted,
+    Warn,
+    Danger,
 }
 
 impl StatTone {
@@ -1545,6 +1547,8 @@ impl StatTone {
         match self {
             StatTone::Normal => pal.text,
             StatTone::Muted => pal.muted,
+            StatTone::Warn => pal.warn,
+            StatTone::Danger => pal.danger,
         }
     }
 }
