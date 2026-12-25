@@ -4396,7 +4396,7 @@ impl Inner {
     }
 
     fn may_wake(&self, state: &State) -> bool {
-        self.wake_admission(state).is_ok() && self.has_news()
+        self.has_news() && self.wake_admission(state).is_ok()
     }
 
     /// Whether the program may start automatic work now: a goal's round, a review or a wake.
