@@ -20,15 +20,17 @@ fn readable(name: &str) -> bool {
     })
 }
 
+type Inventory = BTreeMap<PathBuf, (bool, u64, std::time::SystemTime)>;
+
 /// Include the marker and directories in the rest period. Do not prune ignored build output.
-fn inventory(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
+fn inventory(root: &Path) -> Result<Inventory, String> {
     let read = |_: io::Error| UNKNOWN;
     let base = fs::symlink_metadata(root).map_err(read)?;
     if !base.is_dir() || is_link(&base) {
         return Err(UNKNOWN.into());
     }
     let mut newest = base.modified().map_err(read)?;
-    let mut files = BTreeSet::new();
+    let mut entries = BTreeMap::new();
     let mut pending = vec![root.to_owned()];
     while let Some(folder) = pending.pop() {
         let (mut head, mut storage) = (false, false);
@@ -36,7 +38,8 @@ fn inventory(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
             let entry = item.map_err(read)?;
             let path = entry.path();
             let meta = entry.metadata().map_err(read)?;
-            newest = newest.max(meta.modified().map_err(read)?);
+            let modified = meta.modified().map_err(read)?;
+            newest = newest.max(modified);
             if is_link(&meta) || !(meta.is_dir() || meta.is_file()) {
                 return Err("The worktree holds a link or a special file.".into());
             }
@@ -54,23 +57,33 @@ fn inventory(root: &Path) -> Result<BTreeSet<PathBuf>, String> {
             }
             head |= name.eq_ignore_ascii_case("HEAD");
             storage |= name.eq_ignore_ascii_case("objects") || name.eq_ignore_ascii_case("refs");
+            let relative = path.strip_prefix(root).map_err(|_| UNKNOWN)?.to_owned();
+            if entries.insert(relative, (meta.is_file(), meta.len(), modified)).is_some() {
+                return Err(UNKNOWN.into());
+            }
             if meta.is_dir() {
                 pending.push(path);
-            } else {
-                files.insert(path.strip_prefix(root).map_err(|_| UNKNOWN)?.to_owned());
             }
         }
         if head && storage {
             return Err(REPO.into());
         }
     }
-    if !files.remove(Path::new(".git")) {
+    if !entries.contains_key(Path::new(".git")) {
         return Err("The worktree marker is missing.".into());
     }
     if !rested(Some(newest)) {
         return Err("Something in it changed in the last 24 hours.".into());
     }
-    Ok(files)
+    Ok(entries)
+}
+
+// An editor can change an already checked file while Git and the blob reads finish.
+fn unchanged(path: &Path, before: &Inventory) -> Result<(), String> {
+    if &inventory(path)? != before {
+        return Err("The worktree changed during the check.".into());
+    }
+    Ok(())
 }
 
 /// Compare the actual bytes even if an editor restored the old length and timestamp.
@@ -107,7 +120,10 @@ fn matches_blob(path: &Path, object: &str, executable: bool) -> io::Result<bool>
 }
 
 pub(super) fn inspect(path: &Path) -> Result<Vec<PathBuf>, String> {
-    let mut files = inventory(path)?;
+    let before = inventory(path)?;
+    let mut files: BTreeSet<_> =
+        before.iter().filter(|(_, (file, _, _))| *file).map(|(name, _)| name.clone()).collect();
+    files.remove(Path::new(".git"));
     // Only plumbing that reads names and objects. No status, diff, checkout or filter invocation.
     let query = |args: &[&str]| git(path, args).map_err(|_| UNKNOWN);
     let config = query(&["config", "--list", "--show-scope", "--null", "--name-only"])?;
@@ -152,6 +168,7 @@ pub(super) fn inspect(path: &Path) -> Result<Vec<PathBuf>, String> {
     if names.len() > 50 || names.iter().map(|p| p.to_string_lossy().chars().count()).sum::<usize>() > 3000 {
         return Err("Too many ignored files to name in one question.".into());
     }
+    unchanged(path, &before)?;
     Ok(names.into_iter().collect())
 }
 
@@ -219,6 +236,18 @@ mod tests {
         assert_eq!(inspect(&tree).unwrap_err(), DIRTY);
         run(&tree, &["add", "draft"]);
         assert_eq!(inspect(&tree).unwrap_err(), DIRTY);
+    }
+
+    #[test]
+    fn a_late_edit_or_backdated_addition_keeps_the_tree() {
+        let Some((_tmp, tree)) = fixture() else { return };
+        age(&tree);
+        let before = inventory(&tree).unwrap();
+        put(&tree.join("tracked"), "other");
+        assert!(unchanged(&tree, &before).is_err());
+        put(&tree.join("target/late"), "ignored");
+        age(&tree);
+        assert!(unchanged(&tree, &before).unwrap_err().contains("changed during"));
     }
 
     #[test]
