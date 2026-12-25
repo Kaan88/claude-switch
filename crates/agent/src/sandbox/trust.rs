@@ -74,14 +74,19 @@ fn key(path: &Path) -> String {
     crate::path_policy::strip_verbatim(path.to_path_buf()).to_string_lossy().into_owned()
 }
 
-fn saved(file: Option<&Path>) -> BTreeMap<String, String> {
-    file.and_then(|f| std::fs::read(f).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+/// An absent file is empty. An unreadable one grants nothing and must not be overwritten.
+fn saved(file: &Path) -> Option<Marks> {
+    match claude_switch_core::read_bounded(file, claude_switch_core::APP_FILE_LIMIT) {
+        Ok(bytes) => serde_json::from_slice(&bytes).ok(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Marks::new()),
+        Err(_) => None,
+    }
 }
 
 /// Looks through `roots` for repositories that are not approved as they are now. Reads the disk.
 pub(crate) fn unknown(roots: &[PathBuf], file: Option<&Path>) -> Unknown {
     let mut out = Unknown::default();
-    let mut approved = saved(file);
+    let mut approved = file.and_then(saved).unwrap_or_default();
     approved.extend(APPROVED.lock().unwrap_or_else(|e| e.into_inner()).current.clone());
     for root in roots {
         let found = match scan::look(root) {
@@ -137,17 +142,27 @@ fn drain(store: &Mutex<Approvals>, mut write: impl FnMut(&Path, Marks)) {
 }
 
 fn save(file: &Path, marks: Marks) {
-    // Another Switch may have added its own. A repository that is gone would be new again.
-    let mut all = saved(Some(file));
+    // Hold the app's sidecar lock for the entire read, merge and replacement. Only the
+    // background writer waits for another window. On failure the approval stays in memory.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let _lock = loop {
+        match claude_switch_core::lock_app_file(file) {
+            Ok(lock) => break lock,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return,
+        }
+    };
+    let Some(mut all) = saved(file) else { return };
     all.extend(marks);
-    all.retain(|path, _| Path::new(path).symlink_metadata().is_ok());
-    let part = file.with_extension(format!("{}.part", std::process::id()));
-    let done = serde_json::to_vec(&all)
-        .map_err(std::io::Error::other)
-        .and_then(|text| std::fs::write(&part, text))
-        .and_then(|()| std::fs::rename(&part, file));
-    if done.is_err() {
-        let _ = std::fs::remove_file(&part);
+    all.retain(
+        |path, _| !matches!(Path::new(path).symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+    );
+    if let Ok(bytes) = serde_json::to_vec(&all)
+        && bytes.len() <= claude_switch_core::APP_FILE_LIMIT
+    {
+        let _ = claude_switch_core::write_recovery_file(file, &bytes);
     }
 }
 
