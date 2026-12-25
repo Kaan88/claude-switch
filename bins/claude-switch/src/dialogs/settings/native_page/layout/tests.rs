@@ -71,3 +71,23 @@ fn search_keeps_model_bindings_and_refuses_a_removed_provider() {
     st.config.native_agent.endpoints.clear();
     assert!(!reveal(&mut st, panel));
 }
+
+#[test]
+fn mcp_command_masks_credentials_in_urls_and_nested_queries() {
+    let st = AppState::new(Source::Demo, None, Default::default());
+    let server = NativeMcpServer {
+        command: "node".into(),
+        args: vec![
+            "--url=https://example.test/api?key=first-sentinel&mode=fast&Auth=second-sentinel".into(),
+            "https://example.test/?password=third-sentinel&%6bey=fourth-sentinel".into(),
+            "https://example.test/?next=https%3A%2F%2Fother.test%2F%3Fauth%3Dfifth-sentinel".into(),
+            "https://example.test/?to=https://other.test/?key=sixth-sentinel".into(),
+            "--port".into(),
+            "9000".into(),
+        ],
+        ..Default::default()
+    };
+    let text = masked_command(&st, &server);
+    assert!(!text.contains("sentinel"));
+    assert!(text.contains("example.test/api") && text.contains("mode=fast") && text.contains("9000"));
+}
