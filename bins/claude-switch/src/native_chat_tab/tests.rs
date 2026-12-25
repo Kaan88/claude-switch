@@ -192,6 +192,7 @@ fn endpoint(url: &str) -> Endpoint {
             id: "sonnet".into(),
             window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         cold_minutes: None,
@@ -785,6 +786,7 @@ fn a_repaired_tool_result_allows_switching_compacting_and_handover_even_after_re
             id: "haiku".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         });
         st.switch_native_model(id, ModelRef { provider, id: "haiku".into(), variant: None }).unwrap();
@@ -1555,6 +1557,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
         id: "opus".into(),
         window: Default::default(),
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     st.config.native_agent.endpoints = vec![endpoint.clone()];
@@ -1894,6 +1897,7 @@ fn restored_held_messages_survive_model_pick_while_reopened_tab_connects() {
         id: "opus".into(),
         window: Default::default(),
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     st.config.native_agent.endpoints = vec![ep.clone()];
@@ -1995,6 +1999,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
             id: "sonnet".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         cold_minutes: None,
@@ -2172,6 +2177,59 @@ fn an_mcp_approval_queued_with_a_model_choice_survives_opening() {
 }
 
 #[test]
+fn endpoint_picture_reports_override_the_catalogue_only_for_that_endpoint() {
+    use claude_switch_agent::probe::{Listed, ModelRead};
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    let original = endpoint("https://first.example");
+    let mut other = endpoint("https://second.example");
+    other.name = "Other".into();
+    other.models[0].image_input = Some(true);
+    st.config.native_agent.endpoints = vec![original.clone(), other];
+    let read = |report, fallback| ModelRead {
+        models: vec![
+            Listed {
+                id: "sonnet".into(),
+                window: None,
+                live_window: false,
+                efforts: vec![],
+                default_effort: None,
+                image_input: report,
+            },
+            Listed {
+                id: "unknown".into(),
+                window: None,
+                live_window: false,
+                efforts: vec![],
+                default_effort: None,
+                image_input: None,
+            },
+        ],
+        base_windows: Default::default(),
+        fallback,
+    };
+    crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read(Some(false), false));
+    let listed = st.native_models();
+    let mut status = crate::opencode_chat::types::Status {
+        models: listed.iter().map(|(_, _, m)| m.clone()).collect(),
+        ..Default::default()
+    };
+    status.models[0].images = Some(true);
+    crate::native_chat::apply_models_to_status(&mut status, &listed, None);
+    assert_eq!(status.models.iter().map(|m| m.images).collect::<Vec<_>>(), [Some(false), None, Some(true)]);
+    let endpoints = &st.config.native_agent.endpoints;
+    let config = agent_config(&endpoints[0], String::new(), "unknown");
+    assert_eq!(config.model_images.get("sonnet"), Some(&false));
+    assert!(!config.model_images.contains_key("unknown"));
+    assert_eq!(agent_config(&endpoints[1], String::new(), "sonnet").model_images.get("sonnet"), Some(&true));
+    assert!(AppState::native_picture_note(Some(&original), endpoints, None).unwrap().contains("Reopen"));
+    assert_eq!(AppState::native_picture_note(Some(&endpoints[1]), endpoints, None), None);
+    crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read(None, true));
+    assert_eq!(st.native_models()[0].2.images, Some(false));
+    crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read(None, false));
+    assert_eq!(st.native_models()[0].2.images, None);
+}
+
+#[test]
 fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     use crate::opencode_chat::types::ModelRef;
     let model = FakeModel::start(Vec::new());
@@ -2180,6 +2238,7 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
         id: "opus".into(),
         window: Default::default(),
         efforts: vec!["high".into(), "max".into()],
+        image_input: None,
         default_effort: Some("high".into()),
     });
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
@@ -2270,6 +2329,7 @@ fn a_side_question_survives_a_native_tab_model_switch() {
         id: "opus".into(),
         window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
@@ -2842,6 +2902,7 @@ fn goal_tab_with_two_models(name: &str) -> (AppState, u64, FakeModel) {
         id: "opus".into(),
         window: Default::default(),
         efforts: vec![],
+        image_input: None,
         default_effort: None,
     });
     (st, id, model)
@@ -3208,6 +3269,7 @@ fn native_goal_switch_precedes_the_next_round() {
         id: "opus".into(),
         window: Default::default(),
         efforts: vec![],
+        image_input: None,
         default_effort: None,
     });
     st.set_goal(Instant::now(), id, "work");
@@ -4877,6 +4939,7 @@ fn model_switch_succeeds_while_background_call_runs_and_new_model_receives_compl
         id: "opus".into(),
         window: Default::default(),
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     let (mut st, id, _) = tab_with_endpoint("switch-with-bg", ep);
@@ -4943,12 +5006,14 @@ fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
             id: "claude-sonnet-4-5".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         },
         NativeModel {
             id: "claude-opus-4-6".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         },
     ];
@@ -5338,6 +5403,7 @@ fn model_switch_during_inflight_goal_review_keeps_valid_review_without_duplicate
         id: "opus".into(),
         window: Default::default(),
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     let (mut st, id, _) = tab_with_endpoint("goal-switch-review", ep);
@@ -5474,6 +5540,7 @@ fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_mod
         id: "opus".into(),
         window: Default::default(),
         efforts: Vec::new(),
+        image_input: None,
         default_effort: None,
     });
     let (mut st, id, _) = tab_with_endpoint("switch-mcp-call", ep);
@@ -5768,6 +5835,7 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
             id: "claude-sonnet-4-5".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(1_000_000), ..Default::default() },
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -5917,6 +5985,7 @@ fn renamed_folder_with_same_identity_asks_again_for_project_mcp_on_both_open_pat
             id: "claude-sonnet-4-5".into(),
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }],
         ..Default::default()

@@ -3346,8 +3346,9 @@ impl Inner {
             if let Some(resolved) = resolved {
                 let mut any = false;
                 for info in &mut self.status.models {
-                    if let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
-                        && info.images != found.images
+                    if info.images.is_none()
+                        && let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
+                        && found.images.is_some()
                     {
                         info.images = found.images;
                         any = true;

@@ -2048,6 +2048,7 @@ mod tests {
                     window: Some(8192),
                     live_window: true,
                     efforts: Vec::new(),
+                    image_input: None,
                     default_effort: None,
                 }],
                 fallback: false,
@@ -2257,6 +2258,7 @@ mod tests {
                 id: "sonnet".into(),
                 window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
+                image_input: None,
                 default_effort: None,
             }],
             cold_minutes: None,
@@ -2589,6 +2591,7 @@ mod tests {
             id: "small".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }];
         assert!(owns(GOAL_REVIEWER));
@@ -2965,6 +2968,7 @@ mod tests {
             id: "sonnet[1m]".into(),
             window: Default::default(),
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
@@ -3038,6 +3042,7 @@ mod tests {
                     ..Default::default()
                 },
                 efforts: Vec::new(),
+                image_input: None,
                 default_effort: None,
             }],
             "typed wins"
