@@ -6329,7 +6329,10 @@ Everything comes from files Claude Code already writes
   `phase_note`, `agent_mark`, `agent_note`) and `Card::flow`. What differs: the state comes from the
   running engine and not from files, a step without a model shows where it stands in place of
   agent counts, and the card adds tokens and agents against the run's limits with **Pause**,
-  **Resume** and **Stop**.
+  **Resume** and **Stop**. While the run is under way the card's last line says what it is expected
+  to take ("expects 4 to 6 agents, 40.0k tokens or more", in fewer words on a card too narrow for
+  that), a lower bound the engine sizes without a model call; a run that is over has its id there.
+  A run whose step is sized above its whole limit has no **Resume**, which would end the same way.
 - **Launches long ago** (owner, 2026-12-02: a run launched 790 KB before the end of a 10 MB
   transcript vanished while it ran, once the tab was read afresh from its last 256 KB). When a tab's
   transcript is opened or read afresh after it was replaced, the history before that tail (at most
