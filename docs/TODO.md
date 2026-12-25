@@ -86,8 +86,11 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
     the Claude pane, so a native tab probably shows none (read in the code, not tried).
   - Marks can be 6 px apart or closer: moving along them changes the card without flicker.
 
-- **Redesigns asked for by the owner** (2026-12-22), mockups first, none started: New session as the one way in for every kind of
-  session; Review handover; plain terminal tabs apart from sessions, with a choice of shell.
+- **Redesigns asked for by the owner** (2026-12-22). He chose from the mockups on 2026-12-25; none is built, and building starts on
+  his word. Pictures and reasons: `docs/mockups/README.md` at commit d38c8178 (#239).
+  - New session, the one way in for every kind of session: **B**, the folder on the left, kind, account and options on the right.
+  - Review handover: **A**, one column with a wide preview.
+  - Plain terminal tabs apart from sessions, with a choice of shell: **B**, profiles on the left, "Change default…" on its own.
 ### Claude Code 2.1.332 to 2.1.353
 
 - **Worth considering** are the `Interrupt` hook (2.1.335), hooks that get the model and the window size (2.1.345)
@@ -110,6 +113,9 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
   - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
     `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
+- **Gateway models in the picker** (left over from #186, closed 2026-12-25), not started. Show each model's provider (Claude, Codex
+  or Antigravity) beside its name, and leave out the gateway's five Claude aliases (`default`, `opus`, `sonnet`, `haiku`, `fable`),
+  while a saved choice of one still works. Picture support is in main (#240).
 - **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25), not started. Switch sends no
   service tier today. To do:
   - Find out from the signed-in model list, or from Codex's source, which models have a fast tier, how a request asks for it
