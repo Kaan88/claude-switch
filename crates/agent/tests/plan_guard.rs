@@ -270,3 +270,65 @@ fn a_live_quiet_server_stays_in_the_cache_but_its_calls_are_denied() {
         "{events:?}"
     );
 }
+
+#[test]
+fn plan_blocks_valid_workflow_start_and_both_resume_paths_before_approval() {
+    for free in [false, true] {
+        check_workflow_denial(free);
+    }
+}
+
+fn check_workflow_denial(free: bool) {
+    use claude_switch_agent::workflows::FlowState;
+
+    // Run this exact workflow outside Plan first. A non-retryable agent error
+    // leaves a resumable run, without a user Stop that would itself block resume.
+    let dir = tempfile::tempdir().unwrap();
+    let input = json!({"plan": {"steps":[{"id":"review","agent":{"prompt":"Review the notes."}}]}});
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("seed", "Workflow", input.clone())], Tokens::default()),
+        fake::Reply::status_with(
+            429,
+            &[("x-should-retry", "false")],
+            json!({
+                "type":"error","error":{"type":"rate_limit_error","message":"No more runs today"}
+            }),
+        ),
+        fake::anthropic_turn(&["The review failed."], &[], Tokens::default()),
+    ]);
+    let session = open(dir.path(), &model, false);
+    session.set_workflows_free(free);
+    assert_eq!(session.workflows_free(), free);
+    session.send("Run the review workflow.");
+    settle(&session);
+    let before = session.workflows();
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].state, FlowState::Failed);
+    let id = &before[0].id;
+    let children = session.children();
+    assert_eq!(children.len(), 1);
+    assert_eq!(model.model_requests().len(), 3);
+
+    session.rules().write().unwrap().plan = true;
+    model.push(fake::anthropic_turn(
+        &[],
+        &[Call("start", "Workflow", input), Call("resume", "Workflow", json!({"id":id,"action":"resume"}))],
+        Tokens::default(),
+    ));
+    model.push(fake::anthropic_turn(&["No workflow ran."], &[], Tokens::default()));
+    session.send("Review the proposed work.");
+    let events = settle(&session);
+    assert!(!events.iter().any(|e| matches!(e, Event::Ask { .. })), "{events:?}");
+    for call in ["start", "resume"] {
+        assert!(
+            events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true }
+            if id == call && output.contains("Plan mode"))),
+            "{events:?}"
+        );
+    }
+    assert!(session.resume_workflow(id).unwrap_err().contains("Plan mode"));
+    assert!(!session.is_asking() && !session.has_active_children());
+    assert_eq!(session.workflows(), before);
+    assert_eq!(session.children(), children);
+    assert_eq!(model.model_requests().len(), 5);
+}
