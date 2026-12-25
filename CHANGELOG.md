@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- A SearXNG search can fall back to Brave. WebResearch searches and reads pages in one call with its own permission. Removing the Brave key updates open native tabs.
+- Native tabs and subagents use the endpoint’s picture support for each model. Text-only models receive a note in place of image data.
+
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
 
 - Native subagent cards show the effort chosen for the task, including after a resume or restart.

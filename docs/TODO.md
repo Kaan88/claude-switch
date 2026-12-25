@@ -95,12 +95,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   work in a worktree by path; commits only the worktree's own reflog knows keep it; files Git ignores are counted and named
   in the question; no repository inside it, below `target` neither; and one real worktree moved by hand on Windows.
 
-- **Brave as a second search service in native tabs** (built on `feat/brave-search`; needs a review and a full run) (owner, 2026-12-22). `crates/agent/src/tools/search.rs` has Brave's web
-  search as one of the providers, one used at a time. SearXNG stays first. To add: Brave takes over when SearXNG fails or finds
-  nothing, and a separate tool searches and reads in one step through Brave's LLM context API, for when the model would otherwise
-  fetch several pages. Limit its output (a call returns about 41 KB). On 429 say so and go back to SearXNG. The key is masked in
-  Settings and never logged.
-
 - **Worker jobs through the gateway instead of the workers bridge** (owner, 2026-12-22, "if all well"). First one Sol job as a
   native subagent, checking: edits in a worktree without repeated questions, a long job, Stop, closing Switch, and whether a
   read-only review can be enforced. Then all Sol, Astra and Neon jobs (Neon: owner, 2026-12-22). The bridge is switched off for
@@ -189,7 +183,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
 - **Plan mode with a plan both sides can edit, and workflows ("ultracode")** (owner, 2026-12-22), not started. Workflows begin with
   a measurement: one real task in a single chat, with subagents and as a workflow. Low usage is a requirement.
-- **Pictures through the gateway, and models that take none:** #186.
 - **Remote mode: native tabs from the phone. PUT OFF by the owner** (2026-12-24: "it's pretty useless right now ... defer this
   feature"). Start nothing here until he asks. R1, read only, is in main (#201), off by default. #213 with six more fixes stays an
   unmerged draft (28d0d07). Known fault: where a Cloudflare Access rule bypasses the sign-in, as at the owner's home, Cloudflare
@@ -224,6 +217,9 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- Brave fallback, separate WebResearch permission and model-specific picture support (#186).
+  Checked with local provider fixtures and captured tool requests. No paid search or live gateway test.
 
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live
