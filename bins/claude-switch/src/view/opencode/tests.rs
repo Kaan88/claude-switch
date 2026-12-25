@@ -4833,3 +4833,70 @@ fn native_child_message_keeps_refused_drafts_separate_from_parent_and_siblings()
     assert_eq!(pane.child_box.field.text(), "first");
     assert_eq!(pane.draft(), "root");
 }
+
+#[test]
+fn native_plan_editor_keeps_conflicts_and_sends_the_reviewed_revision() {
+    use super::NativeMode;
+    use claude_switch_agent::plan::Plan;
+    let port = FakePort::new();
+    let mut st = ready_status();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    pane.set_native();
+    let now = Instant::now();
+    let draw = |pane: &mut OpenCodePane| {
+        draw_frame(pane, &dark_pal(), 1050., 720., 1., now);
+    };
+    let button = |pane: &mut OpenCodePane, name: &str| {
+        draw(pane);
+        let rect = pane.plan.button(name, &pane.status).unwrap_or_else(|| panic!("missing {name}"));
+        click(pane, rect, now)
+    };
+    let mut update = |pane: &mut OpenCodePane, revision, text: &str, saved| {
+        st.native_plan = Some(Plan { revision, text: text.to_owned(), saved });
+        port.push_status(st.clone());
+        pane.drain();
+        draw(pane);
+    };
+    update(&mut pane, 1, "Plan A", true);
+    let field = pane.plan.editor_rect();
+    click(&mut pane, field, now);
+    pane.paste("\nMy edit", None, now);
+    let draft = pane.plan.field().text().to_owned();
+    assert!(draft.contains("My edit"));
+    assert_eq!(pane.draft(), "draft");
+    button(&mut pane, "Save plan");
+    assert_eq!(port.take_commands(), vec![Command::SavePlan { revision: 1, text: draft.clone() }]);
+    update(&mut pane, 2, "Agent edit", true);
+    assert_eq!(pane.plan.field().text(), draft);
+    assert!(pane.plan.button("Accept plan", &pane.status).is_none());
+    button(&mut pane, "View latest and keep draft");
+    assert_eq!(pane.plan.field().text(), "Agent edit");
+    button(&mut pane, "Restore my draft");
+    assert_eq!(pane.plan.field().text(), draft);
+    button(&mut pane, "Save plan");
+    assert_eq!(port.take_commands(), vec![Command::SavePlan { revision: 2, text: draft.clone() }]);
+    update(&mut pane, 3, &draft, false);
+    assert!(pane.plan.button("Accept plan", &pane.status).is_none());
+    update(&mut pane, 3, &draft, true);
+    button(&mut pane, "Request changes");
+    draw(&mut pane);
+    pane.text("Add tests", now);
+    port.set_reject_sends(true);
+    button(&mut pane, "Send feedback");
+    assert_eq!(pane.plan.field().text(), "Add tests");
+    port.set_reject_sends(false);
+    button(&mut pane, "Send feedback");
+    assert_eq!(port.take_commands(), vec![Command::RejectPlan { revision: 3, reason: "Add tests".to_owned() }]);
+    button(&mut pane, "Accept plan");
+    draw(&mut pane);
+    let old = pane.plan.button("Start · Ask", &pane.status).unwrap();
+    pane.pointer_press(old.cx(), old.cy(), Button::Left, 1, Mods::default(), now);
+    update(&mut pane, 4, "New plan", true);
+    let release = pane.pointer_release(old.cx(), old.cy(), Button::Left, Mods::default(), now);
+    assert!(!matches!(release, Some(PaneEvent::AcceptPlan { .. })));
+    button(&mut pane, "Accept plan");
+    assert_eq!(
+        button(&mut pane, "Start · Edits"),
+        Some(PaneEvent::AcceptPlan { revision: 4, mode: NativeMode::Edits })
+    );
+}
