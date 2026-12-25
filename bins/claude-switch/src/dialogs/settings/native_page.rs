@@ -396,7 +396,7 @@ pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<R
     let mut options = vec!["Off"];
     options.extend(labels.iter().map(String::as_str));
     let agent = &st.config.native_agent;
-    let selected = agent.card_reviewer.as_ref().map_or(0, |(_, model)| {
+    let selected = agent.card_reviewer.as_ref().map_or(0, |(_, _, model)| {
         models.iter().position(|(name, id)| id == model && agent.card_reviewer_for(name).is_some()).map_or_else(
             || {
                 options.push("Unavailable");
@@ -1346,7 +1346,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             } else {
                 let Some((name, model)) = reviewers(st).get(c - 1).cloned() else { return };
                 let Some(endpoint) = st.config.native_agent.endpoints.iter().find(|e| e.name == name) else { return };
-                Some((endpoint.identity_fingerprint(), model))
+                Some((name, endpoint.identity_fingerprint(), model))
             };
             st.sync_card_reviewers();
             save(st);

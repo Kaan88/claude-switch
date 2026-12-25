@@ -747,9 +747,7 @@ impl AppState {
                 .as_ref()
                 .and_then(|opened| agent.endpoints.iter().find(|current| opened.fits(current)))
                 .and_then(|e| agent.card_reviewer_for(&e.name));
-            if live.rules.read().unwrap().card_reviewer != reviewer {
-                live.rules.write().unwrap().card_reviewer = reviewer;
-            }
+            live.rules.set_card_reviewer(reviewer);
         }
     }
 

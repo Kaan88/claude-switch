@@ -593,8 +593,8 @@ pub struct OutsideRule {
 pub struct NativeAgent {
     /// Endpoint and model for tool-free goal reviews. None follows the tab.
     pub goal_reviewer: Option<(String, String)>,
-    /// Opt-in, advisory card review. Bound to the full endpoint identity and exact model.
-    pub card_reviewer: Option<(String, String)>,
+    /// Opt-in, advisory card review. Bound to the endpoint name, its identity and the exact model.
+    pub card_reviewer: Option<(String, String, String)>,
     pub endpoints: Vec<Endpoint>,
     /// Context limits learned from provider refusals, stored apart from `Model.window`.
     pub learned_windows: Vec<LearnedWindow>,
@@ -1062,15 +1062,18 @@ impl NativeAgent {
             chatgpt_host_id,
             search,
             search_default,
-            card_reviewer: v["cardReviewer"].as_array().filter(|pair| pair.len() == 2).and_then(|pair| {
-                let identity = pair[0].as_str()?;
-                let model = pair[1].as_str()?;
-                (identity.len() == 64
+            card_reviewer: v["cardReviewer"].as_array().filter(|entry| entry.len() == 3).and_then(|entry| {
+                let name = entry[0].as_str()?;
+                let identity = entry[1].as_str()?;
+                let model = entry[2].as_str()?;
+                (!name.is_empty()
+                    && !name.chars().any(char::is_control)
+                    && identity.len() == 64
                     && identity.bytes().all(|b| b.is_ascii_hexdigit())
                     && !model.is_empty()
                     && model.len() <= 256
                     && !model.chars().any(char::is_control))
-                .then(|| (identity.to_owned(), model.to_owned()))
+                .then(|| (name.to_owned(), identity.to_owned(), model.to_owned()))
             }),
             goal_reviewer: v["goalReviewer"][0]
                 .as_str()
@@ -1081,7 +1084,10 @@ impl NativeAgent {
 
     /// Never redirect a paid review to a replacement endpoint or an unlisted model.
     pub fn card_reviewer_for(&self, name: &str) -> Option<(String, String)> {
-        let (identity, model) = self.card_reviewer.as_ref()?;
+        let (selected, identity, model) = self.card_reviewer.as_ref()?;
+        if name != selected {
+            return None;
+        }
         let endpoint = self.endpoints.iter().find(|e| e.name == name)?;
         (endpoint.identity_fingerprint() == *identity && endpoint.models.iter().any(|m| m.id == *model))
             .then(|| (identity.clone(), model.clone()))
@@ -1618,13 +1624,15 @@ mod tests {
             models: vec![Model { id: "m".into(), ..Model::default() }],
             ..Endpoint::default()
         };
-        agent.card_reviewer = Some((ep.identity_fingerprint(), "m".into()));
+        let identity = ep.identity_fingerprint();
+        assert!(NativeAgent::read(&json!({"cardReviewer": [identity, "m"]})).card_reviewer.is_none());
+        agent.card_reviewer = Some((ep.name.clone(), identity.clone(), "m".into()));
         agent.endpoints.push(ep.clone());
         agent.endpoints.push(Endpoint { name: "Other".into(), ..ep });
         let mut loaded = NativeAgent::read(&agent.json());
         assert_eq!(loaded.endpoints.len(), 2);
         assert_eq!(loaded.endpoints[0].identity_fingerprint(), loaded.endpoints[1].identity_fingerprint());
-        assert_eq!(loaded.card_reviewer_for("Work"), agent.card_reviewer);
+        assert_eq!(loaded.card_reviewer_for("Work"), Some((identity, "m".into())));
         assert_eq!(loaded.card_reviewer_for("Other"), None);
         loaded.endpoints[0].base_url = "https://other.example.org".into();
         assert_eq!(loaded.card_reviewer_for("Work"), None);
