@@ -27,6 +27,9 @@ pub(crate) struct Message {
     pub(crate) focused: bool,
     pub(crate) caret: bool,
     sending: Option<(JobKey, String, Job<Outcome>)>,
+    /// The sent text was changed while it went out: the whole draft is the user's again, also when
+    /// it comes to start with the same words.
+    rewritten: bool,
     /// What became of the last one, for the job it was for.
     said: Option<(JobKey, Said, String)>,
 }
@@ -86,6 +89,16 @@ impl Message {
         self.sending.as_ref().is_some_and(|(k, ..)| k == job)
     }
 
+    /// Looks whether the draft still starts with what is being sent; after each key and each frame.
+    pub(super) fn watch(&mut self) {
+        if let Some((id, sent, _)) = &self.sending
+            && self.job.as_ref() == Some(id)
+            && !self.field.text().starts_with(sent.as_str())
+        {
+            self.rewritten = true;
+        }
+    }
+
     fn said(&self, job: &JobKey) -> Option<(Said, &str)> {
         self.said.as_ref().filter(|(k, ..)| k == job).map(|(_, how, text)| (*how, text.as_str()))
     }
@@ -115,7 +128,9 @@ impl Message {
         if self.sending.as_ref().is_none_or(|(_, _, job)| job.running()) {
             return false;
         }
+        self.watch();
         let Some((id, text, job)) = self.sending.take() else { return false };
+        let rewritten = std::mem::take(&mut self.rewritten);
         const UNSURE: &str = "Not confirmed. The worker may have got it: check its output first.";
         let (how, said) = match job.take() {
             Some(Outcome::Sent(how)) => (Said::Sent, format!("Sent. {}", sentence(&how))),
@@ -124,7 +139,7 @@ impl Message {
             Some(Outcome::Unconfirmed(why)) => (Said::Unsure, format!("{UNSURE} {}", sentence(&why))),
             None => (Said::Unsure, UNSURE.into()),
         };
-        if how == Said::Sent {
+        if how == Said::Sent && !rewritten {
             let shown = self.job.as_ref() == Some(&id);
             let field = if shown { Some(&mut self.field) } else { self.drafts.get_mut(&id) };
             if let Some(field) = field
@@ -156,7 +171,12 @@ impl AppState {
                     self.send_worker_message();
                 }
             }
-            _ => return self.workers.message.field.handle_key(name, mods, text, true).is_some(),
+            _ => {
+                let message = &mut self.workers.message;
+                let taken = message.field.handle_key(name, mods, text, true).is_some();
+                message.watch();
+                return taken;
+            }
         }
         true
     }
@@ -198,6 +218,7 @@ pub(super) fn draw(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect
     let job = job.clone();
     let message = &mut st.workers.message;
     message.follow(&id);
+    message.watch();
     let h = message.height(&job, area);
     if h == 0. {
         message.focused = false;

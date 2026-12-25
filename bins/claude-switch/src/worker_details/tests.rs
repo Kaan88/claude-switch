@@ -1007,11 +1007,25 @@ fn what_was_typed_while_a_message_went_out_stays_without_what_was_sent() {
     // One that was changed at its start is the user's own again.
     message.field = crate::fieldmouse::undoable();
     message.field.insert("stop there");
-    message.answer_for_test(id, Outcome::Sent("written".into()));
+    message.answer_for_test(id.clone(), Outcome::Sent("written".into()));
     message.field.key(mdshared_ui::textfield::EditKey::Home, false, false);
     message.field.insert("Please ");
     assert!(message.take());
     assert_eq!(message.field.text(), "Please stop there");
+    // So is one typed anew that starts with the same words.
+    message.field = crate::fieldmouse::undoable();
+    message.field.insert("stop");
+    message.answer_for_test(id.clone(), Outcome::Sent("written".into()));
+    message.field = crate::fieldmouse::undoable();
+    message.field.insert("s");
+    message.watch();
+    message.field.insert("top the tests too");
+    assert!(message.take());
+    assert_eq!(message.field.text(), "stop the tests too");
+    // That holds for this one message only.
+    message.answer_for_test(id, Outcome::Sent("written".into()));
+    assert!(message.take());
+    assert!(message.field.is_empty());
 }
 
 /// The message box under a running job's page: into `CS_CHAT_SHOTS`.
