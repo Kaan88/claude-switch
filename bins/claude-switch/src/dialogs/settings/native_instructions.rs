@@ -319,9 +319,9 @@ fn act(st: &mut AppState, id: u32) {
 }
 
 fn refresh(st: &mut AppState) {
-    let rows = super::native_page::rows(st);
+    let rows = rows(st);
     if let Some(Dialog::Settings(settings)) = &mut st.dialog
-        && settings.category() == super::native_page::NATIVE_AGENT
+        && settings.category() == super::native_page::INSTRUCTIONS
     {
         settings.form.set_rows(rows);
     }
@@ -462,7 +462,7 @@ mod tests {
         let (mut st, roots, _scratch) = real("cs-native-instructions-known");
         let own = native_folder(&roots).join("AGENTS.md");
         std::fs::write(&own, "Mine.").unwrap();
-        st.dialog = Some(super::super::settings(&mut st, Some(super::super::native_page::NATIVE_AGENT)));
+        st.dialog = Some(super::super::settings(&mut st, Some(super::super::native_page::INSTRUCTIONS)));
         let shown = |st: &AppState| match &st.dialog {
             Some(Dialog::Settings(settings)) => settings.form.rows().iter().filter_map(Row::id).collect::<Vec<u32>>(),
             _ => panic!("no Settings"),
@@ -531,7 +531,8 @@ mod tests {
         let claude = instructions::claude_file(&roots.home);
         std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
         std::fs::write(&claude, "x".repeat(4000)).unwrap();
-        let index = super::super::pages().iter().position(|(n, _)| *n == super::super::NATIVE_AGENT).unwrap();
+        let index =
+            super::super::pages().iter().position(|(n, _)| *n == super::super::native_page::INSTRUCTIONS).unwrap();
         let mut gfx = Gfx::new();
         for dark in [true, false] {
             let mut st = AppState::new(Source::Demo, Some(dark), Default::default());
