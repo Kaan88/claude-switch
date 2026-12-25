@@ -1,0 +1,376 @@
+//! Shared document in a native tab. Every action refers to the revision on screen.
+//! A concurrent edit leaves the old draft in its own editor until the user compares it.
+use super::*;
+use crate::opencode_chat::types::RunState;
+use mdshared_ui::textarea::{Area, AreaColors, TextArea};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Act {
+    Fold,
+    Save,
+    Latest,
+    Restore,
+    Reject,
+    Send,
+    Back,
+    Accept,
+    Start(NativeMode),
+}
+
+#[derive(Default)]
+pub(super) struct Card {
+    revision: Option<u64>,
+    original: String,
+    doc: TextArea,
+    draft: Option<TextArea>,
+    reason: TextArea,
+    rejecting: bool,
+    accepting: bool,
+    folded: bool,
+    pub(super) focused: bool,
+    pub(super) caret: Option<Rect>,
+    frame: Rect,
+    area: Option<Area>,
+    hits: Vec<(Rect, Act, u64)>,
+    held: Option<(Act, u64)>,
+}
+
+fn editor(text: &str) -> TextArea {
+    let mut e = TextArea::new().labels(EditLabels::ENGLISH).undo_labels("Undo", "Redo");
+    e.set_text(text);
+    e
+}
+
+impl Card {
+    pub(super) fn field(&self) -> &TextArea {
+        if self.rejecting { &self.reason } else { &self.doc }
+    }
+    pub(super) fn field_mut(&mut self) -> &mut TextArea {
+        if self.rejecting { &mut self.reason } else { &mut self.doc }
+    }
+    fn dirty(&self) -> bool {
+        self.doc.text() != self.original || self.doc.preedit().is_some()
+    }
+    fn load(&mut self, revision: u64, text: &str) {
+        self.revision = Some(revision);
+        self.original = text.into();
+        self.doc = editor(text);
+        self.accepting = false;
+        self.rejecting = false;
+        self.held = None;
+        self.focused = false;
+    }
+    pub(super) fn sync(&mut self, status: &Status) {
+        let Some(plan) = &status.native_plan else {
+            self.hide();
+            return;
+        };
+        if self.revision != Some(plan.revision) {
+            self.held = None;
+            self.accepting = false;
+            if !self.dirty() || self.doc.text() == plan.text {
+                self.load(plan.revision, &plan.text);
+            }
+        }
+    }
+    pub(super) fn cancel(&mut self) -> bool {
+        self.held.take().is_some() | self.field_mut().cancel()
+    }
+    fn hide(&mut self) {
+        self.cancel();
+        self.focused = false;
+        self.frame = Rect::default();
+        self.area = None;
+        self.caret = None;
+        self.hits.clear();
+    }
+    fn actions(&self, status: &Status) -> Vec<(Act, &'static str)> {
+        let Some(plan) = &status.native_plan else { return vec![] };
+        if self.folded || self.field().preedit().is_some() {
+            return vec![];
+        }
+        if self.revision != Some(plan.revision) {
+            return vec![(Act::Latest, "View latest and keep draft")];
+        }
+        let idle = status.run == RunState::Idle
+            && status.asks.is_empty()
+            && !status.native_switch_waiting
+            && !status.native_writing
+            && !status.session_sync_pending
+            && !status.wrong_location
+            && matches!(status.link, LinkState::Ready { .. });
+        if self.rejecting {
+            let mut actions = vec![(Act::Back, "Back")];
+            if idle && !self.reason.text().trim().is_empty() {
+                actions.push((Act::Send, "Send feedback"));
+            }
+            return actions;
+        }
+        if self.dirty() || !plan.saved {
+            return vec![(Act::Save, "Save plan")];
+        }
+        if self.draft.is_some() {
+            return vec![(Act::Restore, "Restore my draft")];
+        }
+        if plan.text.trim().is_empty() || !idle {
+            return vec![];
+        }
+        if self.accepting {
+            vec![
+                (Act::Back, "Back"),
+                (Act::Start(NativeMode::Ask), "Start · Ask"),
+                (Act::Start(NativeMode::Edits), "Start · Edits"),
+            ]
+        } else {
+            vec![(Act::Reject, "Request changes"), (Act::Accept, "Accept plan")]
+        }
+    }
+    fn title(&self, status: &Status) -> String {
+        let Some(plan) = &status.native_plan else { return String::new() };
+        if self.revision != Some(plan.revision) {
+            "Plan changed · Your draft is here".into()
+        } else if self.rejecting {
+            "Tell the agent what to change".into()
+        } else if self.dirty() {
+            "Plan · Unsaved edits".into()
+        } else if !plan.saved {
+            "Plan · Not saved".into()
+        } else if self.accepting {
+            "Accept plan · Choose how to start".into()
+        } else {
+            format!("Plan · Revision {}", plan.revision)
+        }
+    }
+    fn hit(&self, pos: (f32, f32)) -> Option<(Act, u64)> {
+        self.hits.iter().find_map(|(r, a, v)| r.contains(pos.0, pos.1).then_some((*a, *v)))
+    }
+    pub(super) fn contains(&self, pos: (f32, f32)) -> bool {
+        self.frame.h > 0. && self.frame.contains(pos.0, pos.1)
+    }
+    pub(super) fn cursor(&self, pos: (f32, f32)) -> Option<Cursor> {
+        if self.hit(pos).is_some() {
+            Some(Cursor::Hand)
+        } else if self.area.is_some_and(|area| area.rect.contains(pos.0, pos.1)) {
+            Some(Cursor::Text)
+        } else {
+            None
+        }
+    }
+    pub(super) fn press(&mut self, pos: (f32, f32), button: Button, mods: Mods, now: Instant) -> bool {
+        let menu = self.field().menu_open();
+        if !menu && !self.contains(pos) {
+            self.cancel();
+            self.focused = false;
+            return false;
+        }
+        self.held = None;
+        if !menu && let Some(hit) = self.hit(pos) {
+            if button == Button::Left {
+                self.held = Some(hit);
+            }
+            return true;
+        }
+        if let Some(area) = self.area {
+            self.focused = menu || area.rect.contains(pos.0, pos.1);
+            let field = self.field_mut();
+            with_gfx(|gfx| match button {
+                Button::Left => {
+                    field.press(gfx, area, pos, mods, now);
+                }
+                Button::Right => {
+                    field.secondary_press(gfx, area, pos);
+                }
+                _ => {
+                    field.close_menu();
+                }
+            });
+        }
+        true
+    }
+    pub(super) fn release(
+        &mut self,
+        pos: (f32, f32),
+        now: Instant,
+        status: &Status,
+        port: &dyn Port,
+    ) -> Option<PaneEvent> {
+        if let Some(area) = self.area
+            && self.field().is_dragging()
+        {
+            with_gfx(|gfx| self.field_mut().release(gfx, area, pos, now));
+            return Some(PaneEvent::Redraw);
+        }
+        let (act, revision) = self.held.take()?;
+        let plan = status.native_plan.as_ref()?;
+        if self.hit(pos) != Some((act, revision))
+            || revision != plan.revision
+            || (act != Act::Fold && !self.actions(status).iter().any(|(a, _)| *a == act))
+        {
+            return Some(PaneEvent::Redraw);
+        }
+        match act {
+            Act::Fold => {
+                self.folded = !self.folded;
+                self.focused = false;
+            }
+            Act::Save => {
+                port.send(Command::SavePlan { revision, text: self.doc.text().to_owned() });
+            }
+            Act::Latest => {
+                self.draft = Some(std::mem::take(&mut self.doc));
+                self.load(plan.revision, &plan.text);
+            }
+            Act::Restore => {
+                if let Some(draft) = self.draft.take() {
+                    self.doc = draft;
+                }
+            }
+            Act::Back => {
+                self.accepting = false;
+                self.rejecting = false;
+                self.focused = false;
+            }
+            Act::Reject => {
+                if self.reason.is_empty() {
+                    self.reason = editor("");
+                }
+                self.rejecting = true;
+                self.focused = true;
+            }
+            Act::Send => {
+                if port.send(Command::RejectPlan { revision, reason: self.reason.text().to_owned() }) {
+                    self.reason = editor("");
+                    self.rejecting = false;
+                    self.focused = false;
+                }
+            }
+            Act::Accept => {
+                self.accepting = true;
+                self.focused = false;
+            }
+            Act::Start(mode) => {
+                self.accepting = false;
+                return Some(PaneEvent::AcceptPlan { revision, mode });
+            }
+        }
+        Some(PaneEvent::Redraw)
+    }
+    pub(super) fn key(&mut self, name: Option<&KeyName>, mods: Mods, text: Option<&str>, repeat: bool) {
+        let Some(area) = self.area else { return };
+        match name {
+            Some(KeyName::Escape) if !self.field().menu_open() => {
+                self.focused = false;
+                self.accepting = false;
+                self.rejecting = false;
+            }
+            Some(name) => {
+                with_gfx(|gfx| self.field_mut().key_with_repeat(gfx, area, name, mods, text, repeat));
+            }
+            None => {
+                if let Some(text) = text {
+                    self.field_mut().text_input(text);
+                }
+            }
+        }
+    }
+    pub(super) fn tick(&mut self, now: Instant) -> bool {
+        self.area.is_some_and(|a| {
+            self.field().deadline().is_some() && with_gfx(|g| self.field_mut().tick(g, a, now)).redraw()
+        })
+    }
+    pub(super) fn pointer(&mut self, pos: (f32, f32), now: Instant) -> bool {
+        self.area.is_some_and(|a| {
+            if self.field().is_dragging() || self.field().menu_open() {
+                with_gfx(|g| self.field_mut().pointer_move(g, a, pos, now));
+                true
+            } else {
+                false
+            }
+        })
+    }
+    pub(super) fn wheel(&mut self, pos: (f32, f32), delta: (f32, f32)) -> bool {
+        self.area.is_some_and(|a| {
+            if self.field().menu_open() || self.contains(pos) {
+                with_gfx(|g| self.field_mut().wheel(g, a, pos, delta));
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+impl OpenCodePane {
+    /// Reserve the top of the conversation column, keeping the composer and permissions below it.
+    pub(super) fn draw_plan(&mut self, p: &mut Painter, pal: &Palette, main: Rect, focused: bool) -> Rect {
+        let popup = self.popup_open();
+        let b = &mut self.plan;
+        let Some(doc) = self
+            .status
+            .native_plan
+            .as_ref()
+            .filter(|_| self.native && self.model.agent.is_none() && main.w >= 270. && main.h >= 300.)
+        else {
+            b.hide();
+            return main;
+        };
+        let (x, w) = Composer::column_box(main, self.ui.column_for(main.x, main.w));
+        let h = if b.folded { 34. } else { (main.h * 0.36).clamp(132., 340.) };
+        let frame = Rect::new(x, main.y + 4., w, h);
+        b.frame = frame;
+        b.hits.clear();
+        p.frame(frame, 7., pal.pane, look::edge(pal));
+        let fold = Rect::new(x, frame.y, w, 32.);
+        p.text(Face::Semibold, 14., x + 12., fold.cy(), &b.title(&self.status), pal.text, w - 86.);
+        p.text(Face::Ui, 13., frame.right() - 58., fold.cy(), if b.folded { "Show" } else { "Hide" }, pal.accent, 52.);
+        b.hits.push((fold, Act::Fold, doc.revision));
+        b.area = None;
+        b.caret = None;
+        if !b.folded {
+            let actions = b.actions(&self.status);
+            let footer = if actions.is_empty() { 0. } else { 37. };
+            let rect = Rect::new(x + 12., frame.y + 33., w - 24., h - 40. - footer);
+            let area = Area::new(rect, Face::Ui, 14., p.scale);
+            b.area = Some(area);
+            let focused = focused && b.focused && !popup && !self.asks.has_focus() && self.outgoing_focus.is_none();
+            let hint =
+                if b.rejecting { "Describe the changes you want" } else { "Write a plan here or ask the agent below" };
+            let field = b.field_mut();
+            field.set_placeholder(hint);
+            let caret = field.blink_caret(&mut self.anim, "native-plan", self.blink, focused);
+            let at = field.draw_highlighted(
+                p,
+                area,
+                &AreaColors::from_palette(pal),
+                mdshared_ui::tokens::highlight_pair(pal, self.high_contrast),
+                focused,
+                caret,
+            );
+            field.draw_bars(p, pal, area, rect.contains(self.mouse.0, self.mouse.1));
+            b.caret = at;
+            if !actions.is_empty() {
+                let width = ((w - 16.) / actions.len() as f32).min(215.);
+                let start = frame.right() - 8. - width * actions.len() as f32;
+                for (i, (act, label)) in actions.into_iter().enumerate() {
+                    let r = Rect::new(start + i as f32 * width + 2., frame.bottom() - 35., width - 4., 28.);
+                    let held = b.held == Some((act, doc.revision));
+                    p.frame(r, 5., if held { pal.hover } else { pal.bar }, look::edge(pal));
+                    p.text_center(Face::Semibold, 12., r, label, pal.accent);
+                    b.hits.push((r, act, doc.revision));
+                }
+            }
+        }
+        Rect::new(main.x, main.y + h + 8., main.w, main.h - h - 8.)
+    }
+}
+
+#[cfg(test)]
+impl Card {
+    pub(super) fn button(&self, label: &str, status: &Status) -> Option<Rect> {
+        let actions = self.actions(status);
+        self.hits.iter().find_map(|(r, act, _)| actions.contains(&(*act, label)).then_some(*r))
+    }
+    pub(super) fn editor_rect(&self) -> Rect {
+        self.area.unwrap().rect
+    }
+}
