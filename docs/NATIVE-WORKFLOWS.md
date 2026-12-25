@@ -157,10 +157,15 @@ what each agent step would start and cost), and `{"id": ..., "action": ...}` wit
 - **What a run is expected to take.** When a run starts, its plan runs once more beside it as a
   dry run does: the steps without a model find and read the same files, no agent starts, and each
   agent step is sized. The card shows the sum next to the limits as the least the run will take
-  ("expects 4 to 6 agents, 40.0k tokens or more": the agents found, the most the plan can start,
-  the tokens). It is a lower bound because a loop is counted for one round, a step that reads
-  agents' replies is sized without them, and a step whose items are replies counts no agents. It
-  reads the files twice, asks no model, and neither the run nor Stop waits for it.
+  when it runs through ("expects 4 to 6 agents, 40.0k tokens or more": the agents found, the most
+  the plan can start, the tokens). It is a lower bound because only what the agents are sure to
+  send is counted: their messages, and their instructions and tools once for a step, since all
+  but the first may read those from a cache. A reply and the rounds of a tool call are not
+  counted (a limit and a dry run allow for them, and an agent may stay under that), a loop is
+  counted for one round, a step that reads agents' replies is sized without them (with those an
+  earlier run left, when the run goes on), a step whose items are replies counts no agents, and
+  a step whose `if` or `unless` waits for a reply is not counted at all. It reads the files
+  twice, asks no model, and neither the run nor Stop waits for it.
 
 ## Limits
 
@@ -188,16 +193,22 @@ of a file unless the step says otherwise.
   their replies count, since they are paid for either way. The run then ends as **limit reached**
   with what it has. The most a run can overshoot is the calls in flight at that moment, and one
   more by an agent whose next call was admitted before its last counts were read.
-- A model call that gives no token counts is taken for what it sent at the least (the agent's
-  instructions, message and tools, and a reply), before the agent's next call is admitted and
-  when the agent ends. Counts that come later as one sum for several calls take the place of
-  those estimates. So the limit also acts on an endpoint that counts nothing, or counts only with
-  the last answer; the result says how much of the limit was counted this way.
+- A model call that gives no token counts is taken for the size of the request it sent (the
+  agent's instructions and tools and its whole conversation so far, which grows with every tool
+  result, at three characters a token) and 700 tokens for a reply, before the agent's next call
+  is admitted and when the agent ends. Counts that come later as one sum for several calls take
+  the place of those estimates. So the limit also acts on an endpoint that counts nothing, or
+  counts only with the last answer; the result says how much of the limit was counted this way.
+  There the overshoot above holds for these sizes and not for what the provider counts: a size
+  takes all of a request as not read from a cache, and knows nothing of a reply longer than its
+  700 tokens.
 - The model's own `resume` goes on within what the limits have left, and is refused once the run
   ended at one. **Resume** on the card is the user's word and gives the run its limits again, so a
   run that was stopped or cut off with all its agents started goes on at the first click.
 - A run the user stopped or paused on its card is the user's to let go on: the model's `resume`
   is refused, also after it stopped the paused run itself, and the result does not offer it.
+  The same holds for the runs that end when the user stops the tab's subagents: the turn goes on
+  there, so the model reads of their end at once.
 
 What the tool adds to every request of every native chat: its name, description and schema, 624
 characters with workflows off and 742 with them on. The endpoint counted about 310 tokens for the
@@ -216,9 +227,10 @@ again.
 | :- | :- |
 | **Stop** (the user's) | Every run and its agents stop. Nothing is told to the model, and nothing starts until the user's next message. |
 | Stop or pause on the card, or by the tool | That run stops, or starts no new agent; it can go on. A pause also holds the agents that were handed over and wait for one of the tab's subagent places: they show as waiting and start when the run goes on. After the card's Stop or Pause only **Resume** on the card goes on. A Stop that comes while the run ends at its limit ends it as stopped, and the chat is not woken. |
+| The user stops the tab's subagents (where a model change or a handover waits for them) | Every run stops with them, each as by Stop on its card: the turn is not stopped, and only **Resume** on the card goes on. |
 | The tab or the app closes, or crashes | The run is **interrupted**. Its state file has every finished reply, and in the reopened chat nothing runs by itself. **Resume** on the card goes on and tells the chat the result when it ends; otherwise the model hears with the next message that the run was cut off, and that it can go on if the user asks for that. Usage of agents cut off by a crash is not counted. |
 | **Undo** of the turn that started it | The run ends and is taken out with its agents; Redo brings it back, stopped. When the undo becomes final its state file is deleted. |
-| **Undo** of a later turn in which the run went on | That run ends as stopped and nobody is told. The run itself stays: its call is of the earlier turn. |
+| **Undo** of a later turn in which the run went on | That run ends as stopped and nobody is told. The run itself stays: its call is of the earlier turn. Its agents of the undone turn end with what they started in the background, also one that had finished and where the run itself was over. |
 | Another window had the chat and went on with the run | The window that takes the chat over reads the run from its file again, so it does not go on from an older copy and repeat finished agents. |
 | A summary (`/compact`) while it runs | The run goes on, and its result is told after the summary. An automatic summary waits for it. |
 | A model or effort change, a handover | Waits for the run, as for subagents; where the run is paused the notice says so, since a paused run does not finish by itself. The new session reads the run from its file. |
