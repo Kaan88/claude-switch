@@ -123,14 +123,14 @@ fn search(provider: &SearchProvider, query: &str, count: usize) -> Result<Vec<Hi
     crate::runtime::install_crypto();
     let key = provider.key.as_ref().map(Secret::expose).filter(|k| !k.is_empty());
     if provider.kind.needs_key() && key.is_none() {
-        return Err(format!("{} has no key: add it in Settings › Native agent.", provider.name));
+        return Err(format!("{} has no key: add it in Settings › Native tabs › Tools.", provider.name));
     }
     let base = match provider.base_url.trim() {
         "" => provider.kind.default_url().to_owned(),
         url => url.trim_end_matches('/').to_owned(),
     };
     if base.is_empty() {
-        return Err(format!("{} has no address: add it in Settings › Native agent.", provider.name));
+        return Err(format!("{} has no address: add it in Settings › Native tabs › Tools.", provider.name));
     }
     // A key travels only over https, to the address set, never on to where a redirect points.
     if key.is_some() && !base.starts_with("https://") {

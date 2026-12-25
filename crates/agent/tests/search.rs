@@ -94,7 +94,7 @@ fn a_provider_that_needs_a_key_says_so_before_any_request() {
     let brave =
         WebSearch(SearchProvider { name: "Brave".into(), kind: SearchKind::Brave, base_url: String::new(), key: None });
     let err = brave.call(&cx, &input(json!({"query": "x"}))).unwrap_err();
-    assert_eq!(err, "Brave has no key: add it in Settings › Native agent.");
+    assert_eq!(err, "Brave has no key: add it in Settings › Native tabs › Tools.");
     let empty = WebSearch(SearchProvider {
         name: "Tavily".into(),
         kind: SearchKind::Tavily,

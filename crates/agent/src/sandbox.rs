@@ -128,7 +128,7 @@ impl SandboxRefusal {
                                 " Do not retry this command in a loop."
                             } else {
                                 " If this is a trusted build cache folder, the user can allow it under Settings › \
-                                 Native agent › Folders that commands may also write to in auto mode."
+                                 Native tabs › Permissions › Folders that commands may also write to in auto mode."
                             }
                         );
                     }

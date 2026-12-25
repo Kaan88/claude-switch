@@ -927,7 +927,7 @@ impl AppState {
                         let off = if self.config.helpers.workers_on() {
                             "The Workers tab shows once one of the workers bridge's job folders exists; none was found yet."
                         } else {
-                            "The Workers tab is off: turn on \"Use claude-workers\" in Settings › OpenCode to see this job's output there."
+                            "The Workers tab is off: turn on \"Use claude-workers\" in Settings › Workers to see this job's output there."
                         };
                         self.toast(off.into(), now);
                     }

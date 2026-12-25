@@ -158,7 +158,7 @@ fn make_signed(roots: &Roots, name: &str, accounts: Accounts) -> Result<Arc<Sign
     let stored = accounts
         .active
         .clone()
-        .ok_or_else(|| format!("Sign in to ChatGPT for {name} in Settings › Native agent first."))?;
+        .ok_or_else(|| format!("Sign in to ChatGPT for {name} in Settings › Native tabs › Models first."))?;
     let (roots, name) = (roots.clone(), name.to_owned());
     let s = Signed::new(stored.grant, stored.token_url, move |g| {
         let mut next = accounts.clone();

@@ -300,13 +300,9 @@ impl AppState {
                 Ok(Box::new(move || Ok(route)))
             }
             Engine::Native { endpoint, model } => {
-                let e = self
-                    .config
-                    .native_agent
-                    .endpoints
-                    .iter()
-                    .find(|e| e.name == *endpoint)
-                    .ok_or_else(|| format!("The endpoint {endpoint} is no longer in Settings › Native agent."))?;
+                let e = self.config.native_agent.endpoints.iter().find(|e| e.name == *endpoint).ok_or_else(|| {
+                    format!("The endpoint {endpoint} is no longer in Settings › Native tabs › Models.")
+                })?;
                 let (source, e, model) = (self.source.clone(), e.clone(), model.clone());
                 Ok(Box::new(move || {
                     let mut config = crate::native_chat_tab::config_for(&source, &e, &model, None)?;

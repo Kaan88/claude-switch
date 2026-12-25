@@ -210,7 +210,7 @@ const NO_PASTE: &str =
     "This terminal cannot take a paste, so the message was not sent. Open the terminal and type it there.";
 const ALTERNATE: &str = "The terminal is showing a full-screen view. Return to the CLI prompt first.";
 pub(super) const FULLSCREEN: &str = "Claude Code is drawing its full-screen view, where Chat cannot send. Type \
-    /tui default in the terminal, or turn on Settings › Sessions › Classic terminal view and open a new tab.";
+    /tui default in the terminal, or turn on Settings › Claude tabs › Chat › Classic terminal view and open a new tab.";
 pub(super) const NO_TRANSCRIPT: &str =
     "Waiting for Claude Code to write this chat's transcript. Check the terminal before sending again.";
 const BUSY_CMD: &str = "A turn is running. Wait for it to finish before running this command.";

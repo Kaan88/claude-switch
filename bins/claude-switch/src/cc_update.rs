@@ -294,7 +294,7 @@ impl CcUpdate {
     /// The initialize reply names the process this tab actually started. `keep`: the start-up
     /// update is off in the settings as they are now (`!config.updates.claude_code`).
     pub(crate) fn json_refusal(&self, reported: Option<&str>, keep: bool) -> Option<String> {
-        let reopen = "Choose “Through the terminal” in Settings › Chat and reopen the session.";
+        let reopen = "Choose “Through the terminal” in Settings › Claude tabs › Chat and reopen the session.";
         let Some((word, version)) = reported
             .and_then(|s| s.split_whitespace().next())
             .and_then(|word| Version::parse(word).ok().map(|v| (word, v)))

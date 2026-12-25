@@ -37,7 +37,7 @@ pub(crate) fn question(piece: Piece) -> (&'static str, &'static str, &'static st
             "Use claude-workers in Switch?",
             "claude-workers was found. Switch works without it. With it, Switch shows the Workers page and sets \
              which account Claude workers use. Switch checks that claude-workers answers first. You can change \
-             this any time in Settings › OpenCode.",
+             this any time in Settings › Workers.",
             "Use workers",
         ),
     }
