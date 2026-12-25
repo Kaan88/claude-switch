@@ -2454,6 +2454,42 @@ mod fork_tests {
     }
 
     #[test]
+    fn a_torn_line_after_an_answer_does_not_hide_later_message_ids() {
+        let dir = std::env::temp_dir().join(format!("cs-torn-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("original.jsonl");
+        let target = dir.join("branch.jsonl");
+        let (source, _) = History::open(&path, "original", &dir, "test", Default::default()).unwrap();
+        let mut reply = Message::assistant().with_text("First answer");
+        reply.id = Some("answer".into());
+        source.message(&Message::user().with_text("Question"), None).unwrap();
+        source.message(&reply, None).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        source.message(&Message::user().with_text("Later 🦀"), None).unwrap();
+        let records = std::fs::read(&path).unwrap();
+        source.message(&reply, None).unwrap();
+        drop(source);
+        let all = std::fs::read(&path).unwrap();
+        let cut = records.iter().position(|&b| b == 0xf0).unwrap() + 1;
+        let mut damaged = records[..cut].to_vec();
+        damaged.push(b'\n');
+        damaged.extend_from_slice(&records[before.len()..]);
+        std::fs::write(&path, &damaged).unwrap();
+        History::branch_at(&path, &target, "branch", "answer", true).unwrap();
+        let (fork, prefix) = History::open(&target, "branch", &dir, "test", Default::default()).unwrap();
+        assert_eq!(prefix.messages().len(), 2);
+        assert_eq!(prefix.messages()[1].id.as_deref(), Some("answer"));
+        drop(fork);
+        damaged.extend_from_slice(&all[records.len()..]);
+        std::fs::write(&path, &damaged).unwrap();
+        let ambiguous = dir.join("ambiguous.jsonl");
+        let err = History::branch_at(&path, &ambiguous, "second", "answer", true).unwrap_err();
+        assert!(err.to_string().contains("more than once"));
+        assert!(!ambiguous.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), damaged);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_fork_restores_the_context_at_the_prompt_even_after_compaction() {
         let dir = std::env::temp_dir().join(format!("cs-fork-{}", uuid::Uuid::new_v4()));
         let original = dir.join("original.jsonl");

@@ -335,6 +335,8 @@ pub(super) struct WellMetrics {
 }
 
 pub(super) fn measure_well(perm: &PermissionAsk, inner_w: f32, expanded: bool, p: &mut Painter) -> WellMetrics {
+    #[cfg(test)]
+    super::metrics_tests::WRAPS.set(super::metrics_tests::WRAPS.get() + 1);
     let text_w = inner_w - 2.0 * WELL_PAD_X - 8.0 - p.px();
     let (lines, complete) = wrap_scope(&perm.resources, &perm.preview, text_w, p);
     let content_h = (lines.len().max(1) as f32) * WELL_LINE + 2.0 * WELL_PAD_Y;
