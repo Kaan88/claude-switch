@@ -4640,12 +4640,12 @@ fn revert_info(staged: &Staged, cwd: &Path, version: u64) -> RevertInfo {
     for f in &staged.files {
         let file = f.path.strip_prefix(cwd).unwrap_or(&f.path).display().to_string();
         let status = f.change.word().to_owned();
-        // An undo that went on to an earlier prompt may have put the same file back again.
+        // An undo that went on to an earlier prompt may have put the same file back again. The last
+        // undo's comes first, and says what became of it.
         match files.iter_mut().find(|shown| shown.file == file && shown.status != "kept" && status != "kept") {
             Some(shown) => {
                 shown.additions += f.additions;
                 shown.deletions += f.deletions;
-                shown.status = status;
             }
             None => files.push(RevertFile { file, additions: f.additions, deletions: f.deletions, status }),
         }

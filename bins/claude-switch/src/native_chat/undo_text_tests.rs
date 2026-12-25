@@ -208,7 +208,7 @@ fn undo_from_the_box_returns_the_newest_message_and_a_confirmed_send_goes_once()
     chat.until("staged", |c| c.pane.status().revert.is_some() && c.pane.status().revert_busy.is_none());
     assert_eq!(chat.boxed().full, "Second");
     chat.pane.text(" again", now);
-    // It asks first, and two clicks are one message.
+    // It asks first. The card closes on the first key, so the second is a letter in the empty box.
     chat.press(KeyName::Enter, now + Duration::from_secs(2));
     assert_eq!(calls(&model), 2);
     chat.press(KeyName::Char('1'), now + Duration::from_secs(4));
@@ -224,6 +224,49 @@ fn undo_from_the_box_returns_the_newest_message_and_a_confirmed_send_goes_once()
     assert_eq!((chat.boxed(), chat.kept()), (PromptText::default(), Vec::new()));
     assert_eq!(texts(&chat), ["First", "Second again"]);
     assert_eq!(calls(&model), 3);
+}
+
+#[test]
+fn an_undo_confirmed_twice_sends_one_message() {
+    let (model, mut chat) = Chat::new("undo-text-confirmed-twice", 3);
+    chat.send("First");
+    chat.send("Second");
+    chat.undo(1);
+    let expected = chat.pane.status().revert.clone().unwrap();
+    let confirm = |chat: &mut Chat, id: &str| {
+        let (operation, id) = (chat.op(), id.to_owned());
+        let (text, expected) = ("Second again".into(), Box::new(expected.clone()));
+        assert!(chat.port.send(Command::SendCommitRevert { operation, id, text, expected }));
+    };
+    let id = crate::opencode_chat::new_message_id();
+    confirm(&mut chat, &id);
+    confirm(&mut chat, &id);
+    chat.answered(2);
+    // Another confirmation of it finds the undo final: its message waits, unsent.
+    confirm(&mut chat, &crate::opencode_chat::new_message_id());
+    chat.until("refused", |c| c.pane.status().notice.is_some());
+    chat.answered(2);
+    let texts: Vec<_> = chat.prompts().into_iter().map(|(_, text)| text).collect();
+    assert_eq!(texts, ["First", "Second again"]);
+    assert_eq!(calls(&model), 3);
+}
+
+#[test]
+fn a_file_undone_twice_shows_as_the_last_undo_left_it() {
+    let dir = super::tests::tempfile_dir("undo-text-twice");
+    let made = dir.join("made");
+    let undo = claude_switch_agent::undo::Undo::open(dir.join("u"));
+    for (anchor, text) in [("A", "one"), ("B", "two")] {
+        undo.before_change(anchor, &made).unwrap();
+        std::fs::write(&made, text).unwrap();
+        undo.after_change(anchor, &made, text.as_bytes());
+    }
+    let both = ["A".to_owned(), "B".to_owned()];
+    undo.stage("B", &both[1..], true).unwrap();
+    let staged = undo.stage("A", &both, true).unwrap();
+    let files = revert_info(&staged, &dir, 1).files;
+    let shown: Vec<_> = files.iter().map(|f| (f.file.as_str(), f.status.as_str())).collect();
+    assert_eq!(shown, [("made", "deleted")]);
 }
 
 #[test]

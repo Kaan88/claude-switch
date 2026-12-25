@@ -3413,6 +3413,7 @@ fn an_undone_message_in_the_box_follows_a_model_switch_and_goes_once() {
     f.st.drain_opencode_chats(Instant::now());
     assert_eq!(boxed(&mut f), "First on A");
     assert!(pane(&mut f, id).attach().unsent.is_empty(), "in the box only");
+    let on_a = f.a.model_requests().len();
 
     pane(&mut f, id).text(now, " again");
     pane(&mut f, id).key(now + Duration::from_secs(2), &key(KeyName::Enter));
@@ -3425,6 +3426,7 @@ fn an_undone_message_in_the_box_follows_a_model_switch_and_goes_once() {
     let sent = f.b.model_requests();
     assert_eq!(sent.len(), 1);
     assert!(sent[0].json()["messages"].to_string().contains("First on A again"));
+    assert_eq!(f.a.model_requests().len(), on_a, "the old model gets nothing after the switch");
     assert_eq!(boxed(&mut f), "");
     assert!(pane(&mut f, id).attach().unsent.is_empty());
     let shown = f.st.native_session(id).unwrap().shown();
