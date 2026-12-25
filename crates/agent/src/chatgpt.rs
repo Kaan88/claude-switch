@@ -635,14 +635,17 @@ impl Signed {
                 let writer = signed.clone();
                 let previous = grant.clone();
                 let new = tokio::task::spawn_blocking(move || {
-                    if writer.is_ended() || !(writer.save)(&previous, &new)? {
-                        writer.end();
-                        return Err(SIGNED_OUT.to_owned());
+                    if !writer.is_ended() && (writer.save)(&previous, &new)? {
+                        Ok(new)
+                    } else {
+                        Err(SIGNED_OUT.to_owned())
                     }
-                    Ok(new)
                 })
                 .await
-                .map_err(|_| "The refresh could not be saved")??;
+                .unwrap_or_else(|_| Err("The refresh could not be saved".into()))
+                // The server may already have retired the previous refresh token.
+                // Even on a temporary store failure it cannot be offered again.
+                .inspect_err(|_| signed.end())?;
                 if signed.is_ended() {
                     return Err(SIGNED_OUT.into());
                 }
