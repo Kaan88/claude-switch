@@ -34,12 +34,14 @@ mod autonomy;
 pub(crate) mod command;
 mod foreground;
 mod planning;
+mod undone;
 #[cfg(any(test, feature = "fake"))]
 pub use autonomy::AdmittedCall;
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
 pub use autonomy::{Review, WAITS_FOR_USER};
 pub(crate) use unanswered::UNANSWERED_AGAIN;
 pub use unanswered::{ANSWER_WITHIN, AnswerBy, was_unanswered};
+pub use undone::{Typed, UndonePrompt};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub type KeyLoader = Arc<dyn Fn() -> Result<crate::Secret, String> + Send + Sync>;
@@ -615,7 +617,7 @@ pub(crate) struct Submission {
     pub(crate) own: bool,
     id: String,
     pub(crate) prompt: Prompt,
-    pub(crate) pastes: Vec<std::ops::Range<usize>>,
+    pub(crate) typed: Typed,
     /// The work that a notice of the running program tells of ([`Session::send_notice`]).
     tells: Vec<String>,
     /// May steer a running turn, but cannot take this goal's place at idle.
@@ -651,7 +653,8 @@ impl Submission {
         if !self.tells.is_empty() {
             crate::news::mark_told(&mut message, &self.tells);
         }
-        if !self.pastes.is_empty() {
+        undone::note(&mut message, self.own, &self.typed);
+        if self.typed.command.is_none() && !self.typed.pastes.is_empty() {
             let text_len = message
                 .content
                 .iter()
@@ -660,7 +663,7 @@ impl Submission {
                     _ => None,
                 })
                 .sum();
-            crate::history::set_pastes(&mut message, text_len, &self.pastes);
+            crate::history::set_pastes(&mut message, text_len, &self.typed.pastes);
         }
         message
     }
@@ -1956,12 +1959,10 @@ impl Session {
 
     /// What to tell the user when the end of the staged undo could not be saved.
     pub fn undo_unsaved(&self) -> Option<String> {
-        self.inner.undo.unsaved().map(|why| {
-            format!(
-                "The end of the undo could not be saved ({why}). Switch tries again; if it closes before that works, \
-                 Redo does not bring back the files that the undo removed."
-            )
-        })
+        self.inner
+            .undo
+            .unsaved()
+            .map(|why| format!("The end of the undo could not be saved ({why}). Switch tries again."))
     }
 
     pub fn undo_boundary(&self) -> Option<UndoBoundary> {
@@ -2871,7 +2872,7 @@ impl Session {
             own: user,
             id: format!("child-message-{}", uuid::Uuid::new_v4()),
             prompt: text.into(),
-            pastes: Vec::new(),
+            typed: Typed::default(),
             // It joins the turn that runs, as any message sent meanwhile.
             queued: true,
             tells: Vec::new(),
@@ -3198,7 +3199,7 @@ impl Session {
             own: false,
             id: id.clone(),
             prompt: notice.into(),
-            pastes: Vec::new(),
+            typed: Typed::default(),
             queued: false,
             after_goal: None,
             tells,
@@ -3215,7 +3216,7 @@ impl Session {
                 own,
                 id,
                 prompt: prompt.into(),
-                pastes: Vec::new(),
+                typed: Typed::default(),
                 queued: false,
                 after_goal: None,
                 tells: Vec::new(),
@@ -3230,7 +3231,7 @@ impl Session {
             own: self.inner.caller == Caller::Parent,
             id,
             prompt: prompt.into(),
-            pastes: Vec::new(),
+            typed: Typed::default(),
             queued: false,
             after_goal: None,
             tells: Vec::new(),
@@ -3243,7 +3244,7 @@ impl Session {
             own: false,
             id,
             prompt: prompt.into(),
-            pastes: Vec::new(),
+            typed: Typed::default(),
             queued: false,
             after_goal: None,
             tells: Vec::new(),
@@ -3285,15 +3286,16 @@ impl Session {
         prompt: impl Into<Prompt>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.try_send_with_id_and_pastes(id, prompt, Vec::new(), confirmed)
+        self.try_send_with_id_and_pastes(id, prompt, Typed::default(), confirmed)
     }
 
-    /// Submit with the pane's checkpoint id and pasted-text byte ranges to keep as cards.
+    /// Submit with the pane's checkpoint id and what the user typed: the pasted-text byte ranges
+    /// to keep as cards, and a custom command's line.
     pub fn try_send_with_id_and_pastes(
         &self,
         id: String,
         prompt: impl Into<Prompt>,
-        pastes: Vec<std::ops::Range<usize>>,
+        pastes: impl Into<Typed>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
         self.submit(
@@ -3301,7 +3303,7 @@ impl Session {
                 own: self.inner.caller == Caller::Parent,
                 id,
                 prompt: prompt.into(),
-                pastes,
+                typed: pastes.into(),
                 queued: false,
                 after_goal: None,
                 tells: Vec::new(),
@@ -3316,11 +3318,11 @@ impl Session {
         &self,
         id: String,
         prompt: Prompt,
-        pastes: Vec<std::ops::Range<usize>>,
+        typed: Typed,
         goal: u64,
     ) -> Result<Option<bool>, ActionError> {
         let submission =
-            Submission { own: true, id, prompt, pastes, tells: Vec::new(), queued: false, after_goal: Some(goal) };
+            Submission { own: true, id, prompt, typed, tells: Vec::new(), queued: false, after_goal: Some(goal) };
         self.submit_inner(submission, None, When::Always)
     }
 
@@ -3362,7 +3364,7 @@ impl Session {
                 own: false,
                 id,
                 prompt: prompt.into(),
-                pastes,
+                typed: pastes.into(),
                 queued: false,
                 after_goal: None,
                 tells: Vec::new(),
@@ -3391,7 +3393,7 @@ impl Session {
             id,
             prompt,
             own: false,
-            pastes: Vec::new(),
+            typed: Typed::default(),
             queued: false,
             after_goal: None,
             tells: Vec::new(),

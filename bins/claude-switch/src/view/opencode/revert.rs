@@ -622,8 +622,7 @@ impl RevertCard {
     }
 }
 
-const BODY_CONVERSATION: &str =
-    "The conversation goes back to before this message, and its text is restored into the message box.";
+const BODY_CONVERSATION: &str = "The conversation goes back to before this message. A message you wrote returns to the message box, or waits below the conversation if the box has a draft.";
 const BODY_FILES_WARNING: &str = "⚠ Files changed from this turn onward will be restored to before this message (later edits on disk can be overwritten).";
 const BODY_RUNNING_NOTE: &str = "A turn is running — OpenCode will interrupt it and wait for idle before undoing.";
 const BODY_RUNNING_NOTE_NATIVE: &str =

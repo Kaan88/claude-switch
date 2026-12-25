@@ -110,6 +110,7 @@ impl Pane {
                 }
                 Update::Status(s) => self.status = *s,
                 Update::PutBack { text, .. } => self.put_back.push(text.full),
+                Update::Undone { .. } => {}
             }
         }
     }
@@ -365,7 +366,7 @@ fn takeover_returns_the_prompt_to_the_box_if_the_transcript_or_staged_undo_chang
                 operation: 3,
                 id: "msg-3".into(),
                 text: "Go on.".into(),
-                expected,
+                expected: Box::new(expected),
             }));
         }
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -501,7 +502,7 @@ fn after_an_undo_the_context_is_measured_again_and_not_held_at_the_old_size() {
         operation: 3,
         id: "msg-3".into(),
         text: "Start over".into(),
-        expected
+        expected: Box::new(expected)
     }));
     pane.until("third", |p| {
         p.status.run == RunState::Idle
@@ -744,7 +745,7 @@ fn undo_hides_the_turn_and_puts_its_file_back_redo_and_a_new_prompt_follow() {
         operation: 3,
         id: "msg-3".into(),
         text: "Start over".into(),
-        expected,
+        expected: Box::new(expected),
     }));
     pane.until("third", |p| {
         p.status.run == RunState::Idle
@@ -1202,7 +1203,12 @@ fn native_send_routes_keep_a_staged_undo_until_the_user_confirms() {
         assert_eq!(pane.status.outgoing[0].state, SendState::Held);
     }
     assert!(pane.put_back.iter().any(|text| text == "Composer prompt"));
-    assert!(pane.port.send(Command::SendCommitRevert { operation: 5, id: saved.id, text: saved.text, expected }));
+    assert!(pane.port.send(Command::SendCommitRevert {
+        operation: 5,
+        id: saved.id,
+        text: saved.text,
+        expected: Box::new(expected)
+    }));
     pane.until("confirmed turn", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
     assert!(pane.status.revert.is_none());
     let request = model.model_requests()[1].json()["messages"].to_string();
@@ -2410,7 +2416,7 @@ fn undo_reusing_a_prompt_position_cannot_reuse_its_fork_picture() {
         operation: 2,
         id: "new-picture".into(),
         text: prompt(2),
-        expected: pane.status.revert.clone().unwrap(),
+        expected: Box::new(pane.status.revert.clone().unwrap()),
     }));
     pane.until("replacement answered", |p| {
         p.status.revert.is_none() && p.status.run == RunState::Idle && p.items.len() >= 2
@@ -4919,7 +4925,7 @@ fn restored_context_follows_fork_and_both_undo_boundaries() {
         operation: 3,
         id: "msg-3".into(),
         text: "Again".into(),
-        expected
+        expected: Box::new(expected)
     }));
     pane.until("committed", |p| {
         p.status.revert.is_none() && p.status.run == RunState::Idle && p.status.outgoing.is_empty()

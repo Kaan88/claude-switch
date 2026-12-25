@@ -713,6 +713,16 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   This includes Write and Edit calls made by a subagent in that turn. Bash changes are outside undo.
   The tab asks before a send makes a staged undo final. A headless job reports that the undo
   needs confirmation and leaves it staged. Changes made by Bash commands are not undone.
+  Undo lists every file it leaves alone because you changed it, and Redo does the same for files
+  changed since the undo. This also holds after Switch closed in the middle of either.
+- Undo and **Rewind** put the first undone message back in the message box, with its pictures and
+  pasted text as cards. A custom command comes back as the line you typed. If the box has a draft,
+  that stays, and the message waits below the conversation as **Undone message**. Undo again
+  to go further back: the earlier message takes the place of the first unless you changed it. Redo
+  takes the message out unless you changed it. Goal prompts, handover summaries, plan decisions
+  and messages from other tabs do not come back. The history does not keep keys, so one shows as
+  `[key removed]`. The box says when a key or a picture did not come back. In a conversation from an
+  older version, its first message does not come back either: it could be a handover summary.
 - Recovered drafts fill an empty message box. Extra drafts stay below the conversation with
   **Put in the message box** and **Discard**. They stay out of the send queue.
 - `/subagents N` saves a limit of 1–16 in this chat, in a `native-subagent-limit` history record.

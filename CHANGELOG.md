@@ -9,6 +9,7 @@
 - Ctrl+Shift+T opens New terminal. Pick a shell and folder for a plain tab; changing the default is a separate action.
 - Review handover puts the editable name and summary first. Pick where to continue below them, or copy, save or share the summary without starting a session.
 - New session puts folders and search together, with Claude, Native and Codex options beside them. Claude CLI can start in a new worktree of the folder, made from its last commit, in the same subfolder. The tab has Chat and JSON mode and reopens after a restart like any other.
+- Undo and Rewind in a native chat put your undone message back in the message box, with its pictures and pasted text. If the box has a draft, the message waits below the conversation. Redo takes it out again unless you changed it. You can also undo further back while an undo is waiting.
 - A compaction summary in a chat is one closed line again. Click it to read the whole summary. Search in the chat finds text inside it and opens it at the match, and right-click copies it.
 - Opening a line at the end of a chat no longer scrolls it away. The chat goes back to the end when you send a message.
 - A copy of a native session keeps what the original spent.

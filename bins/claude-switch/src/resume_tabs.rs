@@ -143,6 +143,7 @@ fn decode_oc_unsent(v: &Value, files: &pictures::Files) -> Vec<crate::opencode_c
         let Some(id) = item["id"].as_str().filter(|s| crate::opencode_chat_tab::valid_id(s)) else { continue };
         let mut text = PromptText::from_parts(item["text"].as_str().unwrap_or_default(), &item["metadata"]);
         text.handover = item["nativeHandover"] == true;
+        text.typed = item["typed"].as_str().map(|line| Box::new(PromptText::from_parts(line, &item["typedMetadata"])));
         pictures::resolve(&mut text, &item["files"], files);
         text.unavailable |= item["picturesUnavailable"] == true;
         if text.is_empty() {
@@ -742,6 +743,12 @@ fn write_chat(obj: &mut Value, oc: &OpenCodeChatRow, files: &mut pictures::Files
                     }
                     if let Some(metadata) = u.text.metadata() {
                         item["metadata"] = metadata;
+                    }
+                    if let Some(typed) = &u.text.typed {
+                        item["typed"] = json!(typed.full);
+                        if let Some(metadata) = typed.metadata() {
+                            item["typedMetadata"] = metadata;
+                        }
                     }
                     if !u.text.pictures.is_empty() {
                         item["files"] = pictures::references(&u.text.pictures, files);
@@ -2807,6 +2814,16 @@ impl Restore {
         self.baseline = Some(text);
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) fn round_trip_opencode_unsent(
+    unsent: Vec<crate::opencode_chat::types::Unsent>,
+) -> Vec<crate::opencode_chat::types::Unsent> {
+    let mut pictures = pictures::Files::new();
+    let mut value = json!({});
+    write_chat(&mut value, &OpenCodeChatRow { draft: None, unsent }, &mut pictures);
+    read_chat(&value, &pictures).unsent
 }
 
 #[cfg(test)]

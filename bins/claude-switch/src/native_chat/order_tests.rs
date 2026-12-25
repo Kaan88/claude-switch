@@ -196,7 +196,7 @@ impl Run {
                         sent.done = true;
                     }
                 }
-                Update::Items { .. } => {}
+                Update::Items { .. } | Update::Undone { .. } => {}
             }
         }
         // A picture the model cannot take, or may not: its row asks for a press from here on.
