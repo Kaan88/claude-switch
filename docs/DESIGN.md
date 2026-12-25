@@ -2513,8 +2513,9 @@ saved with the tab and carried by a model or account switch. The pane takes it o
 it is exactly as given. `Session::undone_prompt` decides who wrote a prompt, from the `own` mark and
 the `message-box` note set when it was sent (a handover, or a custom command's typed line). Older
 messages count by their id. An undo that goes on to an earlier prompt adds its file changes to the staged
-plan with copies of their own, and Redo takes them back last first. The plan holds the last undo first, as
-0.1.29 redoes files in the order of the plan. A file that Redo put back leaves the plan at once.
+plan with copies of their own, and Redo puts each file back in one step to what it held before the first
+of them. The plan holds the last undo first, as builds before this change redo files in the order of the
+plan. A file that Redo put back leaves the plan at once, so the pane reads the plan again when a Redo fails.
 
 The native opening worker reads the conversation up to a staged undo, after final cuts and forks.
 It stops at the newest measured answer or summary. An estimate counts what a request would carry,
