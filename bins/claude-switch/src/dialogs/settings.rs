@@ -814,7 +814,8 @@ fn workers(st: &AppState) -> Vec<Row> {
     let h = &st.config.helpers;
     let mut rows = vec![
         Row::header("Worker bridge"),
-        Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers).help("Off: hides the Workers tab. Tested when on."),
+        Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers)
+            .help("Off: hides the Workers tab. Tested when on."),
         Row::action(TEST_WORKERS, helper_check(st, true), "Test again"),
         Row::choice(SET_WORKERS, "Account for Claude workers", &refs, value)
             .help("GPT, OpenCode and API-key workers ignore this."),
