@@ -778,7 +778,7 @@ impl SidePanel {
         }
         let changed = self.shared.file_count(model).unwrap_or_default();
         let files = if changed > 0 { count(0, changed) } else { files };
-        let mut tabs = vec![
+        let tabs = [
             (Side::Tasks, Segment::new(p, "Tasks", count(0, panels.todos.len()))),
             (
                 Side::Agents,
@@ -790,9 +790,6 @@ impl SidePanel {
             (Side::Shells, Segment::new(p, "Shells", count(self.shell_count.0, self.shell_count.1))),
             (Side::Files, Segment::new(p, "Files", files)),
         ];
-        if self.native {
-            tabs.push((Side::Outputs, Segment::new(p, "Outputs", count(0, model.output_list.len()))));
-        }
         let start = head.bottom() + 5.;
         let bottom = side_area.bottom() - 4.;
         let width = (side_area.w - 8. - GUTTER).max(1.);
@@ -853,7 +850,22 @@ impl SidePanel {
             &other
         };
         let body = Rect::new(side_area.x + 8., start, width, bottom - start);
-        let rects = wrapped_rects(Rect::new(body.x, 0., width, body.h), p.px(), &tabs);
+        let strip = Rect::new(body.x, 0., width, body.h);
+        let (tabs, rects) = if self.native {
+            let [tasks, agents, shells, files] = tabs;
+            let tabs = [
+                tasks,
+                agents,
+                shells,
+                files,
+                (Side::Outputs, Segment::new(p, "Outputs", count(0, model.output_list.len()))),
+            ];
+            let rects = wrapped_rects(strip, p.px(), &tabs);
+            (Vec::from(tabs), rects)
+        } else {
+            let rects = wrapped_rects(strip, p.px(), &tabs);
+            (Vec::from(tabs), rects)
+        };
         let strip_h = DIVIDER_H + rects.last().unwrap().bottom() + 6.;
         // Something that started or ended above moves the cards, not the reader.
         if let (Some(old), Some(new)) = (&self.last_cards, &ordered)
@@ -1628,6 +1640,8 @@ impl BarTone {
 
 #[derive(Clone, Copy)]
 enum StatTone {
+    Warn,
+    Danger,
     Normal,
     Muted,
 }
@@ -1637,6 +1651,8 @@ impl StatTone {
         match self {
             StatTone::Normal => pal.text,
             StatTone::Muted => pal.muted,
+            StatTone::Warn => pal.warn,
+            StatTone::Danger => pal.danger,
         }
     }
 }
