@@ -190,6 +190,39 @@ fn a_version_survives_a_restart_and_a_refresh_and_is_not_replaced_when_it_is_gon
     assert!(why.contains("has no model gpt-6.2-sol-fast now"), "{why}");
 }
 
+/// An older Switch beside this one saves its settings without the tiers it does not know: a running
+/// fast chat goes on. A list that was read and names none does end it.
+#[test]
+fn an_older_window_that_saves_does_not_stop_a_fast_chat() {
+    let mut plan = plan("speed-older");
+    let st = &mut plan.st;
+    let tab = open_tab(st, &plan.roots.home);
+    st.switch_native_model(tab, choice(&plan.name, FAST)).unwrap();
+    wait_tab_ready(st, tab);
+    st.save_config();
+    st.drain_config();
+    let path = plan.roots.config_file();
+    let read = || serde_json::from_str::<Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let mut file = read();
+    file["nativeAgent"]["endpoints"][0].as_object_mut().unwrap().remove("speedTiers").expect("saved");
+    file["nativeAgent"]["mcpImported"] = json!(true);
+    std::fs::write(&path, file.to_string()).unwrap();
+    st.follow_native_settings();
+    st.drain_config();
+    assert!(st.config.native_agent.mcp_imported, "the other window's change came in");
+    assert_eq!(st.config.native_agent.endpoints[0].versions().len(), 2);
+    assert!(st.config_is_saved());
+    send(st, tab, "Hello");
+    assert_eq!(sent(&plan.fake), [("gpt-6.2-sol".to_owned(), Some("priority".to_owned()))]);
+
+    plan.fake.set_models(200, listed(json!([])));
+    refresh(st);
+    st.drain_config();
+    assert_eq!(read()["nativeAgent"]["endpoints"][0]["speedTiers"], json!({}), "read, and there are none");
+    send(st, tab, "Again");
+    assert_eq!(sent(&plan.fake).len(), 1, "nothing was sent");
+}
+
 /// A fork and a handover open a new session on the chat's own choice.
 #[test]
 fn a_fork_and_a_handover_go_on_at_the_chosen_speed() {
@@ -249,7 +282,7 @@ fn other_endpoints_are_read_as_before() {
     let (mut st, _roots, _scratch) = real_app("speed-key", vec![gateway(&unique_name("speed"), &fake.url, Vec::new())]);
     refresh(&mut st);
     let endpoint = &st.config.native_agent.endpoints[0];
-    assert!(endpoint.speed_tiers.is_empty());
+    assert!(endpoint.speed_tiers.is_none());
     let names: Vec<_> = st.native_models().into_iter().map(|(_, _, m)| (m.id, m.name)).collect();
     let own = |id: &str| (id.to_owned(), id.to_owned());
     assert_eq!(names, [own("gpt-6.2-sol"), own("gpt-6.2-sol-fast")]);

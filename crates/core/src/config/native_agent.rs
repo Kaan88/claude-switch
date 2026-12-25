@@ -180,8 +180,8 @@ pub struct Endpoint {
     pub chatgpt: bool,
     pub models: Vec<Model>,
     /// The faster versions its list names for a model, with a ChatGPT sign-in only
-    /// ([`super::model_speed`]).
-    pub speed_tiers: super::SpeedTiers,
+    /// ([`super::model_speed`]). `None` until a list was read.
+    pub speed_tiers: Option<super::SpeedTiers>,
     /// How long a tab on this endpoint waits after its last turn before an early compaction may
     /// land, in minutes (roadmap M5 L1): see [`Format::cold_minutes`]. `None`: the format's default.
     pub cold_minutes: Option<u32>,
@@ -936,7 +936,7 @@ impl NativeAgent {
                 env_origin_unverified,
                 chatgpt,
                 models: read_models(&e["models"]),
-                speed_tiers: if chatgpt { Endpoint::read_speed_tiers(&e["speedTiers"]) } else { Default::default() },
+                speed_tiers: Endpoint::read_speed_tiers(&e["speedTiers"]).filter(|_| chatgpt),
                 cold_minutes,
                 provider: None,
             });

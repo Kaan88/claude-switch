@@ -122,8 +122,10 @@ pub(crate) fn merge_native_models(
     if changed {
         cfg.replace_models(index, merged);
     }
-    if !read.fallback && cfg.endpoints[index].speed_tiers != read.speed_tiers {
-        cfg.endpoints[index].speed_tiers = read.speed_tiers;
+    let endpoint = &mut cfg.endpoints[index];
+    // Also when it names none: the file then says so, unlike one that never had them.
+    if !read.fallback && endpoint.chatgpt && endpoint.speed_tiers.as_ref() != Some(&read.speed_tiers) {
+        endpoint.speed_tiers = Some(read.speed_tiers);
         changed = true;
     }
     for (name, size) in read.base_windows {

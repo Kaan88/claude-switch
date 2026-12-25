@@ -416,7 +416,10 @@ pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result
     let _lock = lock_beside(&path)?;
     let mut disk = read_settings(&path)?;
     pin_migrated(&mut disk);
-    let current = config_value(&parse(roots, disk.clone(), false));
+    let mut current = parse(roots, disk.clone(), false);
+    // What an older Switch left out of the file is no change of its own.
+    current.native_agent.keep_speed_tiers(&baseline.native_agent);
+    let current = config_value(&current);
     let before = config_value(baseline);
     let after = config_value(edited);
     let mut merged = disk.as_object().cloned().unwrap_or_default();
@@ -727,6 +730,42 @@ mod tests {
         assert!(refused.unwrap().to_string().contains("nativeAgent › endpoints"));
         assert!(kept.native_agent.mcp_imported);
         assert!(kept.native_agent.endpoints.is_empty());
+    }
+
+    /// An older Switch writes `nativeAgent` whole and does not know `speedTiers`: a file without
+    /// them says nothing of them, and an empty list says that there are none.
+    #[test]
+    fn a_file_an_older_window_saved_without_speed_tiers_does_not_take_them_away() {
+        let t = TempDir::new("speed-tiers-older");
+        let roots = t.roots();
+        let path = roots.config_file();
+        let tiers = json!({"gpt-6.2-sol": [{"id": "priority", "note": "2x speed"}]});
+        let endpoint = json!({"name": "ChatGPT", "baseUrl": "https://api.example", "format": "responses",
+            "chatgpt": true, "models": [{"id": "gpt-6.2-sol"}], "speedTiers": tiers});
+        put(&path, &json!({"nativeAgent": {"endpoints": [endpoint]}}).to_string());
+        let here = load(&roots);
+        assert_eq!(here.native_agent.endpoints[0].versions().len(), 1);
+
+        let mut older = read_json(&path).unwrap();
+        older["nativeAgent"]["endpoints"][0].as_object_mut().unwrap().remove("speedTiers");
+        older["nativeAgent"]["mcpImported"] = json!(true);
+        write_json(&path, &older).unwrap();
+        // Not a change of the endpoints that this one would meet.
+        let mut edited = here.clone();
+        edited.native_agent.endpoints[0].cold_minutes = Some(12);
+        let saved = save_changes(&roots, &here, &edited).unwrap();
+        assert_eq!(saved.native_agent.endpoints[0].versions().len(), 1);
+        assert!(saved.native_agent.mcp_imported, "the older window's own change is kept");
+        let file = read_json(&path).unwrap();
+        assert_eq!(file["nativeAgent"]["endpoints"][0]["speedTiers"], tiers, "and they are in the file again");
+
+        let mut none = file.clone();
+        none["nativeAgent"]["endpoints"][0]["speedTiers"] = json!({});
+        write_json(&path, &none).unwrap();
+        let mut edited = saved.clone();
+        edited.show_hidden = !saved.show_hidden;
+        assert!(save_changes(&roots, &saved, &edited).unwrap().native_agent.endpoints[0].versions().is_empty());
+        assert_eq!(read_json(&path).unwrap()["nativeAgent"]["endpoints"][0]["speedTiers"], json!({}));
     }
 
     #[test]

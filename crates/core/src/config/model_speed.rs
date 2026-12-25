@@ -3,8 +3,9 @@
 //!
 //! A version is no model of its own: the request names the real model and the tier beside it. So
 //! the tiers are kept beside the endpoint's models, and never in its model list, from which
-//! defaults, writers and reviewers are chosen. An older Switch does not read them and offers the
-//! models alone.
+//! defaults, writers and reviewers are chosen. An older Switch does not read them, offers the
+//! models alone, and leaves the tiers out when it saves the settings: a file without them says
+//! nothing of them ([`NativeAgent::keep_speed_tiers`]), while an empty list says there are none.
 //!
 //! What a tab, a subagent's record or a history saves for a version is an id no listed model has:
 //! the model, [`MARK`] and the tier's id. It is shown as the gateway names such a version,
@@ -15,7 +16,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 
-use super::native_agent::Endpoint;
+use super::native_agent::{Endpoint, NativeAgent};
 
 /// Between the model and the tier in a version's id. It names the request field it stands for.
 const MARK: &str = "?service_tier=";
@@ -100,7 +101,8 @@ pub fn shown_model(id: &str) -> Cow<'_, str> {
 impl Endpoint {
     /// The faster versions of `model`, one of the endpoint's.
     pub fn versions_of(&self, model: &str) -> Vec<ModelVersion> {
-        let tiers = self.speed_tiers.get(model).filter(|_| self.chatgpt).map_or(&[][..], Vec::as_slice);
+        let tiers = self.speed_tiers.as_ref().filter(|_| self.chatgpt).and_then(|tiers| tiers.get(model));
+        let tiers = tiers.map_or(&[][..], Vec::as_slice);
         tiers
             .iter()
             .map(|tier| {
@@ -132,22 +134,35 @@ impl Endpoint {
         split_version(id).filter(|_| self.chatgpt).map_or(id, |(model, _)| model)
     }
 
-    pub(super) fn read_speed_tiers(value: &Value) -> SpeedTiers {
-        let models = value.as_object().into_iter().flatten();
-        models.map(|(model, tiers)| (model.clone(), SpeedTier::read(tiers))).filter(|(_, t)| !t.is_empty()).collect()
+    /// `None` for a file that does not say.
+    pub(super) fn read_speed_tiers(value: &Value) -> Option<SpeedTiers> {
+        let models = value.as_object()?.iter().map(|(model, tiers)| (model.clone(), SpeedTier::read(tiers)));
+        Some(models.filter(|(_, tiers)| !tiers.is_empty()).collect())
     }
 
-    /// `None` when there are none, so the file of anyone without them stays as it was.
+    /// `None` where no list was read, so the file of anyone without a sign-in stays as it was.
     pub(super) fn speed_tiers_json(&self) -> Option<Value> {
         let row = |tier: &SpeedTier| json!({"id": tier.id, "note": tier.note});
-        let models = self.speed_tiers.iter().map(|(model, tiers)| (model.clone(), tiers.iter().map(row).collect()));
-        (!self.speed_tiers.is_empty()).then(|| Value::Object(models.collect()))
+        let models = self.speed_tiers.as_ref()?.iter();
+        Some(Value::Object(models.map(|(model, tiers)| (model.clone(), tiers.iter().map(row).collect())).collect()))
+    }
+}
+
+impl NativeAgent {
+    /// These settings come from a file; `known` are the ones this window had. Where an older Switch
+    /// saved the file, it says nothing of an endpoint's tiers, and what is known of them stays.
+    pub fn keep_speed_tiers(&mut self, known: &NativeAgent) {
+        for endpoint in self.endpoints.iter_mut().filter(|e| e.chatgpt && e.speed_tiers.is_none()) {
+            if let Some(same) = known.endpoints.iter().find(|e| e.fits(endpoint)) {
+                endpoint.speed_tiers.clone_from(&same.speed_tiers);
+            }
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{NativeAgent, NativeModel};
+    use super::super::NativeModel;
     use super::*;
 
     fn plan(models: &[&str]) -> Endpoint {
@@ -161,7 +176,7 @@ mod tests {
             format: super::super::NativeFormat::Responses,
             chatgpt: true,
             models: models.iter().map(|id| NativeModel { id: (*id).into(), ..Default::default() }).collect(),
-            speed_tiers: [("gpt-6.2-sol".to_owned(), SpeedTier::read(&tiers))].into(),
+            speed_tiers: Some([("gpt-6.2-sol".to_owned(), SpeedTier::read(&tiers))].into()),
             ..Default::default()
         }
     }
@@ -224,10 +239,10 @@ mod tests {
         assert!(read.endpoints[0].versions().is_empty());
         for odd in [json!(3), json!([]), json!({"gpt-6.2-sol": 3}), json!({"gpt-6.2-sol": [null]})] {
             old["endpoints"][0]["speedTiers"] = odd;
-            assert!(NativeAgent::read(&old).endpoints[0].speed_tiers.is_empty());
+            assert!(NativeAgent::read(&old).endpoints[0].versions().is_empty());
         }
 
-        e.speed_tiers.clear();
+        e.speed_tiers = None;
         let plain = NativeAgent { endpoints: vec![e], ..Default::default() }.json();
         assert!(plain["endpoints"][0].get("speedTiers").is_none());
     }

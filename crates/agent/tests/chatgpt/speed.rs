@@ -32,7 +32,7 @@ fn endpoint(models: &[&str], tiers: SpeedTiers) -> Endpoint {
         format: NativeFormat::Responses,
         chatgpt: true,
         models: models.iter().map(|id| NativeModel { id: (*id).into(), ..Default::default() }).collect(),
-        speed_tiers: tiers,
+        speed_tiers: Some(tiers),
         ..Default::default()
     }
 }
