@@ -10,6 +10,7 @@ enum Act {
     Save,
     Latest,
     Restore,
+    Discard,
     Reject,
     Send,
     Back,
@@ -54,18 +55,33 @@ impl Card {
     fn load(&mut self, revision: u64, text: &str) {
         self.revision = Some(revision);
         self.original = text.into();
-        self.doc = editor(text);
+        self.doc = editor(text).read_only(self.draft.is_some());
         self.accepting = false;
         self.rejecting = false;
         self.held = None;
         self.focused = false;
     }
-    pub(super) fn sync(&mut self, status: &Status) {
+    fn mask(field: &mut TextArea, port: &dyn Port) {
+        if !field.is_empty() {
+            let text = port.mask_plan_text(field.text());
+            if text != field.text() {
+                // Wipe undo too, so the old secret cannot be restored.
+                *field = editor(&text).read_only(field.is_read_only());
+            }
+        }
+    }
+    pub(super) fn sync(&mut self, status: &Status, port: &dyn Port) {
         let Some(plan) = &status.native_plan else {
             self.hide();
             return;
         };
-        if self.revision != Some(plan.revision) {
+        Self::mask(&mut self.doc, port);
+        Self::mask(&mut self.reason, port);
+        if let Some(draft) = &mut self.draft {
+            Self::mask(draft, port);
+        }
+        self.original = port.mask_plan_text(&self.original);
+        if self.revision != Some(plan.revision) || (!self.dirty() && self.original != plan.text) {
             self.held = None;
             self.accepting = false;
             if !self.dirty() || self.doc.text() == plan.text {
@@ -110,7 +126,7 @@ impl Card {
             return vec![(Act::Save, "Save plan")];
         }
         if self.draft.is_some() {
-            return vec![(Act::Restore, "Restore my draft")];
+            return vec![(Act::Restore, "Restore my draft"), (Act::Discard, "Discard draft")];
         }
         if plan.text.trim().is_empty() || !idle {
             return vec![];
@@ -129,6 +145,8 @@ impl Card {
         let Some(plan) = &status.native_plan else { return String::new() };
         if self.revision != Some(plan.revision) {
             "Plan changed · Your draft is here".into()
+        } else if self.draft.is_some() {
+            "Latest plan · Read only".into()
         } else if self.rejecting {
             "Tell the agent what to change".into()
         } else if self.dirty() {
@@ -225,6 +243,10 @@ impl Card {
                     self.doc = draft;
                 }
             }
+            Act::Discard => {
+                self.draft = None;
+                self.doc.set_read_only(false);
+            }
             Act::Back => {
                 self.accepting = false;
                 self.rejecting = false;
@@ -314,6 +336,9 @@ impl OpenCodePane {
             b.hide();
             return main;
         };
+        if b.focused {
+            Card::mask(b.field_mut(), self.port.as_ref());
+        }
         let (x, w) = Composer::column_box(main, self.ui.column_for(main.x, main.w));
         let h = if b.folded { 34. } else { (main.h * 0.36).clamp(132., 340.) };
         let frame = Rect::new(x, main.y + 4., w, h);
