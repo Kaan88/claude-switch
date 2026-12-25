@@ -3,8 +3,8 @@
 ## Unreleased
 
 - In native chats, subagents, worker jobs and workflows in **Agents** open in place with their facts, latest text and buttons. **Stop…** is inside the box and asks first. A subagent has a details page with its usage and result.
-- Send a message to a running worker job from its page. Switch says whether the job’s bridge took it and keeps the draft if not.
-- **Other jobs** is now only in the main menu, under **Agents › Other jobs**.
+- Send a message to a running worker job from its page. Switch says when it was not sent and when the worker may have got it without confirming, and keeps the draft in both cases.
+- **Other jobs** is now only in the main menu, under **Agents › Other jobs**. Ending a worker job is called **Stop** everywhere.
 - A compaction summary in a chat is one closed line again. Click it to read the whole summary. Search in the chat finds text inside it and opens it at the match, and right-click copies it.
 - Opening a line at the end of a chat no longer scrolls it away. The chat goes back to the end when you send a message.
 - A copy of a native session keeps what the original spent.

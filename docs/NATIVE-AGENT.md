@@ -287,11 +287,13 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
 - **A subagent’s page** (**Details** or **Full result**) has the same layout as a worker job’s: facts,
   usage and result, with **Open transcript**, **Message** and **Stop agent…**. Usage covers the calls
   since its latest start in this window. A subagent from an earlier opening of the chat shows none.
+  While it runs, the page shows the end of its latest text.
 - **Message a worker job.** A running job’s page has a message box when its bridge accepts messages.
-  The text goes through the job’s own bridge, whichever chat started it. Switch says whether it was
-  sent, refused or not confirmed, and keeps the draft unless it was sent. A queued job, and a job
-  whose bridge does not offer it, has no box.
-- **Other jobs.** Choose **Agents › Other jobs** in the main menu to see and cancel jobs without a row in
+  The text goes through the job’s own bridge, whichever chat started it. Switch says **Sent**, **Not
+  sent** (it did not reach the worker; **Retry** is safe) or **Not confirmed** (the worker may have got
+  it, so check its output before you send it again), and keeps the draft unless it was sent. A
+  queued job, and a job whose bridge does not offer it, has no box.
+- **Other jobs.** Choose **Agents › Other jobs** in the main menu to see and stop jobs without a row in
   the chat, such as those of a closed or deleted one. The side panel has no button for it.
 - **Links and running work.** Paths in answers, sent messages and tool rows are links by the rules
   of Claude Code chats (`docs/DESIGN.md`), relative ones from the tab's folder. A thread of the

@@ -148,7 +148,7 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
 - **Agents boxes in native chats** (owner, 2026-12-25; `feat/agent-box-parity`). Subagents, worker jobs and workflows open in
   place like the boxes in Claude chats, with Stop… and its question inside the box. A subagent has a page like a worker job's.
   A running worker job can be messaged through its bridge (`bridge::message`). The Other jobs button is gone from the side
-  panels; the page stays in the main menu. Checked by unit tests and offscreen frames in both themes and a narrow window, and
+  panels; the page stays in the main menu. The findings of an independent review are fixed. Checked by unit tests and offscreen frames in both themes and a narrow window, and
   the message against a stand-in for the bridge. Not tried: a message to a real job, and the boxes in the running app.
 - Fast versions of the GPT models, for chats and subagents with the ChatGPT sign-in (owner, 2026-12-25). Offered where the sign-in's
   list names them, sent as the real model with the list's tier, and shown on the subagent's card, also after a restart. Fakes cover

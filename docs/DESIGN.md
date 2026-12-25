@@ -534,17 +534,23 @@ the jobs without a row in the chat; the side panels have no button for it (owner
 A native subagent has its page here too (`worker_details/agent_view.rs`): the same facts, buttons and
 usage table, from what the chat knows of it. Its usage is the sum of its own model calls since its latest
 start in this window (`subagents::ChildWork`), with a cost only when every call has a price. Nothing is
-read from disk for it, and there are no session or branch columns.
+read from disk for it, and there are no session or branch columns. While it runs the page shows the end of its
+latest text (1,200 characters), with "…" where it is cut; the transcript has all of it. The text reaches the
+window at most four times a second, and its last piece always does (`subagents/live.rs`).
 
 **A message to a running job** (`bridge::message`, `worker_details/message.rs`) takes the route one bridge
 instance uses to reach a job of another. Switch writes `<job>.<uuid>.message` in the job's state folder with
 `{instance, deadline, text}`. The instance that runs the job looks for such files every second, hands
-the text to its worker and replaces the file with `{reply: [text, refused?]}`. Switch waits up to 15 seconds
+the text to its worker and replaces the file with `{reply: [text, error?]}`. Switch waits up to 15 seconds
 on a worker thread and removes the file. Only a job whose state says `messageRelay: true`, names its
 instance and is not `standalone` gets a message box. The folder is checked again before the write, as for
-Cancel. A refusal, an ended job and no answer in time are said apart and keep the draft; no answer does
-not say that the message was lost. This is the bridge's own protocol, not a published one: if the
-bridge changes it, messages end as not confirmed.
+Stop. The bridge sets its error flag also when a worker did not confirm in time, so the flag alone does
+not mean that nothing arrived. Only the answers it gives before the text goes to the worker (the list
+`BEFORE`, checked in the JavaScript and the Rust bridge) are **Not sent** with **Retry**. Every other error,
+an ended job and no answer in time are **Not confirmed**: the line says that the worker may have got it, and the
+button stays **Send**. Both keep the draft. After a sent one, what was typed meanwhile stays without the
+text that went out, in a field of its own, so an undo does not bring it back. This is the bridge's own
+protocol, not a published one: if the bridge changes it, messages end as not confirmed.
 
 The bridge's server instances share a state folder, `%TEMP%\claude-workers` (Node's `os.tmpdir()`:
 `TEMP`, then `TMP`), unless the MCP entry that starts one sets `WORKERS_STATE_DIR` in its
@@ -563,10 +569,10 @@ folder on a local drive (`bridge::folders::local_dir`: `C:\…`, never `\\host\s
 `${NAME}` in it are expanded from Switch's environment (one that is not set drops the folder). The
 configs are looked at at most once a second, read again only when a file's size or time changed
 (read and parsed outside the shared lock; JSONC only for OpenCode's), and only read; a config that
-exists but does not parse keeps its last folders. Cancel acts only in a folder that passed these
+exists but does not parse keeps its last folders. Stop acts only in a folder that passed these
 rules and is still named. Native project servers approved in the active session can supply local state
 folders too. The link to a job never grants access to a folder. Switch checks the folder again
-before Cancel and uses the bridge's process and owner checks. A job is identified by folder
+before Stop and uses the bridge's process and owner checks. A job is identified by folder
 and id. A link with only an id cannot select between two matching jobs.
 
 - **The jobs.** Each job is `<id>.json` (`job_<base36>_<n>[-label]`, the bridge's own name check),
@@ -674,7 +680,7 @@ and id. A link with only an id cannot select between two matching jobs.
   With no reading, an optional estimate lasts until the page is reopened. At 60%, 80% and 95% used,
   the suggestions are to finish open work, run one job at a time or hold new jobs. These are local
   guidelines. The suggestions never request a reading, contact a server, launch a worker or switch accounts.
-- **Cancel** (after a confirm whose Enter is Cancel): carries the confirmed job id, `owner` pid,
+- **Stop…** (after a confirm whose Enter is Cancel): carries the confirmed job id, `owner` pid,
   `childPid` and worker process start time through the confirmation dialog; reads the job's file
   again (bounded, single non-link regular-file handle, as for scans and log reads), and refuses
   plainly unless it says running and still names that same owner, worker pid and start time (asking
@@ -1146,10 +1152,13 @@ come from `agent_card::facts`, which leaves out what is not known. The open head
 since the facts repeat the rest. Which boxes are open is kept by ID, so a new state or order does not
 close one. Every button carries the ID and the start (for a job, the process) it was drawn for, and both
 are looked up again on the click. Stop… is replaced by Cancel at the same place, with Stop agent or
-End job after it, so a double click takes the question back. The place of a button is also below the
-closed card's height: a double click on a closed card presses none. Rows and heights are made again only
-when the list, a box, or the width with a box open changes. Texts from a job's file are masked with the
-session's keys when they arrive, not while drawing.
+Stop job after it, so a double click takes the question back. An opened box low in the list scrolls up, so its
+buttons can come under the pointer: the second press of the double click that opened a box presses nothing
+but its head. Rows and heights are made again only when the list, the shown conversation, an open box, or the
+width with a box open changes: what a subagent does counts only while its box is open, and never makes the
+conversation's rows again (`Child::drawn_alike`). Texts from a job's file are masked with the session's keys
+when they arrive, not while drawing. **Show call** goes to the newest call with the ID that is not younger
+than the subagent, since some providers use an ID again.
 
 **Subagent states.** Every place agents show (Details › Background, the header of a subagent's
 conversation, the Agents page) says one of running, waiting, finished or stopped (the word "Interrupted"
