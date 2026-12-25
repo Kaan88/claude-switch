@@ -621,11 +621,6 @@ fn handovers(st: &AppState) -> Vec<Row> {
         "The dialog also offers each project's own agents."
     };
     let model_ids = model_options(st);
-    let models: Vec<&str> = if model_ids.is_empty() {
-        vec!["Chosen at the first handover"]
-    } else {
-        model_ids.iter().map(String::as_str).collect()
-    };
     let model_value = model_ids.iter().position(|m| *m == st.config.compact.model).unwrap_or(0);
     let points = auto_points(st);
     let point_labels: Vec<String> = points.iter().map(|p| point_text(*p)).collect();
@@ -677,7 +672,20 @@ fn handovers(st: &AppState) -> Vec<Row> {
     });
     // Claude first; the OpenCode models after it (choosing one is a yes to OpenCode).
     let mut writer_labels = vec![claude_switch_core::helpers::CLAUDE_LABEL];
-    writer_labels.extend(if model_ids.is_empty() { Vec::new() } else { models.clone() });
+    let writer_names: Vec<_> = model_ids
+        .iter()
+        .map(|id| {
+            let label = crate::compact_dialog::writer_label(id);
+            if let Some((endpoint, model)) = crate::compact_dialog::native_writer(id)
+                && !crate::native_chat_tab::available_endpoints(&st.config.native_agent.endpoints)
+                    .any(|e| e.name == endpoint && e.models.iter().any(|m| m.id == model))
+            {
+                return std::borrow::Cow::Owned(format!("{label} (unavailable)"));
+            }
+            label
+        })
+        .collect();
+    writer_labels.extend(writer_names.iter().map(|label| &**label));
     let writer_value = if st.config.helpers.handover { model_value + 1 } else { 0 };
     let writer_value = writer_value.min(writer_labels.len() - 1);
     let writer_help = match (st.config.helpers.handover, st.config.helpers.why_claude(&st.config.compact)) {
@@ -788,6 +796,17 @@ fn notifications(st: &AppState) -> Vec<Row> {
         Row::toggle(SET_CLOSE_TO_TRAY, "Close to tray", st.config.notifications.close_to_tray)
             .help("Requires the tray icon. Use Quit from its menu to exit."),
     ]
+}
+
+/// A credential check can change which endpoints are available while the menu
+/// is open. Only interpret the clicked index against the options we displayed.
+fn choices_changed(st: &AppState, id: u32, current: &[String]) -> bool {
+    let Some(Dialog::Settings(page)) = &st.dialog else { return false };
+    !page
+        .form
+        .rows()
+        .iter()
+        .any(|row| matches!(row, Row::Choice { id: row_id, options, .. } if *row_id == id && options == current))
 }
 
 /// What a settings form's event gave.

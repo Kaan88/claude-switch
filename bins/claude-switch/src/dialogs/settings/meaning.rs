@@ -20,15 +20,21 @@ fn engines(st: &AppState) -> Vec<Engine> {
     std::iter::once(Engine::Claude).chain(models.into_iter().map(Engine::OpenCode)).chain(native).collect()
 }
 
-pub(super) fn rows(st: &AppState) -> Vec<Row> {
+fn model_choices(st: &AppState, engines: &[Engine]) -> (Vec<String>, usize) {
     let prefs = &st.config.meaning;
-    let engines = engines(st);
     let worker = &claude_switch_core::naming::worker_account(&st.config).name;
     let mut labels: Vec<String> = engines.iter().map(|e| e.label(worker)).collect();
     let value = engines.iter().position(|e| *e == prefs.engine).unwrap_or_else(|| {
         labels.push(format!("{} (unavailable)", prefs.engine.label(worker)));
         labels.len() - 1
     });
+    (labels, value)
+}
+
+pub(super) fn rows(st: &AppState) -> Vec<Row> {
+    let prefs = &st.config.meaning;
+    let engines = engines(st);
+    let (labels, value) = model_choices(st, &engines);
     let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
     let kept = st.meaning.cache.digests.values().filter(|d| !d.is_marker()).count();
     let listing = if st.meaning.listing_models() { "Listing…" } else { "List models" };
@@ -65,7 +71,12 @@ pub(super) fn outcome(st: &mut AppState, o: &Outcome) -> bool {
             refresh(st);
         }
         Outcome::Changed { id: SET_MEANING_MODEL, value: Value::Choice(i) } if !st.config_damaged => {
-            let Some(engine) = engines(st).into_iter().nth(*i) else { return true };
+            let models = engines(st);
+            if choices_changed(st, SET_MEANING_MODEL, &model_choices(st, &models).0) {
+                refresh(st);
+                return true;
+            }
+            let Some(engine) = models.into_iter().nth(*i) else { return true };
             // Choosing an OpenCode model here is the user's own yes to OpenCode for it (tested
             // first); choosing Claude takes that back.
             st.config.helpers.names = matches!(engine, Engine::OpenCode(_));
