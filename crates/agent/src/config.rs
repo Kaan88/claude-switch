@@ -140,6 +140,9 @@ pub(crate) trait Gate: Send + Sync {
     /// Before a call of the conversation. `parts`: the request it sends, the conversation so far
     /// included, from which the call is sized if it gives no counts.
     fn call(&self, counted: u32, parts: &dyn Fn() -> Parts) -> Result<(), String>;
+    /// The call last let through came to no answer at all: the endpoint refused its request, or
+    /// could not be reached. Nothing was paid for it, so it is not one of the calls to count.
+    fn refused(&self);
     /// Before a call beside the conversation: a request of its summary writer.
     fn aside(&self, counted: u32) -> Result<(), String>;
     /// Such a request ended and gave no token counts. `sent`: its size in tokens.

@@ -1766,6 +1766,50 @@ fn the_last_call_of_an_agent_that_is_stopped_counts_too() {
 }
 
 #[test]
+fn a_request_the_endpoint_refused_is_not_counted() {
+    // An endpoint that counts nothing. It refuses the agent's first request: nobody paid for
+    // anything, so the run failed and counted nothing by size.
+    let dir = scratch("refused-first");
+    let plan = json!({"steps": [{"id": "look", "agent": {"prompt": "Look around."}}]});
+    let refuses = model(vec![workflow("w1", json!({"plan": plan})), say("It failed.")], |_| {
+        refused(429, "rate_limit_error", "no more runs today")
+    });
+    let (s, wake) = open(&refuses, &dir, |_| {});
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    let flow = s.workflows().remove(0);
+    assert!(is_error && !text.contains("counted by size"), "{text}");
+    assert_eq!((flow.state, flow.spent), (FlowState::Failed, 0), "{text}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // It refuses the second request, the one that carries a file of about 4,000 tokens. The call
+    // before it was answered without counts and is taken for its size all the same.
+    let dir = scratch("refused-second");
+    std::fs::write(dir.join("big.txt"), format!("{}\n", heavy(100)).repeat(40)).unwrap();
+    let plan = json!({"steps": [{"id": "look", "agent": {"prompt": "Look around.", "tools": ["Read"]}}]});
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("It failed.")], |body| {
+        if asked(body).contains("tool_result") {
+            refused(429, "rate_limit_error", "no more runs today")
+        } else {
+            fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path": "big.txt"}))], Tokens::default())
+        }
+    });
+    let (s, wake) = open(&model, &dir, |_| {});
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, _) = result_of(&events, "w1");
+    let sent = heavy_in(&requests(&model).1[1]);
+    assert!(sent >= 3_000, "the file went out with the refused request: {sent}");
+    let flow = s.workflows().remove(0);
+    assert_eq!(flow.state, FlowState::Failed, "{text}");
+    assert!((700..sent).contains(&flow.spent), "{} tokens counted, {sent} were refused", flow.spent);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn undoing_the_turn_a_run_went_on_in_ends_what_its_finished_agents_left_running() {
     let dir = scratch("undo-finished");
     let command = if cfg!(windows) {

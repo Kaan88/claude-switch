@@ -251,6 +251,8 @@ struct Made {
     calls: Vec<u64>,
     /// The request of the newest of them, part by part.
     last: Parts,
+    /// The request before that one: the newest again if the newest is refused.
+    before: Parts,
     /// The requests of its summary writer that gave no counts, each by its size in tokens.
     aside: Vec<u64>,
     /// Why it was let make no more.
@@ -282,11 +284,20 @@ impl crate::config::Gate for LeanCalls {
             let parts = parts();
             let new = fresh(&made.last, &parts);
             made.calls.push(new);
-            made.last = parts;
+            made.before = std::mem::replace(&mut made.last, parts);
             return Ok(());
         };
         made.barred = Some(why.clone());
         Err(why)
+    }
+
+    fn refused(&self) {
+        let mut made = self.made.lock().unwrap();
+        // The endpoint has nothing of that request in its cache either: the next one is measured
+        // against the one before it.
+        if made.calls.pop().is_some() {
+            made.last = std::mem::take(&mut made.before);
+        }
     }
 
     fn aside(&self, counted: u32) -> Result<(), String> {
@@ -1656,5 +1667,22 @@ mod tests {
         let why = calls.call(2, &|| summed.clone()).unwrap_err();
         assert_eq!(*told.lock().unwrap(), [13_500, 4_400]);
         assert!(why.contains("3 model calls") && calls.barred().is_some(), "{why}");
+
+        // A call whose request was refused is none of them, and what it would have sent is new
+        // again for the call after it.
+        let calls = LeanCalls { max: 5, goes_on: Arc::new(|_: &[u64]| true), made: Mutex::default() };
+        calls.call(0, &|| first.clone()).unwrap();
+        calls.call(0, &|| second.clone()).unwrap();
+        calls.refused();
+        assert_eq!(calls.made.lock().unwrap().uncounted(0), [12_900]);
+        calls.call(0, &|| third.clone()).unwrap();
+        assert_eq!(calls.made.lock().unwrap().uncounted(0), [12_900, 2_380]);
+        // The first of all, refused: nothing was sent that counts.
+        let calls = LeanCalls { max: 5, goes_on: Arc::new(|_: &[u64]| true), made: Mutex::default() };
+        calls.call(0, &|| first.clone()).unwrap();
+        calls.refused();
+        assert!(calls.made.lock().unwrap().uncounted(0).is_empty());
+        calls.call(0, &|| first.clone()).unwrap();
+        assert_eq!(calls.made.lock().unwrap().uncounted(0), [12_900]);
     }
 }

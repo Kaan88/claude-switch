@@ -201,8 +201,12 @@ of a file unless the step says otherwise.
   whole, instructions and tools included, and so does the first after a summary or after anything
   else that changes the start of its request; a message replaced further on counts from there.
   The call is counted before the agent's next call is admitted and when the agent ends, also one
-  that was stopped, failed or was cut off by the run's end. Counts that come later as one sum for
-  several calls take the place of those estimates. So the limit also acts on an endpoint that
+  that was stopped, was cut off by the run's end, or whose answer broke off after it had begun.
+  A request that came to no answer at all is not counted, since nothing was paid for it: one the
+  endpoint refused (the key, a rate or usage limit, a busy service, a conversation too long) or
+  could not be reached for; the same holds for a summary request. The agent's calls before it
+  still count. Counts that come later as one sum for several calls take the place of those
+  estimates. So the limit also acts on an endpoint that
   counts nothing, or counts only with the last answer, and a long agent there costs about what it
   would with counts; the result says how much of the limit was counted this way.
 - What this assumes: that the endpoint caches what it was sent and still has it at the agent's

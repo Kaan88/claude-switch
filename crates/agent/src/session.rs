@@ -968,6 +968,14 @@ impl Budget {
         Ok(())
     }
 
+    /// The call just made came to no answer at all: its request was refused, or the endpoint was
+    /// not reached. A workflow's run does not count it.
+    pub(crate) fn refused(&self) {
+        if let Some(gate) = &self.gate {
+            gate.0.refused();
+        }
+    }
+
     /// Before a request of the summary writer. A workflow's agent asks its run first, as before a
     /// call of its own: a summary is a model call too, and a run at its limit makes none.
     pub(crate) fn summary_call(&self) -> Result<(), String> {
@@ -4946,6 +4954,10 @@ impl Inner {
                 overflow_recoveries: Default::default(),
                 effective_window: self.effective_window.clone(),
             })),
+            // A workflow's agent: its run hears of a request that came to no answer.
+            _ if self.config.call_gate.is_some() => {
+                Step::Inference(Arc::new(crate::machine::Counted { runner, budget: budget.clone() }))
+            }
             _ => Step::Inference(Arc::new(runner)),
         };
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());

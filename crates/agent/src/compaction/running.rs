@@ -513,6 +513,11 @@ impl Inference<Loaded, Effect> for Running {
                 Effect::Usage(u) => Some(u.clone()),
                 _ => None,
             });
+            // A request that came to no answer at all: nothing was paid for it, and a workflow's
+            // run does not count it.
+            if crate::machine::unanswered(&step.effects) {
+                self.budget.refused();
+            }
             // Measure the first input against the point that triggered this summary.
             let limit = self.check_point.swap(0, Ordering::AcqRel);
             if limit > 0 {
