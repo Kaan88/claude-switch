@@ -215,6 +215,20 @@ mod tests {
     }
 
     #[test]
+    fn search_does_not_read_claude_settings_as_the_query_changes() {
+        use super::super::super::claude_code;
+        let st = AppState::new(Source::Demo, Some(true), Default::default());
+        let mut search = Search::default();
+        let before = claude_code::reads();
+        for query in ["claude", "claude model"] {
+            search.field.set_text(query);
+            search.update(&st);
+            assert!(!search.targets.is_empty());
+        }
+        assert_eq!(claude_code::reads(), before);
+    }
+
+    #[test]
     fn double_click_on_an_expanding_group_does_not_open_the_row_underneath() {
         use crate::dialogs::settings::{CHAT, page_index};
         let st = AppState::new(Source::Demo, Some(true), Default::default());
