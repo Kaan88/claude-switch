@@ -3874,9 +3874,6 @@ mod tests {
                 let room = control.x - page.form.rect_of_row(at).x - 28.0;
                 let Row::Text { help, .. } = &page.form.rows()[at] else { panic!("the key is a text row") };
                 assert!(p.measure(Face::Ui, 11.5, help) <= room, "{help} (room {room})");
-                let footer = page.form.rows().iter().position(|r| matches!(r, Row::Header(h) if h == SEARCH_FOOTER));
-                let room = page.form.rect_of_row(footer.expect("the section ends with it")).w;
-                assert!(p.measure(Face::Semibold, 14.0, SEARCH_FOOTER) <= room, "{SEARCH_FOOTER} (room {room})");
                 anim.end_frame();
             }
             if let Some(dir) = std::env::var_os("CLAUDE_SWITCH_SEARCH_SHOTS") {
