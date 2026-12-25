@@ -945,8 +945,13 @@ fn a_run_cut_off_goes_on_in_the_next_session_without_asking_finished_agents_agai
         assert!(!again.has_active_children(), "{how}: nothing runs by itself after a restart");
         let kept: Vec<_> = flow.phases[1][0].agents.iter().map(|a| (a.kept, a.state)).collect();
         assert_eq!(kept, [(true, StepState::Done)], "{how}: the reply it had is in its file");
-        // And what its limits had counted: the agent that was cut off had started.
-        assert_eq!((flow.counted_agents, flow.spent), (2, 1_700), "{how}");
+        // And what its limits had counted: the agent that was cut off had started. Where the
+        // session closed, that agent ended with its request out and no counts for it: the request
+        // is taken for its size and a reply. A crash leaves the file as it was before that.
+        assert_eq!(flow.counted_agents, 2, "{how}");
+        let cut_off = flow.spent.saturating_sub(1_700);
+        let taken = if how == "crash" { 0..1 } else { 700..1_500 };
+        assert!(flow.spent >= 1_700 && taken.contains(&cut_off), "{how}: {} tokens counted", flow.spent);
         again.resume_workflow(&id).unwrap();
         until(&again, &wake, "done", |_, s| s.workflows()[0].state == FlowState::Done && !s.is_running());
         assert_eq!((asked_about(&model, "Check one"), asked_about(&model, "Check two")), (1, 2), "{how}");
@@ -1720,6 +1725,42 @@ fn an_agents_summary_without_counts_is_taken_for_its_size() {
     assert!(sent >= 36_000, "the prompt went out twice: {sent}");
     assert!(flow.spent >= sent, "{} tokens counted of {sent} sent", flow.spent);
     s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_last_call_of_an_agent_that_is_stopped_counts_too() {
+    let dir = scratch("no-counts-cut");
+    // A file of about 4,000 tokens.
+    std::fs::write(dir.join("big.txt"), format!("{}\n", heavy(100)).repeat(40)).unwrap();
+    let plan = json!({"steps": [
+        {"id": "look", "agent": {"prompt": "Look around.", "tools": ["Read"], "max_calls": 5}}
+    ]});
+    // An endpoint that counts nothing. The agent's second call, which carries the file, never
+    // comes to an answer.
+    let (open_gate, gate) = gate();
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("It runs."), say("Done.")], move |body| {
+        if asked(body).contains("tool_result") {
+            held(&gate, say("never read"))
+        } else {
+            fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path": "big.txt"}))], Tokens::default())
+        }
+    });
+    let (s, wake) = open(&model, &dir, no_wait);
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    until(&s, &wake, "the second call is out", |_, _| requests(&model).1.len() == 2);
+    let id = s.workflows()[0].id.clone();
+    assert!(s.stop_workflow(&id));
+    until(&s, &wake, "stopped", |_, s| s.workflows()[0].state == FlowState::Stopped && !s.has_active_children());
+    // The first call was counted when the second was let through. The second was sent too, and
+    // nothing asks for a third: it counts when the agent ends.
+    let sent = heavy_in(&requests(&model).1[1]);
+    assert!(sent >= 3_000, "the file went out with the second call: {sent}");
+    let flow = s.workflows().remove(0);
+    assert!(flow.spent >= sent, "{} tokens counted of {sent} sent", flow.spent);
+    drop(open_gate);
     drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }

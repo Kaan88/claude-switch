@@ -1828,11 +1828,13 @@ impl Workflows {
             goes_on: {
                 let (this, flow, key) = (Arc::downgrade(self), flow.clone(), key.to_owned());
                 Arc::new(move |uncounted: &[u64]| {
+                    // Its calls so far that gave no counts are counted now, before the next is
+                    // sent: also in a run that has ended, which they were sent in all the same.
+                    let over = flow.guess(&key, uncounted);
                     if flow.halted().is_some() {
                         return false;
                     }
-                    // Its calls so far that gave no counts are counted now, before the next is sent.
-                    if !flow.guess(&key, uncounted) {
+                    if !over {
                         return true;
                     }
                     if let Some(this) = this.upgrade() {
@@ -1897,12 +1899,16 @@ impl Workflows {
             other => other,
         };
         flow.inner.lock().unwrap().active.retain(|r| !Arc::ptr_eq(r, &run));
+        // It was stopped, or its run ended under it (at a limit it is let make no further model
+        // call): by the run itself, else from outside, when the tab closes or the user stops all.
+        let cut = run.stopped() || flow.halted().is_some();
+        // Its last call too, where that gave no counts, and whether or not it came to a reply: one
+        // that was stopped or failed sent its request all the same.
+        if flow.guess(key, &run.uncounted_calls()) && flow.halted().is_none() {
+            self.halt(flow, Halt::Limit);
+        }
         match reply {
             Ok(text) => {
-                // Its last call too, where that gave no counts.
-                if flow.guess(key, &run.uncounted_calls()) && flow.halted().is_none() {
-                    self.halt(flow, Halt::Limit);
-                }
                 let out = steps::cut(text, REPLY_MAX);
                 let saved = Saved {
                     hash: asked.to_owned(),
@@ -1916,9 +1922,7 @@ impl Workflows {
                 self.changed();
                 Ok(out)
             }
-            // It was stopped, or its run ended under it (at a limit it is let make no further model
-            // call): by the run itself, else from outside, when the tab closes or the user stops all.
-            Err(_) if run.stopped() || flow.halted().is_some() => {
+            Err(_) if cut => {
                 let halt =
                     flow.halted().unwrap_or(if self.subagents.is_closing() { Halt::Closing } else { Halt::Stop });
                 self.halt(flow, halt);
