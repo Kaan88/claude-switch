@@ -1123,6 +1123,10 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             }
             st.retheme();
             st.save_config();
+            if id == SET_WORKERS {
+                // Billing and suggestions now share this page. Keep this visit's estimates.
+                refresh_helper_rows(st);
+            }
         }
         _ => {}
     }
