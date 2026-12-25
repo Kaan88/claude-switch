@@ -973,6 +973,7 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
   When permission is required, WebSearch and WebResearch have separate grants.
 - The handover writer in Settings receives assistant text, focus and tool categories. Only the
   session’s own model can also receive user text, arguments and results when it writes summaries.
+- If you enable log-only permission reviews, the selected model receives tool categories and risk flags for new permission cards.
 - Nothing else. Switch has no telemetry.
 
 ## Where things are kept
@@ -987,3 +988,19 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
 
 The optional reviewer observes permission cards after the sandbox and saved rules have been
 applied. It cannot answer a card, change a rule, or launch a tool. The setting starts off.
+
+Choose a **Permission reviewer** in Settings › Native agent to opt in on that named
+endpoint. Each new permission card, including a subagent’s, can use one paid call.
+The tab can start at most 20 reviews, with a 10-second request timeout and a 16-token
+answer limit. Stop, a changed endpoint, missing credentials or the model-call limit
+can prevent a review. A review leaves a call available for the conversation.
+
+The reviewer receives a fixed category and flags describing the tool, including whether
+it requests outside access. The flags are hints derived from at most 4,096 bytes of a
+masked command. No command text, filenames, page content or conversation is sent for
+review. A tool-free request accepts only ALLOW or DENY. No reviewer answer changes a
+permission. Only a user answer accepted for the displayed card completes a comparison.
+
+Settings shows agreements and disagreements by tool category. Up to 200 decisions,
+including those without a verdict, stay in `review-comparisons.json` in Switch’s local
+configuration folder. No command text, model reply text or API keys enter that file.

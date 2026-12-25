@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reviewed mode can now compare your permission choices with a model’s suggestions on this PC. It starts off. The optional reviews use paid calls and never decide whether a tool runs.
+
 - Native Sandbox mode protects Git metadata, worktrees and project settings. It asks before Git runs outside against new repositories and before deletes whose scope is uncertain. You can grant a build cache separately.
 - On macOS, sandboxed commands with full network access off can reach known package and Git sites and up to 64 exact hosts you add. Linux keeps the network off in that mode. Windows Sandbox mode stays locked.
 
