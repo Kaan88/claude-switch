@@ -1171,6 +1171,33 @@ mod tests {
     }
 
     #[test]
+    fn remove_chatgpt_reports_a_second_conflict_during_a_refused_save() {
+        use claude_switch_core::grouping::Mode;
+        let plan = Endpoint {
+            name: unique_name("plan"),
+            chatgpt: true,
+            base_url: claude_switch_agent::chatgpt::API.into(),
+            format: NativeFormat::Responses,
+            ..Default::default()
+        };
+        let (mut st, roots, _scratch) = real_app("remove-conflict", vec![plan]);
+        let mut other = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        other.config.sessions_mode = Mode::Topics;
+        other.config.native_agent.endpoints[0].cold_minutes = Some(45);
+        other.save_config();
+        let _threaded = ThreadedSaveGuard::enter();
+        st.config.sessions_mode = Mode::Projects;
+        st.save_config();
+        st.config.native_agent.endpoints.clear();
+        st.drain_config();
+        let info = st.info.as_ref().unwrap();
+        assert_eq!(info.title(), "The endpoint was not removed");
+        assert!(info.message().contains("sessionsMode") && info.message().contains("endpoints"));
+        assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(45));
+        assert_eq!(st.config.native_agent.endpoints, claude_switch_core::config::load(&roots).native_agent.endpoints);
+    }
+
+    #[test]
     fn stale_model_refresh_cannot_restore_a_removed_chatgpt_endpoint() {
         let server = FakeModel::start(Vec::new());
         server.set_models(200, serde_json::json!({"data": [{"id": "fresh"}]}));

@@ -205,6 +205,11 @@ impl AppState {
                     && matches!(error, claude_switch_core::Refusal::Invalid(_))
                     && file != self.config_baseline;
                 let again = self.native_model_refresh.save_ended(other_window);
+                let removal_failed = self.config_baseline.native_agent.endpoints.iter().any(|old| {
+                    !endpoints.iter().any(|e| e.name == old.name)
+                        && config.native_agent.endpoints.iter().any(|e| e.name == old.name)
+                });
+                let title = if removal_failed { "The endpoint was not removed" } else { "The settings were not saved" };
                 self.config_baseline = file;
                 self.config = config;
                 self.cc_follow_base();
@@ -213,13 +218,17 @@ impl AppState {
                 }
                 if again {
                     if let Some(error) = refused {
-                        self.error("The settings were not saved", error.to_string());
+                        self.error(title, error.to_string());
                     }
                     if edited {
                         self.save_config();
                     }
                 } else {
-                    self.error("The settings were not saved", error.to_string());
+                    let message = match refused {
+                        Some(later) => format!("{later}\n{error}"),
+                        None => error.to_string(),
+                    };
+                    self.error(title, message);
                     // Remove may already have signed out or queued key removal while the
                     // earlier save ran. Persist a removal that survived the three-way merge
                     // before exit, without repeating the refused change or looping on I/O.
