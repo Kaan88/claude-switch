@@ -945,10 +945,16 @@ impl Budget {
         Ok(())
     }
 
-    fn calling(&self, who: Caller, gate: Option<&crate::config::CallGate>) -> anyhow::Result<()> {
+    /// `size` works out what the request about to be sent takes, in tokens; asked only for a gate.
+    fn calling(
+        &self,
+        who: Caller,
+        gate: Option<&crate::config::CallGate>,
+        size: &dyn Fn() -> u64,
+    ) -> anyhow::Result<()> {
         // A workflow's agent: its own limits first, so that a call they refuse is not counted.
         if let Some(gate) = gate
-            && let Err(why) = (gate.0)(self.events.counted_calls.load(Ordering::Relaxed))
+            && let Err(why) = (gate.0)(self.events.counted_calls.load(Ordering::Relaxed), size())
         {
             self.denied.store(true, Ordering::Release);
             anyhow::bail!(why);
@@ -2592,10 +2598,11 @@ impl Session {
     }
 
     /// Stops all active subagents of this session without pausing or stopping the parent turn,
-    /// and the workflows that run with them.
+    /// and the workflows that run with them. It is the user's word and the turn goes on, so the
+    /// runs are held as by Stop on their cards: only the user lets them go on.
     pub fn stop_children(&self) {
         if let Some(w) = &self.inner.workflows {
-            w.stop_all();
+            w.stop_all(true);
         }
         if let Some(s) = &self.inner.subagents {
             s.stop_all();
@@ -3598,7 +3605,7 @@ impl Session {
         // Stop children AFTER cancelling `state.cancel` and setting `calls.stopped` so a
         // racing `Subagents::start` cannot slip in between `stop_all()` and `cancel.cancel()`.
         if let Some(w) = &self.inner.workflows {
-            w.stop_all();
+            w.stop_all(false);
         }
         if let Some(s) = &self.inner.subagents {
             s.stop_all();
@@ -4868,7 +4875,7 @@ impl Inner {
                         let budget = budget.clone();
                         let who = self.caller;
                         let gate = self.config.call_gate.clone();
-                        Box::new(move || budget.calling(who, gate.as_ref()))
+                        Box::new(move |size: &dyn Fn() -> u64| budget.calling(who, gate.as_ref(), size))
                     },
                 },
             ));

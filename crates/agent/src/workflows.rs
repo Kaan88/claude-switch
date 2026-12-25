@@ -213,9 +213,10 @@ pub struct FlowInfo {
     pub phases: Vec<Vec<StepInfo>>,
 }
 
-/// What a run is expected to start and use. Both are the least it will: a loop is counted for one
-/// round, a step that reads agents' replies is sized without them, and a step whose items are
-/// replies counts no agents.
+/// What a run is expected to start and use. Both are the least it will when it runs through: a
+/// loop is counted for one round, a step that reads agents' replies is sized without them, a step
+/// whose items are replies counts no agents, a step whose `if` or `unless` waits for a reply is
+/// not counted, and neither are the agents' replies and tool calls.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Expected {
     /// The agents the plan's steps would start with what they found.
@@ -399,12 +400,16 @@ struct Inner {
     /// What the agent steps that run now were sized at and have used of it, by step: the part
     /// not used yet is not there for a step that starts beside them.
     reserved: HashMap<String, (u64, u64)>,
-    /// The model calls, by agent, that gave no token counts and were taken for an estimate, and
-    /// the tokens of `spent` that are such estimates.
-    guesses: HashMap<String, u32>,
+    /// The model calls, by agent, that gave no token counts, each with the estimate it was taken
+    /// for (the size of its request, and a reply), and the tokens of `spent` that are such
+    /// estimates.
+    guesses: HashMap<String, Vec<u64>>,
     guessed: u64,
     /// What the run under way is sized at: agents and tokens ([`Expected`]).
     expected: Option<(u32, u64)>,
+    /// In a sizing for the card ([`Flow::least`]): the steps whose output hangs on a reply that
+    /// no agent has given yet. What they give here is at most what they will give in the run.
+    open: std::collections::HashSet<String>,
 }
 
 struct Flow {
@@ -419,6 +424,11 @@ struct Flow {
     started_ms: i64,
     /// Checks and estimates only: no agent starts and nothing is kept.
     dry: bool,
+    /// A dry run that sizes a run for its card ([`Workflows::size`]): it counts only what the run
+    /// is sure to take, so that the card's "or more" is true. A step whose running hangs on a
+    /// reply that is not there yet is not counted, whichever way its condition reads, and
+    /// neither are the allowances a limit is sized with ([`estimate`]).
+    least: bool,
     ctl: tokio::sync::watch::Sender<Ctl>,
     cancel: Mutex<CancellationToken>,
     gate: tokio::sync::Semaphore,
@@ -471,6 +481,29 @@ fn kind_word(kind: &Kind) -> &'static str {
         Kind::Agent(_) => "agent",
         Kind::Agents { .. } => "agents",
         Kind::Repeat { .. } => "repeat",
+    }
+}
+
+/// The steps whose output `step` reads: in its text or prompt, as its lines or as its list.
+fn reads(step: &Step) -> Vec<&str> {
+    fn named(text: &str) -> Vec<&str> {
+        plan::placeholders(text).into_iter().map(|(_, name)| name).filter(|name| *name != "item").collect()
+    }
+    match &step.kind {
+        Kind::Text(text) => named(text),
+        Kind::Lines { from, .. } => from.iter().map(String::as_str).collect(),
+        Kind::Read { files: Source::Step(id), .. } => vec![id],
+        Kind::Agent(spec) => named(&spec.prompt),
+        Kind::Agents { each, spec, .. } => {
+            let mut ids = named(&spec.prompt);
+            if let Source::Step(id) = each {
+                ids.push(id);
+            }
+            ids
+        }
+        // What a loop gives hangs on the steps inside it, which have not run when it starts.
+        Kind::Repeat { phases, .. } => phases.iter().flatten().map(|inside| inside.id.as_str()).collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -537,11 +570,13 @@ impl Flow {
                 guesses: HashMap::new(),
                 guessed: 0,
                 expected: None,
+                open: std::collections::HashSet::new(),
             }),
             plan,
             raw,
             started_ms: now_ms(),
             dry: false,
+            least: false,
             ctl: tokio::sync::watch::channel(Ctl { paused: false, halt: None }).0,
             cancel: Mutex::new(CancellationToken::new()),
             ended: tokio::sync::Notify::new(),
@@ -581,6 +616,30 @@ impl Flow {
 
     fn out(&self, id: &str) -> Out {
         self.inner.lock().unwrap().outs.get(id).cloned().unwrap_or_default()
+    }
+
+    /// In a sizing for the card: whether what one of the steps `ids` gives hangs on a reply that
+    /// no agent has given yet. Never in a run or in a dry run the model asked for.
+    fn hangs_on(&self, ids: &[&str]) -> bool {
+        self.least && {
+            let inner = self.inner.lock().unwrap();
+            ids.iter().any(|id| inner.open.contains(*id))
+        }
+    }
+
+    /// And `step` gives what hangs on one too, as every step inside it does.
+    fn hang(&self, step: &Step) {
+        fn ids(step: &Step, into: &mut Vec<String>) {
+            into.push(step.id.clone());
+            if let Kind::Repeat { phases, .. } = &step.kind {
+                phases.iter().flatten().for_each(|inside| ids(inside, into));
+            }
+        }
+        if self.least {
+            let mut all = Vec::new();
+            ids(step, &mut all);
+            self.inner.lock().unwrap().open.extend(all);
+        }
     }
 
     /// `text` with every `{{id}}` put in, and `{{item}}` where there is one.
@@ -634,23 +693,24 @@ impl Flow {
         }
     }
 
-    /// Takes `missing` of an agent's model calls, those that ended without token counts, for
-    /// `each` tokens: what was taken for it before is put right, up or down. Whether the run is
-    /// over its limit with that.
-    fn guess(&self, key: &str, missing: u32, each: u64) -> bool {
+    /// Takes an agent's model calls that ended without token counts for what they sent, `sent`
+    /// being the size of each one's request, and a reply each: what was taken for the agent
+    /// before is put right, up or down. Whether the run is over its limit with that.
+    fn guess(&self, key: &str, sent: &[u64]) -> bool {
         let mut inner = self.inner.lock().unwrap();
-        let had = inner.guesses.get(key).copied().unwrap_or(0);
-        if missing >= had {
-            let more = u64::from(missing - had) * each;
-            (inner.spent, inner.guessed) = (inner.spent + more, inner.guessed + more);
+        let taken: Vec<u64> = sent.iter().map(|request| request + REPLY_TOKENS).collect();
+        let now: u64 = taken.iter().sum();
+        let had: u64 = inner.guesses.get(key).map_or(0, |had| had.iter().sum());
+        if now >= had {
+            (inner.spent, inner.guessed) = (inner.spent + (now - had), inner.guessed + (now - had));
         } else {
-            let less = u64::from(had - missing) * each;
+            let less = had - now;
             (inner.spent, inner.guessed) = (inner.spent.saturating_sub(less), inner.guessed.saturating_sub(less));
         }
-        if missing == 0 {
+        if taken.is_empty() {
             inner.guesses.remove(key);
         } else {
-            inner.guesses.insert(key.to_owned(), missing);
+            inner.guesses.insert(key.to_owned(), taken);
         }
         inner.spent > self.plan.budget.tokens
     }
@@ -892,6 +952,8 @@ impl Workflows {
 
     /// The turns of `prompts` are undone: a run that one of them let go on ends with them, as
     /// what a turn started does. Its call is of an earlier turn, so the run itself stays, stopped.
+    /// Its agents of those turns end with what they left in the background, also those that had
+    /// finished and where the run itself is over: no command of an undone turn runs on.
     pub(crate) fn undone_turns(&self, prompts: &[String]) {
         let went_on: Vec<Arc<Flow>> = {
             let flows = self.flows.lock().unwrap();
@@ -904,6 +966,7 @@ impl Workflows {
         for flow in &went_on {
             self.halt(flow, Halt::Gone);
         }
+        self.subagents.discard_lean_of(prompts);
         if !went_on.is_empty() {
             self.changed();
         }
@@ -935,10 +998,22 @@ impl Workflows {
         self.changed();
     }
 
-    /// The user's Stop: every run that is under way stops, as every subagent does.
-    pub(crate) fn stop_all(&self) {
-        let running: Vec<Arc<Flow>> =
-            self.flows.lock().unwrap().iter().filter(|f| f.inner.lock().unwrap().running).cloned().collect();
+    /// Every run that is under way stops, as every subagent does: at the user's Stop of the turn,
+    /// which holds automatic work by itself until their next message, or (`held`) at the user's
+    /// stop of the subagents alone, where the turn goes on. There the runs are held as the card's
+    /// Stop holds one ([`Self::stop`]), or the model would let them go on in the same turn.
+    pub(crate) fn stop_all(&self, held: bool) {
+        let running: Vec<Arc<Flow>> = {
+            let flows = self.flows.lock().unwrap();
+            let stops = |f: &&Arc<Flow>| {
+                let mut inner = f.inner.lock().unwrap();
+                if inner.running && held {
+                    inner.held = Some(Held::Stopped);
+                }
+                inner.running
+            };
+            flows.iter().filter(stops).cloned().collect()
+        };
         for flow in &running {
             self.halt(flow, Halt::Stop);
         }
@@ -1168,10 +1243,11 @@ impl Workflows {
     /// Sizes the run of `flow` that starts, for its card: the plan runs once more beside it as a
     /// dry run does, with the replies the run has kept, so its steps without a model find and
     /// read what the real ones do and no agent starts. No model is asked, the run does not wait
-    /// for it, and what ends the run ends this too.
+    /// for it, and what ends the run ends this too. Unlike a dry run it counts only what the run
+    /// is sure to take ([`Flow::least`]): the card says "or more" of it.
     fn size(self: &Arc<Self>, flow: &Arc<Flow>) {
         let mut dry = Flow::new(flow.id.clone(), &flow.call, flow.plan.clone(), Value::Null);
-        (dry.position, dry.dry) = (flow.position, true);
+        (dry.position, dry.dry, dry.least) = (flow.position, true, true);
         let cancel = flow.cancel.lock().unwrap().clone();
         *dry.cancel.lock().unwrap() = cancel.clone();
         let run = {
@@ -1310,8 +1386,15 @@ impl Workflows {
     }
 
     async fn step(self: &Arc<Self>, flow: &Arc<Flow>, step: &Step, round: u32) -> Result<(), End> {
+        // For the card, a step whose running hangs on a reply that is not there yet is not counted,
+        // whichever way its condition reads: an `unless` would else count as running for as long
+        // as the agent it waits for has not answered.
+        let unsure = step.when.as_ref().is_some_and(|(on, _)| flow.hangs_on(&[on]));
+        if unsure {
+            flow.hang(step);
+        }
         if let Some((on, want)) = &step.when
-            && flow.out(on).is_empty() == *want
+            && (unsure || flow.out(on).is_empty() == *want)
         {
             flow.inner.lock().unwrap().outs.insert(step.id.clone(), Out::default());
             flow.step(&step.id, |s| (s.state, s.detail) = (StepState::Skipped, String::new()));
@@ -1324,9 +1407,17 @@ impl Workflows {
             s.agents.clear();
         });
         self.changed();
+        // For the card: what it reads hangs on a reply that is not there yet, so what it gives
+        // here is at most what it will give in the run.
+        let hangs = !matches!(step.kind, Kind::Repeat { .. }) && flow.hangs_on(&reads(step));
+        if hangs {
+            flow.hang(step);
+        }
         let done = match &step.kind {
             Kind::List(list) => Ok(Out { items: list.clone(), ..Out::default() }),
             Kind::Text(text) => Ok(Out::text(flow.fill(text, None))),
+            // A filter can give less for more lines (its limit takes others), so it gives nothing.
+            Kind::Lines { .. } if hangs => Ok(Out::default()),
             Kind::Lines { from, matching, not, unique, sort, limit } => {
                 let outs: Vec<Out> = from.iter().map(|id| flow.out(id)).collect();
                 let outs: Vec<&Out> = outs.iter().collect();
@@ -1367,7 +1458,7 @@ impl Workflows {
                     ))),
                 }
             }
-            Kind::Agent(spec) => self.agents(flow, step, vec![None], spec, round).await,
+            Kind::Agent(spec) => self.agents(flow, step, vec![None], spec, round, hangs).await,
             Kind::Agents { each, max, spec } => {
                 let mut items = match each {
                     Source::Step(id) => flow.out(id).items,
@@ -1376,7 +1467,8 @@ impl Workflows {
                 items.retain(|i| !i.trim().is_empty());
                 let all = items.len();
                 items.truncate(*max as usize);
-                let mut out = self.agents(flow, step, items.into_iter().map(Some).collect(), spec, round).await;
+                let items = items.into_iter().map(Some).collect();
+                let mut out = self.agents(flow, step, items, spec, round, hangs).await;
                 if let Ok(out) = &mut out
                     && all > *max as usize
                 {
@@ -1398,6 +1490,9 @@ impl Workflows {
                     if ended.is_err() || flow.out(until).is_empty() {
                         break;
                     }
+                }
+                if flow.hangs_on(&reads(step)) {
+                    flow.hang(step);
                 }
                 ended.map(|()| Out::text(format!("{rounds} of {max} rounds")))
             }
@@ -1438,6 +1533,8 @@ impl Workflows {
 
     /// One agent for each of `items` (`None`: the step's single agent), as many at once as the
     /// run and the tab allow. Their replies in the items' order; one that failed gives nothing.
+    /// `hangs`, in a sizing for the card only: what they are asked reads a reply that is not
+    /// there yet.
     async fn agents(
         self: &Arc<Self>,
         flow: &Arc<Flow>,
@@ -1445,6 +1542,7 @@ impl Workflows {
         items: Vec<Option<String>>,
         spec: &AgentSpec,
         round: u32,
+        hangs: bool,
     ) -> Result<Out, End> {
         if items.is_empty() {
             return Ok(Out::default());
@@ -1487,10 +1585,18 @@ impl Workflows {
                 .map(|(key, hash)| inner.done.get(key).is_some_and(|saved| &saved.hash == hash))
                 .collect()
         };
-        let new: Vec<usize> = tails.iter().zip(&kept).filter(|(_, kept)| !**kept).map(|(tail, _)| tail.len()).collect();
+        // For the card, an agent that has a reply and is asked again only because what it reads is
+        // not there yet may be asked the same in the run, and then starts no agent.
+        let may_keep: Vec<bool> = {
+            let inner = flow.inner.lock().unwrap();
+            keys.iter().map(|key| hangs && inner.done.contains_key(key)).collect()
+        };
+        let starts = kept.iter().zip(&may_keep).map(|(kept, may_keep)| !kept && !may_keep);
+        let new: Vec<usize> =
+            tails.iter().zip(starts).filter(|(_, starts)| *starts).map(|(tail, _)| tail.len()).collect();
         let first = kept.iter().position(|kept| !kept);
         let warm = new.len() > 1 && shared.len() >= WARM_CHARS;
-        let estimate = estimate(&system, &new, spec, warm);
+        let estimate = estimate(&system, &new, spec, warm, flow.least);
         let model = spec.model.clone().unwrap_or_else(|| "this chat's model".to_owned());
         let mut said = format!(
             "Step {}: {} agent{} on {model}, about {} tokens.",
@@ -1548,11 +1654,22 @@ impl Workflows {
         }
         self.changed();
         if flow.dry {
-            // Summed, so that the dry run can say what the whole plan is sized at.
-            let mut inner = flow.inner.lock().unwrap();
-            inner.spent += estimate;
-            inner.agents += new.len() as u32;
-            return Ok(Out { items: vec![String::new(); items.len()], labels, notes: Vec::new() });
+            // Summed, so that the dry run can say what the whole plan is sized at. A reply an
+            // earlier run left is what the run will have too; the others are not there yet.
+            let replies: Vec<String> = {
+                let mut inner = flow.inner.lock().unwrap();
+                inner.spent += estimate;
+                inner.agents += new.len() as u32;
+                let reply = |(key, kept): (&String, &bool)| {
+                    inner.done.get(key).filter(|_| *kept).map(|saved| saved.out.clone()).unwrap_or_default()
+                };
+                keys.iter().zip(&kept).map(reply).collect()
+            };
+            if kept.contains(&false) {
+                flow.hang(step);
+            }
+            let labels = if items.len() == 1 && items[0].is_none() { Vec::new() } else { labels };
+            return Ok(Out { items: replies, labels, notes: Vec::new() });
         }
         let _reserved = Reserved(flow, &step.id);
         // The others wait for the first one's first answer when there is a shared part worth it.
@@ -1648,10 +1765,9 @@ impl Workflows {
         };
         // Counted before it runs: a run that is cut off has started it all the same.
         self.save(flow);
-        // What a model call of this agent is taken for when the endpoint gives no counts for it:
-        // what it sends at the least, and a reply. Else such calls would be free, and the limit
-        // would never act.
-        let each = (system.len() + tail.len()) as u64 / 4 + spec.tools.len() as u64 * TOOL_TOKENS + REPLY_TOKENS;
+        // A model call of this agent for which the endpoint gives no counts is taken for what it
+        // sent ([`Flow::guess`]): the size of its own request, which grows with every tool call's
+        // result, and a reply. Else such calls would be free, and the limit would never act.
         let usage = {
             let (this, flow, step, key) = (Arc::downgrade(self), flow.clone(), step.to_owned(), key.to_owned());
             Arc::new(move |used: Usage| {
@@ -1659,15 +1775,16 @@ impl Workflows {
                     let mut inner = flow.inner.lock().unwrap();
                     inner.usage = inner.usage.plus(used);
                     inner.spent += counted(&used);
-                    // Counts that come as one sum for several calls stand for what those were taken for.
-                    let had = inner.guesses.get(&key).copied().unwrap_or(0);
-                    let back = had.min(used.calls.saturating_sub(1));
-                    if back > 0 {
-                        let less = u64::from(back) * each;
-                        (inner.spent, inner.guessed) =
-                            (inner.spent.saturating_sub(less), inner.guessed.saturating_sub(less));
-                        inner.guesses.insert(key.clone(), had - back);
+                    // Counts that come as one sum for several calls stand for what those were taken
+                    // for: the newest of the agent's calls that had given none.
+                    let summed = used.calls.saturating_sub(1) as usize;
+                    let mut taken = inner.guesses.remove(&key).unwrap_or_default();
+                    let less: u64 = taken.drain(taken.len().saturating_sub(summed)..).sum();
+                    if !taken.is_empty() {
+                        inner.guesses.insert(key.clone(), taken);
                     }
+                    (inner.spent, inner.guessed) =
+                        (inner.spent.saturating_sub(less), inner.guessed.saturating_sub(less));
                     if let Some((_, of_it)) = inner.reserved.get_mut(&step) {
                         *of_it += counted(&used);
                     }
@@ -1706,12 +1823,12 @@ impl Workflows {
             usage,
             goes_on: {
                 let (this, flow, key) = (Arc::downgrade(self), flow.clone(), key.to_owned());
-                Arc::new(move |uncounted| {
+                Arc::new(move |uncounted: &[u64]| {
                     if flow.halted().is_some() {
                         return false;
                     }
                     // Its calls so far that gave no counts are counted now, before the next is sent.
-                    if !flow.guess(&key, uncounted, each) {
+                    if !flow.guess(&key, uncounted) {
                         return true;
                     }
                     if let Some(this) = this.upgrade() {
@@ -1779,7 +1896,7 @@ impl Workflows {
         match reply {
             Ok(text) => {
                 // Its last call too, where that gave no counts.
-                if flow.guess(key, run.uncounted_calls(), each) && flow.halted().is_none() {
+                if flow.guess(key, &run.uncounted_calls()) && flow.halted().is_none() {
                     self.halt(flow, Halt::Limit);
                 }
                 let out = steps::cut(text, REPLY_MAX);
@@ -2168,12 +2285,18 @@ fn asked(system: &str, tail: &str, spec: &AgentSpec) -> String {
 /// What the agents of a step will cost, in the tokens the limit counts: each one's instructions
 /// and message once (the shared part once for all when the first warms the cache), a round for
 /// each tool call it may make, and its reply. `tails`: the length of each one's own message.
-fn estimate(system: &str, tails: &[usize], spec: &AgentSpec, warm: bool) -> u64 {
+///
+/// With `least` it is what they are sure to take, for the card's "or more": the rounds and the
+/// replies are allowances that an agent may stay under, so they are left out, and what the agents
+/// share is counted once, since all but the one that asks first may read it from a cache.
+fn estimate(system: &str, tails: &[usize], spec: &AgentSpec, warm: bool, least: bool) -> u64 {
     let size = |chars: usize| chars as u64 / 4;
     let tools = spec.tools.len() as u64 * TOOL_TOKENS;
     let rounds = if spec.tools.is_empty() { 0 } else { 2 * ROUND_TOKENS };
-    let own: u64 = tails.iter().map(|tail| size(*tail) + rounds + REPLY_TOKENS).sum();
-    let shared = (size(system.len()) + tools) * if warm { 1 } else { tails.len() as u64 };
+    let allowed = if least { 0 } else { rounds + REPLY_TOKENS };
+    let own: u64 = tails.iter().map(|tail| size(*tail) + allowed).sum();
+    let once = warm || least;
+    let shared = (size(system.len()) + tools) * if once { tails.len().min(1) } else { tails.len() } as u64;
     own + shared
 }
 
@@ -2315,15 +2438,19 @@ mod tests {
         let spec = AgentSpec { prompt: String::new(), model: None, effort: None, tools: Vec::new(), max_calls: 8 };
         let system = "s".repeat(40_000);
         let tails = vec![400; 4];
-        let cold = estimate(&system, &tails, &spec, false);
-        let warm = estimate(&system, &tails, &spec, true);
+        let cold = estimate(&system, &tails, &spec, false, false);
+        let warm = estimate(&system, &tails, &spec, true, false);
         assert_eq!(cold, 4 * (10_000 + 100 + REPLY_TOKENS));
         assert_eq!(warm, 10_000 + 4 * (100 + REPLY_TOKENS));
         let with_tools = AgentSpec { tools: vec!["Read".into(), "Grep".into()], ..spec };
         assert_eq!(
-            estimate("", &tails[..1], &with_tools, false),
+            estimate("", &tails[..1], &with_tools, false, false),
             100 + 2 * ROUND_TOKENS + REPLY_TOKENS + 2 * TOOL_TOKENS
         );
+        // For the card: what the agents send for sure, with no allowance for a reply or a tool
+        // call, and what they share once, whether or not the first one warms the cache.
+        assert_eq!(estimate(&system, &tails, &with_tools, false, true), 10_000 + 2 * TOOL_TOKENS + 4 * 100);
+        assert_eq!(estimate(&system, &[], &with_tools, false, true), 0);
     }
 
     #[test]

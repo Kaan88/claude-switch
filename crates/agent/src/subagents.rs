@@ -224,6 +224,9 @@ struct Child {
 struct LeanPart {
     /// The Workflow call its run began with: whoever hears what it was declined hears it of that.
     parent: String,
+    /// The level its step names, which is what its requests are given. Without one they are
+    /// built from the chat's own choice, and the child's `effort` only says what that comes to.
+    effort: Option<Effort>,
     system: String,
     tools: Vec<String>,
     usage: UsageSink,
@@ -237,21 +240,23 @@ struct LeanPart {
 struct LeanCalls {
     max: u32,
     goes_on: GoesOn,
-    /// The calls it was let make, and why it was let make no more.
-    made: Mutex<(u32, Option<String>)>,
+    /// The calls it was let make, each by the size in tokens of the request it sent, and why it
+    /// was let make no more.
+    made: Mutex<(Vec<u64>, Option<String>)>,
 }
 
 impl LeanCalls {
     /// `counted`: how many of its calls have given token counts. Every call it was let make has
-    /// ended when it asks for the next, so the others gave none.
-    fn admit(&self, counted: u32) -> Result<(), String> {
+    /// ended when it asks for the next, so the others gave none. `size`: what the request of the
+    /// call it asks for takes.
+    fn admit(&self, counted: u32, size: u64) -> Result<(), String> {
         let mut made = self.made.lock().unwrap();
-        let why = if !(self.goes_on)(made.0.saturating_sub(counted)) {
+        let why = if !(self.goes_on)(uncounted(&made.0, counted)) {
             "Its workflow ended before it was done.".to_owned()
-        } else if made.0 >= self.max {
+        } else if made.0.len() >= self.max as usize {
             format!("It was ended after {} model calls, its step's limit.", self.max)
         } else {
-            made.0 += 1;
+            made.0.push(size);
             return Ok(());
         };
         made.1 = Some(why.clone());
@@ -263,8 +268,14 @@ impl LeanCalls {
     }
 }
 
+/// Of the calls `made`, those that gave no token counts when `counted` of them did: the newest,
+/// since counts that come late are one sum for the calls before them.
+fn uncounted(made: &[u64], counted: u32) -> &[u64] {
+    &made[made.len().min(counted as usize)..]
+}
+
 type UsageSink = Arc<dyn Fn(crate::Usage) + Send + Sync>;
-type GoesOn = Arc<dyn Fn(u32) -> bool + Send + Sync>;
+type GoesOn = Arc<dyn Fn(&[u64]) -> bool + Send + Sync>;
 type MayStart = Arc<dyn Fn() -> bool + Send + Sync>;
 type HasPlace = Arc<dyn Fn() + Send + Sync>;
 
@@ -290,9 +301,10 @@ pub(crate) struct Lean {
     pub max_calls: u32,
     /// Told the counts of each model call as it ends.
     pub usage: UsageSink,
-    /// Asked before each of its model calls, with how many of its calls so far gave no token
-    /// counts. `false` once its workflow lets no agent call the model again (it reached a limit):
-    /// the call under way ends and counts, the next is not made.
+    /// Asked before each of its model calls, with its calls so far that gave no token counts:
+    /// for each the size in tokens of the request it sent, which grows with the agent's
+    /// conversation. `false` once its workflow lets no agent call the model again (it reached a
+    /// limit): the call under way ends and counts, the next is not made.
     pub goes_on: GoesOn,
     /// Asked while it waits for a place. `false` while its workflow is paused: it takes no place
     /// then, and [`Subagents::places_changed`] has it ask again.
@@ -338,10 +350,12 @@ impl LeanRun {
         self.0.stop.load(Ordering::SeqCst)
     }
 
-    /// How many of the model calls it made gave no token counts. For one that has ended.
-    pub(crate) fn uncounted_calls(&self) -> u32 {
-        let made = self.0.lean.as_ref().map_or(0, |lean| lean.calls.made.lock().unwrap().0);
-        made.saturating_sub(self.0.session.get().map_or(0, |s| s.counted_calls()))
+    /// The model calls it made that gave no token counts, each by the size in tokens of the
+    /// request it sent. For one that has ended.
+    pub(crate) fn uncounted_calls(&self) -> Vec<u64> {
+        let Some(lean) = &self.0.lean else { return Vec::new() };
+        let counted = self.0.session.get().map_or(0, |s| s.counted_calls());
+        uncounted(&lean.calls.made.lock().unwrap().0, counted).to_vec()
     }
 }
 
@@ -518,6 +532,21 @@ impl Subagents {
         }
     }
 
+    /// The level a child on `model` runs at when nothing names one for it: the chat's own choice,
+    /// else the one the model stands for.
+    fn inherited_effort(&self, model: &str) -> Option<Effort> {
+        if let Some(level) = self.config.effort {
+            Some(level)
+        } else if model == self.config.model {
+            self.config.effective_effort()
+        } else {
+            // A level in the selected model id belongs to that model, not the parent.
+            let mut selected = self.config.clone();
+            selected.model = model.to_owned();
+            selected.effective_effort()
+        }
+    }
+
     /// Starts a workflow's agent. It waits for a place like a Task's child.
     pub(crate) fn start_lean(self: &Arc<Self>, lean: Lean) -> Result<LeanRun, NoStart> {
         let mut children = self.children.lock().unwrap();
@@ -529,7 +558,10 @@ impl Subagents {
         {
             return Err(if calls.held_by_stop() { NoStart::Stopped } else { NoStart::Why(why.to_owned()) });
         }
-        let (model, effort) = self.lean_model(lean.model.as_deref(), lean.effort.as_deref()).map_err(NoStart::Why)?;
+        let (model, asked) = self.lean_model(lean.model.as_deref(), lean.effort.as_deref()).map_err(NoStart::Why)?;
+        // What its card and its record say it runs at, as a Task's child says it: a step that
+        // names no level runs at the chat's.
+        let effort = asked.or_else(|| self.inherited_effort(&model));
         let child = Arc::new(Child {
             position: lean.position,
             id: format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple()),
@@ -558,6 +590,7 @@ impl Subagents {
             finished: tokio::sync::Notify::new(),
             lean: Some(LeanPart {
                 parent: lean.parent,
+                effort: asked,
                 system: lean.system,
                 tools: lean.tools,
                 usage: lean.usage,
@@ -609,6 +642,35 @@ impl Subagents {
                 s.discard_child();
             }
         }
+        self.place.notify_waiters();
+    }
+
+    /// The workflow agents that ran in the turns of `prompts`, which are undone: each ends as by
+    /// [`Self::discard_lean`], also one that has finished, and the background work it started
+    /// ends with it. A run that went on in such a turn stays with its earlier turn, so
+    /// [`Self::discard_from`] does not reach its agents, and what one of them left in the
+    /// background is not found by its launch ([`Shells::kill_undone_child_shells`]).
+    pub(crate) fn discard_lean_of(&self, prompts: &[String]) {
+        let of_them: Vec<Arc<Child>> = {
+            let children = self.children.lock().unwrap();
+            let ran_there =
+                |c: &&Arc<Child>| c.lean.is_some() && c.anchor.as_ref().is_some_and(|anchor| prompts.contains(anchor));
+            children.iter().filter(ran_there).cloned().collect()
+        };
+        if of_them.is_empty() {
+            return;
+        }
+        for child in &of_them {
+            let _run = child.run.lock().unwrap();
+            child.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = child.session.get() {
+                s.discard_child();
+            }
+        }
+        // Their turns are stopped, so nothing new starts. A child's own closing leaves what it
+        // started in the parent's list, where it is named by the child that owns it.
+        let owners: Vec<String> = of_them.iter().map(|child| child.id.clone()).collect();
+        self.shells.kill_undone_owners(&owners);
         self.place.notify_waiters();
     }
 
@@ -1063,18 +1125,8 @@ impl Subagents {
             }
         }
         // A resume reuses the original session, including the choice inherited at launch.
-        let effort = if let Some(child) = &previous {
-            child.effort
-        } else if let Some(level) = effort.or(self.config.effort) {
-            Some(level)
-        } else if model == self.config.model {
-            self.config.effective_effort()
-        } else {
-            // A level in the selected model id belongs to that model, not the parent.
-            let mut selected = self.config.clone();
-            selected.model.clone_from(&model);
-            selected.effective_effort()
-        };
+        let effort =
+            if let Some(child) = &previous { child.effort } else { effort.or_else(|| self.inherited_effort(&model)) };
         let child = Arc::new(Child {
             position,
             id: previous
@@ -1253,7 +1305,8 @@ impl Subagents {
                 config.system_prompt.clone_from(&lean.system);
                 config.tools_only = Some(lean.tools.clone());
                 let calls = lean.calls.clone();
-                config.call_gate = Some(crate::config::CallGate(Arc::new(move |counted| calls.admit(counted))));
+                let admit = move |counted, size| calls.admit(counted, size);
+                config.call_gate = Some(crate::config::CallGate(Arc::new(admit)));
             }
             if let Some(agent) = &child.agent {
                 config
@@ -1261,7 +1314,9 @@ impl Subagents {
                     .push_str(&format!("\n\nYour instructions, as the {} agent:\n\n{}", agent.name, agent.prompt));
                 config.tools_only = agent.tools.clone();
             }
-            if let Some(effort) = child.effort {
+            // A workflow's agent is given the level its step names and no other: the one worked
+            // out for its card is what the chat's own choice comes to, and is not put in its place.
+            if let Some(effort) = child.lean.as_ref().map_or(child.effort, |lean| lean.effort) {
                 config.effort = Some(effort);
             }
             config.subagent_models = Vec::new();

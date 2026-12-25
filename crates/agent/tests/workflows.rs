@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
 use claude_switch_agent::subagents::ChildState;
 use claude_switch_agent::workflows::{FlowState, StepState};
-use claude_switch_agent::{Answer, Config, Event, Format, Secret, Session};
+use claude_switch_agent::{Answer, Config, Effort, Event, Format, Secret, Session};
 use oi_kit_provider_types::conversation::Conversation;
 use serde_json::{Value, json};
 
@@ -821,6 +821,7 @@ fn a_paused_run_starts_no_new_agent_until_it_goes_on() {
     assert_eq!(s.workflows()[0].state, FlowState::Paused);
     // The agent that runs finishes; the next one does not start.
     open_gate.send(()).unwrap();
+    // The plan runs one at a time, so the one that ran is the first of the list.
     until(&s, &wake, "the first agent answered", |_, s| {
         s.workflows()[0].phases[1][0].agents.first().is_some_and(|a| a.state == StepState::Done)
     });
@@ -1230,17 +1231,20 @@ fn a_pause_holds_the_agents_that_wait_for_a_place() {
     // The plan lets three run at once and the tab one: two were handed over and wait for its place.
     until(&s, &wake, "all are handed over", |_, s| requests(&model).1.len() == 1 && s.children().len() == 3);
     let id = s.workflows()[0].id.clone();
-    let states: Vec<_> = s.workflows()[0].phases[1][0].agents.iter().map(|a| a.state).collect();
-    assert_eq!(states, [StepState::Running, StepState::Waiting, StepState::Waiting], "one that waits is not running");
+    // Any of the three may have taken the place: how many are in each state, whichever they are.
+    let count = |s: &Session, state: StepState| {
+        s.workflows()[0].phases[1][0].agents.iter().filter(|a| a.state == state).count()
+    };
+    let states = |s: &Session| [StepState::Running, StepState::Waiting, StepState::Done].map(|state| count(s, state));
+    assert_eq!(states(&s), [1, 2, 0], "one that waits is not running");
     assert!(s.pause_workflow(&id));
     open_gate.send(()).unwrap();
-    until(&s, &wake, "the first agent answered", |_, s| {
-        s.workflows()[0].phases[1][0].agents.first().is_some_and(|a| a.state == StepState::Done)
-    });
+    until(&s, &wake, "the agent that ran answered", |_, s| count(s, StepState::Done) == 1);
     // Its place is free, and the pause holds the two that wait for it.
     let quiet = settle(&s, &wake);
     assert!(!quiet.iter().any(|e| matches!(e, Event::Woke)), "{quiet:?}");
     assert_eq!(requests(&model).1.len(), 1, "no agent starts while the run is paused");
+    assert_eq!(states(&s), [0, 2, 1], "the two that waited still wait");
     assert_eq!(s.workflows()[0].state, FlowState::Paused);
     s.resume_workflow(&id).unwrap();
     until(&s, &wake, "told", told);
@@ -1412,13 +1416,254 @@ fn a_run_under_way_says_what_it_expects_to_start_and_use() {
     let flow = s.workflows().remove(0);
     let expected = flow.expected.unwrap();
     // Two files were found for a step that may start four, and one agent sums up: three agents at
-    // the least and five at the most. Each is a reply at the least, and all are far from the limit.
+    // the least and five at the most. The tokens are what the three send for sure.
     assert_eq!((expected.agents, expected.most_agents), (3, 5));
-    assert!(expected.tokens > 2_100 && expected.tokens < flow.limit_tokens, "{}", expected.tokens);
+    assert!(expected.tokens > 0 && expected.tokens < flow.limit_tokens, "{}", expected.tokens);
     assert!(requests(&model).1.iter().all(|r| asked(r).contains("Review this file.")), "only the run's own agents ask");
     open_gate.send(()).unwrap();
     until(&s, &wake, "told", told);
     let flow = s.workflows().remove(0);
     assert_eq!((flow.state, flow.agents, flow.expected), (FlowState::Done, 3, None), "over, it says what it took");
+    assert!(expected.tokens <= flow.spent, "it expected {} or more and took {}", expected.tokens, flow.spent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn what_a_card_expects_is_the_least_its_run_takes() {
+    let dir = scratch("least");
+    // Agents with a tool that answer at once, and a step that runs only if none of them found
+    // anything: whether it runs is known when they have answered.
+    let plan = json!({"budget": {"parallel": 1}, "steps": [
+        {"id": "kinds", "list": ["one", "two"]},
+        {"id": "check", "agents": {"each": "kinds", "max": 2, "prompt": "Check {{item}}", "tools": ["Read"]}},
+        {"id": "high", "lines": {"from": "check", "match": "^HIGH"}},
+        {"id": "none", "unless": "high", "agent": {"prompt": "Say that nothing was high."}},
+        {"id": "sum", "if": "none", "agent": {"prompt": "Sum up.\n{{none}}"}}
+    ]});
+    let (open_gate, gate) = gate();
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("It runs."), say("Done.")], move |_| {
+        held(&gate, said("HIGH it is wrong", 900, 20))
+    });
+    let (s, wake) = open(&model, &dir, no_wait);
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    until(&s, &wake, "sized", |_, s| s.workflows()[0].expected.is_some());
+    let expected = s.workflows()[0].expected.unwrap();
+    // The two that check are sure to start. The step that waits for what they find is not, and
+    // nor is the one that waits for that step: neither is counted.
+    assert_eq!(expected.agents, 2);
+    open_gate.send(()).unwrap();
+    until(&s, &wake, "told", told);
+    let flow = s.workflows().remove(0);
+    assert_eq!((flow.state, flow.agents), (FlowState::Done, 2));
+    assert_eq!(flow.phases[3][0].state, StepState::Skipped, "something was high");
+    // They answered in one call each, without their tool: no allowance for a reply or a tool
+    // call is in what the card said, so "or more" was true.
+    assert!(expected.tokens <= flow.spent, "it expected {} or more and took {}", expected.tokens, flow.spent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_run_that_goes_on_is_sized_with_the_replies_it_kept() {
+    let dir = scratch("least-kept");
+    let plan = json!({"budget": {"parallel": 1}, "steps": [
+        {"id": "first", "agent": {"prompt": "Check first"}},
+        {"id": "second", "agent": {"prompt": "Sum up.\n{{first}}"}}
+    ]});
+    // The first agent's reply is long. The second one's request is refused once, and held the
+    // second time.
+    let long = "found ".repeat(2_000);
+    let (open_gate, gate) = gate();
+    let seconds = Mutex::new(0);
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("It failed."), say("Done.")], {
+        let long = long.clone();
+        move |body| {
+            if !asked(body).contains("Sum up.") {
+                return said(&long, 100, 3_000);
+            }
+            let mut seconds = seconds.lock().unwrap();
+            *seconds += 1;
+            if *seconds == 1 {
+                refused(429, "rate_limit_error", "no more runs today")
+            } else {
+                held(&gate, said("summed", 3_400, 10))
+            }
+        }
+    });
+    let (s, wake) = open(&model, &dir, |_| {});
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    let flow = s.workflows().remove(0);
+    assert_eq!(flow.state, FlowState::Failed);
+    s.resume_workflow(&flow.id).unwrap();
+    until(&s, &wake, "sized", |_, s| s.workflows()[0].expected.is_some());
+    let expected = s.workflows()[0].expected.unwrap();
+    // The first agent's reply was kept: it starts no agent, and the second one is sized with that
+    // reply in its message, 12,000 characters, as the run sends it.
+    assert_eq!(expected.agents, 1);
+    assert!(expected.tokens >= long.len() as u64 / 4, "{}", expected.tokens);
+    open_gate.send(()).unwrap();
+    until(&s, &wake, "told", told);
+    let flow = s.workflows().remove(0);
+    assert_eq!(flow.state, FlowState::Done);
+    assert!(expected.tokens <= flow.spent, "it expected {} or more and took {}", expected.tokens, flow.spent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stopping_the_subagents_holds_a_run_as_stop_on_its_card_does() {
+    let dir = scratch("stop-children");
+    let (_open_gate, gate) = gate();
+    let turn = Mutex::new(0);
+    let model = FakeModel::start_dynamic(move |request| {
+        let body = request.json();
+        if is_agent(&body) {
+            return held(&gate, checked(&body));
+        }
+        let mut turn = turn.lock().unwrap();
+        *turn += 1;
+        match *turn {
+            1 => workflow("w1", json!({"plan": checks(&["one"])})),
+            2 => workflow("w2", json!({"id": run_named_in(&body), "action": "resume"})),
+            _ => say("So it stands."),
+        }
+    });
+    // The call still waits for its run when the user stops the subagents. That does not stop the
+    // turn, so the model reads of the run's end at once and can act on it.
+    let (s, wake) = open(&model, &dir, |_| {});
+    s.send("go");
+    until(&s, &wake, "the agent asks", |_, _| requests(&model).1.len() == 1);
+    let id = s.workflows()[0].id.clone();
+    s.stop_children();
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    assert!(is_error && text.contains("stopped"), "{text}");
+    assert!(!text.contains("\"resume\"") && text.contains("Only the user"), "the model is not told to go on: {text}");
+    // The model tries all the same, in the same turn: the user's word stands.
+    let (text, is_error) = result_of(&events, "w2");
+    assert!(is_error && text.contains("The user stopped it"), "{text}");
+    assert_eq!(requests(&model).1.len(), 1, "no agent started after the user stopped them");
+    assert_eq!(s.workflows()[0].state, FlowState::Stopped);
+    // Resume on the card is the user's, and goes on.
+    s.resume_workflow(&id).unwrap();
+    until(&s, &wake, "done", |_, s| s.workflows()[0].state == FlowState::Done && !s.is_running());
+    assert_eq!(requests(&model).1.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn calls_that_give_no_counts_are_taken_for_the_whole_request_they_sent() {
+    let dir = scratch("no-counts-grow");
+    // Twelve files of about 12,000 characters: each call reads one more, and the agent's
+    // conversation grows by it.
+    for n in 1..=12 {
+        std::fs::write(dir.join(format!("big{n}.txt")), "lorem ipsum dolor sit amet consectetur\n".repeat(300))
+            .unwrap();
+    }
+    let plan = json!({"budget": {"tokens": 20_000}, "steps": [
+        {"id": "look", "agent": {"prompt": "Look around.", "tools": ["Read"], "max_calls": 12}}
+    ]});
+    // An endpoint that counts nothing.
+    let calls = Mutex::new(0);
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("Done.")], move |_| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        let (id, file) = (format!("read{calls}"), format!("big{calls}.txt"));
+        fake::anthropic_turn(&["Still looking."], &[Call(&id, "Read", json!({"file_path": file}))], Tokens::default())
+    });
+    let (s, wake) = open(&model, &dir, |_| {});
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    // Its first request is small and each one after it carries every file read so far. Taken for
+    // the first one's size, all twelve calls would fit the limit; taken for what each sent, the
+    // run is over it after a few.
+    assert!(is_error && text.contains("ended at a limit") && text.contains("counted by size"), "{text}");
+    let flow = s.workflows().remove(0);
+    assert_eq!(flow.state, FlowState::Limit, "{text}");
+    let (_, agents) = requests(&model);
+    assert!((3..=6).contains(&agents.len()), "{} calls were made", agents.len());
+    // What the limit counted is no less than what was sent, at four characters a token.
+    let sent: usize = agents.iter().map(|r| asked(r).len()).sum();
+    assert!(flow.spent >= sent as u64 / 4, "{} counted for {sent} characters sent", flow.spent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undoing_the_turn_a_run_went_on_in_ends_what_its_finished_agents_left_running() {
+    let dir = scratch("undo-finished");
+    let command = if cfg!(windows) {
+        "Set-Content -Path 'started' -Value '1'; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 50 }; Set-Content -Path 'escaped' -Value '1'"
+    } else {
+        "touch started; while [ ! -f release ]; do sleep 0.05; done; touch escaped"
+    };
+    let plan = json!({"steps": [{"id": "watch", "agent": {"prompt": "Start the watcher.", "tools": ["Bash"]}}]});
+    // The agent's first request is refused, so the run of the first turn fails. Asked again, it
+    // starts a command in the background and ends.
+    let calls = Mutex::new(0);
+    let model = model(
+        vec![workflow("w1", json!({"plan": plan})), say("It failed."), say("Second."), say("It is done.")],
+        move |body| {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
+                refused(429, "rate_limit_error", "no more runs today")
+            } else if asked(body).contains("tool_result") {
+                say("The watcher runs.")
+            } else {
+                let input = json!({"command": command, "run_in_background": true, "description": "watcher"});
+                fake::anthropic_turn(&[], &[Call("bg", "Bash", input)], Tokens::default())
+            }
+        },
+    );
+    let (s, wake) = open_saved(&model, &dir, |_| {});
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    let id = s.workflows()[0].id.clone();
+    assert_eq!(s.workflows()[0].state, FlowState::Failed);
+    // A later turn, in which the user lets the run go on: its agent starts the command and ends.
+    s.send("second");
+    until(&s, &wake, "second idle", idle);
+    s.resume_workflow(&id).unwrap();
+    until(&s, &wake, "the run is over and its command runs on", |events, s| {
+        for child in s.children() {
+            for ask in &child.asks {
+                s.answer_child(&child.id, &ask.id, Answer::Once);
+            }
+        }
+        told(events, s) && dir.join("started").exists()
+    });
+    assert_eq!(s.workflows()[0].state, FlowState::Done);
+    assert!(s.shells().iter().any(|shell| shell.ended.is_none()), "{:?}", s.shells());
+    // Undoing that turn takes back what it started. The run's call is of the first turn and the
+    // agent has ended, so nothing but the turn it ran in says that its command is of this one.
+    s.stage_undo(&prompt_id(&s, "second"), false).unwrap();
+    let ended = soon(&s, &wake, |s| s.shells().iter().all(|shell| shell.ended.is_some()));
+    assert!(ended, "the command of an undone turn runs on: {:?}", s.shells());
+    claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+    std::fs::write(dir.join("release"), "1").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!dir.join("escaped").exists(), "the command was not ended");
+    assert_eq!((s.workflows()[0].id.as_str(), s.workflows()[0].state), (id.as_str(), FlowState::Done));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agent_whose_step_names_no_effort_shows_the_chats() {
+    let dir = scratch("effort");
+    let plan = json!({"steps": [{"id": "ask", "agent": {"prompt": "Say the word."}}]});
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("Done.")], |_| say("swordfish"));
+    let (s, wake) = open(&model, &dir, |config| config.effort = Some(Effort::High));
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    // Its card says the level it runs at, as a Task's child's does: the chat's own.
+    let children = s.children();
+    assert_eq!((children.len(), children[0].effort), (1, Some(Effort::High)));
+    // What is sent for it is as the chat's own requests have it.
+    let (chat, agents) = requests(&model);
+    for field in ["thinking", "output_config"] {
+        assert_eq!(agents[0][field], chat[0][field], "{field}");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }

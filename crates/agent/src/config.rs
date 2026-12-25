@@ -130,9 +130,10 @@ impl fmt::Debug for RequestGuard {
 /// Asked before each model call of a workflow's agent, where the call budget is asked. A reason
 /// ends the agent's turn there, before anything is sent, as the budget's end does. It is told how
 /// many of the session's model calls have given token counts so far: every call before this one
-/// has ended, so the rest gave none.
+/// has ended, so the rest gave none. And it is told the size in tokens of the request this call
+/// sends, the conversation so far included: what the call is taken for if it gives no counts.
 #[derive(Clone)]
-pub(crate) struct CallGate(pub std::sync::Arc<dyn Fn(u32) -> Result<(), String> + Send + Sync>);
+pub(crate) struct CallGate(pub std::sync::Arc<dyn Fn(u32, u64) -> Result<(), String> + Send + Sync>);
 
 impl fmt::Debug for CallGate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
