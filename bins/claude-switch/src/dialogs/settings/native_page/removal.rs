@@ -112,7 +112,7 @@ mod tests {
             agent.rules.push(config::NativeRule {
                 folder: None,
                 folder_id: None,
-                kind: NativeRuleKind::WebDomain,
+                kind: NativeRuleKind::Path,
                 pattern: format!("{name}.invalid"),
                 match_kind: Default::default(),
                 fingerprint: None,
