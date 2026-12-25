@@ -60,13 +60,16 @@ impl Details {
         let result = task.result.is_some();
         match part {
             Part::Expand => Some(Action::Expand(key)),
-            // The row opens the result when there is one, else the call that started the task.
+            // Open the same job page whether or not the bridge has already replied.
+            // The disclosure arrow still offers the full result and the launch call.
+            Part::Open if worker_job(task) => Some(Action::WorkerJob(task.job.clone())),
+            // Other server tasks open the result or their original call.
             Part::Open if result => Some(Action::McpResult(task.id.clone())),
             Part::Open => Some(Action::Jump(task.tool)),
             _ if !self.expanded.contains(&key) => None,
             Part::Full if result => Some(Action::McpResult(task.id.clone())),
             Part::Call => Some(Action::Jump(task.tool)),
-            Part::Workers if opencode(task) => Some(Action::WorkerJob(task.job.clone())),
+            Part::Workers if worker_job(task) => Some(Action::WorkerJob(task.job.clone())),
             _ => None,
         }
     }
@@ -186,7 +189,7 @@ pub(super) fn mcp_text(task: &McpTask, running: bool) -> String {
     if let Some(ms) = task.start_ms.zip(task.end_ms).and_then(|(a, b)| b.checked_sub(a)).filter(|&ms| ms >= 0) {
         text.push_str(&format!("\nDuration · {}", mdshared_app::fmt::duration(ms as u64 / 1000)));
     }
-    if running && opencode(task) {
+    if running && worker_job(task) {
         text.push_str("\nChoose Output to follow this job.");
     } else if running {
         text.push_str("\nThe last step is not on disk: Claude Code keeps an MCP task's progress in memory.");
@@ -212,7 +215,7 @@ pub(super) fn mcp_actions(task: &McpTask) -> Vec<(&'static str, Part)> {
     if task.result.is_some() {
         actions.push(("Full result", Part::Full));
     }
-    if opencode(task) {
+    if worker_job(task) {
         actions.push(("Output", Part::Workers));
     }
     actions.push(("Show call", Part::Call));
@@ -221,8 +224,9 @@ pub(super) fn mcp_actions(task: &McpTask) -> Vec<(&'static str, Part)> {
 
 /// A job of the worker bridge (its MCP server is registered as `workers`): the Output action reads
 /// its output as it runs.
-fn opencode(task: &McpTask) -> bool {
-    task.name.starts_with("workers/") && !task.job.is_empty()
+fn worker_job(task: &McpTask) -> bool {
+    !task.job.is_empty()
+        && (task.worker_launch || task.name.starts_with("workers/") || task.name.starts_with("cliworkers/"))
 }
 
 /// Shows an MCP task's result, as the transcript holds it, in the viewer.
