@@ -692,10 +692,11 @@ impl Subagents {
     }
 
     /// The workflow agents that ran in the turns of `prompts`, which are undone: each ends as by
-    /// [`Self::discard_lean`], also one that has finished, and the background work it started
-    /// ends with it. A run that went on in such a turn stays with its earlier turn, so
-    /// [`Self::discard_from`] does not reach its agents, and what one of them left in the
-    /// background is not found by its launch ([`Shells::kill_undone_child_shells`]).
+    /// [`Self::discard_lean`], also one that has finished. A run that went on in such a turn
+    /// stays with its earlier turn, so [`Self::discard_from`] does not reach its agents. What
+    /// they started in the background is the ledger's to end, by the turn it was started in
+    /// ([`Shells::kill_undone_turns`]): a child's own closing leaves it in the parent's list, and
+    /// after a model change no child is here to ask.
     pub(crate) fn discard_lean_of(&self, prompts: &[String]) {
         let of_them: Vec<Arc<Child>> = {
             let children = self.children.lock().unwrap();
@@ -713,10 +714,6 @@ impl Subagents {
                 s.discard_child();
             }
         }
-        // Their turns are stopped, so nothing new starts. A child's own closing leaves what it
-        // started in the parent's list, where it is named by the child that owns it.
-        let owners: Vec<String> = of_them.iter().map(|child| child.id.clone()).collect();
-        self.shells.kill_undone_owners(&owners);
         self.place.notify_waiters();
     }
 

@@ -1826,6 +1826,69 @@ fn undoing_the_turn_a_run_went_on_in_ends_what_its_finished_agents_left_running(
 }
 
 #[test]
+fn undoing_such_a_turn_after_a_model_change_ends_the_command_too() {
+    let dir = scratch("undo-switched");
+    let command = if cfg!(windows) {
+        "Set-Content -Path 'started' -Value '1'; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 50 }; Set-Content -Path 'escaped' -Value '1'"
+    } else {
+        "touch started; while [ ! -f release ]; do sleep 0.05; done; touch escaped"
+    };
+    let plan = json!({"steps": [{"id": "watch", "agent": {"prompt": "Start the watcher.", "tools": ["Bash"]}}]});
+    // As above: the run fails in the first turn, and goes on in the second, where its agent
+    // starts a command in the background and ends.
+    let calls = Mutex::new(0);
+    let model = model(
+        vec![workflow("w1", json!({"plan": plan})), say("It failed."), say("Second."), say("It is done.")],
+        move |body| {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
+                refused(429, "rate_limit_error", "no more runs today")
+            } else if asked(body).contains("tool_result") {
+                say("The watcher runs.")
+            } else {
+                let input = json!({"command": command, "run_in_background": true, "description": "watcher"});
+                fake::anthropic_turn(&[], &[Call("bg", "Bash", input)], Tokens::default())
+            }
+        },
+    );
+    let (notify, wake) = waker();
+    let s = Session::open_file("parent", config(&model, &dir), &dir.join("parent.jsonl"), notify.clone()).unwrap();
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    let id = s.workflows()[0].id.clone();
+    s.send("second");
+    until(&s, &wake, "second idle", idle);
+    s.resume_workflow(&id).unwrap();
+    until(&s, &wake, "the run is over and its command runs on", |events, s| {
+        for child in s.children() {
+            for ask in &child.asks {
+                s.answer_child(&child.id, &ask.id, Answer::Once);
+            }
+        }
+        told(events, s) && dir.join("started").exists()
+    });
+    let second = prompt_id(&s, "second");
+    // A model change: the session that follows has the command, and no agent that started it.
+    let mut next = config(&model, &dir);
+    next.model = "haiku".into();
+    let changed = s.reopen_file(next, notify, None).unwrap();
+    assert!(changed.shells().iter().any(|shell| shell.ended.is_none()), "{:?}", changed.shells());
+    // The command itself says which turn it was started in, and that turn is undone.
+    changed.stage_undo(&second, false).unwrap();
+    let ended = soon(&changed, &wake, |s| s.shells().iter().all(|shell| shell.ended.is_some()));
+    assert!(ended, "the command of an undone turn runs on after a model change: {:?}", changed.shells());
+    claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+    std::fs::write(dir.join("release"), "1").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!dir.join("escaped").exists(), "the command was not ended");
+    drop(s);
+    changed.close();
+    drop(changed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_agent_whose_step_names_no_effort_shows_the_chats() {
     let dir = scratch("effort");
     let plan = json!({"steps": [{"id": "ask", "agent": {"prompt": "Say the word."}}]});

@@ -1944,7 +1944,11 @@ impl Session {
             if let Some(children) = &self.inner.subagents {
                 children.discard_from(at, false);
             }
-            self.inner.tools.context().shells.kill_undone_child_shells(&messages[at..]);
+            let shells = &self.inner.tools.context().shells;
+            shells.kill_undone_child_shells(&messages[at..]);
+            // And what the agents of a run that went on in these turns left: its call is of an
+            // earlier turn, so only the turn they ran in says that it is of these.
+            shells.kill_undone_turns(&prompts);
         }
         Ok(staged)
     }
