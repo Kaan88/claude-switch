@@ -24,6 +24,8 @@ pub struct Listed {
     /// The level the endpoint reports as the model's own default (`default_effort`), when it
     /// publishes one. "Default" in the picker then sends no effort and shows this level.
     pub default_effort: Option<String>,
+    /// Explicit input support for this exact endpoint and model. None keeps catalogue behavior.
+    pub image_input: Option<bool>,
 }
 
 /// Result of reading an endpoint's model list.
@@ -34,6 +36,11 @@ pub struct ModelRead {
     pub base_windows: std::collections::BTreeMap<String, u64>,
     /// True when the live inventory request failed and static catalogue/definition data was returned.
     pub fallback: bool,
+}
+
+/// Read only explicit input declarations. Missing information keeps the catalogue fallback.
+pub(crate) fn image_input(entry: &Value) -> Option<bool> {
+    entry["capabilities"]["image_input"]["supported"].as_bool()
 }
 
 /// The models the endpoint lists at `/v1/models`, in its order. `config.model` is not used.
@@ -69,7 +76,8 @@ fn for_sign_in(model: &Value, level: &str) -> bool {
 
 pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
     crate::runtime::install_crypto();
-    let url = format!("{}/v1/models", crate::provider::root(&config.base_url));
+    let query = if config.format == Format::Anthropic { "?limit=1000" } else { "" };
+    let url = format!("{}/v1/models{query}", crate::provider::root(&config.base_url));
     // A ChatGPT sign-in's token, refreshed first when it ends soon.
     let signed = match &config.signed {
         Some(s) => Some(s.access().await.map_err(|e| clean(config, &e))?),
@@ -131,7 +139,14 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
         // A sign-in's `default_reasoning_level` is not that: Codex sends it, and Switch sends nothing.
         let default_effort =
             m["default_effort"].as_str().and_then(Effort::from_wire).map(|effort| effort.wire().to_owned());
-        out.push(Listed { id: id.to_owned(), window, live_window: given.is_some(), efforts, default_effort });
+        out.push(Listed {
+            id: id.to_owned(),
+            window,
+            live_window: given.is_some(),
+            efforts,
+            default_effort,
+            image_input: image_input(m),
+        });
     }
     // An id with an effort at its end has the window of the model it stands for. A listed one's is
     // read where it is used, so that one the user types there holds too.

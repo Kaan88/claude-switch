@@ -156,6 +156,8 @@ pub struct Config {
     pub api_key: Secret,
     /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...).
     pub model: String,
+    /// Capabilities of the selected endpoint, including models used by subagents.
+    pub model_images: std::collections::HashMap<String, bool>,
     /// The id of an oi-kit catalogue provider. A custom endpoint has no provider id.
     pub catalogue_provider: Option<String>,
     /// The model's context window in tokens, from the catalogue or Settings (D8).
@@ -267,6 +269,9 @@ pub struct Config {
 
 impl Config {
     pub fn supports_pictures(&self) -> bool {
+        if let Some(&supported) = self.model_images.get(&self.model) {
+            return supported;
+        }
         crate::probe::picture_support(
             self.catalogue_provider.as_deref().unwrap_or_else(|| self.catalogue()),
             &self.model,
@@ -282,6 +287,7 @@ impl Config {
             base_url: base_url.into(),
             api_key,
             model: model.into(),
+            model_images: Default::default(),
             catalogue_provider: None,
             context_window: None,
             compaction: None,

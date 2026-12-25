@@ -197,7 +197,8 @@ fn serve(
         let recorded = Recorded { method: method.clone(), path: path.clone(), headers, body };
         let page =
             pages.lock().unwrap().get(path.split('?').next().unwrap_or_default()).filter(|_| method == "GET").cloned();
-        let listing = method == "GET" && path.trim_end_matches('/').ends_with("/models");
+        let listing =
+            method == "GET" && path.split('?').next().unwrap_or_default().trim_end_matches('/').ends_with("/models");
         let reply = if method == "POST" {
             script.lock().unwrap().pop_front().or_else(|| handler.lock().unwrap().as_ref().map(|h| h(&recorded)))
         } else if let Some(body) = page {

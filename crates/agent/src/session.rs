@@ -2515,8 +2515,7 @@ impl Session {
         more: Vec<crate::tools::SearchProvider>,
     ) -> bool {
         for key in provider.iter().chain(&more).filter_map(|p| p.key.as_ref()).filter(|key| !key.is_empty()) {
-            self.inner.used.lock().unwrap().add(key);
-            self.inner.tools.context().command_output.remember_key(key);
+            self.protect_key(key);
         }
         if let Some(s) = &self.inner.subagents {
             s.set_search(provider.clone(), more.clone());
