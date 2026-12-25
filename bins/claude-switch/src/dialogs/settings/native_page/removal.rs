@@ -140,6 +140,41 @@ pub(super) fn finish_key_removals(st: &mut AppState) {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn failed_key_removal_enqueue_retries_on_next_save_unless_readded() {
+        use claude_switch_core::secret;
+        let scratch = crate::testing::Scratch::created("cs-key-retry");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        let hold = key_jobs::tests::hold(&mut st);
+        let endpoint = keys.endpoint("removed");
+        let search = config::search_secret(&keys.endpoint("search"));
+        let restored = keys.endpoint("restored");
+        st.native_page.pending_endpoint_keys.extend([(endpoint.clone(), true), (restored.clone(), true)]);
+        st.native_page.pending_search_keys.push((search.clone(), true));
+        let journal = roots.config_file().with_file_name("pending-key-removals.json");
+        std::fs::create_dir(&journal).unwrap();
+        st.save_config();
+        st.drain_config();
+        std::fs::remove_dir(&journal).unwrap();
+        assert!(!secret::removal_pending(&roots, &endpoint));
+        st.config.native_agent.endpoints.push(Endpoint {
+            name: restored.clone(),
+            base_url: "https://example.invalid".into(),
+            ..Default::default()
+        });
+        st.save_config();
+        st.drain_config();
+        st.source = Source::Demo;
+        drop(hold);
+        assert!(secret::removal_pending(&roots, &endpoint));
+        assert!(secret::removal_pending(&roots, &search));
+        assert!(!secret::removal_pending(&roots, &restored));
+        assert!(st.native_page.pending_search_keys.is_empty() && st.native_page.pending_endpoint_keys.is_empty());
+    }
+
+    #[test]
     fn refused_endpoint_removal_keeps_its_key() {
         let scratch = crate::testing::Scratch::created("cs-settings-model-conflict");
         let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };

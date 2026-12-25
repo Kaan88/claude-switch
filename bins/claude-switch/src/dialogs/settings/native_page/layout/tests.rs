@@ -113,6 +113,19 @@ fn server_command_keeps_short_paths_together_on_narrow_pages() {
 }
 
 #[test]
+fn docker_inline_env_masks_the_entire_credential_value() {
+    let st = AppState::new(crate::source::Source::Demo, None, Default::default());
+    let server = NativeMcpServer {
+        command: "docker".into(),
+        args: vec![format!("--env=LINEAR_KEY={}==", 1), "--env=MODE=local".into()],
+        ..Default::default()
+    };
+    let shown = masked_command(&st, &server);
+    assert!(!shown.contains("1=="));
+    assert!(shown.contains("--env=LINEAR_KEY=[hidden] --env=MODE=local"));
+}
+
+#[test]
 fn command_hides_credential_assignments_without_a_dash() {
     let st = AppState::new(crate::source::Source::Demo, None, Default::default());
     let server = NativeMcpServer {
