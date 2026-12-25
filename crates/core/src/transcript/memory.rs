@@ -35,16 +35,13 @@ impl Memory {
         self.serial += 1;
         let id = ItemId { offset: self.serial, block: 0 };
         let tool = block["id"].as_str().map(str::to_owned);
-        if let Some(key) = &tool {
-            self.view.results.remove(key);
-        }
         let value = json!({"type":"assistant","timestamp":timestamp,"message":{"role":"assistant","content":[block]}});
         self.view.record(self.serial, LineKind::Assistant, value, 0, &mut self.changes);
         if let Some(result) = result {
             self.serial += 1;
             self.view.record(self.serial, LineKind::User, result, 0, &mut self.changes);
-            if let Some((_, r)) = tool.as_ref().and_then(|key| self.view.results.get(key)) {
-                self.results.insert(at, r.details.clone());
+            if let Some((_, r)) = tool.as_ref().and_then(|key| self.view.results.remove(key)) {
+                self.results.insert(at, r.details);
             }
         }
         self.view.items.remove(&id)

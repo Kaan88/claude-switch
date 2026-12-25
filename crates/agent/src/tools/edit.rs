@@ -160,7 +160,13 @@ pub(super) fn applied(before: &str, after: &str, old: &str, new: &str, keys: &cr
             [('-', before.get(a.clone()).unwrap_or_default()), ('+', after.get(b.clone()).unwrap_or_default())]
         {
             for line in part.iter().take(room) {
-                lines.push(format!("{sign}{}", line.chars().take(240).collect::<String>()));
+                // Preserve an explicit truncation marker in the stored preview too.
+                let mut chars = line.chars();
+                let mut preview = format!("{sign}{}", chars.by_ref().take(238).collect::<String>());
+                if chars.next().is_some() {
+                    preview.push('…');
+                }
+                lines.push(preview);
                 room -= 1;
             }
         }
@@ -176,6 +182,9 @@ pub(super) fn applied(before: &str, after: &str, old: &str, new: &str, keys: &cr
 
 #[test]
 fn applied_hunks_keep_matching_lines_and_exclude_untouched_text() {
+    let long = "x".repeat(500);
+    let clipped = applied(&long, "short", &long, "short", &Default::default());
+    assert!(clipped[0]["lines"][0].as_str().unwrap().ends_with('…'));
     let patch = applied("a X\nuntouched\nb X", "a Y\nuntouched\nb Y", "X", "Y", &Default::default());
     assert_eq!(
         patch,
