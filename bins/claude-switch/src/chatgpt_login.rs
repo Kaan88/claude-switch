@@ -453,6 +453,27 @@ fn logout_with(roots: &Roots, name: &str, mut revoke: impl FnMut(&Stored) -> boo
 #[cfg(test)]
 pub(crate) mod tests {
     #[test]
+    fn ordinary_rotation_keeps_another_windows_running_grant() {
+        let scratch = crate::testing::Scratch::created("cs-login-rotate");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let e = Endpoint { name: keys.endpoint("rotate"), chatgpt: true, ..Default::default() };
+        save_account(&roots, &e.name);
+        let source = crate::source::Source::Real(roots.clone());
+        let b = signed(&source, &e).unwrap();
+        let mut a = Accounts::load(&roots, &e.name).unwrap();
+        let latest = &mut a.active.as_mut().unwrap().grant;
+        latest.access = chatgpt::new_host_id();
+        latest.refresh = chatgpt::new_host_id();
+        a.save(&roots, &e.name).unwrap();
+        let observed = read(&roots, &e.name).unwrap().unwrap();
+        secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+        assert!(!b.is_ended(), "reading a routine rotation must not end a running turn");
+        assert!(Arc::ptr_eq(&b, &cached(&e.name).unwrap().unwrap()));
+        assert!(b.inspect(|g| *g == observed.grant));
+    }
+    #[test]
     fn another_window_replaces_the_live_grant_and_sign_out_clears_before_revoking() {
         let scratch = crate::testing::Scratch::created("cs-login-two");
         let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
@@ -627,6 +648,23 @@ pub(crate) mod tests {
         let _guard = live.loading.lock().unwrap();
         assert!(live.grant.get().is_none());
         run()
+    }
+
+    pub(crate) fn save_account_as(
+        roots: &Roots,
+        name: &str,
+        sub: Option<&str>,
+        workspace: Option<&str>,
+        registration: &str,
+    ) {
+        use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+        let mut account = stored(registration);
+        let claims = json!({"sub":sub,"https://api.openai.com/auth":{"chatgpt_account_id":workspace}});
+        account.grant.id_token = Some(format!(".{}.", URL_SAFE_NO_PAD.encode(claims.to_string())));
+        account.grant.expires_at = 4_000_000_000;
+        account.grant.access = chatgpt::new_host_id();
+        account.grant.refresh = chatgpt::new_host_id();
+        Accounts { active: Some(account), ..Default::default() }.save(roots, name).unwrap();
     }
 
     pub(crate) fn save_account(roots: &Roots, name: &str) {
