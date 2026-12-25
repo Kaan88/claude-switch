@@ -2,11 +2,13 @@
 
 ## Unreleased
 
-- A compaction summary in a chat is one closed line again. Click it to read the whole summary.
+- A compaction summary in a chat is one closed line again. Click it to read the whole summary. Search in the chat finds text inside it and opens it at the match, and right-click copies it.
+- Opening a line at the end of a chat no longer scrolls it away.
+- A copy of a native session keeps what the original spent.
 - The native model picker labels gateway models by backend and hides floating Claude aliases unless already selected. Use **Read models** to refresh a saved list.
 - Native Details opens on Tasks first when there are tasks and keeps the page you choose. In Shells, background MCP calls are labeled **MCP task**; click a loaded call's name to jump to it.
 - Native tab tooltips say when a compaction or handover summary is being written.
-- Retry a native MCP server that failed to start or reconnect from Details or with `/mcp retry NAME`.
+- Retry a native MCP server that failed to start or reconnect from Details or with `/mcp retry NAME`. A tool call made meanwhile waits for that start.
 - Native Context includes subagent spend at each agent's model price and shows their share separately. An unknown price leaves the total incomplete.
 - Native Context shows thinking tokens when the provider reports them, without counting them twice.
 

@@ -573,6 +573,19 @@ pub(super) fn typed_text(text: &str, pastes: &[std::ops::Range<usize>]) -> Strin
     parts.join("\n\n")
 }
 
+/// The summary a compaction left, kept with its row also while that is closed and has no body:
+/// for Copy message, and for find. Its text as an open row shows it is read once, when find asks.
+pub(super) struct Summary {
+    raw: String,
+    text: std::cell::OnceCell<String>,
+}
+
+impl Summary {
+    fn text(&self) -> &str {
+        self.text.get_or_init(|| Preview::text_of(&self.raw))
+    }
+}
+
 pub(super) struct Row {
     pub target_file: Option<NamedFile>,
     pub id: Id,
@@ -587,6 +600,7 @@ pub(super) struct Row {
     pub pastes: Vec<PasteCard>,
     /// What Copy gives for a message whose text is not all shown (its pastes are cards).
     pub source: Option<String>,
+    pub summary: Option<std::rc::Rc<Summary>>,
     pub pictures: Vec<Thumb>,
     pub files: Vec<NamedFile>,
     pub outputs: Vec<Output>,
@@ -633,15 +647,30 @@ impl Row {
 
     /// What Copy gives for the row's message: all of it, its pastes too.
     pub fn copy_source(&self) -> Option<&str> {
-        self.source.as_deref().or_else(|| self.body.as_ref().map(Body::copy_text))
+        let summary = self.summary.as_ref().map(|s| s.raw.as_str());
+        self.source.as_deref().or(summary).or_else(|| self.body.as_ref().map(Body::copy_text))
+    }
+
+    /// A summary whose text is not shown: a match in it opens it (`find`).
+    pub(super) fn closed_summary(&self) -> bool {
+        self.summary.is_some() && !self.open
+    }
+
+    /// The row's text, or what a closed summary shows when it is open.
+    fn find_text(&self) -> &str {
+        match (&self.body, &self.summary) {
+            (Some(body), _) => body.text(),
+            (None, Some(summary)) => summary.text(),
+            (None, None) => "",
+        }
     }
 
     /// The text Find searches in a message whose long pastes are cards: what it shows, then each
     /// paste's text with a line break before it, as each character's place in that text. Read in
     /// place: a big paste is not copied to be searched.
     pub(super) fn find_chars(&self) -> impl Iterator<Item = (usize, char)> + '_ {
-        let shown = self.body.as_ref().map_or(0, |b| b.text().len());
-        let cards = self.pastes.iter().scan(shown, |at, card| {
+        let shown = self.find_text();
+        let cards = self.pastes.iter().scan(shown.len(), |at, card| {
             let start = *at + 1;
             *at = start + card.text.len();
             Some((start, card))
@@ -649,13 +678,12 @@ impl Row {
         let cards = cards.flat_map(|(start, card)| {
             std::iter::once((start - 1, '\n')).chain(card.text.char_indices().map(move |(at, c)| (start + at, c)))
         });
-        self.body.iter().flat_map(|b| b.text().char_indices()).chain(cards)
+        shown.char_indices().chain(cards)
     }
 
     /// The length in bytes of the text Find searches in the row ([`Row::find_chars`]).
     pub(super) fn find_len(&self) -> usize {
-        self.body.as_ref().map_or(0, |b| b.text().len())
-            + self.pastes.iter().map(|card| 1 + card.text.len()).sum::<usize>()
+        self.find_text().len() + self.pastes.iter().map(|card| 1 + card.text.len()).sum::<usize>()
     }
 
     pub fn footer_step(&self) -> f32 {
@@ -825,6 +853,8 @@ pub(super) enum Tone {
 
 pub(super) struct Rows<'a> {
     pub previous: BTreeMap<Id, Body>,
+    /// The summaries of the layout before, so that find reads each once.
+    pub summaries: BTreeMap<Id, std::rc::Rc<Summary>>,
     pub list: Vec<Row>,
     pub end: f32,
     pub width: f32,
@@ -962,6 +992,7 @@ impl Rows<'_> {
             body: None,
             pastes: Vec::new(),
             source: None,
+            summary: None,
             pictures: Vec::new(),
             files: Vec::new(),
             outputs: Vec::new(),
@@ -1446,8 +1477,10 @@ impl Rows<'_> {
         if kind != NoticeKind::Thought {
             let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
             let first = if kind == NoticeKind::Compaction {
-                // Its headings are the same in every summary.
-                lines.map(|l| l.trim_start_matches(['>', ' '])).find(|l| !l.is_empty() && !l.starts_with('#'))
+                let kept = self.summaries.remove(&row.id).filter(|s| s.raw == text);
+                let new = || std::rc::Rc::new(Summary { raw: text.to_owned(), text: Default::default() });
+                row.summary = Some(kept.unwrap_or_else(new));
+                lines.map(|l| l.trim_start_matches(['>', ' '])).find(|l| !l.is_empty() && !same_in_every_summary(l))
             } else {
                 lines.next()
             };
@@ -1539,6 +1572,17 @@ fn notice_look(kind: NoticeKind) -> (&'static str, Tone, BodyKind) {
         NoticeKind::Compaction => ("Context compacted", Tone::Muted, BodyKind::Plain),
         NoticeKind::ApiError => ("API error", Tone::Warning, BodyKind::Plain),
     }
+}
+
+/// The line says nothing of what a summary is about: a heading, the sentence Claude Code starts
+/// its summaries with, its "Summary:", or a numbered title ("1. Primary Request and Intent:").
+fn same_in_every_summary(line: &str) -> bool {
+    let words = line.trim_matches(['*', ' ']);
+    let title = words.trim_start_matches(|c: char| c.is_ascii_digit());
+    line.starts_with('#')
+        || words.starts_with("This session is being continued from a previous conversation")
+        || words == "Summary:"
+        || title.len() < words.len() && title.starts_with('.') && title.trim_end_matches('*').ends_with(':')
 }
 
 /// How a tool row is placed: a line of its own or a step of an open run, opened or not.
@@ -1658,6 +1702,7 @@ fn error_card_time_is_formatted_in_local_time_not_utc() {
     let pal = &mdshared_ui::theme::DARK;
     let mut rows = Rows {
         previous: BTreeMap::new(),
+        summaries: Default::default(),
         list: Vec::new(),
         end: 0.0,
         width: 600.0,
