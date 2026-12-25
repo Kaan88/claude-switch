@@ -42,6 +42,12 @@ impl LiveRules {
         self.rules.read()
     }
 
+    /// This preference never grants permission. Leave waiting cards and saved
+    /// session approvals untouched, including their policy revision.
+    pub fn set_card_reviewer(&self, reviewer: Option<(String, String)>) {
+        self.rules.write().unwrap().card_reviewer = reviewer;
+    }
+
     /// Monotonic policy revision incremented on every mutable write to the rules.
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)

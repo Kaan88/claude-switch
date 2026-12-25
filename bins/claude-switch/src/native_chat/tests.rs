@@ -4845,3 +4845,61 @@ fn a_takeover_reads_the_size_again() {
     assert_eq!(reader.status.panels.context.percent, Some(65));
     assert_eq!(model.model_requests().len(), 2);
 }
+
+#[test]
+fn a_review_is_paired_only_with_the_users_accepted_answer() {
+    let dir = tempfile_dir("permission-review");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("card", "Bash", json!({"command":"echo private-command"}))],
+            Tokens::default(),
+        ),
+        answer("ALLOW"),
+        answer("Done."),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("fixture-key"), "sonnet");
+    config.endpoint_id = Some("selected".into());
+    config.claude_home = None;
+    config.cwd = dir.clone();
+    config.subagent_models = vec!["small".into()];
+    config.rules.write().unwrap().approved_repositories = Some(dir.join("approved-git-repositories.json"));
+    let rules = config.rules.clone();
+    let selected = Some(("selected".to_owned(), "small".to_owned()));
+    rules.set_card_reviewer(selected.clone());
+    let session = Session::open("compare", config, Default::default(), wake.clone()).unwrap();
+    let picked = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, picked, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.drain();
+    pane.send(1, "msg", "private prompt");
+    pane.until("review requested", |p| !p.status.asks.is_empty() && model.model_requests().len() == 2);
+    let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
+    let sent = model.model_requests()[1].json();
+    assert_eq!(sent["model"], "small");
+    assert!(!sent.to_string().contains("private"));
+    let revision = rules.revision();
+    rules.set_card_reviewer(None);
+    rules.set_card_reviewer(selected);
+    assert_eq!(rules.revision(), revision);
+    let mut stale = ask.key.clone();
+    stale.revision += 1;
+    assert!(pane.port.send(Command::Permission { key: stale, decision: Decision::Once, message: None }));
+    pane.until("stale answer ignored", |p| p.status.answers.processed == 1);
+    assert!(!pane.status.asks.is_empty());
+    assert!(!dir.join("review-comparisons.json").exists());
+    assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Reject, message: None }));
+    pane.until("local comparison", |p| {
+        p.status.asks.is_empty()
+            && p.status.run == RunState::Idle
+            && review_log::lines(&dir).iter().any(|line| line.contains("reviewer would allow, you declined"))
+    });
+    assert_eq!(model.model_requests().len(), 3);
+    let record = std::fs::read_to_string(dir.join("review-comparisons.json")).unwrap();
+    assert!(!record.contains("private"));
+}
