@@ -247,9 +247,9 @@ fn agents_count(panels: &PanelSnapshot) -> (usize, usize) {
 }
 
 /// A native workflow's state in the words and marks of a Claude tab's run, and what its card says.
-fn flow_status(state: FlowRunState) -> (runs::RunState, agent_status::Status) {
+fn flow_status(flow: &FlowRun) -> (runs::RunState, agent_status::Status) {
     use agent_status::State;
-    let (run, state, word, why) = match state {
+    let (run, state, word, why) = match flow.state {
         FlowRunState::Running => {
             (runs::RunState::Running, State::Running, "Running", "The engine of this tab runs it.")
         }
@@ -266,6 +266,13 @@ fn flow_status(state: FlowRunState) -> (runs::RunState, agent_status::Status) {
         FlowRunState::Stopped => {
             (runs::RunState::Stopped, State::Stopped, "Stopped", "It was stopped. It can go on with what it has.")
         }
+        FlowRunState::Limit if flow.too_large => (
+            runs::RunState::Stopped,
+            State::Stopped,
+            "Limit reached",
+            "A step needs more tokens than its whole limit, so going on would end the same way. Ask in the chat \
+             for a plan with a higher limit.",
+        ),
         FlowRunState::Limit => (
             runs::RunState::Stopped,
             State::Stopped,
@@ -282,9 +289,29 @@ fn flow_status(state: FlowRunState) -> (runs::RunState, agent_status::Status) {
     (run, agent_status::Status { state, word, why })
 }
 
-/// A workflow's card: a Claude tab's, then what it has used of its limits and its id.
+/// What a run under way is expected to take, next to its limits: the least it will, since a loop
+/// is counted for one round and agents' replies are not there to size what reads them. `short`:
+/// in fewer words, for a card too narrow for the sentence.
+fn flow_expects(flow: &FlowRun, short: bool) -> Option<String> {
+    // A plan without a step that has a model has nothing to expect.
+    let (agents, most, tokens) = flow.expected.filter(|e| flow.state.active() && e.1 > 0)?;
+    let tokens = format_compact_tokens(tokens);
+    Some(match (agents, most > agents, short) {
+        // Its agents are for what earlier agents reply: none can be counted yet.
+        (0, _, _) => format!("expects up to {most} agents"),
+        (_, true, false) => format!("expects {agents} to {most} agents, {tokens} tokens or more"),
+        (_, true, true) => format!("expects {agents}–{most} agents, {tokens}+ tokens"),
+        (1, false, false) => format!("expects 1 agent, {tokens} tokens or more"),
+        (_, false, false) => format!("expects {agents} agents, {tokens} tokens or more"),
+        (1, false, true) => format!("expects 1 agent, {tokens}+ tokens"),
+        (_, false, true) => format!("expects {agents} agents, {tokens}+ tokens"),
+    })
+}
+
+/// A workflow's card: a Claude tab's, then what it has used of its limits, and under that what
+/// the run is expected to take while it runs, else its id.
 fn flow_card(flow: &FlowRun) -> Card {
-    let (run, status) = flow_status(flow.state);
+    let (run, status) = flow_status(flow);
     let mut card = Card::native_flow(&flow.run, run, status);
     card.detail.push_str(&format!(
         "\n{} of {} tokens · {} of {} agents\n{}",
@@ -292,17 +319,18 @@ fn flow_card(flow: &FlowRun) -> Card {
         format_compact_tokens(flow.limit),
         flow.agents.0,
         flow.agents.1,
-        flow.run.run_id
+        flow_expects(flow, false).unwrap_or_else(|| flow.run.run_id.clone())
     ));
     card
 }
 
 /// The buttons under an open workflow: what its state allows.
-fn flow_acts(state: FlowRunState) -> Vec<(&'static str, FlowAct)> {
-    match state {
+fn flow_acts(flow: &FlowRun) -> Vec<(&'static str, FlowAct)> {
+    match flow.state {
         FlowRunState::Running => vec![("Pause", FlowAct::Pause), ("Stop", FlowAct::Stop)],
         FlowRunState::Paused => vec![("Resume", FlowAct::Resume), ("Stop", FlowAct::Stop)],
-        _ if state.resumable() => vec![("Resume", FlowAct::Resume)],
+        // Not where it would end at once again: a step larger than the whole limit.
+        state if state.resumable() && !flow.too_large => vec![("Resume", FlowAct::Resume)],
         _ => Vec::new(),
     }
 }
@@ -310,7 +338,7 @@ fn flow_acts(state: FlowRunState) -> Vec<(&'static str, FlowAct)> {
 /// The rows under an open workflow's card: what it used, its steps with their agents, why it
 /// ended, and its buttons.
 fn flow_rows(rows: &mut RailRows, flow: &FlowRun) {
-    let (run, _) = flow_status(flow.state);
+    let (run, _) = flow_status(flow);
     let tone = match flow.spent.saturating_mul(10) / flow.limit.max(1) {
         0..=7 => StatTone::Normal,
         8..=9 => StatTone::Warn,
@@ -318,6 +346,13 @@ fn flow_rows(rows: &mut RailRows, flow: &FlowRun) {
     };
     let of = |used: u64, most: u64| format!("{} of {}", format_compact_tokens(used), format_compact_tokens(most));
     rows.push(ROW_H - 4., RailRow::Stat { label: "Tokens counted".into(), value: of(flow.spent, flow.limit), tone });
+    if let Some((agents, most, tokens)) = flow.expected.filter(|e| flow.state.active() && e.1 > 0) {
+        let agents = if most > agents { format!("{agents} to {most}") } else { agents.to_string() };
+        let tokens = format!("{} or more", format_compact_tokens(tokens));
+        for (label, value) in [("Agents expected", agents), ("Tokens expected", tokens)] {
+            rows.push(ROW_H - 4., RailRow::Stat { label: label.into(), value, tone: StatTone::Muted });
+        }
+    }
     rows.push(
         ROW_H - 4.,
         RailRow::Stat {
@@ -352,7 +387,7 @@ fn flow_rows(rows: &mut RailRows, flow: &FlowRun) {
     if !flow.note.is_empty() {
         rows.push(34., RailRow::MutedNote(flow.note.clone()));
     }
-    let acts = flow_acts(flow.state);
+    let acts = flow_acts(flow);
     if !acts.is_empty() {
         rows.push(ITEM_H, RailRow::FlowActs { id: flow.run.run_id.clone(), acts });
     }
@@ -1091,6 +1126,10 @@ impl SidePanel {
                     card.paint_heading(p, pal, r, hot, false, self.open_flows.contains(id));
                     let d = Card::detail_rect(r);
                     for (i, line) in card.detail.lines().take(3).enumerate() {
+                        // What it expects in fewer words, where the card is too narrow for the sentence.
+                        let short = flow_expects(flow, true)
+                            .filter(|_| i == 2 && p.measure(Face::Ui, agent_card::DETAIL_SIZE, line) > d.w);
+                        let line = short.as_deref().unwrap_or(line);
                         p.text(Face::Ui, agent_card::DETAIL_SIZE, d.x, d.y + 9. + 20. * i as f32, line, pal.text, d.w);
                     }
                 }

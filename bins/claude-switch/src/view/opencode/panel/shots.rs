@@ -1490,8 +1490,40 @@ fn flow_pane(state: crate::opencode_chat::panels::FlowRunState) -> OpenCodePane 
         limit: 150_000,
         cached: 30_000,
         agents: (1, 6),
+        expected: None,
+        too_large: false,
     }]);
     pane
+}
+
+#[test]
+fn a_running_workflows_card_says_what_it_expects_as_a_lower_bound() {
+    use crate::opencode_chat::panels::{FlowAct, FlowRunState};
+    let lines = |flow: &crate::opencode_chat::panels::FlowRun| -> Vec<String> {
+        super::flow_card(flow).detail.lines().map(str::to_owned).collect()
+    };
+    let mut flow = flow_pane(FlowRunState::Running).status.panels.flows[0].clone();
+    // Until the run was sized the card has its id there.
+    assert_eq!(lines(&flow)[1..], ["12.0k of 150k tokens · 1 of 6 agents", "flow_1"]);
+    flow.expected = Some((4, 6, 40_000));
+    assert_eq!(
+        lines(&flow)[1..],
+        ["12.0k of 150k tokens · 1 of 6 agents", "expects 4 to 6 agents, 40.0k tokens or more"]
+    );
+    assert_eq!(super::flow_expects(&flow, true).as_deref(), Some("expects 4–6 agents, 40.0k+ tokens"));
+    // What the plan can start at most is no more than what was found, or nothing was found to count.
+    flow.expected = Some((1, 1, 900));
+    assert_eq!(lines(&flow)[2], "expects 1 agent, 900 tokens or more");
+    flow.expected = Some((0, 6, 0));
+    assert_eq!(lines(&flow)[2], "expects up to 6 agents");
+    // A run that is over says what it took, not what was expected.
+    flow.state = FlowRunState::Limit;
+    assert_eq!(lines(&flow)[2], "flow_1");
+    assert_eq!(super::flow_acts(&flow), [("Resume", FlowAct::Resume)]);
+    // One whose step is larger than its whole limit has no Resume: it would end the same way.
+    flow.too_large = true;
+    assert!(super::flow_acts(&flow).is_empty());
+    assert!(super::flow_status(&flow).1.why.contains("higher limit"));
 }
 
 fn flow_acts(pane: &OpenCodePane) -> Vec<(crate::opencode_chat::panels::FlowAct, Rect)> {
