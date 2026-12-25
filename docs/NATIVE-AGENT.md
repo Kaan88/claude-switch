@@ -966,3 +966,8 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
 - Undo copies: beside the conversation, per turn.
 - Your global instructions and skills: `AGENTS.md` and `skills` in the settings folder.
 - Keys and sign-ins: the system's credential store.
+
+## Reviewed mode (log only)
+
+The optional reviewer observes permission cards after the sandbox and saved rules have been
+applied. It cannot answer a card, change a rule, or launch a tool. The setting starts off.
