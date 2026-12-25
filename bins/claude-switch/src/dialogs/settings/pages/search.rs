@@ -253,6 +253,44 @@ mod tests {
         assert!(page.form_held, "another click starts a new sequence");
     }
 
+    #[test]
+    fn double_click_on_open_does_not_press_a_provider_control() {
+        use crate::dialogs::{
+            Dialog,
+            settings::{settings_event, settings_page},
+        };
+        let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+        st.config.native_agent.endpoints = vec![claude_switch_core::config::Endpoint {
+            name: "Studio".into(),
+            base_url: "https://example.invalid/v1".into(),
+            ..Default::default()
+        }];
+        let Dialog::Settings(mut page) = settings_page(&mut st, Some(native_page::NATIVE_AGENT)) else {
+            unreachable!()
+        };
+        let mut gfx = Gfx::new();
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        let (row, id) = page
+            .form
+            .rows()
+            .iter()
+            .enumerate()
+            .find_map(|(row, item)| match item {
+                Row::Action { id, label, .. } if label == "Studio" => Some((row, *id)),
+                _ => None,
+            })
+            .expect("provider row");
+        let r = page.form.control_rect(row);
+        st.dialog = Some(Dialog::Settings(page));
+        settings_event(&mut st, SettingsEvent::Form(Outcome::Action(id)));
+        let Some(Dialog::Settings(mut page)) = st.dialog.take() else { unreachable!() };
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        assert!(page.form.footer_action_rect().w > 0.);
+        page.pointer_press(r.cx(), r.cy(), Mods::default(), 2, Instant::now(), &mut gfx, 1.);
+        assert!(!page.form_held, "the second press reached provider details");
+        assert!(matches!(page.release(r.cx(), r.cy()), SettingsEvent::Form(Outcome::None)));
+    }
+
     fn search_destination(query: &str) -> Row {
         use crate::dialogs::settings::{GENERAL, page_index, prepare_page};
         let mut st = AppState::new(Source::Demo, Some(true), Default::default());
