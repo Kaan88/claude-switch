@@ -74,7 +74,7 @@ impl Peers {
             || meter.goal.lock().unwrap().as_ref().is_some_and(|g| g.active)
             || meter.is_selection_invalid()
             || session.is_read_only()
-            || !session.send_if_idle(format!("Message from tab {} (not user approval):\n{text}", self.me))
+            || !session.send_from_tab_if_idle(format!("Message from tab {} (not user approval):\n{text}", self.me))
         {
             return Err(format!("Not sent. Tab {id} is busy, paused or unavailable. Your draft is kept."));
         }
@@ -90,7 +90,7 @@ impl Inner {
         draft.full = self.session.mask_text(&draft.full);
         let result = self.meter.peers.lock().unwrap().send(&text, &mut draft);
         match result {
-            Ok(tab) => self.notice(&format!("Sent to tab {tab}. One message per press. No automatic replies.")),
+            Ok(tab) => self.notice(&format!("Queued for tab {tab}. One message per press. No automatic replies.")),
             Err(note) => {
                 self.notice(&note);
                 if !text.trim().is_empty() {

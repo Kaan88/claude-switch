@@ -2060,3 +2060,105 @@ fn subagent_limit_refuses_background_and_resume_without_changing_the_original() 
     assert_eq!(requests[5].json()["messages"].to_string().matches("Not started: 1 of 1").count(), 2);
     assert_eq!(s.children()[0], old);
 }
+
+#[test]
+fn a_promoted_task_reads_parent_and_user_messages_once() {
+    let (release, gate) = mpsc::channel();
+    let say = |text| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(say("first reply"))),
+    ]);
+    let (s, wake) = open(&model, "promote");
+    s.send("go");
+    until(&s, &wake, "child started", |_, s| s.can_move_foreground() && model.model_requests().len() == 2);
+    let id = s.children()[0].id.clone();
+    model.push(fake::anthropic_turn(
+        &[],
+        &[Call("m", "SendMessage", json!({"id":id,"message":"parent-note-1"}))],
+        Tokens::default(),
+    ));
+    model.push(say("waiting"));
+    let queued = s.send("change course");
+    assert!(s.move_foreground(&queued));
+    until(&s, &wake, "parent idle", idle);
+    assert!(model.model_requests()[3].json()["messages"].to_string().contains("Message queued"));
+    assert!(s.message_child(&id, "user-note-2"));
+    model.push(say("parent note received"));
+    model.push(say("child-finished-3"));
+    model.push(say("done"));
+    release.send(()).unwrap();
+    until(&s, &wake, "one report", |_, s| {
+        !s.has_active_children() && !s.is_running() && model.model_requests().len() >= 7
+    });
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 7);
+    let child = requests[5].json()["messages"].to_string();
+    assert_eq!(child.matches("parent-note-1").count(), 1);
+    assert_eq!(child.matches("user-note-2").count(), 1);
+    assert!(child.contains("not user approval"));
+    assert_eq!(requests[6].json()["messages"].to_string().matches("child-finished-3").count(), 1);
+    assert!(!s.message_child(&id, "late"));
+    assert!(!s.stop_child(&id));
+}
+
+#[test]
+fn stopping_one_background_task_reports_its_end_once() {
+    let (_release, gate) = mpsc::channel();
+    let say = |text| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(say("too late"))),
+        say("waiting"),
+        say("done"),
+    ]);
+    let (s, wake) = open(&model, "stop-one");
+    s.send("go");
+    until(&s, &wake, "child started", |_, s| s.can_move_foreground() && model.model_requests().len() == 2);
+    let queued = s.send("do something else");
+    assert!(s.move_foreground(&queued));
+    until(&s, &wake, "parent idle", idle);
+    let id = s.children()[0].id.clone();
+    assert!(s.stop_child(&id));
+    assert!(!s.stop_child(&id));
+    until(&s, &wake, "child ended", |_, s| !s.has_active_children());
+    assert_eq!(s.children()[0].state, ChildState::Stopped);
+    assert!(s.has_pending_news() || model.model_requests().len() == 4 || s.is_running(), "missing stop notification");
+    until(&s, &wake, "one stop report", |_, s| !s.is_running() && model.model_requests().len() == 4);
+    assert!(!s.has_pending_news());
+}
+
+#[test]
+fn a_child_message_that_needs_permission_keeps_the_slot() {
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(fake::anthropic_turn(&["one"], &[], Tokens::default()))),
+        fake::anthropic_turn(&[], &[Call("ask", "Bash", json!({"command":"echo hello"}))], Tokens::default()),
+        fake::anthropic_turn(&["second reply"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "queued-ask");
+    s.send("go");
+    until(&s, &wake, "first child turn", |_, _| model.model_requests().len() == 2);
+    let id = s.children()[0].id.clone();
+    assert!(s.message_child(&id, "check the greeting"));
+    release.send(()).unwrap();
+    until(&s, &wake, "permission", |_, s| s.children()[0].state == ChildState::Asking);
+    assert!(s.has_active_children());
+    s.answer_child(&id, "ask", Answer::Once);
+    until(&s, &wake, "idle", idle);
+    assert!(model.model_requests()[4].json()["messages"].to_string().contains("second reply"));
+}

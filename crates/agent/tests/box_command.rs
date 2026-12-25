@@ -37,7 +37,7 @@ fn box_command_waits_for_permission_and_preserves_the_result_without_inference()
         let call = ask
             .iter()
             .find_map(|e| match e {
-                Event::Ask { id, name, input } if name == "Bash" && input["command"] == &script[1..] => Some(id),
+                Event::Ask { id, name, input } if name == "Bash" && input["command"] == script[1..] => Some(id),
                 _ => None,
             })
             .unwrap();
@@ -77,4 +77,32 @@ fn box_commands_do_not_run_redacted_text_or_turn_generated_messages_into_command
     assert!(events.contains(&Event::Idle(End::Done)));
     assert_eq!(model.model_requests().len(), 1);
     assert!(!dir.path().join("proof").exists());
+}
+
+#[test]
+fn box_command_masks_a_key_first_loaded_by_the_submission_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(Vec::new());
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.cwd = dir.path().to_owned();
+    config.claude_home = None;
+    let key = "runtime-command-key";
+    let file = dir.path().join("commands.jsonl");
+    let session = Session::open_tab(
+        "commands".into(),
+        config,
+        Some(&file),
+        Arc::new(|| {}),
+        Some(Arc::new(move || Ok(Secret::new(key)))),
+    )
+    .unwrap();
+    assert_eq!(session.mask_text(key), key);
+    assert!(session.try_box_command("m1".into(), format!("!echo {key} > proof")).unwrap());
+    let events = until(&session, |e| matches!(e, Event::Idle(_)));
+    assert!(events.iter().any(|e| matches!(e, Event::Unsent(lost)
+        if lost.len() == 1 && lost[0].id == "m1" && lost[0].text == "!echo [key removed] > proof")));
+    assert!(!format!("{events:?}").contains(key));
+    assert!(!std::fs::read_to_string(file).unwrap().contains(key));
+    assert!(!dir.path().join("proof").exists());
+    assert!(model.model_requests().is_empty());
 }

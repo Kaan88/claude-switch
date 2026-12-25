@@ -329,6 +329,7 @@ impl LeanRun {
 
 struct Run {
     finishing: bool,
+    report_stop: bool,
     state: ChildState,
     ended_ms: Option<i64>,
     asks: Vec<ChildAsk>,
@@ -532,6 +533,7 @@ impl Subagents {
             woke: Arc::default(),
             run: Mutex::new(Run {
                 finishing: false,
+                report_stop: false,
                 state: ChildState::Waiting,
                 ended_ms: None,
                 asks: Vec::new(),
@@ -858,7 +860,8 @@ impl Subagents {
             if c.position < at {
                 return true;
             }
-            let _run = c.run.lock().unwrap();
+            let mut run = c.run.lock().unwrap();
+            run.report_stop = false;
             c.stop.store(true, Ordering::SeqCst);
             if let Some(s) = c.session.get() {
                 s.discard_child();
@@ -880,7 +883,8 @@ impl Subagents {
     /// Stops every child that has not ended, and those still waiting for a place.
     pub fn stop_all(&self) {
         for c in self.children.lock().unwrap().iter() {
-            let _run = c.run.lock().unwrap();
+            let mut run = c.run.lock().unwrap();
+            run.report_stop = false;
             c.stop.store(true, Ordering::SeqCst);
             if let Some(s) = c.session.get() {
                 s.stop();
@@ -894,7 +898,8 @@ impl Subagents {
     pub fn close_all(&self, background: bool) {
         self.closing.store(true, Ordering::SeqCst);
         for c in self.children.lock().unwrap().iter() {
-            let _run = c.run.lock().unwrap();
+            let mut run = c.run.lock().unwrap();
+            run.report_stop = false;
             c.stop.store(true, Ordering::SeqCst);
             if let Some(s) = c.session.get() {
                 s.close_child(background);
@@ -986,10 +991,11 @@ impl Subagents {
 
     pub(crate) fn stop_one(&self, id: &str) -> bool {
         let Some(child) = self.task(id) else { return false };
-        let run = child.run.lock().unwrap();
+        let mut run = child.run.lock().unwrap();
         if run.finishing || child.stop.swap(true, Ordering::SeqCst) {
             return false;
         }
+        run.report_stop = true;
         if let Some(session) = child.session.get() {
             session.stop();
         }
@@ -1126,6 +1132,7 @@ impl Subagents {
             woke: previous.as_ref().map(|c| c.woke.clone()).unwrap_or_default(),
             run: Mutex::new(Run {
                 finishing: false,
+                report_stop: false,
                 state: ChildState::Waiting,
                 ended_ms: None,
                 asks: Vec::new(),
@@ -1185,9 +1192,13 @@ impl Subagents {
             // Publishing the ending briefly borrows the parent (and its writer).
             // Finish that callback before a reader sees the child as stopped
             // and can close and immediately reopen the session.
-            child.run.lock().unwrap().finishing = true;
+            let suppress = {
+                let mut run = child.run.lock().unwrap();
+                run.finishing = true;
+                child.stop.load(Ordering::SeqCst) && !run.report_stop
+            };
             if let Some(work) = child.background.get() {
-                this.shells.answered(work, &result, child.stop.load(Ordering::SeqCst));
+                this.shells.answered(work, &result, suppress);
             }
             let state = match &result {
                 Ok(_) => ChildState::Done,
@@ -1337,7 +1348,7 @@ impl Subagents {
         loop {
             let notified = woke.notified();
             let mut end = None;
-            let events = session.drain();
+            let (events, idle) = session.drain_child();
             // Anything new: the parent's window may be showing this child.
             let mut changed = !events.is_empty();
             for e in events {
@@ -1389,10 +1400,9 @@ impl Subagents {
             if changed {
                 self.changed();
             }
-            // The child has one prompt and cannot wake from background work. Its Idle event
-            // completes that prompt, including when a separate pane is reading the session.
+            // An earlier Idle can precede a queued follow-up, including a permission pause.
             if let Some(end) = end
-                && !session.is_running()
+                && idle
             {
                 if missed {
                     return Err("The subagent ended before reading a queued message.".into());
