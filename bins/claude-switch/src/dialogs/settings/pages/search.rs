@@ -215,6 +215,89 @@ mod tests {
     }
 
     #[test]
+    fn double_click_on_an_expanding_group_does_not_open_the_row_underneath() {
+        use crate::dialogs::settings::{CHAT, page_index};
+        let st = AppState::new(Source::Demo, Some(true), Default::default());
+        let mut gfx = Gfx::new();
+        let mut page = Settings::new(&st, page_index(CHAT));
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        let r = page.category_rect(page_index(native_page::NATIVE_AGENT));
+        page.press(r.cx(), r.cy(), Mods::default(), 1);
+        let SettingsEvent::Page(index) = page.release(r.cx(), r.cy()) else { panic!("group navigation") };
+        page.show_page(&st, index);
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        assert!(!r.contains(page.category_rect(index).cx(), page.category_rect(index).cy()));
+        page.press(r.cx(), r.cy(), Mods::default(), 2);
+        assert!(!matches!(page.release(r.cx(), r.cy()), SettingsEvent::Page(_)));
+    }
+
+    #[test]
+    fn double_click_on_go_to_does_not_press_the_destination_form() {
+        use crate::dialogs::settings::{GENERAL, page_index};
+        let st = AppState::new(Source::Demo, Some(true), Default::default());
+        let mut gfx = Gfx::new();
+        let mut page = Settings::new(&st, page_index(GENERAL));
+        page.search.field.set_text("build folders");
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        let results = page.search.results.as_ref().unwrap();
+        let row = results.rows().iter().position(|r| r.id() == Some(1)).unwrap();
+        let r = results.control_rect(row);
+        page.pointer_press(r.cx(), r.cy(), Mods::default(), 1, Instant::now(), &mut gfx, 1.);
+        let SettingsEvent::Page(dest) = page.release(r.cx(), r.cy()) else { panic!("Go to") };
+        page.show_page(&st, dest);
+        frame(&st, &mut page, &mut gfx, 760, 480);
+        page.pointer_press(r.cx(), r.cy(), Mods::default(), 2, Instant::now(), &mut gfx, 1.);
+        assert!(!page.form_held, "the second press reached the new page");
+        assert!(matches!(page.release(r.cx(), r.cy()), SettingsEvent::Form(Outcome::None)));
+        page.pointer_press(r.cx(), r.cy(), Mods::default(), 1, Instant::now(), &mut gfx, 1.);
+        assert!(page.form_held, "another click starts a new sequence");
+    }
+
+    fn search_destination(query: &str) -> Row {
+        use crate::dialogs::settings::{GENERAL, page_index, prepare_page};
+        let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+        st.config.native_agent.endpoints = vec![claude_switch_core::config::Endpoint {
+            name: "Studio".into(),
+            base_url: "https://example.invalid/v1".into(),
+            ..Default::default()
+        }];
+        let mut page = Settings::new(&st, page_index(GENERAL));
+        page.search.field.set_text(query);
+        page.search.update(&st);
+        let SettingsEvent::Page(index) = page.search.event(Outcome::Action(1)) else { panic!("no result for {query}") };
+        prepare_page(&mut st, index);
+        page.reveal_search_result(&mut st, index);
+        page.show_page(&st, index);
+        frame(&st, &mut page, &mut Gfx::new(), 760, 480);
+        let focused = page.form.focus_id().expect("result did not focus a control");
+        page.form.rows().iter().find(|r| r.id() == Some(focused)).unwrap().clone()
+    }
+
+    #[test]
+    fn search_opens_the_focus_editor_at_the_default_text() {
+        assert_eq!(search_destination("Default focus text").id(), Some(super::super::super::SET_DEFAULT_FOCUS));
+    }
+    #[test]
+    fn search_opens_the_chip_editor_at_restore_defaults() {
+        assert_eq!(search_destination("Restore defaults").id(), Some(super::super::super::chat_page::RESET_CHIPS));
+    }
+    #[test]
+    fn search_opens_the_chip_editor_at_the_compact_choice() {
+        assert_eq!(
+            search_destination("Compact chip runs").id(),
+            Some(super::super::super::chat_page::SET_COMPACT_CHIP)
+        );
+    }
+    #[test]
+    fn search_opens_the_provider_at_its_cold_wait() {
+        assert!(matches!(search_destination("cold cache"),Row::Choice{label,..} if label.contains("cold cache")));
+    }
+    #[test]
+    fn search_opens_tools_at_import() {
+        assert_eq!(search_destination("OpenCode import").id(), Some(native_page::IMPORT_MCP));
+    }
+
+    #[test]
     fn settings_search_edits_drag_menu_escape_and_enter_go_to_the_setting() {
         let mut st = AppState::new(Source::Demo, Some(true), Default::default());
         st.config.build_folders = vec!["not-a-search-term".into()];
