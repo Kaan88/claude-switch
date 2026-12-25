@@ -122,8 +122,11 @@ fn idle_offer_holds_the_whole_draft_and_continue_rearms_after_an_answer() {
     assert!(enter(&mut st, id));
     st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().tag_staged_ops(1);
     dispatch_send(&mut st, id);
-    wait(&mut st, "sent", |s| {
-        model.model_requests().len() >= 2 && s.native_lives[&id].meter.idle.load(Ordering::Relaxed)
+    // The meter can still show the previous turn as idle while the new answer is in flight.
+    wait(&mut st, "the tab is idle with usage from the new answer", |s| {
+        model.model_requests().len() >= 2
+            && s.native_idle_sample(s.tabs.get(id).unwrap())
+                .is_some_and(|sample| sample.usage_ms > then && sample.ended && !sample.busy)
     });
     assert!(model.model_requests()[1].json()["messages"].to_string().contains("Compare the notes"));
     assert!(!model.model_requests()[1].json().to_string().contains("Write a checkpoint"));
