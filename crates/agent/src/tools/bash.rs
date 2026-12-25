@@ -97,6 +97,23 @@ pub fn schema(wake: bool) -> Value {
     })
 }
 
+fn command_timeout(local_command: bool, requested_ms: Option<u64>) -> Duration {
+    Duration::from_millis(if local_command {
+        MAX_TIMEOUT_MS
+    } else {
+        requested_ms.unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS)
+    })
+}
+
+#[test]
+fn typed_commands_get_ten_minutes_and_model_commands_keep_their_timeout_limits() {
+    assert_eq!(command_timeout(true, None), Duration::from_secs(600));
+    assert_eq!(command_timeout(false, None), Duration::from_secs(120));
+    assert_eq!(command_timeout(false, Some(0)), Duration::from_secs(1));
+    assert_eq!(command_timeout(false, Some(30_000)), Duration::from_secs(30));
+    assert_eq!(command_timeout(false, Some(u64::MAX)), Duration::from_secs(600));
+}
+
 /// Runs the command. Dropping the future ends the process tree.
 pub async fn run(
     cx: &Context,
@@ -132,11 +149,7 @@ pub(crate) async fn run_in_step(
     // full foreground allowance, then stop it instead of promoting it.
     use oi_kit_agent::machine::MachineSession as _;
     let local_command = step.and_then(|s| s.conversation()).is_some_and(crate::session::command::command_turn);
-    let timeout = Duration::from_millis(if local_command {
-        MAX_TIMEOUT_MS
-    } else {
-        number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS)
-    });
+    let timeout = command_timeout(local_command, number(input, "timeout"));
     let deadline = tokio::time::Instant::now() + timeout;
 
     // F21: acquire a slot from the application-wide sandbox budget (memory, processes, concurrency).
