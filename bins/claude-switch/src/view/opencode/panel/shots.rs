@@ -1516,10 +1516,20 @@ fn show_worker_call_refuses_an_ambiguous_or_unloaded_native_launch() {
         *card = None;
     }
     let at = |offset| ItemId { offset, block: 0 };
+    let reply = |job: &str| claude_switch_core::transcript::ResultDetails {
+        text: format!("started {job} on worker sol."),
+        timestamp: None,
+    };
     assert!(!pane.show_worker_call(&run.job));
-    pane.model.set_items([(at(3), tool.clone())]);
-    assert!(pane.show_worker_call(&run.job));
-    assert!(!pane.show_worker_call("unrelated"));
+    pane.model.set_items([(at(10), tool.clone())]);
+    assert!(!pane.show_worker_call(&run.job), "a reused id with no reply cannot identify the job");
+    Arc::make_mut(&mut pane.status.details).results.insert(at(10), reply("job_other_1"));
+    assert!(!pane.show_worker_call(&run.job), "another launch has the same call id");
+    Arc::make_mut(&mut pane.status.details).results.insert(at(3), reply(&run.job));
+    assert!(!pane.show_worker_call(&run.job), "the matching row is outside the loaded page");
     pane.model.set_items([(at(3), tool.clone()), (at(10), tool)]);
-    assert!(!pane.show_worker_call(&run.job));
+    assert!(pane.show_worker_call(&run.job), "only the first result names this job");
+    assert!(!pane.show_worker_call("unrelated"));
+    Arc::make_mut(&mut pane.status.details).results.insert(at(10), reply(&run.job));
+    assert!(!pane.show_worker_call(&run.job), "two matching launches are ambiguous");
 }
