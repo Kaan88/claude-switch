@@ -608,7 +608,22 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   - a level written into a model's name (`o3-low`) is that model's default and is sent. A subagent
     whose agent file names an effort uses it.
   **Settings › Test** sends the request a tab on Default would.
+- After signing out of ChatGPT, the picker says **Sign in to ChatGPT**. Switch keeps
+  the endpoint in Settings and stops refreshing its models until sign-in. A temporary
+  error reading the account does not count as signing out.
+  Opening the picker checks every ChatGPT account again on a worker, including those
+  previously signed out. Saved reviewers and search models stay visible as unavailable.
+  Sign-out clears the active record before revocation. A rotation can only replace the
+  grant it started with, checked under the credential writer lock. Windows adopt a newer
+  rotation of the same registration in place. If saving fails, the running tab keeps the
+  rotated credential and retries against the last saved version. After sign-in, idle tabs
+  reconnect automatically only for the same known user and workspace. For a different or
+  unknown identity the draft stays in place until you choose a model in that tab.
+- An automatic chat title can change without an extra model request. Every eight user
+  prompts Switch looks for a new phrase shared by the last three. A name you chose wins.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
+  A worker reads the conversation while the old tab keeps the draft and file lock.
+  Switch checks the file and the selected endpoint again before handing the writer over.
   A model picked while the tab opens is applied when the session is ready, including after
   **Try again**. The choice takes effect before a new tab sends its handover. A message already
   staged for sending finishes saving and sending before the model changes.

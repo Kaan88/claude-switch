@@ -625,11 +625,6 @@ fn handovers(st: &AppState) -> Vec<Row> {
         "The dialog also offers each project's own agents."
     };
     let model_ids = model_options(st);
-    let models: Vec<&str> = if model_ids.is_empty() {
-        vec!["Chosen at the first handover"]
-    } else {
-        model_ids.iter().map(String::as_str).collect()
-    };
     let model_value = model_ids.iter().position(|m| *m == st.config.compact.model).unwrap_or(0);
     let points = auto_points(st);
     let point_labels: Vec<String> = points.iter().map(|p| point_text(*p)).collect();
@@ -681,7 +676,20 @@ fn handovers(st: &AppState) -> Vec<Row> {
     });
     // Claude first; the OpenCode models after it (choosing one is a yes to OpenCode).
     let mut writer_labels = vec![claude_switch_core::helpers::CLAUDE_LABEL];
-    writer_labels.extend(if model_ids.is_empty() { Vec::new() } else { models.clone() });
+    let writer_names: Vec<_> = model_ids
+        .iter()
+        .map(|id| {
+            let label = crate::compact_dialog::writer_label(id);
+            if let Some((endpoint, model)) = crate::compact_dialog::native_writer(id)
+                && !crate::native_chat_tab::available_endpoints(&st.config.native_agent.endpoints)
+                    .any(|e| e.name == endpoint && e.models.iter().any(|m| m.id == model))
+            {
+                return std::borrow::Cow::Owned(format!("{label} (unavailable)"));
+            }
+            label
+        })
+        .collect();
+    writer_labels.extend(writer_names.iter().map(|label| &**label));
     let writer_value = if st.config.helpers.handover { model_value + 1 } else { 0 };
     let writer_value = writer_value.min(writer_labels.len() - 1);
     let writer_help = match (st.config.helpers.handover, st.config.helpers.why_claude(&st.config.compact)) {
@@ -786,6 +794,17 @@ fn notifications(st: &AppState) -> Vec<Row> {
         Row::toggle(SET_CLOSE_TO_TRAY, "Close to tray", st.config.notifications.close_to_tray)
             .help("Requires the tray icon. Use Quit from its menu to exit."),
     ]
+}
+
+/// A credential check can change which endpoints are available while the menu
+/// is open. Only interpret the clicked index against the options we displayed.
+fn choices_changed(st: &AppState, id: u32, current: &[String]) -> bool {
+    let Some(Dialog::Settings(page)) = &st.dialog else { return false };
+    !page
+        .form
+        .rows()
+        .iter()
+        .any(|row| matches!(row, Row::Choice { id: row_id, options, .. } if *row_id == id && options == current))
 }
 
 /// What a settings form's event gave.
@@ -1685,6 +1704,71 @@ mod tests {
         assert_eq!(st.config.compact.focus_text(FocusKind::Coordination), FocusKind::Coordination.built_in());
         let Some(Value::Text(text)) = current(&st).form.value(focus_ids(FocusKind::NonCode).0) else { panic!() };
         assert!(text.starts_with("No code here."));
+    }
+
+    fn open_before_sign_out(page: &str) -> AppState {
+        let scratch = crate::testing::Scratch::created("choices-before-sign-out");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+        let mut st = AppState::new(Source::Demo, None, WindowFile::default());
+        st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+        let name = keys.endpoint("pending");
+        st.config.native_agent.endpoints[0].name = name.clone();
+        st.dialog = Some(settings_page(&mut st, Some(page)));
+        assert!(crate::chatgpt_login::read(&roots, &name).unwrap().is_none());
+        st
+    }
+
+    #[test]
+    fn signed_out_plan_cannot_redirect_a_reviewer_click() {
+        let mut st = open_before_sign_out(NATIVE_AGENT);
+        let pick = || Outcome::Changed { id: native_page::GOAL_REVIEWER, value: Value::Choice(1) };
+        settings_outcome(&mut st, pick());
+        assert!(st.config.native_agent.goal_reviewer.is_none());
+        settings_outcome(&mut st, pick());
+        assert_eq!(st.config.native_agent.goal_reviewer, Some(("gateway".into(), "local".into())));
+    }
+
+    #[test]
+    fn signed_out_plan_cannot_redirect_a_permission_reviewer_click() {
+        let mut st = open_before_sign_out(NATIVE_AGENT);
+        let pick = |c| Outcome::Changed { id: native_page::CARD_REVIEWER, value: Value::Choice(c) };
+        settings_outcome(&mut st, pick(1));
+        assert!(st.config.native_agent.card_reviewer.is_none());
+        settings_outcome(&mut st, pick(1));
+        let picked = st.config.native_agent.card_reviewer.clone().map(|(name, _, model)| (name, model));
+        assert_eq!(picked, Some(("gateway".into(), "local".into())));
+        settings_outcome(&mut st, pick(0));
+        assert!(st.config.native_agent.card_reviewer.is_none());
+    }
+
+    #[test]
+    fn signed_out_plan_cannot_redirect_a_meaning_click() {
+        use claude_switch_core::meaning::Engine;
+        let mut st = open_before_sign_out(SESSIONS);
+        let pick = || Outcome::Changed { id: meaning::SET_MEANING_MODEL, value: Value::Choice(1) };
+        settings_outcome(&mut st, pick());
+        assert_eq!(st.config.meaning.engine, Engine::Claude);
+        settings_outcome(&mut st, pick());
+        assert_eq!(st.config.meaning.engine, Engine::Native { endpoint: "gateway".into(), model: "local".into() });
+    }
+
+    #[test]
+    fn signed_out_plan_saved_as_writer_is_marked_without_replacing_it() {
+        let mut st = AppState::new(Source::Demo, None, WindowFile::default());
+        st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+        let name = st.config.native_agent.endpoints[0].name.clone();
+        let saved = format!("native:{name}\tplan-model");
+        st.config.compact.model = saved.clone();
+        st.config.helpers.handover = true;
+        st.dialog = Some(settings_page(&mut st, Some(HANDOVERS)));
+        let Some(Row::Choice { options, value, .. }) =
+            current(&st).form.rows().iter().find(|r| r.id() == Some(SET_HANDOVER_MODEL))
+        else {
+            panic!("missing writer")
+        };
+        assert!(options[*value].contains("plan-model") && options[*value].contains("unavailable"));
+        assert_eq!(st.config.compact.model, saved);
     }
 
     #[test]

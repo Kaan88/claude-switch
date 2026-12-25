@@ -44,8 +44,9 @@ pub(crate) fn native_writer(entry: &str) -> Option<(&str, &str)> {
 
 /// The writer entries of the native agent's endpoints: each model each endpoint has read.
 pub(crate) fn native_entries(st: &AppState) -> Vec<String> {
-    let endpoints = &st.config.native_agent.endpoints;
-    endpoints.iter().flat_map(|e| e.models.iter().map(move |m| format!("{NATIVE_ENTRY}{}\t{}", e.name, m.id))).collect()
+    crate::native_chat_tab::available_endpoints(&st.config.native_agent.endpoints)
+        .flat_map(|e| e.models.iter().map(move |m| format!("{NATIVE_ENTRY}{}\t{}", e.name, m.id)))
+        .collect()
 }
 
 /// How a writer entry reads in the dialog.
@@ -630,13 +631,8 @@ impl Compact {
         // skip it completely for native sessions (L11).
         let session_agent =
             if session.is_native() { None } else { claude_switch_core::sessions::agent_setting(&session.file) };
-        let native_targets: Vec<(String, String)> = st
-            .config
-            .native_agent
-            .endpoints
-            .iter()
-            .flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone())))
-            .collect();
+        let native_targets: Vec<(String, String)> =
+            crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None);
         let is_native_source = session.is_native();
         let desktop = if st.source.is_demo() { is_native_source } else { cfg!(windows) && !st.desktop_missing() };
         let mut this = Self {
@@ -1890,13 +1886,7 @@ impl Compact {
             }
             self.desktop = cfg!(windows) && !st.desktop_missing();
         }
-        self.native_targets = st
-            .config
-            .native_agent
-            .endpoints
-            .iter()
-            .flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone())))
-            .collect();
+        self.native_targets = crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None);
         self.native = !self.native_targets.is_empty();
         self.refresh_paid(st);
         self.choice = None;

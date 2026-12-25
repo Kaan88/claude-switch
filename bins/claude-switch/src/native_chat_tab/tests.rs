@@ -1678,6 +1678,11 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
     HeldOpen { st, id, fake, port, release, woken, pick, _scratch: scratch }
 }
 
+// Stop on the drain that consumes the pick. The next one can already stage a handover.
+fn wait_for_pick(st: &mut AppState, id: u64) {
+    wait(st, "pending model choice resolved", |st| picked(st, id).is_none());
+}
+
 fn choose_while_opening(fail_first: bool) {
     use crate::opencode_chat::types::{Command, LinkState};
     let mut tab = held_open(fail_first, false);
@@ -1711,7 +1716,7 @@ fn choose_while_opening(fail_first: bool) {
         tab.release.send(2).unwrap();
         tab.woken.recv_timeout(Duration::from_secs(5)).unwrap();
     }
-    st.drain_opencode_chats(now);
+    wait_for_pick(st, id);
     st.drain_opencode_chats(now);
     assert!(meter.switch.lock().unwrap().is_none());
     assert!(st.info.is_none());
@@ -1720,6 +1725,7 @@ fn choose_while_opening(fail_first: bool) {
     let current = &st.native_lives[&id].meter;
     *current.switch.lock().unwrap() = Some(ModelRef { id: "removed model".into(), ..tab.pick.clone() });
     st.check_native_points(now);
+    wait_for_pick(st, id);
     assert_eq!(st.info.take().unwrap().title(), "The model was not changed");
     st.check_native_points(now);
     assert!(st.info.is_none());
@@ -1735,7 +1741,7 @@ fn a_startup_model_choice_runs_before_the_handover_is_staged() {
     tab.pick_model();
     tab.finish_opening(1);
     let now = Instant::now();
-    tab.st.drain_opencode_chats(now);
+    wait_for_pick(&mut tab.st, tab.id);
     let state = tab.st.tabs.get(tab.id).unwrap();
     assert_eq!(state.native.as_ref().unwrap().model, "opus");
     let pane = state.opencode_chat.as_ref().unwrap();
@@ -1863,8 +1869,11 @@ fn startup_only_defers_the_drain_when_the_pending_model_can_switch() {
                     assert_eq!(meter.switch.lock().unwrap().is_some(), pending, "{case:?}");
                 } else {
                     tab.st.drain_opencode_chats(Instant::now());
-                    let state = tab.st.tabs.get(tab.id).unwrap();
                     let switches_now = pending && activity == "idle";
+                    if switches_now {
+                        wait_for_pick(&mut tab.st, tab.id);
+                    }
+                    let state = tab.st.tabs.get(tab.id).unwrap();
                     assert_eq!(
                         state.native.as_ref().unwrap().model,
                         if switches_now { "opus" } else { "sonnet" },
@@ -1965,7 +1974,7 @@ fn a_startup_model_choice_keeps_the_instruction_notice_in_the_transcript() {
     tab.finish_opening(1);
     let original_file = old.session().unwrap().history_file().unwrap();
     let now = Instant::now();
-    tab.st.drain_opencode_chats(now);
+    wait_for_pick(&mut tab.st, tab.id);
     let file = tab.st.native_session(tab.id).unwrap().history_file().unwrap();
     assert!(original_file.told_keys().is_empty(), "the original pane never told the notice");
     assert!(old.instruction_notices().is_empty());
@@ -2188,7 +2197,7 @@ fn an_mcp_approval_queued_with_a_model_choice_survives_opening() {
     assert_eq!(meter.allow_mcp.lock().unwrap().len(), 1);
 
     tab.finish_opening(1);
-    tab.st.drain_opencode_chats(Instant::now());
+    wait_for_pick(&mut tab.st, tab.id);
     tab.st.drain_opencode_chats(Instant::now());
     assert!(tab.st.native_session(tab.id).unwrap().mcp().iter().any(|server| server.name == "fixture"));
     assert_eq!(tab.st.tabs.get(tab.id).unwrap().native.as_ref().unwrap().model, "opus");
@@ -2270,6 +2279,40 @@ fn open_tabs_follow_picture_reports_only_from_their_own_endpoint() {
 }
 
 #[test]
+fn a_cancelled_picker_read_cannot_apply_a_stale_choice_or_lose_a_new_draft() {
+    let model = FakeModel::start(Vec::new());
+    let mut ep = endpoint(&model.url);
+    for id in ["opus", "haiku"] {
+        ep.models.push(NativeModel { id: id.into(), ..Default::default() });
+    }
+    let (mut st, id, _) = tab_with_endpoint("cancel-picker-read", ep);
+    let original = live_session(&st, id);
+    let pick = |st: &mut AppState, name: &str| {
+        st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().pick_native_model(ModelRef {
+            provider: "Claude".into(),
+            id: name.into(),
+            variant: None,
+        });
+    };
+    pick(&mut st, "opus");
+    st.switch_native_models();
+    assert_eq!(picked(&st, id).as_deref(), Some("opus"));
+    let draft = "Typed after starting the history read";
+    st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().paste(Instant::now(), draft, None);
+    pick(&mut st, "sonnet");
+    st.drain_opencode_chats(Instant::now());
+    assert!(picked(&st, id).is_none());
+    assert!(Arc::ptr_eq(&original, &live_session(&st, id)));
+    original.writer_status().unwrap();
+    pick(&mut st, "haiku");
+    wait_for_pick(&mut st, id);
+    let tab = st.tabs.get(id).unwrap();
+    assert_eq!(tab.native.as_ref().unwrap().model, "haiku");
+    assert_eq!(tab.opencode_chat.as_ref().unwrap().draft().unwrap().prompt.full, draft);
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
 fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     use crate::opencode_chat::types::ModelRef;
     let model = FakeModel::start(Vec::new());
@@ -2297,7 +2340,7 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
     st.native_lives[&id].meter.idle.store(true, Ordering::Relaxed);
     let (_call_id, finish_job) = st.native_session(id).unwrap().fake_worker_cancellable("picker_job");
     // As on each wake: the events are read, then the change is looked at.
-    st.drain_opencode_chats(Instant::now());
+    wait_for_pick(&mut st, id);
     assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().model, "opus");
     finish_job();
     let native = st.tabs.get(id).unwrap().native.clone().unwrap();
@@ -3392,10 +3435,10 @@ fn a_tab_moved_to_another_endpoint_keeps_its_tokens_and_idle_time_and_waits_that
     pick(&mut st, b, "Claude long");
     pick(&mut st, c, "Claude small");
     st.check_native_points(since + minutes(20));
-    // Finish the asynchronous credential lookups before checking the new
+    // Finish history reads and asynchronous credential lookups before checking the new
     // panes. Leave their first drain and compaction decisions below.
     let deadline = Instant::now() + Duration::from_secs(30);
-    while [a, b, c].iter().any(|id| st.native_lives[id].meter.switch_key.lock().unwrap().is_some()) {
+    while [a, b, c].iter().any(|id| picked(&st, *id).is_some()) {
         assert!(Instant::now() < deadline, "credential check did not finish");
         std::thread::sleep(Duration::from_millis(10));
         st.switch_native_models();
@@ -5653,6 +5696,7 @@ fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_mod
     }
     st.drain_opencode_chats(now);
     st.check_native_points(now);
+    wait_for_pick(&mut st, id);
     assert_eq!(
         st.tabs.get(id).unwrap().native.as_ref().unwrap().model,
         "opus",

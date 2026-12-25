@@ -176,7 +176,7 @@ pub(in super::super) fn remove(st: &mut AppState, name: &str, then: Option<Endpo
     if let Source::Real(roots) = &st.source
         && let Err(e) = secret::queue_remove(roots, name)
     {
-        st.error("The key removal was not kept", e.to_string());
+        st.native_settings_error("The key removal was not kept", e.to_string());
         return false;
     }
     if name.starts_with("search/") {
@@ -245,7 +245,7 @@ fn next(st: &mut AppState) {
                 if saving {
                     st.native_page.credentials.refused.insert(name, format!("The key could not be saved: {e}"));
                 }
-                st.error("The credential store could not be opened", e.to_string());
+                st.native_settings_error("The credential store could not be opened", e.to_string());
             }
         }
     }
@@ -278,12 +278,18 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         }
         Some(Update::Loaded { saved, signed_in }) => {
             st.native_page.saved.extend(saved);
+            let checked_accounts = !signed_in.is_empty();
             for (name, email) in signed_in {
-                if let Some(email) = email {
+                if crate::chatgpt_login::signed_out(&name) {
+                    st.native_page.signed_in.remove(&name);
+                } else if let Some(email) = email {
                     st.native_page.signed_in.insert(name, email);
                 } else {
                     st.native_page.signed_in.remove(&name);
                 }
+            }
+            if checked_accounts {
+                st.sync_open_native_models();
             }
         }
         Some(Update::Changed { name, typed, then, origin, result: Ok(()) }) => {
@@ -330,13 +336,13 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
             if typed.is_some() {
                 st.native_page.credentials.refused.insert(name, e.to_string());
             }
-            st.error(title, e.to_string());
+            st.native_settings_error(title, e.to_string());
         }
         None => {
             if st.native_page.credentials.saving {
                 st.native_page.credentials.refused.insert(name, "The credential store did not answer.".into());
             }
-            st.error("The credential store did not answer", "Try again.".into());
+            st.native_settings_error("The credential store did not answer", "Try again.".into());
         }
     }
     next(st);

@@ -294,6 +294,54 @@ fn first_prompt(conversation: &Conversation) -> Option<String> {
     (!text.is_empty()).then(|| text.chars().take(4000).collect())
 }
 
+/// Only use a phrase the user repeated across three prompts, absent from the old
+/// title and at least one preceding prompt. Ignore links, paths, numbers and short words.
+fn changed_subject(messages: &[Message], old: &str) -> Option<String> {
+    const COMMON: &[&str] = &[
+        "please", "could", "should", "would", "this", "that", "with", "from", "about", "again", "more", "what", "have",
+        "make", "your", "these", "those",
+    ];
+    let words = |text: &str| {
+        text.split_whitespace()
+            .take(32)
+            .map(|w| w.trim_matches(['.', ',', ':', '!', '?']).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let recent: Vec<_> = messages
+        .iter()
+        .rev()
+        .filter(|m| crate::news::own(m))
+        .take(11)
+        .map(|m| {
+            m.content
+                .iter()
+                .find_map(|c| match c {
+                    MessageContent::Text(t) => Some(words(&t.text.chars().take(512).collect::<String>())),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        })
+        .collect();
+    let [last, second, third, earlier @ ..] = recent.as_slice() else { return None };
+    let title = words(old);
+    for size in [4, 3, 2] {
+        for phrase in last.windows(size) {
+            if phrase.iter().all(|w| {
+                (4..=18).contains(&w.chars().count())
+                    && w.chars().all(char::is_alphabetic)
+                    && !title.iter().any(|v| v.eq_ignore_ascii_case(w))
+                    && !COMMON.iter().any(|v| v.eq_ignore_ascii_case(w))
+            }) && earlier.iter().any(|prompt| !prompt.windows(size).any(|p| p == phrase))
+                && second.windows(size).any(|p| p == phrase)
+                && third.windows(size).any(|p| p == phrase)
+            {
+                return Some(phrase.join(" "));
+            }
+        }
+    }
+    None
+}
+
 /// The model's answer as one short line: no quotes, no "Title:", at most 80 characters.
 pub(crate) fn clean_title(answer: &str) -> Option<String> {
     let line = answer.lines().map(str::trim).find(|l| !l.is_empty())?;
@@ -2831,14 +2879,34 @@ impl Session {
 
     /// Asks the model, once, for a short title from the first prompt, with no tools, and saves
     /// it in the history (`Event::Title` when it comes). Nothing for a session kept in memory,
-    /// one that has a title, or one with no prompt yet. A failed request leaves it untitled.
+    /// or one with no prompt yet. A failed request leaves it untitled. Later changes
+    /// use only repeated words from the user's prompts, with no further request.
     pub fn name_itself(&self) {
         let Some(file) = self.inner.file.clone() else { return };
         if file.writer_status().is_err() {
             return;
         }
-        if file.title().is_some() {
+        if let Some(old) = file.title() {
             self.inner.titling.store(true, Ordering::SeqCst);
+            let users = self.inner.store.users();
+            if users >= 8
+                && users.is_multiple_of(8)
+                && let Some(subject) = self.inner.store.with_before(None, |messages| changed_subject(messages, &old))
+            {
+                let title = self.mask_text(&subject);
+                let weak = Arc::downgrade(&self.inner);
+                let version = self.inner.store.version();
+                crate::runtime::get().spawn_blocking(move || {
+                    let Some(inner) = weak.upgrade() else { return };
+                    if inner.store.version() == version
+                        && !inner.close_cancel.is_cancelled()
+                        && file.is_current().unwrap_or(false)
+                        && file.update_title(&old, &title).is_ok()
+                    {
+                        inner.events.push([Event::Title(title)]);
+                    }
+                });
+            }
             return;
         }
         let Some(prompt) = self.inner.store.read(first_prompt) else { return };
@@ -3731,6 +3799,16 @@ impl Session {
         self.inner.config.catalogue()
     }
 
+    /// Whether a tab needs a new ChatGPT grant before its next request.
+    pub fn chatgpt_sign_in_ended(&self) -> bool {
+        self.inner.config.signed.as_ref().is_some_and(|s| s.is_ended())
+    }
+
+    /// Check an ended sign-in's identity without exposing its account or credentials.
+    pub fn same_chatgpt_account(&self, next: &crate::chatgpt::Signed) -> bool {
+        self.inner.config.signed.as_ref().is_some_and(|old| old.same_account(next))
+    }
+
     /// Whether the selected model can receive pictures.
     pub fn supports_images(&self) -> bool {
         self.inner.tools.context().read_images.load(Ordering::Acquire)
@@ -3829,6 +3907,9 @@ impl Session {
     }
 
     fn set_switch(&self, pending: bool, report: bool) {
+        if !pending && let Some(file) = &self.inner.file {
+            file.cancel_reopen();
+        }
         let wake = {
             let mut state = self.inner.state.lock().unwrap();
             state.switching = pending;

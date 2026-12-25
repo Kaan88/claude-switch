@@ -263,6 +263,7 @@ impl Read {
 
     pub(crate) fn job_running_for(&self, name: &str) -> bool {
         self.job.as_ref().is_some_and(|(active, _)| active == name)
+            || self.revoking.iter().any(|(active, _)| active == name)
     }
 
     #[cfg(test)]
@@ -325,12 +326,36 @@ pub(super) fn store_name() -> &'static str {
 }
 
 fn reviewers(st: &AppState) -> Vec<(String, String)> {
-    st.config
-        .native_agent
-        .endpoints
-        .iter()
-        .flat_map(|e| e.models.iter().map(|m| (e.name.clone(), m.id.clone())))
-        .collect()
+    crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None)
+}
+
+fn reviewer_choices(st: &AppState, models: &[(String, String)]) -> Vec<String> {
+    let mut labels = vec!["Tab’s model".to_owned()];
+    labels.extend(models.iter().map(|(e, m)| format!("{e} · {m}")));
+    if let Some(saved) = &st.config.native_agent.goal_reviewer
+        && !models.contains(saved)
+    {
+        labels.push(format!("{} · {} (unavailable)", saved.0, saved.1));
+    }
+    labels
+}
+
+/// The permission reviewer's options and the one that is picked: "Off", the models, and a saved
+/// choice that is gone.
+fn card_choices(st: &AppState, models: &[(String, String)]) -> (Vec<String>, usize) {
+    let mut options = vec!["Off".to_owned()];
+    options.extend(models.iter().map(|(e, m)| format!("{e} · {m}")));
+    let agent = &st.config.native_agent;
+    let picked = agent.card_reviewer.as_ref().map_or(0, |(_, _, model)| {
+        models.iter().position(|(name, id)| id == model && agent.card_reviewer_for(name).is_some()).map_or_else(
+            || {
+                options.push("Unavailable".to_owned());
+                options.len() - 1
+            },
+            |index| index + 1,
+        )
+    });
+    (options, picked)
 }
 
 /// Whether auto mode is offered on this build at all (not locked behind Windows rollout approval).
@@ -353,13 +378,12 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
 pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let page = &st.native_page;
     let models = reviewers(st);
-    let labels: Vec<_> = models.iter().map(|(e, m)| format!("{e} · {m}")).collect();
-    let mut names = vec!["Tab’s model"];
-    names.extend(labels.iter().map(String::as_str));
+    let labels = reviewer_choices(st, &models);
+    let names: Vec<_> = labels.iter().map(String::as_str).collect();
     let selected = st.config.native_agent.goal_reviewer.as_ref().map_or(0, |r| {
         models.iter().position(|x| x == r).map_or_else(
             || {
-                names.push("Unavailable");
+                // A saved reviewer absent from the list is shown last, as unavailable.
                 names.len() - 1
             },
             |i| i + 1,
@@ -403,18 +427,8 @@ pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<R
     rows.push(Row::header("risk flags and whether the command leaves the sandbox."));
     rows.push(Row::header("No raw arguments, file contents or keys in the prompt."));
     rows.push(Row::header("Up to 20 paid calls per tab, 10 seconds each."));
-    let mut options = vec!["Off"];
-    options.extend(labels.iter().map(String::as_str));
-    let agent = &st.config.native_agent;
-    let selected = agent.card_reviewer.as_ref().map_or(0, |(_, _, model)| {
-        models.iter().position(|(name, id)| id == model && agent.card_reviewer_for(name).is_some()).map_or_else(
-            || {
-                options.push("Unavailable");
-                options.len() - 1
-            },
-            |index| index + 1,
-        )
-    });
+    let (options, selected) = card_choices(st, &models);
+    let options: Vec<_> = options.iter().map(String::as_str).collect();
     rows.push(
         Row::choice(CARD_REVIEWER, "Permission reviewer", &options, selected).help("Logs only. Never approves a tool."),
     );
@@ -1000,7 +1014,9 @@ fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoin
     }
     rows.push(Row::action(id(i, USAGE), "What Switch used of your plan", "Open"));
     rows.push(cold_row(i, e));
-    rows.extend(model_rows(st, i, e));
+    if !crate::chatgpt_login::signed_out(&e.name) {
+        rows.extend(model_rows(st, i, e));
+    }
     rows.push(Row::action(id(i, REMOVE), "This endpoint and its sign-in", "Remove"));
     rows
 }
@@ -1080,7 +1096,7 @@ fn sign_out(st: &mut AppState, name: &str) -> bool {
             true
         }
         Err(e) => {
-            st.error("Sign-out could not start", e.to_string());
+            st.native_settings_error("Sign-out could not start", e.to_string());
             false
         }
     }
@@ -1432,10 +1448,16 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
                 st.sync_card_reviewers();
                 return;
             }
+            let models = reviewers(st);
+            // Off stands first in every list, so it is taken whatever has changed since.
+            if c != 0 && super::choices_changed(st, CARD_REVIEWER, &card_choices(st, &models).0) {
+                refresh(st);
+                return;
+            }
             st.config.native_agent.card_reviewer = if c == 0 {
                 None
             } else {
-                let Some((name, model)) = reviewers(st).get(c - 1).cloned() else { return };
+                let Some((name, model)) = models.get(c - 1).cloned() else { return };
                 let Some(endpoint) = st.config.native_agent.endpoints.iter().find(|e| e.name == name) else { return };
                 Some((name, endpoint.identity_fingerprint(), model))
             };
@@ -1443,10 +1465,15 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             save(st);
         }
         (GOAL_REVIEWER, Some(Value::Choice(c))) => {
+            let models = reviewers(st);
+            if super::choices_changed(st, GOAL_REVIEWER, &reviewer_choices(st, &models)) {
+                refresh(st);
+                return;
+            }
             st.config.native_agent.goal_reviewer = if c == 0 {
                 None
             } else {
-                let Some(r) = reviewers(st).get(c - 1).cloned() else { return };
+                let Some(r) = models.get(c - 1).cloned() else { return };
                 Some(r)
             };
             save(st);
@@ -1658,6 +1685,9 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             if st.native_page.signing_in.as_ref() == Some(&name)
                 || st.native_page.revoking.iter().any(|(n, _)| n == &name) =>
         {
+            if part == REMOVE {
+                st.toast("Wait for the account change to finish, then try Remove again.".into(), Instant::now());
+            }
             return false;
         }
         (SIGN_IN, None) => sign_in(st, i, false),
@@ -1672,6 +1702,10 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (READ_MODELS, None) => start(st, i, true),
         (TEST, None) => start(st, i, false),
         (REMOVE, None) => {
+            if st.config_damaged {
+                st.endpoint_removal_failed("Repair the settings file first, then try again.".into());
+                return false;
+            }
             let chatgpt = st.config.native_agent.endpoints[i].chatgpt;
             if chatgpt && !sign_out(st, &name) {
                 return false;
@@ -1957,12 +1991,14 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         match job.take() {
             Some(Ok(confirmed)) => {
                 st.native_page.signed_in.remove(&name);
+                st.native_page.model_notes.remove(&name);
+                st.sync_open_native_models();
                 if !confirmed {
                     unconfirmed(st);
                 }
             }
-            Some(Err(why)) => st.error("Sign-out did not finish", why),
-            None => st.error("Sign-out did not finish", "Try signing out again.".into()),
+            Some(Err(why)) => st.native_settings_error("Sign-out did not finish", why),
+            None => st.native_settings_error("Sign-out did not finish", "Try signing out again.".into()),
         }
         refresh(st);
         revoked = true;
@@ -2127,6 +2163,7 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
             }
             st.native_page.signed_in.insert(name.clone(), Ok(stored.email));
             st.bump_native_endpoint_generation(&name);
+            st.sync_open_native_models();
             // Its models next, read with the new sign-in.
             if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
                 start(st, i, true);
@@ -2758,6 +2795,18 @@ mod tests {
     }
 
     #[test]
+    fn remove_chatgpt_refuses_before_signing_out_when_settings_cannot_be_saved() {
+        let mut st = demo();
+        apply(&mut st, ADD_CHATGPT, None);
+        st.config_damaged = true;
+        st.info = None;
+        apply(&mut st, id(0, REMOVE), None);
+        assert_eq!(st.config.native_agent.endpoints.len(), 1);
+        assert_eq!(st.info.as_ref().unwrap().title(), "The endpoint was not removed");
+        assert_eq!(st.info_over_dialog.title, Some("The endpoint was not removed"));
+    }
+
+    #[test]
     fn sign_in_with_chatgpt_adds_a_responses_endpoint_with_no_key_rows() {
         let mut st = demo();
         apply(&mut st, ADD_CHATGPT, None);
@@ -2909,7 +2958,13 @@ mod tests {
         st.config.native_agent.endpoints[0].models = vec![NativeModel { id: "small".into(), ..Default::default() }];
         assert!(owns(CARD_REVIEWER));
         assert!(st.config.native_agent.card_reviewer.is_none());
+        let shown = |st: &AppState| match rows(st).into_iter().find(|row| row.id() == Some(CARD_REVIEWER)) {
+            Some(Row::Choice { options, value, .. }) => (options, value),
+            _ => panic!("missing permission reviewer"),
+        };
+        assert_eq!(shown(&st).0, ["Off", "Review · small"], "the goal reviewer's entries stay out of this list");
         apply(&mut st, CARD_REVIEWER, Some(Value::Choice(1)));
+        assert_eq!(shown(&st).1, 1, "the picked model is the one shown");
         let fingerprint = st.config.native_agent.endpoints[0].identity_fingerprint();
         assert_eq!(st.config.native_agent.card_reviewer_for("Review"), Some((fingerprint, "small".into())));
         assert!(st.config.native_agent.goal_reviewer.is_none());
@@ -2917,6 +2972,25 @@ mod tests {
         assert!(st.config.native_agent.card_reviewer_for("Review").is_none());
         apply(&mut st, CARD_REVIEWER, Some(Value::Choice(0)));
         assert!(st.config.native_agent.card_reviewer.is_none());
+    }
+
+    #[test]
+    fn signed_out_plan_is_not_a_reviewer_and_a_saved_choice_is_marked() {
+        let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+        st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+        let name = st.config.native_agent.endpoints[0].name.clone();
+        assert_eq!(reviewers(&st), [("gateway".into(), "local".into())]);
+        st.config.native_agent.goal_reviewer = Some((name.clone(), "plan-model".into()));
+        let Some(Row::Choice { options, value, .. }) =
+            rows(&st).into_iter().find(|row| row.id() == Some(GOAL_REVIEWER))
+        else {
+            panic!("missing reviewer")
+        };
+        assert!(
+            options[value].contains(&name)
+                && options[value].contains("plan-model")
+                && options[value].contains("unavailable")
+        );
     }
 
     #[test]

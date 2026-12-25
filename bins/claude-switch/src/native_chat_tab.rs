@@ -470,9 +470,32 @@ pub(crate) fn keeps_cache(e: &Endpoint) -> bool {
     e.provider.as_ref().map_or_else(|| e.caches_between_turns(), marks)
 }
 
+/// Keep the original list for saved identities. Picks only use endpoints whose
+/// last credential check has not confirmed a sign-out.
+pub(crate) fn available_endpoints(endpoints: &[Endpoint]) -> impl Iterator<Item = &Endpoint> {
+    endpoints.iter().filter(|e| !model_refresh::signed_out(e))
+}
+
+/// Prefer the old chat's model where it is still available, otherwise offer every usable model.
+pub(crate) fn endpoint_choices(endpoints: &[Endpoint], preferred_model: Option<&str>) -> Vec<(String, String)> {
+    let mut matching: Vec<(String, String)> = Vec::new();
+    if let Some(m) = preferred_model {
+        for e in available_endpoints(endpoints) {
+            if e.models.iter().any(|x| x.id == m) {
+                matching.push((e.name.clone(), m.to_owned()));
+            }
+        }
+    }
+    if !matching.is_empty() {
+        return matching;
+    }
+    available_endpoints(endpoints).flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
+}
+
 /// The endpoint and model a new tab uses: the first endpoint that has a model read.
 fn default_model(st: &AppState) -> Option<(String, String)> {
-    st.config.native_agent.endpoints.iter().find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone())))
+    available_endpoints(&st.config.native_agent.endpoints)
+        .find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone())))
 }
 
 impl AppState {
@@ -1142,7 +1165,7 @@ impl AppState {
     /// provider, effort levels are the variants.
     pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
         let mut out = Vec::new();
-        for e in &self.config.native_agent.endpoints {
+        for e in available_endpoints(&self.config.native_agent.endpoints) {
             let mut plain = agent_config_at(e, String::new(), "", None);
             let catalogue = plain.catalogue().to_owned();
             let custom = plain.provider.is_none();
@@ -1211,12 +1234,28 @@ impl AppState {
                 }
                 continue;
             }
+            // Leave the choice, drafts and writer on the old pane. On wake every
+            // admission check above runs again before the destination is used.
+            if let Some(file) = live.meter.session().and_then(|s| s.history_file())
+                && !file.prepare_reopen(self.opencode_chat_wake())
+            {
+                continue;
+            }
             if let Some(m) = choice.take() {
                 due.push((*id, m));
             }
         }
         for (id, m) in due {
-            if let Err(why) = self.switch_native_model(id, m) {
+            if let Err(why) = self.switch_native_model(id, m.clone()) {
+                if let Some(live) = self.native_lives.get(&id)
+                    && live.meter.session().and_then(|s| s.history_file()).is_some_and(|f| f.replay_changed())
+                {
+                    // The old writer saved a late result. Re-enter through the
+                    // normal idle, credential and destination checks on wake.
+                    *live.meter.switch.lock().unwrap() = Some(m);
+                    self.opencode_chat_wake()();
+                    continue;
+                }
                 if let Some(live) = self.native_lives.get(&id) {
                     live.meter.switch_key.lock().unwrap().take();
                 }
@@ -1264,10 +1303,19 @@ impl AppState {
             return Err("The demo keeps one model.".into());
         }
         let endpoint = self.endpoint(&m.provider)?;
-        if !mcp_only && !endpoint.models.iter().any(|x| x.id == m.id) {
+        let session = self.native_session(id).ok_or("The tab is still getting ready.")?;
+        // Re-authentication can precede the model list refresh. Preserve the
+        // existing choice and its schedule even when the model is unlisted.
+        let rebind = endpoint.chatgpt
+            && session.chatgpt_sign_in_ended()
+            && self
+                .tabs
+                .get(id)
+                .and_then(|t| t.native.as_ref())
+                .is_some_and(|n| n.endpoint == m.provider && n.model == m.id && n.effort == m.variant);
+        if !mcp_only && !rebind && !endpoint.models.iter().any(|x| x.id == m.id) {
             return Err(format!("{} has no model {} now.", endpoint.name, m.id));
         }
-        let session = self.native_session(id).ok_or("The tab is still getting ready.")?;
         // Leave the writer and pane in place until the new endpoint passes
         // validation. Re-enter through the normal idle and checkpoint gates.
         let wake = self.opencode_chat_wake();
@@ -1315,7 +1363,7 @@ impl AppState {
         let carried_cost =
             tab.opencode_chat.as_ref().and_then(|old| old.attention_status()).map(|s| s.panels.context.clone());
         let native = NativeTab {
-            scheduled: if mcp_only { old.scheduled.clone() } else { None },
+            scheduled: if mcp_only || rebind { old.scheduled.clone() } else { None },
             endpoint: endpoint.name.clone(),
             model: m.id.clone(),
             effort: m.variant.clone(),
@@ -1544,6 +1592,7 @@ impl AppState {
         let session = {
             let mut switch = live.meter.switch.lock().unwrap();
             *switch = None;
+            *live.meter.picked_sign_in.lock().unwrap() = Default::default();
             live.meter.switch_key.lock().unwrap().take();
             live.meter.session()
         };
@@ -2686,23 +2735,8 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
         return Err(NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into()));
     }
 
-    let all_candidates = |preferred_model: Option<&str>| -> Vec<(String, String)> {
-        let mut matching: Vec<(String, String)> = Vec::new();
-        if let Some(m) = preferred_model {
-            for e in endpoints {
-                if e.models.iter().any(|x| x.id == m) {
-                    matching.push((e.name.clone(), m.to_owned()));
-                }
-            }
-        }
-        if !matching.is_empty() {
-            return matching;
-        }
-        endpoints.iter().flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
-    };
-
     let ask = |reason: String, preferred: Option<&str>| -> NativeOpenIssue {
-        let candidates = all_candidates(preferred);
+        let candidates = endpoint_choices(endpoints, preferred);
         if candidates.is_empty() {
             NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into())
         } else {
@@ -2804,7 +2838,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
 
     if let Some(m) = model.as_deref() {
         let matching: Vec<_> = endpoints.iter().filter(|e| e.models.iter().any(|x| x.id == m)).collect();
-        if matching.len() == 1 {
+        if matching.len() == 1 && !model_refresh::signed_out(matching[0]) {
             return Ok(ResolvedNativeOpen {
                 file: exact_file,
                 stamp,
@@ -2820,12 +2854,12 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
                 "Multiple endpoints offer \u{201c}{m}\u{201d} and this history has no recorded endpoint. Choose one:"
             )
         } else {
-            format!("No configured endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
+            format!("No available endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
         };
         return Err(ask(reason, Some(m)));
     }
     let with_models: Vec<_> = endpoints.iter().filter(|e| !e.models.is_empty()).collect();
-    if with_models.len() == 1 {
+    if with_models.len() == 1 && !model_refresh::signed_out(with_models[0]) {
         return Ok(ResolvedNativeOpen {
             file: exact_file,
             stamp,
@@ -4333,12 +4367,21 @@ impl AppState {
     /// one stands in its place ([`Endpoint::fits`]).
     fn bound_endpoint(&self, live: &Live) -> Result<&Endpoint, String> {
         let opened = live.endpoint.as_ref().ok_or(crate::native_chat::ENDPOINT_CHANGED)?;
-        self.config
+        let endpoint = self
+            .config
             .native_agent
             .endpoints
             .iter()
             .find(|e| e.fits(opened))
-            .ok_or_else(|| crate::native_chat::ENDPOINT_CHANGED.into())
+            .ok_or(crate::native_chat::ENDPOINT_CHANGED)?;
+        if endpoint.chatgpt
+            && let Some(session) = live.meter.session()
+            && session.chatgpt_sign_in_ended()
+            && !crate::chatgpt_login::cached(&endpoint.name)?.is_some_and(|next| session.same_chatgpt_account(&next))
+        {
+            return Err("Choose a model in this tab to use the new ChatGPT sign-in.".into());
+        }
+        Ok(endpoint)
     }
 
     pub(crate) fn native_key_saved(&mut self, name: &str, origin: &str, key: &str) {
@@ -4493,6 +4536,19 @@ impl AppState {
         } else {
             window_config(&self.source, &endpoint, &native.model, native.effort.as_deref())?
         };
+        // The account can change again while the tab waits for idle or its history checkpoint.
+        // Check the *actual* destination credential before handing over the history writer.
+        if let Some(old) = previous
+            && old.chatgpt_sign_in_ended()
+            && let Some(next) = &config.signed
+            && !old.same_chatgpt_account(next)
+            && !self
+                .live_of(old)
+                .and_then(|live| live.meter.picked_sign_in.lock().unwrap().upgrade())
+                .is_some_and(|picked| Arc::ptr_eq(&picked, next))
+        {
+            return Err("Choose a model in this tab to use the new ChatGPT sign-in.".into());
+        }
         config.context_window = self.effective_window_for(&endpoint, &native.model);
         config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, &native.model);
         config.cwd = folder.to_path_buf();
@@ -6001,8 +6057,10 @@ impl AppState {
 
     /// Pushes the live config's model list and refresh note into every open native tab.
     pub(crate) fn sync_open_native_models(&mut self) -> bool {
-        for &id in self.native_lives.keys() {
+        // Account updates arrive here. Never retry a refused reopen on each frame.
+        for (&id, live) in &self.native_lives {
             self.sync_native_images(id);
+            self.queue_chatgpt_rebind(id, live);
         }
         let models = self.native_models();
         let note = self.native_model_refresh_note();
@@ -6388,5 +6446,37 @@ fn past(point: HardPoint, tokens: u64, window: Option<u64>) -> bool {
 
 #[cfg(test)]
 mod random_tests;
+
+#[cfg(test)]
+pub(crate) fn signed_out_first() -> Vec<Endpoint> {
+    let scratch = crate::testing::Scratch::created("signed-out-choices");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+    let name = keys.endpoint("plan");
+    assert!(crate::chatgpt_login::read(&roots, &name).unwrap().is_none());
+    let model = |id: &str| vec![claude_switch_core::config::NativeModel { id: id.into(), ..Default::default() }];
+    vec![
+        Endpoint { name, chatgpt: true, models: model("plan-model"), ..Default::default() },
+        Endpoint { name: "gateway".into(), models: model("local"), ..Default::default() },
+    ]
+}
+
+#[test]
+fn signed_out_plan_cannot_be_the_new_tab_default() {
+    let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = signed_out_first();
+    assert_eq!(default_model(&st), Some(("gateway".into(), "local".into())));
+    st.config.native_agent.endpoints.pop();
+    assert_eq!(default_model(&st), None);
+}
+
+#[test]
+fn signed_out_plan_is_not_offered_for_an_old_chat() {
+    let endpoints = signed_out_first();
+    for preferred in [Some("plan-model"), None] {
+        assert_eq!(endpoint_choices(&endpoints, preferred), [("gateway".into(), "local".into())]);
+    }
+}
+
 #[cfg(test)]
 mod tests;

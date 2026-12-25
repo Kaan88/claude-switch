@@ -197,6 +197,8 @@ pub struct Meter {
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
     /// over.
     pub switch: Mutex<Option<ModelRef>>,
+    /// An explicit pick after sign-out authorizes this sign-in only. Do not keep it alive.
+    pub(crate) picked_sign_in: Mutex<Weak<claude_switch_agent::chatgpt::Signed>>,
     /// A removed or replaced pick holds submissions until an explicit new choice.
     pub(crate) selection_invalid: std::sync::atomic::AtomicBool,
     /// What the session runs on, for as long as it is open.
@@ -294,6 +296,7 @@ impl Meter {
             allow_folders, // carried: holds for every tab
             rules_changed: _, // dropped: recomputed for the replacement tab's folder & rules
             switch, // carried on non-Clear replacements and synced onto next.session()
+            picked_sign_in, // follows the pending explicit choice only
             selection_invalid, // carried on non-Clear replacements and synced onto next.session()
             opened: _, // dropped: next holds the destination endpoint
             destinations, // carried when pending_switch is Some so Settings replacements invalidate it
@@ -335,6 +338,9 @@ impl Meter {
             let mut next_switch = next.switch.lock().unwrap();
             let slot = next.session.lock().unwrap();
             *next_switch = pending_switch.clone();
+            if pending_switch.is_some() {
+                *next.picked_sign_in.lock().unwrap() = std::mem::take(&mut *picked_sign_in.lock().unwrap());
+            }
             if let Some(old_dests) = old_destinations {
                 *next.destinations.lock().unwrap() = old_dests;
             }
@@ -831,6 +837,16 @@ struct Inner {
     wake: Wake,
 }
 
+/// A missing current model stays available during restore and in an open tab,
+/// except when its configured ChatGPT account has signed out. A gateway may
+/// reuse the old account's name and supply models of its own.
+pub(crate) fn keep_unlisted_model(cur: &ModelRef, models: &[ModelInfo], note: Option<&str>) -> bool {
+    !models.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
+        && (note.is_none()
+            || models.iter().any(|m| m.provider == cur.provider)
+            || !crate::chatgpt_login::signed_out(&cur.provider))
+}
+
 /// Applies `models` and `note` from the live config onto `status`, preserving cached picture
 /// support per `(provider, id)` and keeping the tab's current model selected (marked unlisted) if
 /// it disappeared from its endpoint's list. Returns `true` when anything in `status` changed.
@@ -847,7 +863,7 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
         .collect();
     let mut unlisted = false;
     if let Some(cur) = &status.model
-        && !next.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
+        && keep_unlisted_model(cur, &next, note.as_deref())
     {
         unlisted = true;
         let images = status.catalogue_images.get(&(cur.provider.clone(), cur.id.clone())).copied();
@@ -1186,6 +1202,7 @@ impl Port for NativePort {
         // The model the tab is on is no change that waits.
         if let Command::Model(picked) = &command
             && (inner.status.model.as_ref() != Some(picked)
+                || inner.session.chatgpt_sign_in_ended()
                 || inner.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed))
             && inner.meter.change_refused().is_some()
         {
@@ -2547,7 +2564,8 @@ impl Inner {
             Command::Model(m) => {
                 const WAIT: &str = "The model changes once this turn is over.";
                 let shown = self.status.model.as_ref() == Some(&m);
-                let rebinding = self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
+                let ended = self.session.chatgpt_sign_in_ended();
+                let rebinding = ended || self.meter.endpoint_changed.load(std::sync::atomic::Ordering::Relaxed);
                 let same_endpoint =
                     !rebinding && self.status.model.as_ref().is_some_and(|old| old.provider == m.provider);
                 let queued = {
@@ -2556,7 +2574,16 @@ impl Inner {
                         self.meter.switch_key.lock().unwrap().take();
                     }
 
-                    if shown && (pending.is_some() || !rebinding) {
+                    // Picking the displayed model can explicitly authorize a different account.
+                    if ended {
+                        *self.meter.picked_sign_in.lock().unwrap() = crate::chatgpt_login::cached(&m.provider)
+                            .ok()
+                            .flatten()
+                            .as_ref()
+                            .map(Arc::downgrade)
+                            .unwrap_or_default();
+                    }
+                    if shown && !ended && (pending.is_some() || !rebinding) {
                         pending.take();
                         false
                     } else {

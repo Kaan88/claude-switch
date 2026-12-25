@@ -89,9 +89,40 @@ use crate::panics::{Held as _, Mutex};
 use crate::subagents::ChildRecord;
 use crate::tools::shells::Record;
 
+struct Replay {
+    loaded: LoadedHistory,
+    work: Vec<Record>,
+    users: u64,
+    calls: [u32; 4],
+    digest: ring::digest::Context,
+    end: FileEnd,
+    modified: Option<SystemTime>,
+}
+
+impl Replay {
+    fn load(file: &mut File, path: &Path, active: bool) -> io::Result<Self> {
+        let end = FileEnd::read(file)?;
+        let before = file.metadata()?.modified().ok();
+        let mut work = Vec::new();
+        let mut users = 0;
+        let mut calls = [0; 4];
+        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let loaded = read(file, &mut work, &mut users, &mut calls, &mut digest, path, active)?;
+        let modified = before.filter(|b| file.metadata().and_then(|m| m.modified()).ok() == Some(*b));
+        Ok(Self { loaded, work, users, calls, digest, end, modified })
+    }
+}
+
+enum Reopening {
+    Changed,
+    Reading(std::sync::mpsc::Receiver<io::Result<Replay>>),
+    Ready(Box<io::Result<Replay>>),
+}
+
 pub struct History {
     #[cfg(test)]
     pub(crate) verification_calls: std::sync::atomic::AtomicUsize,
+    reopening: Mutex<Option<Reopening>>,
     environment: Option<(String, Option<String>)>,
     pub(crate) work: Mutex<Vec<Record>>,
     /// Which Task call started which subagent, as the file has it, for the session to take.
@@ -981,6 +1012,20 @@ impl History {
         redactor: crate::redact::Redactor,
         create: bool,
     ) -> io::Result<(History, Conversation)> {
+        Self::open_replay(path, session_id, cwd, model, writer, redactor, create, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_replay(
+        path: &Path,
+        session_id: &str,
+        cwd: &Path,
+        model: &str,
+        writer: Writer,
+        redactor: crate::redact::Redactor,
+        create: bool,
+        replay: Option<Replay>,
+    ) -> io::Result<(History, Conversation)> {
         let active = matches!(writer, Writer::Active(_));
         let mut file = if active {
             // Older writers can still append without the lock. The OS must choose EOF at write time.
@@ -988,12 +1033,18 @@ impl History {
         } else {
             File::open(path)?
         };
-        let end = FileEnd::read(&mut file)?;
-        let before = file.metadata().and_then(|m| m.modified()).ok();
-        let mut work = Vec::new();
-        let mut users = 0;
-        let mut calls = [0; 4];
-        let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+        let Replay { loaded, work, users, calls, digest, end, modified } = match replay {
+            Some(replay) => {
+                if replay.modified.is_none()
+                    || replay.modified != file.metadata()?.modified().ok()
+                    || FileEnd::read(&mut file)? != replay.end
+                {
+                    return Err(moved());
+                }
+                replay
+            }
+            None => Replay::load(&mut file, path, active)?,
+        };
         let LoadedHistory {
             conversation,
             environment,
@@ -1006,9 +1057,7 @@ impl History {
             told,
             cost,
             children,
-        } = read(&mut file, &mut work, &mut users, &mut calls, &mut digest, path, active)?;
-        // The time of what was read, only if it did not move while it was read.
-        let modified = before.filter(|b| file.metadata().and_then(|m| m.modified()).ok() == Some(*b));
+        } = loaded;
         let mut state = State {
             writer,
             file,
@@ -1031,6 +1080,7 @@ impl History {
         let history = History {
             #[cfg(test)]
             verification_calls: Default::default(),
+            reopening: Mutex::default(),
             environment,
             work: Mutex::new(work),
             children: Mutex::new(children),
@@ -1148,6 +1198,50 @@ impl History {
         Ok(Some(conversation))
     }
 
+    /// Poll from the picker before taking the pending choice. Only the path travels
+    /// to the worker, so closing or cancelling cannot leave a writer behind.
+    pub fn prepare_reopen(&self, wake: crate::Wake) -> bool {
+        use std::sync::mpsc;
+        let mut pending = self.reopening.lock().unwrap();
+        match pending.as_ref() {
+            Some(Reopening::Ready(_)) => true,
+            Some(Reopening::Reading(rx)) => {
+                let result = match rx.try_recv() {
+                    Ok(result) => result,
+                    Err(mpsc::TryRecvError::Empty) => return false,
+                    Err(_) => Err(io::Error::other("Reading the conversation stopped.")),
+                };
+                *pending = Some(Reopening::Ready(Box::new(result)));
+                true
+            }
+            None | Some(Reopening::Changed) => {
+                let path = self.path.clone();
+                let (tx, rx) = mpsc::channel();
+                *pending = Some(Reopening::Reading(rx));
+                crate::runtime::get().spawn_blocking(move || {
+                    let result = crate::panics::caught_now(|| {
+                        File::open(&path).and_then(|mut file| Replay::load(&mut file, &path, true))
+                    })
+                    .unwrap_or_else(|_| Err(io::Error::other("Reading the conversation stopped.")));
+                    if tx.send(result).is_ok() {
+                        wake();
+                    }
+                });
+                false
+            }
+        }
+    }
+
+    /// The switch saved more of this session (for instance a completed job)
+    /// after the worker read it. A fresh read can now include those records.
+    pub fn replay_changed(&self) -> bool {
+        matches!(*self.reopening.lock().unwrap(), Some(Reopening::Changed))
+    }
+
+    pub(crate) fn cancel_reopen(&self) {
+        self.reopening.lock().unwrap().take();
+    }
+
     pub(crate) fn replace_writer<T>(
         &self,
         model: &str,
@@ -1168,8 +1262,27 @@ impl History {
         let Writer::Active(writer) = &old.writer else { unreachable!() };
         let expected =
             old.end.as_ref().ok_or_else(moved)?.with_metadata(&mut File::open(&self.path)?)?.ok_or_else(moved)?;
-        let (history, conversation) =
-            Self::with_writer(&self.path, &self.session_id, cwd, model, writer.clone(), redactor.clone())?;
+        let replay = match self.reopening.lock().unwrap().take() {
+            Some(Reopening::Ready(result)) => Some((*result)?),
+            _ => None,
+        };
+        if let Some(read) = &replay
+            && read.end != expected
+            && old.end.as_ref() == Some(&expected)
+        {
+            *self.reopening.lock().unwrap() = Some(Reopening::Changed);
+            return Err(moved().into());
+        }
+        let (history, conversation) = Self::open_replay(
+            &self.path,
+            &self.session_id,
+            cwd,
+            model,
+            Writer::Active(writer.clone()),
+            redactor.clone(),
+            false,
+            replay,
+        )?;
         if history.state.lock().unwrap().end.as_ref() != Some(&expected) {
             return Err(moved().into());
         }
@@ -1576,6 +1689,24 @@ impl History {
         }
         serde_json::to_writer(&mut line, &record).map_err(io::Error::other)?;
         line.push(b'\n');
+        // A model switch checkpoints running shells under the publication gate.
+        // Carry precisely those redacted records into the worker's replay. Any
+        // other change still invalidates it when the writer is transferred.
+        if record["type"] == OWN_TYPE
+            && record["op"] == "work"
+            && let Some(Reopening::Ready(result)) = self.reopening.lock().unwrap().as_mut()
+            && let Ok(replay) = result.as_mut()
+            && state.end.as_ref() == Some(&replay.end)
+            && state.modified.is_some()
+            && state.modified == replay.modified
+        {
+            state.append(&line, replacing, broken)?;
+            replay.end.advance(&line);
+            replay.digest.update(&line);
+            replay.modified = state.modified;
+            replay.work.push(work_record(&record["item"], &self.path));
+            return Ok(());
+        }
         state.append(&line, replacing, broken)
     }
 
@@ -1590,6 +1721,22 @@ impl History {
         let record = json!({"type": "ai-title", "aiTitle": title, "sessionId": self.session_id});
         self.write(&mut self.state.lock().unwrap(), record, false)?;
         self.title.lock().unwrap().get_or_insert_with(|| title.to_owned());
+        Ok(())
+    }
+
+    pub(crate) fn update_title(&self, old: &str, title: &str) -> io::Result<()> {
+        // A custom title can have arrived through a different window since open.
+        let saved = claude_switch_core::native_history::read_file(self.path())?;
+        if saved.custom_title.is_some() || saved.ai_title.as_deref() != Some(old) {
+            return Err(moved());
+        }
+        let mut state = self.state.lock().unwrap();
+        let end = FileEnd::read(&mut state.file)?;
+        if self.title().as_deref() != Some(old) || state.end.as_ref() != Some(&end) {
+            return Err(moved());
+        }
+        self.write(&mut state, json!({"type":"ai-title","aiTitle":title,"sessionId":self.session_id}), false)?;
+        *self.title.lock().unwrap() = Some(title.to_owned());
         Ok(())
     }
 
@@ -2070,6 +2217,14 @@ fn publish_new_file(
     }
 }
 
+fn work_record(item: &Value, path: &Path) -> Record {
+    let mut item = <Record as serde::Deserialize>::deserialize(item).unwrap_or_else(|_| Record::unreadable(item));
+    if let Some(name) = &item.file {
+        item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
+    }
+    item
+}
+
 /// Reads the visible conversation and records whether replay omitted any unreadable work. Sums
 /// all it read into `digest` and takes the call budget from the file's newest record of it.
 fn read<R: Read + Seek>(
@@ -2157,13 +2312,7 @@ fn read<R: Read + Seek>(
         }
         if record["type"] == OWN_TYPE && record["op"] == "work" {
             // One that cannot be read changes no message, but what became of its work is not known.
-            let item = &record["item"];
-            let mut item =
-                <Record as serde::Deserialize>::deserialize(item).unwrap_or_else(|_| Record::unreadable(item));
-            if let Some(name) = &item.file {
-                item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
-            }
-            work.push(item);
+            work.push(work_record(&record["item"], path));
             continue;
         }
         if record["type"] == CHILD_TYPE {
@@ -2908,6 +3057,7 @@ mod admission_tests {
         let path = dir.join("s.jsonl");
         let (history, _) = History::open(&path, "s", &dir, "m", Default::default()).unwrap();
         history.message(&Message::user().with_text("first words"), None).unwrap();
+        history.set_title("Original").unwrap();
         assert_eq!(history.current(), Current::Same, "our own file");
         std::fs::OpenOptions::new()
             .append(true)
@@ -2920,6 +3070,9 @@ mod admission_tests {
         assert!(history.is_current().unwrap(), "the end is ours again, the title included");
         assert_eq!(history.current(), Current::Checking, "the time is not ours yet: the file is compared once");
         assert!(history.verified(), "our record follows the title: the file is ours, title included");
+        let before = std::fs::read(&path).unwrap();
+        assert!(history.update_title("Original", "New subject").is_err());
+        assert_eq!(before, std::fs::read(&path).unwrap());
         history.message(&Message::user().with_text("third words"), None).unwrap();
         assert_eq!(history.current(), Current::Same, "the confirmed time is ours: nothing is compared again");
         assert!(history.state.lock().unwrap().verification.is_none());

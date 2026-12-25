@@ -259,6 +259,8 @@ foreach ($p in ($packages | Sort-Object name, version, source -CaseSensitive -Cu
                 # (utf8.h, utf16.h, umachine.h) under ICU 58's Unicode licence, the file's first
                 # section; its later sections cover ICU parts tree-sitter does not carry.
                 'tree-sitter/src/unicode/LICENSE' { 'Unicode-DFS-2016' }
+                # The Wasm standard library includes musl. Keep its complete copyright and licence text.
+                'tree-sitter/src/wasm-stdlib/libc/LICENSE' { 'MIT' }
                 # Code, not notices: Foundation's NSCopying protocol and its tests (macOS only).
                 'objc2-foundation/src/copying.rs' { $null }
                 'objc2-foundation/src/tests/copying.rs' { $null }

@@ -835,3 +835,74 @@ fn work_whose_end_cannot_be_read_is_not_told_as_lost() {
         assert!(known == 0 || matches!(s.shells()[0].ended, Some((Ending::Unread, _))), "{how}: {:?}", s.shells());
     }
 }
+
+#[test]
+fn repeated_new_subject_updates_only_automatic_titles_without_a_call() {
+    for custom in [false, true] {
+        let dir = Dir::new("subject");
+        let file = dir.0.join("s.jsonl");
+        let model = FakeModel::start((0..8).map(|_| fake::anthropic_turn(&["done"], &[], Tokens::default())).collect());
+        {
+            let (h, _) = History::open(&file, "sess-1", Path::new("/tmp"), "sonnet", Default::default()).unwrap();
+            h.set_title("Lexer number parsing").unwrap();
+        }
+        if custom {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(f, r#"{{"type":"custom-title","customTitle":"My name","sessionId":"sess-1"}}"#).unwrap();
+        }
+        let (s, wake) = session(&model, &file);
+        for prompt in ["Lexer number parsing"; 4].into_iter().chain([
+            "Plan garden irrigation system",
+            "Design garden irrigation system",
+            "Check garden irrigation system",
+            "Repair garden irrigation system",
+        ]) {
+            assert_eq!(s.title().unwrap(), if custom { "My name" } else { "Lexer number parsing" });
+            s.send(prompt);
+            idle(&s, &wake);
+            s.name_itself();
+        }
+        if !custom {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !s.drain().iter().any(|e| matches!(e, Event::Title(_))) {
+                assert!(Instant::now() < deadline, "no subject change, title {:?}", s.title());
+                let _ = wake.recv_timeout(Duration::from_millis(50));
+            }
+        }
+        let expected = if custom { "My name" } else { "garden irrigation system" };
+        assert_eq!(s.title().unwrap(), expected);
+        assert_eq!(model.model_requests().len(), 8);
+        drop(s);
+        assert_eq!(session(&model, &file).0.title().unwrap(), expected);
+    }
+}
+
+#[test]
+fn model_switch_reads_history_before_the_writer_changes_hands() {
+    let dir = Dir::new("replay");
+    let file = dir.0.join("s.jsonl");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["done"], &[], Tokens::default())]);
+    let (s, wake) = session(&model, &file);
+    s.send("a".repeat(1024 * 1024));
+    idle(&s, &wake);
+    s.flush_results().unwrap();
+    let history = s.history_file().unwrap();
+    let prepare = || {
+        let (tx, rx) = mpsc::channel();
+        assert!(!history.prepare_reopen(Arc::new(move || tx.send(()).unwrap())));
+        rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert!(history.prepare_reopen(Arc::new(|| {})));
+    };
+    let cfg = || Config::new(Format::Anthropic, &model.url, Secret::new("k"), "other");
+    prepare();
+    history.set_title("Later").unwrap();
+    assert!(s.reopen_file(cfg(), Arc::new(|| {}), None).is_err());
+    assert!(s.writer_status().is_ok());
+    assert!(history.replay_changed());
+    prepare();
+    let next = s.reopen_file(cfg(), Arc::new(|| {}), None).unwrap();
+    assert_eq!(next.title().as_deref(), Some("Later"));
+    assert!(s.writer_status().is_err());
+    assert!(next.writer_status().is_ok());
+}
