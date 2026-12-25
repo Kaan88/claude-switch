@@ -1,0 +1,215 @@
+//! A linked checkout must still belong to this repository, and no history may depend on
+//! its private Git directory. Leave the registration in place so a restore can use it.
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, Error, Result};
+use std::path::{Path, PathBuf};
+
+use super::super::{check_path, git, listed_worktrees};
+use crate::util::{dir_id, path_file_id, read_regular_bounded};
+
+pub(super) fn verify(repo: &Path, path: &Path) -> std::result::Result<String, String> {
+    inspect(repo, path).map_err(|e| format!("Git could not confirm that this worktree can go ({e})."))
+}
+
+fn text(path: &Path, limit: usize) -> Result<String> {
+    check_path(path)?;
+    String::from_utf8(read_regular_bounded(path, limit)?.0).map_err(Error::other)
+}
+
+fn absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+        Ok(_) => Err(Error::other("Git has a lock or special history")),
+    }
+}
+
+fn same(actual: &Path, expected: &Path) -> Result<()> {
+    check_path(actual)?;
+    check_path(expected)?;
+    if fs::canonicalize(actual)? != fs::canonicalize(expected)? {
+        return Err(Error::other("the registration points somewhere else"));
+    }
+    Ok(())
+}
+
+fn inspect(repo: &Path, path: &Path) -> Result<String> {
+    let common = repo.join(".git");
+    let marker = path.join(".git");
+    check_path(&common)?;
+    let registration = text(&marker, 65536)?;
+    let admin = PathBuf::from(
+        registration
+            .trim_end_matches(['\r', '\n'])
+            .strip_prefix("gitdir: ")
+            .ok_or_else(|| Error::other("no worktree registration"))?,
+    );
+    same(admin.parent().ok_or_else(|| Error::other("no worktree directory"))?, &common.join("worktrees"))?;
+    check_path(&admin)?;
+    let backlink = admin.join("gitdir");
+    let back = text(&backlink, 65536)?;
+    same(Path::new(back.trim_end_matches(['\r', '\n'])), &marker)?;
+    if text(&admin.join("commondir"), 128)?.trim_end() != "../.." {
+        return Err(Error::other("unknown repository layout"));
+    }
+
+    let list = listed_worktrees(repo)?;
+    let base = list[0].branch.as_deref().ok_or_else(|| Error::other("the main checkout has no branch"))?;
+    let mut matching = list.iter().skip(1).filter(|item| item.path == path);
+    let tree = matching.next().ok_or_else(|| Error::other("Git no longer lists this worktree"))?;
+    if matching.next().is_some() || tree.locked || tree.prunable {
+        return Err(Error::other("the worktree is locked, prunable or listed twice"));
+    }
+    let branch = tree.branch.as_deref().ok_or_else(|| Error::other("the worktree has no branch"))?;
+    if branch == base || !object(&tree.head, tree.head.len()) {
+        return Err(Error::other("invalid branch or commit"));
+    }
+    let here = git(
+        path,
+        &["rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "HEAD"],
+    )?;
+    let fields = here.lines().collect::<Vec<_>>();
+    let [top, own, git_dir, head] = fields.as_slice() else {
+        return Err(Error::other("unknown Git paths"));
+    };
+    same(Path::new(top), path)?;
+    same(Path::new(own), &admin)?;
+    same(Path::new(git_dir), &common)?;
+    if *head != tree.head || text(&admin.join("HEAD"), 4096)?.trim_end() != format!("ref: refs/heads/{branch}") {
+        return Err(Error::other("the checkout changed"));
+    }
+    for name in ["shallow", "info/grafts", "packed-refs.lock", "config.lock", "HEAD.lock"] {
+        absent(&common.join(name))?;
+    }
+    for name in [base, branch] {
+        absent(&common.join(format!("refs/heads/{name}.lock")))?;
+    }
+    let ids = history(&admin, head)?;
+    // Never use a replacement commit to prove reachability. Remote-tracking branches are
+    // the same evidence of a push as in the list. No fetch or network access here.
+    for into in [format!("refs/heads/{base}"), "--remotes".to_owned()] {
+        if !git(repo, &["--no-replace-objects", "rev-list", "-1", head, "--not", &into, "--"])?.is_empty() {
+            return Err(Error::other("the branch is not merged and pushed"));
+        }
+    }
+    let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+    for batch in ids.chunks(128) {
+        let mut args = vec!["--no-replace-objects", "rev-list", "-1"];
+        args.extend_from_slice(batch);
+        args.extend(["--not", "--branches", "--tags", "--remotes", "--"]);
+        if !git(repo, &args)?.is_empty() {
+            return Err(Error::other("the worktree's reflog still holds local commits"));
+        }
+    }
+    let unknown = || Error::other("could not identify the registration");
+    let identity = [dir_id(&common), dir_id(&admin), path_file_id(&marker), path_file_id(&backlink)]
+        .map(|id| id.map(|i| i.key()).ok_or_else(unknown))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?;
+    Ok(format!("{identity:?} {admin:?} {base:?} {branch:?} {head}"))
+}
+
+fn object(value: &str, n: usize) -> bool {
+    matches!(n, 40 | 64) && value.len() == n && value.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+// Recognise only the plain files layout we know. This keeps interrupted rebases, bisects,
+// merges, private refs, locks and future Git operations without guessing their names.
+fn history(admin: &Path, head: &str) -> Result<BTreeSet<String>> {
+    let mut ids = BTreeSet::new();
+    let bad = || Error::other("an unfinished operation or unknown file in the worktree's Git directory");
+    for item in fs::read_dir(admin)? {
+        let item = item?;
+        let path = item.path();
+        check_path(&path)?;
+        match item.file_name().to_str() {
+            Some("HEAD" | "gitdir" | "commondir" | "index" | "COMMIT_EDITMSG" | "FETCH_HEAD")
+                if item.file_type()?.is_file() => {}
+            Some("ORIG_HEAD") => {
+                ids.insert(text(&path, 128)?.trim_end().to_owned());
+            }
+            Some("refs") if fs::read_dir(&path)?.next().is_none() => {}
+            Some("logs") => {
+                for log in fs::read_dir(path)? {
+                    if log?.file_name() != "HEAD" {
+                        return Err(bad());
+                    }
+                }
+            }
+            _ => return Err(bad()),
+        }
+    }
+    // Read both sides of every update. Git's displayed reflog omits the oldest old id
+    // and can silently ignore malformed entries.
+    let log = text(&admin.join("logs/HEAD"), 1024 * 1024)?;
+    let invalid = || Error::other("incomplete worktree reflog");
+    if log.is_empty() || !log.ends_with('\n') {
+        return Err(invalid());
+    }
+    for line in log.lines() {
+        let mut fields = line.splitn(3, ' ');
+        let old = fields.next().ok_or_else(invalid)?;
+        let new = fields.next().ok_or_else(invalid)?;
+        if fields.next().is_none_or(str::is_empty) || !object(old, head.len()) {
+            return Err(invalid());
+        }
+        if !old.bytes().all(|b| b == b'0') {
+            ids.insert(old.to_owned());
+        }
+        ids.insert(new.to_owned());
+    }
+    if ids.iter().any(|id| !object(id, head.len())) || ids.len() > 1024 {
+        return Err(invalid());
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::housekeeping::tests::{repo, run};
+    use crate::util::testing::{TempDir, put};
+
+    #[test]
+    fn a_clean_branch_needs_a_remote_and_an_unchanged_unlocked_registration() {
+        let t = TempDir::new("hk-registered");
+        let Some(main) = repo(&t.0) else { return };
+        let tree = main.with_file_name("tree");
+        run(&main, &["worktree", "add", "-qb", "topic", tree.to_str().unwrap()]);
+        assert!(verify(&main, &tree).is_err());
+        run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let first = verify(&main, &tree).unwrap();
+        run(&tree, &["branch", "-m", "renamed"]);
+        assert_ne!(first, verify(&main, &tree).unwrap());
+        run(&main, &["worktree", "lock", tree.to_str().unwrap()]);
+        assert!(verify(&main, &tree).is_err());
+        run(&main, &["worktree", "unlock", tree.to_str().unwrap()]);
+        let admin = main.join(".git/worktrees/tree");
+        put(&admin.join("rebase-merge/head-name"), "refs/heads/renamed\n");
+        assert!(verify(&main, &tree).is_err());
+        fs::remove_dir_all(admin.join("rebase-merge")).unwrap();
+        assert!(verify(&main, &tree).is_ok());
+        put(&admin.join("gitdir"), &format!("{}\n", main.join(".git").display()));
+        assert!(verify(&main, &tree).is_err());
+    }
+
+    #[test]
+    fn leaving_a_detached_commit_keeps_the_tree_until_that_commit_has_a_branch() {
+        let t = TempDir::new("hk-private-log");
+        let Some(main) = repo(&t.0) else { return };
+        let tree = main.with_file_name("tree");
+        run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&main, &["worktree", "add", "-qb", "topic", tree.to_str().unwrap()]);
+        run(&tree, &["checkout", "-q", "--detach"]);
+        run(&tree, &["commit", "-q", "--allow-empty", "-m", "private"]);
+        let private = run(&tree, &["rev-parse", "HEAD"]);
+        run(&tree, &["checkout", "-q", "topic"]);
+        assert!(verify(&main, &tree).unwrap_err().contains("reflog"));
+        run(&main, &["branch", "saved", private.trim()]);
+        verify(&main, &tree).unwrap();
+        run(&tree, &["commit", "-q", "--allow-empty", "-m", "not merged"]);
+        run(&main, &["update-ref", "refs/remotes/origin/topic", "topic"]);
+        assert!(verify(&main, &tree).is_err());
+    }
+}
