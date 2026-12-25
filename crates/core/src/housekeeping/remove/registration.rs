@@ -9,7 +9,7 @@ use super::super::{check_path, git, listed_worktrees};
 use crate::util::{dir_id, path_file_id, read_regular_bounded};
 
 pub(super) fn verify(repo: &Path, path: &Path) -> std::result::Result<String, String> {
-    inspect(repo, path).map_err(|e| format!("Git could not confirm that this worktree can go ({e})."))
+    inspect(repo, path, || {}).map_err(|e| format!("Git could not confirm that this worktree can go ({e})."))
 }
 
 fn text(path: &Path, limit: usize) -> Result<String> {
@@ -34,7 +34,7 @@ fn same(actual: &Path, expected: &Path) -> Result<()> {
     Ok(())
 }
 
-fn inspect(repo: &Path, path: &Path) -> Result<String> {
+fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce()) -> Result<String> {
     let common = repo.join(".git");
     let marker = path.join(".git");
     check_path(&common)?;
@@ -79,13 +79,18 @@ fn inspect(repo: &Path, path: &Path) -> Result<String> {
     if *head != tree.head || text(&admin.join("HEAD"), 4096)?.trim_end() != format!("ref: refs/heads/{branch}") {
         return Err(Error::other("the checkout changed"));
     }
-    for name in ["shallow", "info/grafts", "packed-refs.lock", "config.lock", "HEAD.lock"] {
-        absent(&common.join(name))?;
-    }
-    for name in [base, branch] {
-        absent(&common.join(format!("refs/heads/{name}.lock")))?;
-    }
-    let ids = history(&admin, head)?;
+    // A walk can take seconds. Check the files and locks on both sides of it, including
+    // the private log in case a detached commit was made and the branch restored.
+    let private = || {
+        for name in ["shallow", "info/grafts", "packed-refs.lock", "config.lock", "HEAD.lock"] {
+            absent(&common.join(name))?;
+        }
+        for name in [base, branch] {
+            absent(&common.join(format!("refs/heads/{name}.lock")))?;
+        }
+        history(&admin, head)
+    };
+    let commits = private()?;
     // Never use a replacement commit to prove reachability. Remote-tracking branches are
     // the same evidence of a push as in the list. No fetch or network access here.
     for into in [format!("refs/heads/{base}"), "--remotes".to_owned()] {
@@ -93,7 +98,7 @@ fn inspect(repo: &Path, path: &Path) -> Result<String> {
             return Err(Error::other("the branch is not merged and pushed"));
         }
     }
-    let ids = ids.iter().map(String::as_str).collect::<Vec<_>>();
+    let ids = commits.iter().map(String::as_str).collect::<Vec<_>>();
     for batch in ids.chunks(128) {
         let mut args = vec!["--no-replace-objects", "rev-list", "-1"];
         args.extend_from_slice(batch);
@@ -101,6 +106,16 @@ fn inspect(repo: &Path, path: &Path) -> Result<String> {
         if !git(repo, &args)?.is_empty() {
             return Err(Error::other("the worktree's reflog still holds local commits"));
         }
+    }
+    after_walk();
+    if listed_worktrees(repo)? != list
+        || text(&marker, 65536)? != registration
+        || text(&backlink, 65536)? != back
+        || text(&admin.join("commondir"), 128)?.trim_end() != "../.."
+        || text(&admin.join("HEAD"), 4096)?.trim_end() != format!("ref: refs/heads/{branch}")
+        || private()? != commits
+    {
+        return Err(Error::other("the checkout changed during the history check"));
     }
     let unknown = || Error::other("could not identify the registration");
     let identity = [dir_id(&common), dir_id(&admin), path_file_id(&marker), path_file_id(&backlink)]
@@ -192,6 +207,22 @@ mod tests {
         assert!(verify(&main, &tree).is_ok());
         put(&admin.join("gitdir"), &format!("{}\n", main.join(".git").display()));
         assert!(verify(&main, &tree).is_err());
+    }
+
+    #[test]
+    fn a_change_during_the_history_walk_stops_the_move() {
+        let t = TempDir::new("hk-during-history");
+        let Some(main) = repo(&t.0) else { return };
+        let tree = main.with_file_name("tree");
+        run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&main, &["worktree", "add", "-qb", "topic", tree.to_str().unwrap()]);
+        verify(&main, &tree).unwrap();
+        let changed = inspect(&main, &tree, || {
+            run(&tree, &["checkout", "-q", "--detach"]);
+            run(&tree, &["commit", "-q", "--allow-empty", "-m", "private"]);
+            run(&tree, &["checkout", "-q", "topic"]);
+        });
+        assert!(changed.unwrap_err().to_string().contains("during the history check"));
     }
 
     #[test]
