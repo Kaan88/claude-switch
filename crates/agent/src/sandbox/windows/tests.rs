@@ -1988,7 +1988,7 @@ fn the_site_proxy_is_the_only_way_out_and_only_without_the_whole_network() {
         let json = prepared.command.get_envs().find(|(k, _)| *k == REQUEST).unwrap().1.unwrap().to_str().unwrap();
         (serde_json::from_str(json).unwrap(), prepared.proxy.as_ref().map(|p| p.address().clone()))
     };
-    let own = ["*.internal.example.com".to_owned()];
+    let own = ["packages.internal.example.com".to_owned()];
 
     // Without a site list, or with the whole network, there is no proxy.
     for sandbox in [
@@ -2009,10 +2009,12 @@ fn the_site_proxy_is_the_only_way_out_and_only_without_the_whole_network() {
     let script = first.argv.last().unwrap();
     assert!(script.contains(PS_SITE_PROXY) && script.ends_with("echo ok"), "{script}");
     assert!(!script.contains(&address.url()), "the secret is in no command line");
-    let bad = Sandbox::for_folder(&cwd, false).with_sites(&["https://bad.example.com".into()]);
-    let mut cmd = Command::new("pwsh.exe");
-    cmd.args(["-Command", "echo ok"]).current_dir(&cwd);
-    assert!(prepare_command(&bad, cmd).is_err());
+    for invalid in ["https://bad.example.com", "*.internal.example.com"] {
+        let bad = Sandbox::for_folder(&cwd, false).with_sites(&[invalid.into()]);
+        let mut cmd = Command::new("pwsh.exe");
+        cmd.args(["-Command", "echo ok"]).current_dir(&cwd);
+        assert!(prepare_command(&bad, cmd).is_err());
+    }
 
     // What Windows is asked for.
     let env = || {
