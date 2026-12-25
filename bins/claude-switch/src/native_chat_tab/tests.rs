@@ -2522,7 +2522,15 @@ fn a_new_name_reaches_the_tab_the_sidebar_and_the_notification() {
     release.send(()).unwrap();
     wait(&mut st, "the tab has the name", |st| st.tabs.get(id).unwrap().title() == "Garden plan");
     assert_eq!(listed(&st), "Garden plan");
-    assert_eq!(crate::attention::tab_name(&st, st.tabs.get(id).unwrap()), "Garden plan");
+    // The head of a notice says where, never with the model's name for the chat.
+    let head = |st: &AppState| st.notice(st.tabs.get(id).unwrap()).0;
+    assert_eq!(head(&st), "Finished · work");
+    st.rename_tab(Instant::now(), id, "My garden");
+    assert_eq!(head(&st), "Finished · My garden");
+    st.rename_tab(Instant::now(), id, "");
+    assert_eq!(head(&st), "Finished · work");
+    st.config.notifications.native_preview = false;
+    assert_eq!(st.notice(st.tabs.get(id).unwrap()), ("Finished · work".into(), "Waiting for you".into()));
     st.apply_scan(scan);
     assert_eq!(listed(&st), "Garden plan", "after a scan from before");
 }
@@ -2543,7 +2551,54 @@ fn the_model_is_not_asked_to_name_a_chat_the_user_named() {
     }
     let named = claude_switch_agent::session::AdmittedCall::Title;
     assert!(!session.admitted_calls().contains(&named), "{:?}", session.admitted_calls());
-    assert_eq!(crate::attention::tab_name(&st, st.tabs.get(id).unwrap()), "My garden");
+    let notice = st.notice(st.tabs.get(id).unwrap());
+    assert_eq!(notice, ("Finished · My garden".into(), "Done.".into()));
+    // A key in the name the user gave is taken out as in the body.
+    session.protect_key(&claude_switch_agent::Secret::new("My garden"));
+    assert_eq!(st.notice(st.tabs.get(id).unwrap()).0, "Finished · *********");
+}
+
+/// The handover's own summary names the new session, before its first answer and with no request
+/// for a name. A name the user gave the old chat goes on instead.
+#[test]
+fn a_handover_names_the_new_session_from_its_summary() {
+    for own in [None, Some("My garden")] {
+        let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+        let (release, gate) = std::sync::mpsc::channel();
+        let model = FakeModel::start(vec![
+            say("Planned."),
+            say(r#"{"title":"Garden irrigation","goal":"finish the beds"}"#),
+            fake::Reply::Gate(gate, Box::new(say("Going on."))),
+        ]);
+        let (mut st, id, _) = tab_with_history(&format!("named-handover-{}", own.is_some()), &model);
+        st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+        seed_turn(&mut st, id, "Plan the garden");
+        if let Some(name) = own {
+            st.rename_tab(Instant::now(), id, name);
+        }
+        let old = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+        st.start_native_handover(id);
+        wait(&mut st, "the handover sent", |_| model.model_requests().len() == 3);
+        let new = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+        assert_ne!(old, new);
+        assert_eq!(st.marks.name(&new), own);
+        let first = model.model_requests()[2].json()["messages"].to_string();
+        assert!(first.contains("finish the beds") && !first.contains("Garden irrigation"), "{first}");
+        if own.is_none() {
+            wait(&mut st, "the name", |st| st.tabs.get(id).unwrap().title() == "Garden irrigation");
+        }
+        release.send(()).unwrap();
+        let session = live_session(&st, id);
+        wait(&mut st, "the turn ended", |_| !session.is_running());
+        wait(&mut st, "its end is seen", |st| {
+            st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap().native_alert.is_some()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(session.title().as_deref(), own.is_none().then_some("Garden irrigation"));
+        assert_eq!(model.model_requests().len(), 3, "no request for a name");
+        let head = if own.is_some() { "Finished · My garden" } else { "Finished · work" };
+        assert_eq!(st.notice(st.tabs.get(id).unwrap()).0, head);
+    }
 }
 
 #[test]

@@ -17,6 +17,7 @@ use claude_switch_agent::shown::{Shown, ShownKind};
 use claude_switch_agent::{Answer, End, Event, Failure, Session};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState};
 
+use crate::attention::Happened;
 use crate::opencode_chat::panels::{
     Child, ChildState, DiffLoadState, FileDiffItem, FileDiffStatus, MAX_DIFF_FILES, MAX_PATCH_BYTES, McpLoadState,
     McpServer, McpStatus, Shell, TodoItem, TodoStatus,
@@ -3222,13 +3223,16 @@ impl Inner {
                     Vec::new()
                 };
                 self.status.native_alert = match &end {
-                    End::Done => self.session.conversation().last().map(|m| {
-                        let answer = self.session.mask_ended_text(&m.as_concat_text());
-                        let plain = crate::remote::plain_markdown(&answer.chars().take(4096).collect::<String>());
-                        self.session.mask_ended_text(&plain).chars().take(300).collect()
-                    }),
-                    End::Stopped => Some("Stopped".into()),
-                    End::TurnLimit => Some(self.session.budget_notice().to_string()),
+                    End::Done => {
+                        let text = self.session.conversation().last().map(|m| {
+                            let answer = self.session.mask_ended_text(&m.as_concat_text());
+                            let plain = crate::remote::plain_markdown(&answer.chars().take(4096).collect::<String>());
+                            self.session.mask_ended_text(&plain).chars().take(300).collect()
+                        });
+                        Some((Happened::Finished, text.unwrap_or_default()))
+                    }
+                    End::Stopped => Some((Happened::Stopped, String::new())),
+                    End::TurnLimit => Some((Happened::Paused, self.session.budget_notice())),
                     End::Failed { .. } => None,
                 };
                 let reason = match end {
@@ -3275,7 +3279,7 @@ impl Inner {
                     }
                 };
                 if let Some(reason) = &reason {
-                    self.status.native_alert = Some(reason.clone());
+                    self.status.native_alert = Some((Happened::Failed, reason.clone()));
                     self.notice(reason);
                     // A full conversation stays full until it is compacted.
                     self.failure_notice = self.status.notice.clone().filter(|_| reason != CONTEXT_FULL);

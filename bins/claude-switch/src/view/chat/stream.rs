@@ -4,6 +4,7 @@
 
 use super::commands::JsonCommand;
 use super::{Gate, Reason};
+use crate::attention::Happened;
 use crate::cc_update::CcUpdate;
 use crate::tabs::{CliRename, Tab};
 use claude_switch_core::marks::{HandoverRename, Marks};
@@ -227,14 +228,21 @@ pub(crate) fn drain(
             }
             Event::Asked { request_id } => {
                 if !handover_read(st, &pane.chat, resume_id.as_deref(), &request_id) {
-                    attention.signal(attended);
+                    let question = st.session.ask(&request_id).is_some_and(|ask| ask.tool == "AskUserQuestion");
+                    let what = if question { Happened::Question } else { Happened::Permission };
+                    attention.signal(attended, Some(what));
                 }
             }
-            Event::TurnEnded { .. } => {
+            Event::TurnEnded { error, reason } => {
                 pane.chat.layout_notice = None;
                 // The handover's first turn is over: Reads of its file are not answered any more.
                 pane.chat.drop_handover_read("the first turn ended");
-                attention.signal(attended);
+                let what = match reason {
+                    Some(reason) if reason.starts_with("aborted") => Happened::Stopped,
+                    _ if error => Happened::Failed,
+                    _ => Happened::Finished,
+                };
+                attention.signal(attended, Some(what));
                 pane.turn_ended();
                 st.session.request(Request::GetSettings, now);
             }
@@ -273,11 +281,11 @@ pub(crate) fn drain(
             Event::IdentityLost { .. } => pane.chat.refused(IDENTITY, None),
             Event::Unreadable { .. } => {
                 pane.chat.refused(UNREADABLE, None);
-                attention.signal(attended);
+                attention.signal(attended, None);
             }
             Event::Refused { subtype, .. } => {
                 pane.chat.refused(if subtype == "elicitation" { ELICITATION } else { CANNOT_ANSWER }, None);
-                attention.signal(attended);
+                attention.signal(attended, None);
             }
             Event::NoReply { what } if super::question::rewind::is_stream_rewind(what) => {
                 super::question::rewind::stream_no_reply(&mut pane.chat, what);

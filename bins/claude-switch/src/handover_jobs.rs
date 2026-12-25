@@ -3,6 +3,7 @@
 //! runs, and opens again as the Review handover window by itself when the handover is written, as
 //! soon as nothing modal is open. The Sessions column's strip shows the ones being written, the
 //! failed ones and the ones whose review was closed without acting on it.
+use crate::attention::{WAITING, head};
 use crate::compact_dialog::Compact;
 use crate::dialogs::Dialog;
 use crate::state::{AppState, Target};
@@ -66,9 +67,9 @@ pub struct Jobs {
     pub open: bool,
     /// What finished since the window last flashed for it.
     pub(crate) flash: Option<String>,
-    /// The session's name and id the flash is about: the notice's title and the tab a click shows
+    /// The session the flash is about: the place in the notice's head and the tab a click shows
     /// (review of 2026-12-01, F57: the app's name alone says nothing).
-    pub(crate) flash_session: Option<(String, String)>,
+    pub(crate) flash_session: Option<String>,
     /// When a key was last pressed or text typed anywhere in the app.
     pub(crate) typed: Option<Instant>,
 }
@@ -196,7 +197,7 @@ impl AppState {
                 Some(Ok(())) => {
                     job.state = State::Finished;
                     self.compact.jobs.flash = Some("Handover ready".into());
-                    self.compact.jobs.flash_session = Some((job.title().to_owned(), job.session_id().to_owned()));
+                    self.compact.jobs.flash_session = Some(job.session_id().to_owned());
                     changed = true;
                 }
                 Some(Err(reason)) => {
@@ -215,7 +216,7 @@ impl AppState {
                         );
                     }
                     self.compact.jobs.flash = Some("Handover failed".into());
-                    self.compact.jobs.flash_session = Some((job.title().to_owned(), job.session_id().to_owned()));
+                    self.compact.jobs.flash_session = Some(job.session_id().to_owned());
                     job.state = State::Failed(reason);
                     changed = true;
                 }
@@ -446,13 +447,11 @@ impl AppState {
         let Some(text) = self.compact.jobs.flash.take() else { return };
         let session = self.compact.jobs.flash_session.take();
         let Some(notice) = self.handover_signal(cx) else { return };
-        // The session's name is the title (the app's own name labels the notice already), and a
-        // click shows its tab when one is open.
-        let (title, tab) = match &session {
-            Some((title, id)) if !title.trim().is_empty() => (title.clone(), self.tab_of_session(id)),
-            _ => ("Handover".to_owned(), None),
-        };
-        self.signal_attention(cx, &title, &text, tab, notice);
+        // What happened and where, as every notice's head (the app's own name labels it already). A
+        // click shows the session's tab when one is open.
+        let place = session.as_deref().and_then(|id| self.session_place(id));
+        let tab = session.as_deref().and_then(|id| self.tab_of_session(id));
+        self.signal_attention(cx, &head(&text, place.as_deref()), WAITING, tab, notice);
     }
 
     fn handover_signal(&self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>) -> Option<bool> {

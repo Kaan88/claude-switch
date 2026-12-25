@@ -753,7 +753,8 @@ pub struct Status {
     /// A pending model switch is waiting for an in-flight summary to finish.
     pub(crate) native_switch_waiting: bool,
     pub(crate) native_reports: Option<(usize, &'static str)>,
-    pub(crate) native_alert: Option<String>,
+    /// How the last turn ended, and the text for a notice about it.
+    pub(crate) native_alert: Option<(crate::attention::Happened, String)>,
     /// The held messages that go by themselves once the pending model change is done.
     pub(crate) native_sends_waiting: Vec<String>,
     /// The held messages that go once a staged undo is redone. Send now makes the undo final instead.
