@@ -12,6 +12,7 @@
 //! lists its children and opens them, to read.
 
 use std::path::PathBuf;
+mod live;
 mod panel;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -197,6 +198,34 @@ impl ChildRecord {
     }
 }
 
+/// What a child did and used since its latest start, for the window. A child of an earlier opening
+/// of the session has none of it: its transcript has the rest.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ChildWork {
+    /// Its last tool call: the tool and what it was for, in one line.
+    pub last_tool: Option<String>,
+    /// The start of the text it writes, or wrote last, with "…" where it is cut.
+    pub start: Option<Arc<str>>,
+    /// The end of that text, which is its latest, with "…" where it is cut.
+    pub text: Option<Arc<str>>,
+    /// Its last message, or why there is none, once it ended.
+    pub result: Option<Arc<str>>,
+    /// The sum of its model calls.
+    pub usage: Option<crate::Usage>,
+    /// What those cost, by the catalogue's prices; `None` when one has no price.
+    pub cost_nanos: Option<u64>,
+}
+
+impl ChildWork {
+    fn count(&mut self, usage: crate::Usage, nanos: Option<u64>) {
+        self.cost_nanos = match self.usage {
+            None => nanos,
+            Some(_) => self.cost_nanos.zip(nanos).map(|(a, b)| a.saturating_add(b)),
+        };
+        self.usage = Some(self.usage.map_or(usage, |before| before.plus(usage)));
+    }
+}
+
 /// One child as the Agents tab shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChildInfo {
@@ -215,6 +244,7 @@ pub struct ChildInfo {
     pub asks: Vec<ChildAsk>,
     /// Its model call waits this long for a busy gateway ([`Event::Busy`]).
     pub busy: Option<std::time::Duration>,
+    pub work: ChildWork,
 }
 
 struct Child {
@@ -447,6 +477,7 @@ struct Run {
     asks: Vec<ChildAsk>,
     result: Option<Result<String, String>>,
     busy: Option<std::time::Duration>,
+    work: ChildWork,
 }
 
 const FAULT: &str = "The subagent ended because of an internal fault in Switch.";
@@ -641,6 +672,16 @@ impl Subagents {
         })
     }
 
+    /// A tool call in one line: the tool, and what its input says it is for.
+    fn tool_line(&self, name: &str, input: &Value) -> String {
+        let about = ["description", "command", "file_path", "pattern", "query", "url", "path"]
+            .iter()
+            .find_map(|key| input.get(key)?.as_str())
+            .unwrap_or("");
+        let line = self.masked(&format!("{name} {about}"));
+        line.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()
+    }
+
     /// What the parent keeps out of its files, kept out of `text` too.
     pub(crate) fn masked(&self, text: &str) -> String {
         self.used.held().text(text).into_owned()
@@ -732,6 +773,7 @@ impl Subagents {
                 asks: Vec::new(),
                 result: None,
                 busy: None,
+                work: ChildWork::default(),
             }),
             stop: AtomicBool::new(false),
             finished: tokio::sync::Notify::new(),
@@ -1041,6 +1083,7 @@ impl Subagents {
                 ended_ms: c.ended_ms,
                 asks: Vec::new(),
                 busy: None,
+                work: ChildWork::default(),
             });
         }
         list.extend(children.iter().map(|c| {
@@ -1058,6 +1101,7 @@ impl Subagents {
                 ended_ms: run.ended_ms,
                 asks: run.asks.clone(),
                 busy: run.busy,
+                work: run.work.clone(),
             }
         }));
         list
@@ -1395,6 +1439,7 @@ impl Subagents {
                 asks: Vec::new(),
                 result: None,
                 busy: None,
+                work: ChildWork::default(),
             }),
             stop: AtomicBool::new(false),
             finished: tokio::sync::Notify::new(),
@@ -1469,6 +1514,9 @@ impl Subagents {
             run.ended_ms = Some(ended);
             run.asks.clear();
             run.busy = None;
+            run.work.result = Some(match &result {
+                Ok(text) | Err(text) => text.as_str().into(),
+            });
             run.result = Some(result);
             drop(run);
             child.finished.notify_waiters();
@@ -1623,7 +1671,7 @@ impl Subagents {
         // A queued note can start another turn before this reader drains the preceding Idle.
         // Retain the text after the last tool call separately for each completed turn.
         let mut answers = Vec::new();
-        let mut text = String::new();
+        let mut live = live::Live::default();
         loop {
             let notified = woke.notified();
             let mut end = None;
@@ -1638,6 +1686,7 @@ impl Subagents {
                         }
                         let nanos = crate::history::child_cost::price(session.catalogue(), &child.model, &usage);
                         self.costs.lock().unwrap().note(&child.id, nanos);
+                        child.run.lock().unwrap().work.count(usage, nanos);
                         if matches!(e, Event::OtherUsage(_))
                             && !session.record_child_extra(nanos)
                             && let Some(relay) = self.relay.get()
@@ -1657,13 +1706,18 @@ impl Subagents {
                     }
                     // Settled without this side: nobody answered the card in time.
                     Event::ToolResult { id, .. } => self.card_gone(child, &id),
-                    Event::Text { text: piece, .. } => text.push_str(&piece),
-                    Event::ToolCall { .. } => text.clear(),
+                    Event::Text { text: piece, .. } => live.push(&piece),
+                    Event::ToolCall { name, input, .. } => {
+                        self.tell(child, &mut live, true);
+                        live.end();
+                        child.run.lock().unwrap().work.last_tool = Some(self.tool_line(&name, &input));
+                    }
                     Event::Idle(e) => {
+                        self.tell(child, &mut live, true);
+                        let text = live.end();
                         if e == End::Done {
-                            answers.push(std::mem::take(&mut text));
+                            answers.push(text);
                         }
-                        text.clear();
                         end = Some(e);
                     }
                     Event::Unsent(prompts) => {
@@ -1694,6 +1748,7 @@ impl Subagents {
                     _ => {}
                 }
             }
+            changed |= self.tell(child, &mut live, false);
             if changed {
                 self.changed();
             }
@@ -1733,8 +1788,27 @@ impl Subagents {
             if session.is_closed() && !session.is_running() {
                 return Err("The subagent was stopped.".into());
             }
-            notified.await;
+            match live.due() {
+                // The last piece shows though no other one comes to wake this.
+                Some(due) => tokio::select! {
+                    () = notified => {}
+                    () = tokio::time::sleep_until(due.into()) => {}
+                },
+                None => notified.await,
+            }
         }
+    }
+
+    /// Gives the window what the child writes, when it is time or `last`: true when it did.
+    fn tell(&self, child: &Child, live: &mut live::Live, last: bool) -> bool {
+        let Some(text) = live.take(std::time::Instant::now(), last) else { return false };
+        // The whole of it is masked before a cut can leave half a key, and its end may be one.
+        let text = self.masked(text);
+        let text = self.used.held().ended_text(&text);
+        let mut run = child.run.lock().unwrap();
+        run.work.start = Some(live::start(&text));
+        run.work.text = Some(live::end(&text));
+        true
     }
 }
 

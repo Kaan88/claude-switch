@@ -278,9 +278,23 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   Running commands show elapsed time, even when no text arrives.
 - **Panels.** Agents combines subagents and worker jobs, and Shells has the background commands.
   Both put active entries first and sort by recency. New entries above the visible cards
-  keep the reader’s place. Choose **Other jobs** to see scanned jobs without a row in the chat,
-  pending jobs first. With no chat open, choose **Agents › Other jobs** from the main menu.
-  Open a job by folder and ID to inspect its output or request cancellation.
+  keep the reader’s place. Click a subagent, worker job or workflow to open its box in place, and
+  click its head to close it. The box stays open when the agent ends. It shows what is known of the
+  model, effort, folder, status, times, last tool and ID, and the start of the latest or final text.
+  Its buttons are **Open** (the conversation or the job’s page), **Details** or **Full result**,
+  **Show call** while the call is loaded, and **Message** and **Stop…** while it runs. Stop… asks in
+  the box first. A workflow’s agents have neither: use the workflow’s own buttons.
+- **A subagent’s page** (**Details** or **Full result**) has the same layout as a worker job’s: facts,
+  usage and result, with **Open transcript**, **Message** and **Stop agent…**. Usage covers the calls
+  since its latest start in this window. A subagent from an earlier opening of the chat shows none.
+  While it runs, the page shows the end of its latest text.
+- **Message a worker job.** A running job’s page has a message box when its bridge accepts messages.
+  The text goes through the job’s own bridge, whichever chat started it. Switch says **Sent**, **Not
+  sent** (it did not reach the worker; **Retry** is safe) or **Not confirmed** (the worker may have got
+  it, so check its output before you send it again), and keeps the draft unless it was sent. A
+  queued job, and a job whose bridge does not offer it, has no box.
+- **Other jobs.** Choose **Agents › Other jobs** in the main menu to see and stop jobs without a row in
+  the chat, such as those of a closed or deleted one. The side panel has no button for it.
 - **Links and running work.** Paths in answers, sent messages and tool rows are links by the rules
   of Claude Code chats (`docs/DESIGN.md`), relative ones from the tab's folder. A thread of the
   conversation's own checks the disk (`view/model/memory_files.rs`). A file outside the folder opens
@@ -561,8 +575,8 @@ what was measured and what was rejected is in [NATIVE-WORKFLOWS.md](NATIVE-WORKF
   is not started, and a run that reaches a limit ends with what it has. The agent cannot lift a
   limit; **Resume** on the run's card gives the run its limits again.
 - **In the Agents tab** a workflow is one card with its state, its tokens and agents against the
-  limits, and its ID. Click it for the steps, each agent (a click opens its conversation) and
-  **Pause**, **Resume** and **Stop**. Pause lets running agents finish and starts no new one.
+  limits, and its ID. Click it to open its box in place: the steps, each agent (a click opens its
+  conversation) and **Pause**, **Resume** and **Stop**. Pause lets running agents finish and starts no new one.
 - **When it ends.** A run that takes under 30 seconds answers in the call that started it. A longer
   one goes on in the background and the chat is told when it ends, like any background work. Stop
   ends every workflow, and none is told of.

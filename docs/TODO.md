@@ -145,12 +145,16 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
 
 ## Completed follow-ups
 
+- **Agents boxes in native chats** (owner, 2026-12-25; `feat/agent-box-parity`). Subagents, worker jobs and workflows open in
+  place like the boxes in Claude chats, with Stop… and its question inside the box. A subagent has a page like a worker job's.
+  A running worker job can be messaged through its bridge (`bridge::message`). The Other jobs button is gone from the side
+  panels; the page stays in the main menu. The findings of an independent review are fixed. Checked by unit tests and offscreen frames in both themes and a narrow window, and
+  the message against a stand-in for the bridge. Not tried: a message to a real job, and the boxes in the running app.
 - Fast versions of the GPT models, for chats and subagents with the ChatGPT sign-in (owner, 2026-12-25). Offered where the sign-in's
   list names them, sent as the real model with the list's tier, and shown on the subagent's card, also after a restart. Fakes cover
   the list, the exact request, the picker, Task, saving, restart, fork, handover, a version that is gone and other endpoints.
   Subagents and workflow agents of a fast chat run at normal speed unless the Task call, an agent file or a workflow step
   names a version (owner). The real list was read once and names the tiers; no request at a tier was made with a real account.
-
 - Gateway models in the native picker show their backend. Floating Claude aliases are hidden unless
   already selected. A fake model list covers the three labels, saved aliases and an unrelated
   `opus`; settings tests cover old lists. No live gateway check.

@@ -721,6 +721,7 @@ fn tab_activity_keeps_the_ball_lit_for_subagent_worker_and_mcp_call() {
             reply: None,
             review: None,
             owner_gone: false,
+            takes_messages: false,
             started_ms: 1_000,
             running_ms: Some(1_000),
             finished_ms: None,
@@ -3911,7 +3912,11 @@ fn an_evicted_agent_card_cannot_open_its_replacement() {
         pane.pointer_release(r.cx(), r.cy(), Button::Left, Mods::default(), now);
         assert!(port.take_commands().is_empty());
         draw(&mut pane);
+        assert!(pane.panel.open_child_rect().is_none(), "the press opened no box");
         click(&mut pane, r, now);
+        draw(&mut pane);
+        let open = pane.panel.open_child_rect().unwrap();
+        click(&mut pane, open, now);
         assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_new".into()))]);
     }
 }
@@ -3949,6 +3954,10 @@ fn agents_panel_transfers_navigation_to_child_and_back_to_root() {
         let conv = pane.layout.conv;
         click(&mut pane, conv, now);
         let child = pane.panel.child_rect().unwrap();
+        click(&mut pane, child, now);
+        assert!(port.take_commands().is_empty(), "the box opens in place");
+        draw(&mut pane);
+        let child = pane.panel.open_child_rect().unwrap();
         pane.revert.open("m1".into(), "Turn".into(), false, now);
         assert!(pane.revert.is_open());
         click(&mut pane, child, now);
@@ -4028,6 +4037,9 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     click(&mut pane, editor, now);
     assert!(!pane.ui.focused);
     let r = pane.panel.child_rect().unwrap();
+    click(&mut pane, r, now);
+    draw(&mut pane);
+    let r = pane.panel.open_child_rect().unwrap();
     click(&mut pane, r, now);
     assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
     st.panels.viewing = Some("ses_child".into());
@@ -4478,6 +4490,10 @@ fn native_child_stop_is_bound_to_the_painted_run() {
     let agents = pane.panel.tab_rect(Side::Agents).unwrap();
     click(&mut pane, agents, now);
     draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    assert!(pane.panel.stop_child_rect().is_none(), "a closed box has no buttons");
+    let head = pane.panel.child_rect().unwrap();
+    click(&mut pane, head, now);
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
     let stop = pane.panel.stop_child_rect().expect("a running subagent has a Stop button");
     // It asks first: the second press ends the agent.
     let confirm = |pane: &mut OpenCodePane| {
@@ -4619,6 +4635,57 @@ fn native_shell_badge_and_tail_follow_the_launch_call_only() {
     pane.drain();
     assert!(pane.model.shells.is_empty());
     assert!(!pane.model.shell_tails.contains_key(&tool));
+}
+
+/// Several subagents write at once: their pieces are no change of the conversation around them.
+#[test]
+fn what_subagents_write_does_not_lay_the_conversation_out_again() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: vec![(ItemId { offset: 1, block: 0 }, shell_tool_item())],
+        remove: vec![],
+    });
+    let mut st = ready_status();
+    let child = |n| Child { id: format!("c{n}"), state: ChildState::Running, started: 1, ..Default::default() };
+    st.panels.children = Arc::new((0..3).map(child).collect());
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    let mut frame = |pane: &mut OpenCodePane, st: &Status| {
+        port.push_status(st.clone());
+        pane.drain();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+        pane.draw(&mut p, &mdshared_ui::theme::DARK, Rect::new(0., 0., 900., 700.), Instant::now(), false, true);
+        (pane.model.revision, pane.ui.rows_gen)
+    };
+    frame(&mut pane, &st);
+    let before = frame(&mut pane, &st);
+    for n in 0..60 {
+        let work = &mut Arc::make_mut(&mut st.panels.children)[n % 3].work;
+        work.text = Some("piece ".repeat(n + 1).into());
+        work.last_tool = Some(format!("Read {n}"));
+        assert_eq!(frame(&mut pane, &st), before, "piece {n}");
+    }
+    assert_eq!(pane.status.panels.children[2].work.last_tool.as_deref(), Some("Read 59"), "the panel has it");
+    // Each of what the rows and the header say of a subagent does.
+    let mut last = before;
+    let changes: [fn(&mut Child); 5] = [
+        |c| c.title = "Other".into(),
+        |c| c.name = "explore".into(),
+        |c| c.started = 2,
+        |c| c.state = ChildState::Finished,
+        |c| c.ended = Some(3),
+    ];
+    for change in changes {
+        change(&mut Arc::make_mut(&mut st.panels.children)[0]);
+        let now = frame(&mut pane, &st);
+        assert!(now.0 > last.0 && now.1 > last.1);
+        last = now;
+    }
 }
 
 /// Some providers count their call IDs from the start again: a newer call with the ID of the one

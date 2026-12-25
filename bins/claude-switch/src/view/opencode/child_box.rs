@@ -1,5 +1,6 @@
 //! The parent draft, slash commands and attachments never enter a child message.
 use super::*;
+use crate::view::message_box;
 use mdshared_ui::textfield::TextField;
 
 #[derive(Default)]
@@ -60,8 +61,12 @@ impl ChildBox {
     }
 
     pub(super) fn height(&self, status: &Status, room: f32, width: f32) -> f32 {
-        if self.id.is_some() && (self.active(status) || !self.field.is_empty()) && room >= 48. && width >= 190. {
-            48.
+        if self.id.is_some()
+            && (self.active(status) || !self.field.is_empty())
+            && room >= message_box::HEIGHT
+            && width >= message_box::MIN_WIDTH
+        {
+            message_box::HEIGHT
         } else {
             0.
         }
@@ -89,27 +94,17 @@ impl ChildBox {
         }
         let disabled = self.disabled(status);
         let action = disabled.unwrap_or(if self.refused { "Retry" } else { "Send" });
-        let w = p.measure(Face::Semibold, 13., action) + 24.;
-        self.send = Rect::new(frame.right() - w, frame.y + 6., w, 34.);
-        let field = Rect::new(frame.x, frame.y + 6., frame.w - w - 8., 34.);
-        self.frame = field;
-        self.rect = Rect::new(field.x + 8., field.y, field.w - 16., field.h);
-        let focused = focused && self.focused;
-        p.frame(field, 6., pal.bar, if focused { pal.accent } else { pal.popup_line });
-        let colors = FieldColors { text: pal.text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
-        self.field.draw(
-            p,
-            self.rect,
-            Face::Ui,
-            13.,
-            &colors,
-            "Message this subagent · Draft kept until tab closes",
-            focused,
-            caret,
-        );
         self.enabled = disabled.is_none() && !self.field.text().trim().is_empty();
-        p.frame(self.send, 6., if self.pressed { pal.hover } else { pal.bar }, look::edge(pal));
-        p.text_center(Face::Semibold, 13., self.send, action, if self.enabled { pal.accent } else { pal.muted });
+        let look = message_box::Look {
+            placeholder: "Message this subagent · Draft kept until tab closes",
+            action,
+            enabled: self.enabled,
+            pressed: self.pressed,
+            focused: focused && self.focused,
+            caret,
+        };
+        let placed = message_box::draw(p, pal, frame, &mut self.field, look);
+        (self.frame, self.rect, self.send) = (placed.frame, placed.text, placed.send);
     }
 
     pub(super) fn area(&self) -> FieldArea {

@@ -293,19 +293,20 @@ fn cancel_asks_first_refuses_a_queued_job_plainly_and_the_demo_ends_nothing() {
     st.workers_activate(Target::WorkerCancel);
     assert!(st.dialog.is_none());
     let notice = st.workers.notice.clone().unwrap();
-    assert_eq!(notice.2, "Not cancelled");
+    assert_eq!(notice.2, "Not stopped");
     assert!(notice.3.contains("still queued"), "{}", notice.3);
     st.workers.select("job_k3x_4-tile-cache");
     st.workers_activate(Target::WorkerCancel);
-    let Some(Dialog::Confirm { then: Pending::CancelWorker(target), text, .. }) = st.dialog.take() else {
+    let Some(Dialog::Confirm { then: Pending::CancelWorker(target), title, text, ok }) = st.dialog.take() else {
         panic!("a confirm")
     };
+    assert_eq!((title.as_str(), ok.as_str()), ("Stop this job?", "Stop job"));
     assert_eq!(target.id, "job_k3x_4-tile-cache");
     assert_eq!(target.worker_pid, 40095);
     assert!(text.contains("process 40095"), "{text}");
-    assert!(!Pending::CancelWorker(target.clone()).ok_is_primary(), "Enter takes Cancel, not End");
+    assert!(!Pending::CancelWorker(target.clone()).ok_is_primary(), "Enter takes Cancel, not Stop");
     st.cancel_worker(target);
-    assert_eq!(st.workers.notice.as_ref().unwrap().3, "The demo ends nothing.");
+    assert_eq!(st.workers.notice.as_ref().unwrap().3, "The demo stops nothing.");
 }
 
 #[test]
@@ -902,4 +903,158 @@ fn an_id_in_two_worker_folders_is_ambiguous_not_gone() {
     w.select_asked(id, Some(&second));
     assert_eq!(w.selected_job().unwrap().dir, second.to_path_buf());
     assert_eq!(w.unavailable_message(), None);
+}
+
+/// The demo's jobs with a bridge that takes messages for the running one, which is selected.
+fn message_window(scratch: &Path, dark: bool) -> AppState {
+    const JOB: &str = "job_k3x_4-tile-cache";
+    demo_jobs(scratch, now_ms()).unwrap();
+    let file = scratch.join(format!("{JOB}.json"));
+    let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    state["instance"] = "demo".into();
+    state["messageRelay"] = true.into();
+    std::fs::write(&file, state.to_string()).unwrap();
+    let mut st = crate::view::chat::readme_shots::window(dark);
+    st.start_demo_workers();
+    st.workers.dirs = vec![scratch.to_path_buf()];
+    st.workers.select(JOB);
+    st.workers.poll(|| {});
+    settle(&mut st.workers);
+    st
+}
+
+#[test]
+fn a_message_keeps_its_draft_until_the_bridge_took_it() {
+    use crate::view::chat::readme_shots::{Size, settled_at};
+    use claude_switch_core::bridge::message::Outcome;
+    let size = || Size { w: 900.0, h: 700.0, scale: 1.0 };
+    let scratch = crate::testing::Scratch::created("cs-workers-message");
+    let mut st = message_window(&scratch, true);
+    settled_at(&mut st, Instant::now(), size());
+    let has = |st: &AppState, t| st.hits.iter().any(|(_, x)| *x == t);
+    assert!(has(&st, Target::WorkerMessage));
+    assert!(!has(&st, Target::WorkerSend), "nothing to send yet");
+    let id = key(st.workers.selected_job().unwrap());
+    st.workers.message.field.insert("use the other file");
+    settled_at(&mut st, Instant::now(), size());
+    assert!(has(&st, Target::WorkerSend));
+    for (outcome, said, kept) in [
+        (Outcome::Refused("The turn is over.".into()), "Not sent. The turn is over.", true),
+        (Outcome::Unconfirmed(String::new()), "Not confirmed.", true),
+        (Outcome::Ended, "Not confirmed: the job ended.", true),
+        (Outcome::Sent("Accepted.".into()), "Sent. Accepted.", false),
+    ] {
+        st.workers.message.answer_for_test(id.clone(), outcome);
+        assert!(st.workers.message.take());
+        assert!(st.workers.message.said_for_test().unwrap().starts_with(said));
+        assert_eq!(!st.workers.message.field.is_empty(), kept, "{said}");
+    }
+    // Another job has a draft of its own, and one that is not running has no box.
+    st.workers.message.field.insert("for the first");
+    st.workers.select("job_k3x_1-crlf");
+    settled_at(&mut st, Instant::now(), size());
+    assert!(!has(&st, Target::WorkerMessage));
+    st.workers.select(&id.1);
+    settled_at(&mut st, Instant::now(), size());
+    assert_eq!(st.workers.message.field.text(), "for the first");
+}
+
+#[test]
+fn a_message_that_may_have_arrived_is_no_retry() {
+    use claude_switch_core::bridge::message::Outcome;
+    let scratch = crate::testing::Scratch::created("cs-workers-unsure");
+    let mut st = message_window(&scratch, true);
+    let id = key(st.workers.selected_job().unwrap());
+    let message = &mut st.workers.message;
+    message.field.insert("use the other file");
+    let unsure = Outcome::Unconfirmed("Codex did not confirm turn/steer.".into());
+    for (outcome, action) in [
+        (Outcome::Refused("input queue is full".into()), "Retry"),
+        (unsure, "Send"),
+        (Outcome::Unconfirmed(String::new()), "Send"),
+        (Outcome::Ended, "Send"),
+    ] {
+        let sure = action == "Retry";
+        message.answer_for_test(id.clone(), outcome);
+        assert!(message.take());
+        assert_eq!(message.action(&id, true), action);
+        let said = message.said_for_test().unwrap();
+        assert_eq!(said.starts_with("Not sent. Input queue is full."), sure, "{said}");
+        assert_eq!(said.contains("may have got it"), !sure, "{said}");
+    }
+}
+
+#[test]
+fn what_was_typed_while_a_message_went_out_stays_without_what_was_sent() {
+    use claude_switch_core::bridge::message::Outcome;
+    let scratch = crate::testing::Scratch::created("cs-workers-typed");
+    let mut st = message_window(&scratch, true);
+    let id = key(st.workers.selected_job().unwrap());
+    let message = &mut st.workers.message;
+    // Drawn once, so that the box is the job's.
+    message.follow(&id);
+    message.field.insert("use the other file");
+    message.answer_for_test(id.clone(), Outcome::Sent("written".into()));
+    message.field.insert(" and run the tests");
+    for _ in 0..5 {
+        message.field.key(mdshared_ui::textfield::EditKey::Left, false, false);
+    }
+    assert!(message.take());
+    assert_eq!(message.field.text(), "and run the tests");
+    assert_eq!(message.field.caret().0, "and run the ".len(), "the caret stays where it was");
+    message.field.undo();
+    assert!(!message.field.text().contains("other file"), "an undo does not bring back what was sent");
+    // One that was changed at its start is the user's own again.
+    message.field = crate::fieldmouse::undoable();
+    message.field.insert("stop there");
+    message.answer_for_test(id.clone(), Outcome::Sent("written".into()));
+    message.field.key(mdshared_ui::textfield::EditKey::Home, false, false);
+    message.field.insert("Please ");
+    assert!(message.take());
+    assert_eq!(message.field.text(), "Please stop there");
+    // So is one typed anew that starts with the same words.
+    message.field = crate::fieldmouse::undoable();
+    message.field.insert("stop");
+    message.answer_for_test(id.clone(), Outcome::Sent("written".into()));
+    message.field = crate::fieldmouse::undoable();
+    message.field.insert("s");
+    message.watch();
+    message.field.insert("top the tests too");
+    assert!(message.take());
+    assert_eq!(message.field.text(), "stop the tests too");
+    // That holds for this one message only.
+    message.answer_for_test(id, Outcome::Sent("written".into()));
+    assert!(message.take());
+    assert!(message.field.is_empty());
+}
+
+/// The message box under a running job's page: into `CS_CHAT_SHOTS`.
+#[test]
+#[ignore = "writes pictures of the worker view; run by hand"]
+fn worker_message_shots() {
+    use crate::view::chat::readme_shots::{Size, settled_at};
+    use claude_switch_core::bridge::message::Outcome;
+    let dir = PathBuf::from(std::env::var_os("CS_CHAT_SHOTS").expect("CS_CHAT_SHOTS"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let scratch = crate::testing::Scratch::created("cs-message-shots");
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let mut st = message_window(&scratch, dark);
+        for name in ["empty", "refused", "refused-narrow", "unsure", "unsure-narrow"] {
+            let w = if name.ends_with("narrow") { 760.0 } else { 1280.0 };
+            if name == "refused" {
+                let id = key(st.workers.selected_job().unwrap());
+                settled_at(&mut st, Instant::now(), Size { w, h: 760.0, scale: 1.0 });
+                st.workers.message.field.insert("Leave the cache format as it is.");
+                st.workers.message.answer_for_test(id, Outcome::Refused("input queue is full".into()));
+                st.workers.message.take();
+            } else if name == "unsure" {
+                let id = key(st.workers.selected_job().unwrap());
+                let why = "Codex did not confirm turn/steer.";
+                st.workers.message.answer_for_test(id, Outcome::Unconfirmed(why.into()));
+                st.workers.message.take();
+            }
+            let bmp = settled_at(&mut st, Instant::now(), Size { w, h: 760.0, scale: 1.5 });
+            bmp.write_png(&dir.join(format!("worker-message-{name}-{theme}.png"))).unwrap();
+        }
+    }
 }
