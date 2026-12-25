@@ -425,6 +425,7 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
             {
                 let leaving_native = settings.category() == NATIVE_AGENT && *name != NATIVE_AGENT;
                 prepare_page(st, index);
+                settings.reveal_search_result(st, index);
                 settings.show_page(st, index);
                 st.settings_category = Some(name);
                 st.dialog = Some(Dialog::Settings(settings));

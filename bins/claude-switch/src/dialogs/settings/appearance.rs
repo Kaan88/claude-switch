@@ -227,7 +227,10 @@ mod tests {
         for (theme, dark, index) in views {
             let st = AppState::new(Source::Demo, Some(dark), Default::default());
             let win = Rect::new(0.0, 0.0, 760.0, 480.0);
-            let mut page = super::super::Settings::new(&st, index);
+            let mut page = super::super::Settings::new(
+                &st,
+                super::super::page_index(["Appearance", super::super::TERMINAL][index]),
+            );
             let theme = format!("{}-{theme}", ["appearance", "terminal"][index]);
             let (mut crossed, mut pressed) = (0, 0);
             for step in 0..6 {

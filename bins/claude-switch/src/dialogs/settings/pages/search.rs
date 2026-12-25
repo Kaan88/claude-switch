@@ -83,7 +83,13 @@ impl Search {
             let title = rail_label(name).0;
             let scope = group(name).unwrap_or(title);
             let native = native_page::is_native(name);
-            let entries = if native { native_page::index_rows(st, name) } else { build(st) };
+            let entries = if native {
+                native_page::index_rows(st, name)
+            } else if name == super::super::cc_advanced::ADVANCED {
+                super::super::cc_advanced::index_rows()
+            } else {
+                build(st)
+            };
             for row in entries {
                 let id = row.id();
                 if id.is_some_and(is_note) {
@@ -251,6 +257,32 @@ mod tests {
         assert_eq!(page.category(), super::super::super::SESSIONS);
         assert_eq!(page.form.focus_id(), Some(super::super::super::SET_BUILD_FOLDERS));
         assert!(page.search.results.is_none());
+    }
+
+    #[test]
+    fn global_search_reveals_an_advanced_setting_hidden_by_its_page_filter() {
+        use crate::dialogs::settings::{GENERAL, cc_advanced, page_index};
+        let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+        st.cc_page.search = "unrelated local filter".into();
+        let mut page = Settings::new(&st, page_index(GENERAL));
+        page.search.field.set_text(claude_switch_core::cc_config::ENTRIES[0].key);
+        page.search.update(&st);
+        let advanced = page_index(cc_advanced::ADVANCED);
+        let at = page
+            .search
+            .targets
+            .iter()
+            .position(|&target| target == (advanced, Some(cc_advanced::FIRST)))
+            .expect("advanced entry missing");
+        assert_eq!(st.cc_page.search, "unrelated local filter");
+        let SettingsEvent::Page(dest) = page.search.event(Outcome::Action(at as u32 + 1)) else {
+            panic!("missing jump")
+        };
+        page.reveal_search_result(&mut st, dest);
+        page.show_page(&st, dest);
+        frame(&st, &mut page, &mut Gfx::new(), 760, 480);
+        assert_eq!(page.form.focus_id(), Some(cc_advanced::FIRST));
+        assert!(st.cc_page.search.is_empty());
     }
 
     #[test]

@@ -69,7 +69,7 @@ fn rail_label(name: &str) -> (&str, f32) {
         native_page::PERMISSIONS => "Permissions",
         native_page::TOOLS => "Tools",
         native_page::INSTRUCTIONS => "Instructions",
-        super::cc_status::STATUS => "Status and MCP",
+        super::cc_status::STATUS => "Status & MCP",
         _ => name.split_once(" › ").map_or(name, |(_, sub)| sub),
     };
     (label, if group(name).is_some() { SUB_INDENT } else { 0. })
@@ -207,6 +207,15 @@ impl Settings {
         pages()[self.index].0
     }
 
+    pub(super) fn reveal_search_result(&self, st: &mut AppState, index: usize) {
+        if let Some((page, Some(id))) = self.search.jump
+            && page == index
+            && pages()[page].0 == super::cc_advanced::ADVANCED
+        {
+            super::cc_advanced::reveal(st, id);
+        }
+    }
+
     pub(super) fn show_page(&mut self, st: &AppState, index: usize) {
         let jump = self.search.jump.take().filter(|(page, _)| *page == index);
         self.search = Default::default();
@@ -252,7 +261,7 @@ impl Settings {
         let under = p.snapshot(region);
         let viewport = fit(&mut old, p, self.layout.viewport);
         draw_form(&mut old, p, st, viewport, false, anim, pages()[index].0);
-        if index == 0 || pages()[index].0 == super::TERMINAL {
+        if matches!(pages()[index].0, "Appearance" | super::TERMINAL) {
             appearance::draw(p, st, &old, None, false);
         }
         let snapshot = p.snapshot(region);

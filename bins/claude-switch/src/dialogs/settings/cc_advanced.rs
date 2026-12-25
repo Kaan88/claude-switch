@@ -263,6 +263,35 @@ fn entry_rows(st: &AppState, i: usize, entry: &Entry, read_only: Option<&str>) -
     rows
 }
 
+/// Use the catalogue even when the local filter, a read error or a busy account hides an entry.
+pub(super) fn index_rows() -> Vec<Row> {
+    let mut rows = vec![Row::text(SEARCH, "Search", ""), Row::choice(ACCOUNT, "Account", &[], 0)];
+    rows.extend(ENTRIES.iter().enumerate().map(|(i, e)| {
+        Row::toggle(FIRST + 2 * i as u32, e.label, false).help(format!(
+            "{} {} {} {}",
+            e.cli_label,
+            e.key,
+            e.help,
+            e.when().unwrap_or_default()
+        ))
+    }));
+    rows
+}
+
+pub(super) fn reveal(st: &mut AppState, id: u32) {
+    let search = &mut st.cc_page.search;
+    let hidden = if id == ACCOUNT {
+        !ENTRIES.iter().any(|e| e.store == Store::Global && matches(e, search))
+    } else {
+        id.checked_sub(FIRST)
+            .and_then(|offset| ENTRIES.get(offset as usize / 2))
+            .is_some_and(|entry| !matches(entry, search))
+    };
+    if hidden {
+        search.clear();
+    }
+}
+
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
     let page = &st.cc_page;
     let search = page.search.as_str();
