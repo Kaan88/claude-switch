@@ -164,6 +164,7 @@ impl Asks {
         // and choices so the resource list can use the full body height.
         if minimum > area.h
             && perm.preview.is_empty()
+            && !perm.action.starts_with(claude_switch_agent::mcp::PREFIX)
             && let Some(well) = &mut well
         {
             natural += well.content_h - well.total_h;
@@ -363,7 +364,7 @@ impl Asks {
             "Esc to reject"
         } else if painted.permission_scope_complete {
             if !reviewed && painted.well_over > 0.0 {
-                "Scroll through the resource list to review the full scope"
+                "Scroll through the whole request before approving"
             } else if !reviewed && self.card_scroll > 0.0 {
                 "Scroll back to review the skipped scope"
             } else {
