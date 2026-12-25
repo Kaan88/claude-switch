@@ -375,9 +375,8 @@ impl Redactor {
     /// an ellipsis when the bridge reader dropped its beginning. That cut may have
     /// left the end of a key, in addition to the trailing cuts handled by ended_text.
     pub fn worker_text(&self, text: &str) -> String {
-        if claude_switch_core::bridge::sensitive_text(text) {
-            return GONE.into();
-        }
+        let safe = claude_switch_core::bridge::redact_worker_text(text);
+        let text = safe.as_ref();
         if let Some(tail) = text.strip_prefix('…') {
             let suffix = |key: &Secret| {
                 let key = key.expose().as_bytes();

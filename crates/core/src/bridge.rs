@@ -27,6 +27,7 @@ pub mod process;
 pub mod reviews;
 pub mod usage;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -333,10 +334,9 @@ fn value_follows(text: &str, start: usize, end: usize) -> bool {
     })
 }
 
-/// A worker may quote provider credentials in a finding or its evidence. Drop the entire
-/// field before clipping or storing any part of it, even when no native tab holds that key.
+/// Check a worker's finding or evidence before clipping or storing any part of it.
 fn protected(text: &str, max: usize) -> String {
-    if sensitive_text(text) { GONE.into() } else { plain(text, max) }
+    plain(&redact_worker_text(text), max)
 }
 
 /// Only the bridge's final reply is a result. Ignore malformed overlong values instead
@@ -359,23 +359,94 @@ fn finished_reply(text: &str, state: &State) -> Option<String> {
     if clean.trim().is_empty() {
         return None;
     }
-    Some(if sensitive_text(&clean) { GONE.into() } else { clean })
+    Some(redact_worker_text(&clean).into_owned())
 }
 
-/// Does this worker field look like it contains credentials, even when the worker's
-/// keys are unknown to Switch? Check the whole field before taking a display preview.
-pub fn sensitive_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let sensitive = ["authorization:", "bearer ", "password=", "github_pat_", "ghp_", "gho_", "-----begin "];
-    // A finding may be about these: naming one gives nothing away.
-    let names = ["api_key", "apikey", "api-key", "access_token", "refresh_token"];
-    let given = |name: &&str| lower.match_indices(*name).any(|(at, _)| value_follows(text, at, at + name.len()));
-    let key = lower
+/// A URL can carry a password or access token before its host. An @ in a package
+/// path, query or fragment is ordinary content.
+fn url_credentials(text: &str) -> bool {
+    text.split("://").skip(1).any(|rest| {
+        let authority = rest.split(|c: char| c.is_whitespace() || "/?#".contains(c)).next().unwrap_or("");
+        authority.rsplit_once('@').is_some_and(|(user, _)| !user.is_empty())
+    })
+}
+
+const KEY_NAMES: [&str; 5] = ["api_key", "apikey", "api-key", "access_token", "refresh_token"];
+
+fn credential_line(line: &str) -> bool {
+    if url_credentials(line) || ["github_pat_", "ghp_", "gho_"].iter().any(|prefix| line.contains(prefix)) {
+        return true;
+    }
+    let key = line
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
         .any(|word| (word.starts_with("sk-") || word.starts_with("aiza")) && word.len() >= 8);
-    key || sensitive.iter().any(|needle| lower.contains(needle))
-        || names.iter().any(given)
-        || lower.split_whitespace().any(|w| w.contains("://") && w.contains('@'))
+    if key || KEY_NAMES.iter().any(|name| line.match_indices(name).any(|(i, _)| value_follows(line, i, i + name.len())))
+    {
+        return true;
+    }
+    for (name, delimiter) in [("authorization", ':'), ("password", '=')] {
+        for (i, _) in line.match_indices(name) {
+            let rest = &line[i + name.len()..];
+            let Some(value) = rest.trim_start().strip_prefix(delimiter) else { continue };
+            let value = value.trim_start();
+            // A quoted marker such as `password=` is documentation. A quoted
+            // value such as password='hunter' is still a credential.
+            if let Some(quote @ ('`' | '\'' | '"')) = line[..i].chars().next_back()
+                && value.starts_with(quote)
+            {
+                continue;
+            }
+            if value.is_empty() || matches!(value, "," | ";" | ")" | ".") {
+                continue;
+            }
+            if name == "authorization" && (value == "bearer" || value == "header" || value.starts_with("header ")) {
+                continue;
+            }
+            return true;
+        }
+    }
+    line.match_indices("bearer").any(|(i, name)| {
+        let rest = &line[i + name.len()..];
+        if !rest.starts_with(char::is_whitespace) || line[..i].ends_with(char::is_alphanumeric) {
+            return false;
+        }
+        let Some(value) = rest.split_whitespace().next() else { return false };
+        !matches!(value.trim_end_matches(['.', ',']), "authentication" | "scheme" | "token" | "tokens" | "header")
+    })
+}
+
+/// Mask a credential-bearing line before clipping it for display. Keep the other
+/// lines, including their indentation. PEM blocks and wrapped assignments can span
+/// lines, so do not treat their contents as independent log messages.
+pub fn redact_worker_text(text: &str) -> Cow<'_, str> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut block = false;
+    let mut continuation = false;
+    let mut offset = 0;
+    for part in lower.split_inclusive('\n') {
+        let line = part.trim_end_matches(['\r', '\n']);
+        let trimmed = line.trim_end();
+        let begin = line.contains("-----begin ");
+        let next = trimmed.ends_with("authorization:")
+            || trimmed.ends_with("authorization: bearer")
+            || trimmed.strip_suffix('=').is_some_and(|name| name.trim_end().ends_with("password"))
+            || (trimmed.ends_with(['=', ':']) && KEY_NAMES.iter().any(|name| trimmed.contains(name)));
+        if block || begin || continuation || credential_line(line) {
+            out.push_str(&text[copied..offset]);
+            out.push_str(GONE);
+            copied = offset + line.len();
+        }
+        block = (block || begin) && !line.contains("-----end ");
+        continuation = next || (continuation && trimmed.is_empty());
+        offset += part.len();
+    }
+    if copied == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.push_str(&text[copied..]);
+    Cow::Owned(out)
 }
 
 /// A text of the job file as the window may draw it: one line, no control characters, at most
