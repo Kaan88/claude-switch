@@ -308,3 +308,49 @@ fn jump_preview_includes_more_than_the_first_line_and_counts_pictures() {
     assert!(preview.contains("its second line") && preview.contains("1 picture"), "{preview}");
     assert_eq!(view.ui.jump_mark_points()[2], point);
 }
+
+#[test]
+fn hovered_marks_keep_growing_as_an_answer_streams_and_earlier_messages_arrive() {
+    let mut m = conversation(4);
+    let mut v = View::new(420.);
+    v.draw(&mut m, (-1., -1.));
+    let point = v.ui.jump_mark_points()[0];
+    let mut bmp = Bitmap::new(700, 420);
+    let start = Instant::now();
+    let mut previous = 0.;
+    for frame in 0..3 {
+        let now = start + std::time::Duration::from_millis(frame * 16);
+        let builds = v.ui.jump.builds;
+        add(
+            &mut m,
+            800,
+            ItemKind::Assistant { markdown: "More text. ".repeat(100 + frame as usize * 10), thought: false },
+        );
+        v.ui.motion.begin(now, true, &m, 0, None);
+        v.ui.draw(
+            &mut Painter::new(&mut bmp, &mut v.gfx, 1.),
+            &mdshared_ui::theme::DARK,
+            v.area,
+            &mut m,
+            point,
+            now,
+            true,
+        );
+        assert!(v.ui.jump.builds > builds);
+        let mark = &v.ui.jump.marks[0];
+        assert_eq!(mark.id.offset, 100);
+        if frame > 0 {
+            assert!(mark.growth > previous, "hover restarted at frame {frame}");
+        }
+        previous = mark.growth;
+    }
+    // A page inserts a new mark before the hovered one. No animation time
+    // passes, so the previous growth must stay on the same message.
+    let now = start + std::time::Duration::from_millis(32);
+    prompt(&mut m, 50, "An earlier question", false);
+    v.ui.motion.begin(now, true, &m, 0, None);
+    v.ui.draw(&mut Painter::new(&mut bmp, &mut v.gfx, 1.), &mdshared_ui::theme::DARK, v.area, &mut m, point, now, true);
+    assert_eq!(v.ui.jump.marks[0].growth, 0.);
+    assert_eq!(v.ui.jump.marks[1].id.offset, 100);
+    assert_eq!(v.ui.jump.marks[1].growth, previous);
+}
