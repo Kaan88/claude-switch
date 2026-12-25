@@ -2503,6 +2503,37 @@ mod tests {
     }
 
     #[test]
+    fn another_window_turning_off_the_permission_reviewer_reaches_an_open_tab() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("review-windows", &model);
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(1)));
+        st.drain_config();
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[tab]);
+        let rules = st.native_live_rules(tab).unwrap();
+        assert!(rules.read().unwrap().card_reviewer.is_some());
+        let mut other = AppState::new(st.source.clone(), None, Default::default());
+        apply(&mut other, CARD_REVIEWER, Some(Value::Choice(0)));
+        other.drain_config();
+        st.follow_native_settings();
+        st.drain_config();
+        assert!(st.config.native_agent.card_reviewer.is_none());
+        assert!(rules.read().unwrap().card_reviewer.is_none());
+    }
+
+    #[test]
+    fn a_failed_save_reverts_a_new_permission_reviewer() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("review-fail", &model);
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[tab]);
+        let rules = st.native_live_rules(tab).unwrap();
+        st.config_damaged = true;
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(1)));
+        assert!(rules.read().unwrap().card_reviewer.is_none());
+    }
+
+    #[test]
     fn changing_the_permission_reviewer_updates_open_tabs_without_a_call() {
         let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
         let (mut st, dir) = real_state("card-reviewer", &model);

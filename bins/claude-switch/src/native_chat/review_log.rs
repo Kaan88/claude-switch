@@ -147,6 +147,20 @@ mod tests {
     }
 
     #[test]
+    fn a_read_only_log_stops_recording_and_explains_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE);
+        std::fs::write(&path, "[]").unwrap();
+        let mut permissions = path.metadata().unwrap().permissions();
+        let original = permissions.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        refresh(dir.path());
+        std::fs::set_permissions(&path, original).unwrap();
+        assert!(cached(dir.path()).contains("read-only"));
+    }
+
+    #[test]
     fn concurrent_windows_keep_both_decisions_and_count_only_answers() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path();
@@ -188,5 +202,6 @@ mod tests {
         record(folder, "Read", Some(true), true);
         assert_eq!(std::fs::read(&file).unwrap().as_slice(), invalid);
         assert!(!cached(folder).contains("untrusted"));
+        assert!(cached(folder).contains("damaged"));
     }
 }

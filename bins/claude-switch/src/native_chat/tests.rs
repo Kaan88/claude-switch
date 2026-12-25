@@ -4122,8 +4122,11 @@ fn allowing_a_build_cache_on_the_card_keeps_the_command_in_the_sandbox() {
         let Ask::Permission(card) = &mut inner.status.asks[0] else { panic!() };
         card.covers.cache = Some(cache.to_string_lossy().into_owned());
     }
+    let (comparison, answered) = reviewed::pending_test(&dir);
+    pane.port.inner.lock().unwrap().comparisons.insert(card.key.clone(), comparison);
     assert!(pane.port.send(Command::Permission { key: card.key, decision: Decision::AlwaysWide, message: None }));
     pane.until("idle after the answer", |p| p.status.run == RunState::Idle && p.status.asks.is_empty());
+    assert!(!answered(), "Allowing a cache is neither accepting nor declining the command");
     let inner = pane.port.inner.lock().unwrap();
     let allowed = claude_switch_agent::sandbox::validate_extra_writable_folder(&cache).unwrap();
     let allowed = [allowed];
@@ -4906,6 +4909,15 @@ fn a_takeover_reads_the_size_again() {
 
 #[test]
 fn a_review_is_paired_only_with_the_users_accepted_answer() {
+    review_with_log(false);
+}
+
+#[test]
+fn a_review_is_prevented_by_a_damaged_review_log() {
+    review_with_log(true);
+}
+
+fn review_with_log(damaged: bool) {
     let dir = tempfile_dir("permission-review");
     let model = FakeModel::start(vec![
         fake::anthropic_turn(
@@ -4935,7 +4947,16 @@ fn a_review_is_paired_only_with_the_users_accepted_answer() {
     let mut pane =
         Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
     pane.drain();
+    if damaged {
+        std::fs::write(dir.join("review-comparisons.json"), "damaged").unwrap();
+    }
     pane.send(1, "msg", "private prompt");
+    if damaged {
+        pane.until("log checked", |p| !p.status.asks.is_empty() && (model.model_requests().len() > 1 ||
+            review_log::lines(&dir).iter().any(|line| line.contains("damaged"))));
+        assert_eq!(model.model_requests().len(), 1);
+        return;
+    }
     pane.until("review requested", |p| !p.status.asks.is_empty() && model.model_requests().len() == 2);
     let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
     let sent = model.model_requests()[1].json();

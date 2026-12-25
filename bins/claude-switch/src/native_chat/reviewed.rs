@@ -165,3 +165,9 @@ mod tests {
         assert!(!reserve(&meter));
     }
 }
+
+#[cfg(test)]
+pub(super) fn pending_test(folder: &std::path::Path) -> (Comparison, impl Fn() -> bool + use<>) {
+    let pair = Arc::new(Mutex::new(Pair::default()));
+    (Comparison { folder: folder.to_owned(), category:"Build", pair:pair.clone() }, move || pair.lock().unwrap().user.is_some())
+}
