@@ -56,6 +56,22 @@ impl Document {
         plan
     }
 
+    /// The destination session is idle and locked until the handover finishes.
+    /// Install the plan only once its record has been accepted by the writer.
+    pub(crate) fn inherit(&self, plan: Plan) -> Result<(), String> {
+        if self.current.held().revision != 0 {
+            return Err("The destination already has a plan.".into());
+        }
+        if plan.text.len() > MAX_BYTES {
+            return Err("The masked plan exceeds 64 KiB.".into());
+        }
+        if let Some(file) = &self.file {
+            file.save_inherited_plan(&plan).map_err(|e| format!("Could not save the plan: {e}"))?;
+        }
+        *self.current.held() = plan;
+        Ok(())
+    }
+
     pub(crate) fn edit(&self, revision: u64, mut text: String) -> Result<Plan, String> {
         // Mask the complete result too: joining two harmless fragments can make a key.
         self.mask(&mut text);
@@ -299,6 +315,18 @@ mod tests {
             assert!(std::time::Instant::now() < limit);
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        let preview = open("preview", "preview-secret");
+        source.copy_plan_to(&preview).unwrap();
+        assert_eq!(source.current_plan(), preview.current_plan());
+        assert!(source.copy_plan_to(&preview).is_err());
+        assert!(!source.is_closed());
+        preview.close();
+        let path = dir.path().join("preview.jsonl");
+        let reopened = open("reopened", "other-secret");
+        assert!(reopened.copy_plan_from_history(&path, "another").is_err());
+        reopened.copy_plan_from_history(&path, "preview").unwrap();
+        assert_eq!(source.current_plan(), reopened.current_plan());
+
         let failed = open("failed", "failed-secret");
         failed.fail_history_on(Some("native-plan"));
         assert!(source.handover_to(source.version(), &failed).is_err());

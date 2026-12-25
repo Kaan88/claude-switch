@@ -2525,6 +2525,38 @@ impl Session {
         }
     }
 
+    /// Seed a new tab from an idle Plan preview, leaving the source open.
+    /// Like handover_to, this saves the destination before its first prompt.
+    pub fn copy_plan_to(&self, next: &Session) -> Result<(), String> {
+        let plan = {
+            let _source = self.inner.at_rest().ok_or("Wait for the turn to finish.")?;
+            self.current_plan().ok_or("The source is no longer in Plan mode.")?
+        };
+        if !plan.saved {
+            return Err("Save the plan before handing over.".into());
+        }
+        next.keep_out(&self.inner.redactor());
+        next.receive_plan(plan)
+    }
+
+    /// Seed a new tab from a closed native session's history on the opening worker.
+    pub fn copy_plan_from_history(&self, path: &std::path::Path, source_id: &str) -> Result<(), String> {
+        let plan = History::saved_plan(path, source_id).map_err(|e| format!("Could not read the plan: {e}"))?;
+        self.receive_plan(plan)
+    }
+
+    fn receive_plan(&self, mut plan: crate::plan::Plan) -> Result<(), String> {
+        if plan.revision == 0 {
+            return Ok(());
+        }
+        let _destination = self.inner.at_rest().ok_or("The destination is busy.")?;
+        if !self.inner.store.snapshot().messages().is_empty() {
+            return Err("The destination already has a conversation.".into());
+        }
+        plan.text = self.mask_text(&plan.text);
+        self.inner.plan.inherit(plan)
+    }
+
     /// Apply a completed summary. The new session gets a separate, durable
     /// notice before its first prompt, with its own copy of the output.
     pub fn handover_to(&self, basis: u64, next: &Session) -> Result<(), String> {
@@ -2536,6 +2568,10 @@ impl Session {
         next.writer_status()?;
         if self.version() != basis || self.inner.undo.staged().is_some() {
             return Err("The conversation changed while the summary was written.".into());
+        }
+        let plan = self.inner.plan.snapshot();
+        if !plan.saved {
+            return Err("Save the plan before handing over.".into());
         }
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
@@ -2549,6 +2585,7 @@ impl Session {
         next.keep_out(&self.inner.redactor());
         let running = shells.transfer(&self.inner.store.answered(), next.inner.tools.context());
         next.settle()?;
+        next.receive_plan(plan)?;
         if let (Some(old), Some(new)) = (&self.inner.config.shared_mcp, &next.inner.config.shared_mcp) {
             new.inherit(old);
         }
