@@ -899,6 +899,7 @@ fn model_switch_reads_history_before_the_writer_changes_hands() {
     history.set_title("Later").unwrap();
     assert!(s.reopen_file(cfg(), Arc::new(|| {}), None).is_err());
     assert!(s.writer_status().is_ok());
+    assert!(history.replay_changed());
     prepare();
     let next = s.reopen_file(cfg(), Arc::new(|| {}), None).unwrap();
     assert_eq!(next.title().as_deref(), Some("Later"));

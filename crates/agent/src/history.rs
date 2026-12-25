@@ -114,6 +114,7 @@ impl Replay {
 }
 
 enum Reopening {
+    Changed,
     Reading(std::sync::mpsc::Receiver<io::Result<Replay>>),
     Ready(Box<io::Result<Replay>>),
 }
@@ -1209,7 +1210,7 @@ impl History {
                 *pending = Some(Reopening::Ready(Box::new(result)));
                 true
             }
-            None => {
+            None | Some(Reopening::Changed) => {
                 let path = self.path.clone();
                 let (tx, rx) = mpsc::channel();
                 *pending = Some(Reopening::Reading(rx));
@@ -1227,7 +1228,13 @@ impl History {
         }
     }
 
-    pub fn cancel_reopen(&self) {
+    /// The switch saved more of this session (for instance a completed job)
+    /// after the worker read it. A fresh read can now include those records.
+    pub fn replay_changed(&self) -> bool {
+        matches!(*self.reopening.lock().unwrap(), Some(Reopening::Changed))
+    }
+
+    pub(crate) fn cancel_reopen(&self) {
         self.reopening.lock().unwrap().take();
     }
 
@@ -1255,6 +1262,13 @@ impl History {
             Some(Reopening::Ready(result)) => Some((*result)?),
             _ => None,
         };
+        if let Some(read) = &replay
+            && read.end != expected
+            && old.end.as_ref() == Some(&expected)
+        {
+            *self.reopening.lock().unwrap() = Some(Reopening::Changed);
+            return Err(moved().into());
+        }
         let (history, conversation) = Self::open_replay(
             &self.path,
             &self.session_id,

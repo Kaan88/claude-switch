@@ -1111,7 +1111,16 @@ impl AppState {
             }
         }
         for (id, m) in due {
-            if let Err(why) = self.switch_native_model(id, m) {
+            if let Err(why) = self.switch_native_model(id, m.clone()) {
+                if let Some(live) = self.native_lives.get(&id)
+                    && live.meter.session().and_then(|s| s.history_file()).is_some_and(|f| f.replay_changed())
+                {
+                    // The old writer saved a late result. Re-enter through the
+                    // normal idle, credential and destination checks on wake.
+                    *live.meter.switch.lock().unwrap() = Some(m);
+                    self.opencode_chat_wake()();
+                    continue;
+                }
                 if let Some(live) = self.native_lives.get(&id) {
                     live.meter.switch_key.lock().unwrap().take();
                 }
