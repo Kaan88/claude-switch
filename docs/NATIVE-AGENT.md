@@ -509,10 +509,18 @@ Both editors use the same revision. If the agent changed the text while you were
 typing, **View latest and keep draft** lets you compare before restoring your draft.
 Save before closing the tab. Switch keeps the saved document with the chat through
 Undo, compaction, model changes and restart. It can hold up to 64 KiB.
+A fork takes the last saved plan before the selected prompt. A native handover
+in Plan keeps the saved plan. Save or discard pending edits before handing over.
+Clear warns you if it would discard a plan draft.
+
+Press **F7** to focus the plan and **Ctrl+S** to save. Use **Tab** or **Shift+Tab**
+to move between controls and **Enter** or **Space** to choose a button. Accepting
+requires a separate choice of how to start. **Esc** returns to the composer.
 
 **Request changes** sends your reason back and keeps the chat in Plan. **Accept plan**
 asks which permissions to use. **Start · Ask** or **Start · Edits** sends the saved
-revision for execution. Changing mode by hand starts no work. See [Plan mode](NATIVE-PLAN.md)
+revision for execution. If a folder already allows all tools, the Start buttons
+say so. Changing mode by hand starts no work. See [Plan mode](NATIVE-PLAN.md)
 for record compatibility.
 
 ## Goals
@@ -922,6 +930,8 @@ A provider caches a request from its start, so the start stays the same: the sys
 tools are put together once per session and come out the same in every tab of a folder, and the
 conversation is only added to. The date and the git branch change, so they are not in the system
 prompt. They follow your message in a note that only the model reads, again only when they changed.
+Changing the subagent limit, switching Plan on or off and revising the document
+leave the tool definitions unchanged. The model receives plan updates after the prompt.
 A compaction, an undo, another model, changed instruction files, skills, agents or MCP servers start
 a new cache. Whether something is cached, from what size and for how long is the provider's decision.
 

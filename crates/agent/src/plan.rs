@@ -316,9 +316,11 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let preview = open("preview", "preview-secret");
-        source.copy_plan_to(&preview).unwrap();
+        assert!(source.copy_plan_to(&preview, 1).is_err());
+        assert_eq!(preview.current_plan().unwrap(), Plan::empty());
+        source.copy_plan_to(&preview, 2).unwrap();
         assert_eq!(source.current_plan(), preview.current_plan());
-        assert!(source.copy_plan_to(&preview).is_err());
+        assert!(source.copy_plan_to(&preview, 2).is_err());
         assert!(!source.is_closed());
         preview.close();
         let path = dir.path().join("preview.jsonl");

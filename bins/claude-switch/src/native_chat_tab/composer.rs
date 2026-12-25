@@ -57,6 +57,7 @@ pub(crate) struct ClearSnapshot {
     pub has_outgoing: bool,
     pub has_staged_undo: bool,
     pub has_draft: bool,
+    pub has_plan_draft: bool,
     pub has_pending_pictures: bool,
     pub has_unfinished_answers: bool,
     pub draft_fingerprint: (usize, usize, usize),
@@ -69,6 +70,7 @@ impl ClearSnapshot {
             || self.has_session
             || self.has_outgoing
             || self.has_staged_undo
+            || self.has_plan_draft
             || self.has_draft
             || self.has_pending_pictures
             || self.has_unfinished_answers
@@ -95,6 +97,7 @@ impl AppState {
             has_outgoing,
             has_staged_undo,
             has_draft,
+            has_plan_draft: self.has_native_plan_draft(tab.id),
             has_pending_pictures,
             has_unfinished_answers,
             draft_fingerprint,
@@ -135,6 +138,9 @@ impl AppState {
         }
         if snap.has_draft {
             lost.push(if from_editor { "your attachments or draft" } else { "your draft and attachments" });
+        }
+        if snap.has_plan_draft {
+            lost.push("your unsaved plan draft");
         }
         if snap.has_pending_pictures {
             lost.push("pictures still loading");

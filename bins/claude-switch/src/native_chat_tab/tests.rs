@@ -6169,3 +6169,17 @@ fn native_plan_handover_preview_carries_open_and_closed_documents() {
         assert_eq!(live_session(&st, next).current_plan().unwrap().text, doc.text);
     }
 }
+
+#[test]
+fn unsaved_plan_write_failure_warns_on_clear_even_without_typing() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer"], &[], Tokens::default())]);
+    let (mut st, id, _) = tab_with_history("plan-save-failure", &model);
+    seed_turn(&mut st, id, "Plan this");
+    st.set_native_mode(id, NativeMode::Plan);
+    let live = live_session(&st, id);
+    live.fail_history_on(Some("native-plan"));
+    assert!(!live.edit_plan(0, "not on disk".into()).unwrap().saved);
+    st.ask_native_clear(id, false);
+    assert!(matches!(&st.dialog,Some(crate::dialogs::Dialog::Confirm{text,..}) if text.contains("unsaved plan draft")));
+    assert!(st.native_handover_refused(id).is_some());
+}

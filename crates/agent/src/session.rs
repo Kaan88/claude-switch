@@ -2527,11 +2527,14 @@ impl Session {
 
     /// Seed a new tab from an idle Plan preview, leaving the source open.
     /// Like handover_to, this saves the destination before its first prompt.
-    pub fn copy_plan_to(&self, next: &Session) -> Result<(), String> {
+    pub fn copy_plan_to(&self, next: &Session, revision: u64) -> Result<(), String> {
         let plan = {
             let _source = self.inner.at_rest().ok_or("Wait for the turn to finish.")?;
             self.current_plan().ok_or("The source is no longer in Plan mode.")?
         };
+        if plan.revision != revision {
+            return Err("The plan changed. Review it before handing over.".into());
+        }
         if !plan.saved {
             return Err("Save the plan before handing over.".into());
         }

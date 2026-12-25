@@ -21,7 +21,9 @@ read or revise the document but cannot execute its steps until you accept it.
 
 ## Enforcement
 
-The engine filters advertised tools and checks again at approval and dispatch.
+The tool list stays stable across mode changes and edits so providers can reuse
+the cached conversation. A note after the prompt tells the model about Plan and
+its revision. The engine checks the mode before approval and again at dispatch.
 Only local read and search tools, conversation lookup and the two plan operations
 are eligible. Normal read restrictions still apply. Shell commands, file edits,
 MCP, subagents, workflows and external requests through tools stay unavailable.
@@ -33,6 +35,11 @@ A native-plan journal record contains the session ID and a revisioned document.
 The newest valid record wins, independent of the conversation boundary used by
 Undo and compaction. The single writer masks keys and saves on a worker. A failed
 save prevents acceptance. A model change and a restart load the same document.
+A fork takes the last document saved before the fork point. A native handover
+in Plan carries the saved document into the new session before its first prompt.
+Unsaved text blocks handover, including edits made while the summary is being
+written. Clear lists an unsaved plan draft in the confirmation.
+
 Older builds skip the unfamiliar record and show the ordinary conversation.
 They cannot enforce Plan or display the shared document. Finish reviewing in a
 version that supports Plan before switching versions.
