@@ -613,7 +613,11 @@ impl Signed {
     /// Ended handles retain identity only for deciding whether an existing
     /// conversation may follow a new sign-in without a manual model choice.
     pub fn same_account(&self, other: &Signed) -> bool {
-        self.account.as_ref().is_some_and(|id| !id.ends_with(':') && other.account.as_ref() == Some(id))
+        self.account.as_ref().is_some_and(|id| {
+            id.split_once(':').is_some_and(|(user, workspace)| {
+                !user.trim().is_empty() && !workspace.trim().is_empty() && !workspace.contains(':')
+            }) && other.account.as_ref() == Some(id)
+        })
     }
 
     fn accept(&self, state: &mut Rotation, stored: Option<Grant>) -> bool {
