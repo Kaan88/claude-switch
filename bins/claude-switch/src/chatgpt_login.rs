@@ -524,21 +524,24 @@ pub(crate) mod tests {
         let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
         std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
         let keys = secret::testing::Keys::new(&roots);
-        for changed in [true, false] {
-            let name = keys.endpoint(if changed { "changed" } else { "absent" });
+        for case in ["changed", "absent", "unavailable", "current"] {
+            let name = keys.endpoint(case);
             save_account(&roots, &name);
             let mut account = Accounts::load(&roots, &name).unwrap();
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             account.active.as_mut().unwrap().token_url = format!("http://{}", server.local_addr().unwrap());
             let signed = make_signed(&roots, &name, account.active.as_ref().unwrap());
+            let unavailable = (case == "unavailable").then(|| keys.unavailable_sign_in(case));
             std::thread::scope(|scope| {
                 scope.spawn(|| {
                     let (mut conn, _) = server.accept().unwrap();
                     let mut buf = [0; 4096];
                     assert!(conn.read(&mut buf).unwrap() > 0);
-                    let mut other = Accounts::load(&roots, &name).unwrap();
-                    other.active = changed.then(|| stored("app_other"));
-                    other.save(&roots, &name).unwrap();
+                    if matches!(case, "changed" | "absent") {
+                        let mut other = Accounts::load(&roots, &name).unwrap();
+                        other.active = (case == "changed").then(|| stored("app_other"));
+                        other.save(&roots, &name).unwrap();
+                    }
                     let body = json!({"access_token":chatgpt::new_host_id()}).to_string();
                     write!(
                         conn,
@@ -548,10 +551,23 @@ pub(crate) mod tests {
                     .unwrap();
                 });
                 let result = claude_switch_agent::runtime::get().block_on(signed.force());
+                drop(unavailable);
                 let active = Accounts::load(&roots, &name).unwrap().active;
                 secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
-                assert!(signed.is_ended() && result.is_err());
-                assert!(active.as_ref().map(|s| s.grant.client_id.as_str()) == changed.then_some("app_other"));
+                if case == "current" {
+                    assert!(result.is_ok() && !signed.is_ended());
+                    assert!(active.is_some_and(|s| {
+                        signed.inspect(|g| *g == s.grant && *g != account.active.as_ref().unwrap().grant)
+                    }));
+                } else {
+                    assert!(signed.is_ended() && result.is_err(), "{case}");
+                    let expected = match case {
+                        "changed" => Some("app_other"),
+                        "unavailable" => Some("app_first"),
+                        _ => None,
+                    };
+                    assert!(active.as_ref().map(|s| s.grant.client_id.as_str()) == expected);
+                }
             });
         }
     }
