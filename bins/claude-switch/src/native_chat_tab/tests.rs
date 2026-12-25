@@ -66,7 +66,8 @@ fn auto_menu_explains_permissions_before_opt_in() {
                     assert!(text.contains(expected), "{text}");
                 }
             }
-            assert!(text.contains("commands can send files and accept connections"));
+            assert!(text.contains("Files can be sent to any reachable site."));
+            assert!(text.contains("On: unrestricted network and incoming connections."));
             assert_eq!(rows.iter().find(|row| row.id == NATIVE_NETWORK).unwrap().enabled, auto);
         }
     }

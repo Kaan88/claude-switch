@@ -198,6 +198,27 @@ fn worktree_inside_protected_folder_keeps_its_git_store_read_only() {
 }
 
 #[test]
+fn protected_contents_do_not_use_the_project_budget_but_their_git_pointers_still_count() {
+    let project = tempfile::tempdir().unwrap();
+    let protected_dir = project.path().join(".claude");
+    let store = project.path().join("metadata");
+    std::fs::create_dir(&protected_dir).unwrap();
+    std::fs::create_dir(&store).unwrap();
+    for i in 0..32 {
+        std::fs::write(protected_dir.join(format!("log-{i}")), "").unwrap();
+    }
+    std::fs::write(protected_dir.join(".git"), "gitdir: ../metadata").unwrap();
+    let bounds = protected::WalkBounds { max_depth: 8, max_entries: 2, max_nested_paths: 4 };
+    let result = protected::collect_protected_paths_with_bounds(project.path(), bounds);
+    let protected::ProtectedCollection::Complete(paths) = result else { panic!("{result:?}") };
+    let expected = private::normalize_plain_path(&store.canonicalize().unwrap()).unwrap();
+    assert!(paths.iter().any(|path| path.eq_ignore_ascii_case(&expected)));
+    std::fs::write(project.path().join("ordinary"), "").unwrap();
+    let result = protected::collect_protected_paths_with_bounds(project.path(), bounds);
+    assert!(matches!(result, protected::ProtectedCollection::Incomplete(_)));
+}
+
+#[test]
 fn incomplete_protected_scan_fails_closed_and_cache_revalidates_changes() {
     protected::clear_cache();
     let root = tempfile::tempdir().unwrap();

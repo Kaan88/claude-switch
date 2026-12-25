@@ -101,7 +101,11 @@ pub fn description(wake: bool, asks: bool) -> String {
     let sandbox = match (crate::sandbox::note_included(), asks) {
         (false, _) => String::new(),
         (true, true) if crate::sandbox::TOP_FOLDER_CLOSED => {
-            format!("{SANDBOX_NOTE}{NETWORK_NOTE} {}{SANDBOX_WAY_ON}", crate::sandbox::TOP_FOLDER_NOTE)
+            format!(
+                "{SANDBOX_NOTE}{NETWORK_NOTE} {} {}{SANDBOX_WAY_ON}",
+                crate::sandbox::TOP_FOLDER_NOTE,
+                crate::sandbox::SOCKET_NOTE
+            )
         }
         (true, true) => format!("{SANDBOX_NOTE}{NETWORK_NOTE}{SANDBOX_WAY_ON}"),
         (true, false) => SANDBOX_NOTE_ALONE.to_owned(),
@@ -1738,6 +1742,28 @@ pub(crate) mod tree {
 mod failure_note_tests {
     use super::classify_sandbox_exit;
     use crate::sandbox::{SandboxHint, SandboxPlatform, SandboxRefusal};
+
+    #[test]
+    fn linux_unix_socket_limits_are_explained_even_with_network_access() {
+        for network in [true, false] {
+            let refusal =
+                classify_sandbox_exit(SandboxPlatform::Linux, network, 1, "socket: Permission denied", None).unwrap();
+            let note = refusal.render(SandboxPlatform::Linux, network, false, false);
+            assert!(
+                note.contains("Unix sockets")
+                    && note.contains("multiprocessing")
+                    && note.contains("psql")
+                    && note.contains("Nix"),
+                "{note}"
+            );
+            assert!(!refusal.render(SandboxPlatform::MacOs, network, false, false).contains("multiprocessing"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _sandbox = crate::sandbox::testing::SandboxOverride::availability(crate::sandbox::Availability::Ready);
+            assert!(super::description(false, true).contains("Unix sockets"));
+        }
+    }
 
     #[test]
     fn linux_and_macos_do_not_claim_windows_protected_metadata_or_private_folders() {
