@@ -1,7 +1,7 @@
 //! WebFetch (roadmap M5 L5): one web page as text. HTML comes back as Markdown, other text as it
 //! is; nothing else is read. It asks first, like a command, since the address leaves the computer.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -69,28 +69,43 @@ fn same_fetch_host(a: &url::Url, b: &url::Url) -> bool {
 }
 
 // Only the transport is shared. Each approved call handles its own URL and redirects.
-fn client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client);
+#[derive(Default)]
+struct ClientCache(std::sync::Mutex<Option<(Instant, reqwest::Client)>>);
+
+impl ClientCache {
+    fn get(
+        &self,
+        clock: impl FnOnce() -> Instant,
+        build: impl FnOnce() -> Result<reqwest::Client, String>,
+    ) -> Result<reqwest::Client, String> {
+        let mut slot = self.0.lock().unwrap();
+        let now = clock();
+        if let Some((_, client)) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = build()?;
+        *slot = Some((now, client.clone()));
+        Ok(client)
     }
+}
+
+fn build_client() -> Result<reqwest::Client, String> {
     crate::runtime::install_crypto();
     let builder = reqwest::Client::builder();
     // Keep the loopback harness local even on machines with a system proxy.
     #[cfg(test)]
     let builder = builder.no_proxy();
-    let client = builder
+    builder
         .timeout(LIMIT)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("claude-switch/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| e.to_string())?;
-    // Publish only a successful build so a temporary failure can be retried.
-    Ok(CLIENT.get_or_init(|| client))
+        .map_err(|e| e.to_string())
 }
 
 fn fetch(url: url::Url) -> Output {
-    let client = client()?;
+    static CLIENT: ClientCache = ClientCache(std::sync::Mutex::new(None));
+    let client = CLIENT.get(Instant::now, build_client)?;
     crate::runtime::get().block_on(async {
         let mut current = url.clone();
         let mut hops = 0usize;
@@ -178,6 +193,37 @@ fn fetch(url: url::Url) -> Output {
 #[cfg(test)]
 mod tests {
     use super::same_fetch_server;
+
+    #[test]
+    fn webfetch_renews_proxy_settings_after_a_minute() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let cache = super::ClientCache::default();
+        let builds = Cell::new(0);
+        let at = |seconds| {
+            cache.get(
+                || start + Duration::from_secs(seconds),
+                || {
+                    builds.set(builds.get() + 1);
+                    super::build_client()
+                },
+            )
+        };
+        let first = at(0).unwrap();
+        at(59).unwrap();
+        assert_eq!(builds.get(), 1);
+        at(60).unwrap();
+        assert_eq!(builds.get(), 2);
+        at(119).unwrap();
+        assert_eq!(builds.get(), 2);
+        // A failed refresh must not return the stale transport or poison the next attempt.
+        let expired = start + Duration::from_secs(120);
+        assert!(cache.get(|| expired, || Err("proxy unavailable".into())).is_err());
+        at(120).unwrap();
+        assert_eq!(builds.get(), 3);
+        drop(first);
+    }
 
     #[test]
     #[ignore = "memory_harness: count local HTTP connections for repeated WebFetch calls"]
