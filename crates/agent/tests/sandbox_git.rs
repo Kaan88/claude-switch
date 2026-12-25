@@ -826,3 +826,43 @@ fn a_saved_extra_folder_cannot_redirect_the_grant() {
     let sb = Sandbox::for_folder_with_extra(&work, false, &[extra]);
     assert!(!sb.writable.contains(&other));
 }
+
+#[test]
+fn a_second_command_protects_new_settings_immediately() {
+    let work = folder("new-settings");
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    std::fs::create_dir(work.join("src")).unwrap();
+    assert!(run(&sb, &work, "echo ok > src/test").0);
+    std::fs::create_dir(work.join("src/.vscode")).unwrap();
+    let settings = work.join("src/.vscode/settings.json");
+    std::fs::write(&settings, "ours").unwrap();
+    assert!(!run(&sb, &work, "echo changed > src/.vscode/settings.json").0);
+    assert_eq!(std::fs::read_to_string(settings).unwrap(), "ours");
+}
+
+#[test]
+fn a_nested_bare_repository_keeps_its_files_and_the_paths_it_names() {
+    let work = folder("nested-bare");
+    git(&work, &["init", "--bare", "-q", "mirror"]);
+    let mirror = work.join("mirror");
+    std::fs::create_dir(work.join("scripts")).unwrap();
+    std::fs::write(work.join("scripts/pre-push"), "ours").unwrap();
+    std::fs::write(work.join("team.inc"), "# ours").unwrap();
+    git(&mirror, &["config", "core.hooksPath", "../scripts"]);
+    git(&mirror, &["config", "include.path", "../team.inc"]);
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    for name in ["mirror/config", "mirror/HEAD", "scripts/pre-push", "team.inc"] {
+        let path = work.join(name);
+        let before = std::fs::read(&path).unwrap();
+        assert!(!run(&sb, &work, &format!("echo changed > {name}")).0, "{name}");
+        assert_eq!(std::fs::read(path).unwrap(), before);
+    }
+}
+
+#[test]
+fn a_bare_project_is_not_a_writable_sandbox_root() {
+    let work = folder("bare-project");
+    git(&work, &["init", "--bare", "-q"]);
+    let sb = Sandbox::for_folder(&work, false).guarding(true);
+    assert!(sandbox::command(&sb, Command::new("bash")).is_err());
+}
