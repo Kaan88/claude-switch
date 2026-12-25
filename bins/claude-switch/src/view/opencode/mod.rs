@@ -79,6 +79,10 @@ const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
 const SEND_NOW_LABEL: &str = "Stop and send now";
 const SEND_NOW_TIP: &str = "Cuts off OpenCode's current step, as Stop does, and starts the next turn with the waiting \
                             messages. Only while OpenCode is working.";
+const NATIVE_STOP_TIP: &str =
+    "Stops this turn, its foreground command, subagents and workflows, then sends the queued messages.";
+const MOVE_TIP: &str = "Run the command or subagent in the background and read queued messages at the next step.";
+const MOVE_WAIT: &str = "This step cannot move to the background. Your message waits until it finishes.";
 const SEND_NOW_NOTE: &str = "Stopping the step to send it now…";
 /// A message left waiting by Stop: OpenCode does not send it by itself, and nor does Switch.
 const HELD_LABEL: &str = "Send now";
@@ -136,6 +140,8 @@ enum OutgoingHit {
     Resend(String),
     TakeBack(String),
     DiscardDraft(String),
+    /// Leave the running command or subagent in the background.
+    MoveForeground(String),
     /// "Stop and send now" on a queued message.
     SendNow(String),
 }
@@ -1767,15 +1773,22 @@ impl OpenCodePane {
                     (why.to_owned(), false, vec![(OutgoingHit::TakeBack(item.id.clone()), "Take back")])
                 }
                 SendState::Sending => ("Sending…".to_owned(), false, Vec::new()),
-                SendState::Queued => (
-                    if self.status.sending_now { SEND_NOW_NOTE } else { "Queued: goes in after the current step" }
-                        .to_owned(),
-                    false,
-                    vec![
-                        (OutgoingHit::SendNow(item.id.clone()), SEND_NOW_LABEL),
-                        (OutgoingHit::TakeBack(item.id.clone()), "Take back"),
-                    ],
-                ),
+                SendState::Queued => {
+                    let note =
+                        if self.status.sending_now { SEND_NOW_NOTE } else { "Queued: goes in after the current step" };
+                    let mut buttons = Vec::new();
+                    if self.native {
+                        let label = if self.status.can_move_foreground {
+                            "Send without stopping"
+                        } else {
+                            "Waits for this step"
+                        };
+                        buttons.push((OutgoingHit::MoveForeground(item.id.clone()), label));
+                    }
+                    buttons.push((OutgoingHit::SendNow(item.id.clone()), SEND_NOW_LABEL));
+                    buttons.push((OutgoingHit::TakeBack(item.id.clone()), "Take back"));
+                    (note.to_owned(), false, buttons)
+                }
                 SendState::Held => (
                     if self.status.sending_now {
                         HELD_SENDING_NOTE
@@ -1845,6 +1858,17 @@ impl OpenCodePane {
                 .map(|(hit, label)| {
                     let w = (p.measure(Face::Semibold, 11.5, label) + 18.0).ceil();
                     let mut button = OutButton::new(hit, label, w);
+                    if matches!(button.hit, OutgoingHit::MoveForeground(_)) {
+                        let (enabled, tip) = send_now_button(&gate, &self.status.run, effective_state);
+                        button.enabled = enabled && self.status.can_move_foreground;
+                        button.tip = Some(if !self.status.can_move_foreground {
+                            MOVE_WAIT
+                        } else if enabled {
+                            MOVE_TIP
+                        } else {
+                            tip
+                        });
+                    }
                     if matches!(button.hit, OutgoingHit::SendNow(_)) {
                         let (enabled, tip) = send_now_button(&gate, &self.status.run, effective_state);
                         button.enabled = enabled;
@@ -2893,6 +2917,20 @@ impl OpenCodePane {
                     } else {
                         self.composer.set_notice("Could not resend right now — try again.");
                     }
+                }
+            }
+            OutgoingHit::MoveForeground(id) => {
+                let Some(item) = self.status.outgoing.iter().find(|o| o.id == id) else { return PaneEvent::Redraw };
+                if !self.native
+                    || !self.status.can_move_foreground
+                    || item.state != SendState::Queued
+                    || self.goes_by_itself(&id).is_some()
+                    || !send_now_button(&self.send_now_gate(), &self.status.run, &item.state).0
+                {
+                    return PaneEvent::Redraw;
+                }
+                if !self.port.send(Command::MoveForeground { id }) {
+                    self.composer.set_notice("Could not send now. Your message is still queued.");
                 }
             }
             OutgoingHit::SendNow(id) => {
@@ -4048,7 +4086,7 @@ fn action_record(text: String) -> Unsent {
 fn send_now_button(gate: &SendNowGate, run: &RunState, state: &SendState) -> (bool, &'static str) {
     use crate::opencode_chat::session::send_now::ON_ITS_WAY;
     let (fits, tip) = match state {
-        SendState::Queued => (*run == RunState::Running, SEND_NOW_TIP),
+        SendState::Queued => (*run == RunState::Running, if gate.native { NATIVE_STOP_TIP } else { SEND_NOW_TIP }),
         SendState::Held if gate.on_its_way => (false, ON_ITS_WAY),
         SendState::Held => {
             (matches!(run, RunState::Idle | RunState::Broken), if gate.native { NATIVE_HELD_TIP } else { HELD_TIP })

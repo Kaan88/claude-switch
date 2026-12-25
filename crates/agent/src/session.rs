@@ -1391,6 +1391,7 @@ impl Session {
             );
         }
         if let Some(s) = &self.inner.subagents {
+            s.set_limit(file.opening_limit.lock().unwrap().unwrap_or(crate::subagents::DEFAULT_LIMIT));
             let records = std::mem::take(&mut *file.children.lock().unwrap());
             s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref());
             if let Some(w) = &self.inner.workflows {
@@ -1604,6 +1605,16 @@ impl Session {
             ))
         });
         if let Some(s) = &subagents {
+            let saved = file.as_ref().and_then(|f| *f.opening_limit.lock().unwrap());
+            let limit = s.set_limit(saved.unwrap_or(config.subagent_limit));
+            if saved.is_none()
+                && limit != crate::subagents::DEFAULT_LIMIT
+                && let Some(file) = &file
+                && !file.is_read_only()
+            {
+                let events = events.clone();
+                file.queue_limit(limit, move || events.wake());
+            }
             tools = tools.with_subagents(s.clone(), &config, s.agents());
         }
         // Their agents are the session's subagents, and their state files lie beside those agents' own.
@@ -2728,7 +2739,20 @@ impl Session {
 
     /// Sets how many subagents may run at once (1 to 16); gives what was set.
     pub fn set_subagent_limit(&self, n: usize) -> usize {
-        self.inner.subagents.as_ref().map_or(0, |s| s.set_limit(n))
+        let Some(s) = &self.inner.subagents else { return 0 };
+        if self.inner.file.as_ref().is_some_and(|file| file.is_read_only()) {
+            return s.limit();
+        }
+        let limit = s.set_limit(n);
+        if let Some(file) = &self.inner.file {
+            let inner = Arc::downgrade(&self.inner);
+            file.queue_limit(limit, move || {
+                if let Some(inner) = inner.upgrade() {
+                    inner.events.wake();
+                }
+            });
+        }
+        limit
     }
 
     /// The saved session's title, if it has one.
