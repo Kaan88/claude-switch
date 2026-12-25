@@ -190,7 +190,7 @@ impl AppState {
     pub(crate) fn native_settings_open(&self) -> bool {
         matches!(
             &self.dialog,
-            Some(crate::dialogs::Dialog::Settings(settings)) if settings.category() == crate::dialogs::NATIVE_AGENT
+            Some(crate::dialogs::Dialog::Settings(settings)) if crate::dialogs::is_native_settings_page(settings.category())
         )
     }
 

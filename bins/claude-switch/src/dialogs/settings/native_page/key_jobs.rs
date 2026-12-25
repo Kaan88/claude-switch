@@ -129,6 +129,15 @@ fn run(roots: &Roots, action: Action) -> Update {
     }
 }
 
+/// Global search can offer Sign out before Models has been opened.
+pub(in super::super) fn load_accounts(st: &mut AppState) {
+    let accounts: Vec<_> =
+        st.config.native_agent.endpoints.iter().filter(|e| e.chatgpt).map(|e| e.name.clone()).collect();
+    if !accounts.is_empty() {
+        enqueue(st, Action::Load { keys: Vec::new(), accounts });
+    }
+}
+
 pub(in super::super) fn load(st: &mut AppState) {
     let agent = &st.config.native_agent;
     let endpoints = agent.endpoints.iter().filter(|e| !e.chatgpt).map(|e| {
@@ -274,12 +283,20 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         }
         Some(Update::Loaded { saved, signed_in }) => {
             st.native_page.saved.extend(saved);
+            let accounts_loaded = !signed_in.is_empty();
             for (name, email) in signed_in {
                 if let Some(email) = email {
                     st.native_page.signed_in.insert(name, email);
                 } else {
                     st.native_page.signed_in.remove(&name);
                 }
+            }
+            if accounts_loaded
+                && let Some(crate::dialogs::Dialog::Settings(mut page)) =
+                    st.dialog.take_if(|d| matches!(d, crate::dialogs::Dialog::Settings(_)))
+            {
+                page.refresh_search(st);
+                st.dialog = Some(crate::dialogs::Dialog::Settings(page));
             }
         }
         Some(Update::Changed { name, typed, then, origin, result: Ok(()) }) => {

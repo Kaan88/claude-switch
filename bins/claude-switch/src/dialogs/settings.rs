@@ -365,9 +365,17 @@ pub(crate) fn settings(st: &mut AppState, category: Option<&str>) -> Dialog {
     settings_page(st, category)
 }
 
+pub(crate) fn is_native_settings_page(name: &str) -> bool {
+    native_page::is_native(name)
+}
+
 pub(crate) fn settings_page(st: &mut AppState, category: Option<&str>) -> Dialog {
     let category = category.or(st.settings_category);
     let index = pages().iter().position(|(name, _)| Some(*name) == category).unwrap_or(0);
+    if !native_page::is_native(pages()[index].0) {
+        native_page::sync_endpoint_rows(st);
+        native_page::key_jobs::load_accounts(st);
+    }
     prepare_page(st, index);
     st.settings_category = Some(pages()[index].0);
     Dialog::Settings(Box::new(Settings::new(st, index)))
@@ -423,14 +431,17 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
             if let Some((name, _)) = pages().get(index)
                 && let Some(Dialog::Settings(mut settings)) = st.dialog.take_if(|d| matches!(d, Dialog::Settings(_)))
             {
-                let leaving_native = settings.category() == NATIVE_AGENT && *name != NATIVE_AGENT;
+                let leaving_native = native_page::is_native(settings.category()) && !native_page::is_native(name);
+                if settings.category() == NATIVE_AGENT && *name != NATIVE_AGENT {
+                    st.flush_native_window_edits();
+                }
                 prepare_page(st, index);
                 settings.reveal_search_result(st, index);
                 settings.show_page(st, index);
                 st.settings_category = Some(name);
                 st.dialog = Some(Dialog::Settings(settings));
                 if leaving_native {
-                    st.flush_native_window_edits();
+                    st.follow_native_settings();
                     st.apply_pending_native_model_refreshes();
                 }
             }
@@ -793,10 +804,14 @@ fn helper_check(st: &AppState, workers: bool) -> String {
     let (name, check, piece) = if workers {
         ("claude-workers", h.workers_check.as_ref(), Piece::Workers)
     } else {
-        ("OpenCode writer", h.check.as_ref(), Piece::OpenCode)
+        ("OpenCode", h.check.as_ref(), Piece::OpenCode)
     };
     match check {
         _ if st.helper_testing(piece) => format!("{name}: testing…"),
+        Some(c) if !workers => {
+            let result = if c.ok { "answered" } else { "failed" };
+            format!("Last test: {} {result}", c.what)
+        }
         Some(c) if c.ok => format!("{name}: answered"),
         Some(_) => format!("{name}: test failed"),
         None => format!("{name}: not tested"),
@@ -834,6 +849,17 @@ fn notifications(st: &AppState) -> Vec<Row> {
     ]
 }
 
+fn editor_form(st: &AppState, id: u32) -> Form {
+    let (title, rows, parent) = if id == EDIT_CHIPS {
+        ("Quick commands in Claude tabs", chat_page::chips(st), CHAT)
+    } else {
+        ("Summary texts for Claude and native tabs", focus_texts(st), HANDOVERS)
+    };
+    let mut form = Form::new(title, rows).single_page().undo(true);
+    form.set_footer_action(Some((BACK, format!("‹ {parent}"))));
+    form
+}
+
 /// What a settings form's event gave.
 fn settings_outcome(st: &mut AppState, o: Outcome) {
     if meaning::outcome(st, &o) {
@@ -844,16 +870,11 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             let Some(Dialog::Settings(mut page)) = st.dialog.take_if(|d| matches!(d, Dialog::Settings(_))) else {
                 return;
             };
+            page.mark_navigation();
             if id == BACK {
                 page.form = page_form(st, page_index(page.category()));
             } else {
-                let (title, rows) = if id == EDIT_CHIPS {
-                    ("Quick commands in Claude tabs", chat_page::chips(st))
-                } else {
-                    ("Summary texts for Claude and native tabs", focus_texts(st))
-                };
-                page.form = Form::new(title, rows).single_page().undo(true);
-                page.form.set_footer_action(Some((BACK, format!("‹ {}", page.category()))));
+                page.form = editor_form(st, id);
             }
             st.dialog = Some(Dialog::Settings(page));
         }
@@ -861,6 +882,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             // Before the refreshed lists: a window typed just now belongs to its model's row.
             st.flush_native_window_edits();
             st.dialog = None;
+            st.follow_native_settings();
             st.apply_pending_native_model_refreshes();
         }
         Outcome::Changed { id: SET_BUILD_FOLDERS, value: Value::Text(text) } if !st.config_damaged => {
@@ -1149,39 +1171,44 @@ mod tests {
         other.config.native_agent.mcp_imported = !old;
         other.save_config();
         other.drain_config();
-        for name in [NATIVE_AGENT,native_page::PERMISSIONS,native_page::TOOLS,native_page::INSTRUCTIONS] {
+        for name in [NATIVE_AGENT, native_page::PERMISSIONS, native_page::TOOLS, native_page::INSTRUCTIONS] {
             settings_event(&mut st, SettingsEvent::Page(page_index(name)));
             st.follow_native_settings();
             st.drain_config();
-            assert_eq!(st.config.native_agent.mcp_imported,old,"{name}");
-            assert!(st.native_settings_open(),"{name}");
+            assert_eq!(st.config.native_agent.mcp_imported, old, "{name}");
+            assert!(st.native_settings_open(), "{name}");
         }
         settings_event(&mut st, SettingsEvent::Page(page_index(GENERAL)));
         st.drain_config();
-        assert_eq!(st.config.native_agent.mcp_imported,!old);
+        assert_eq!(st.config.native_agent.mcp_imported, !old);
     }
 
     #[test]
     fn review_status_links_to_general() {
         let mut st = AppState::new(Source::Demo, None, Default::default());
         cc_status::load(&mut st);
-        assert!(cc_status::rows(&st).iter().any(|r|matches!(r, Row::Action{id:cc_status::OPEN_USAGE,label,..} if label.contains(GENERAL))));
+        assert!(
+            cc_status::rows(&st)
+                .iter()
+                .any(|r| matches!(r, Row::Action{id:cc_status::OPEN_USAGE,label,..} if label.contains(GENERAL)))
+        );
     }
 
     #[test]
     fn review_settings_paths_in_readme() {
-        let readme=include_str!("../../../../README.md");
-        for path in ["Settings › Claude tabs › Updates","Settings › Native tabs › Models","Settings → General"] {
-            assert!(readme.contains(path),"{path}");
+        let readme = include_str!("../../../../README.md");
+        for path in ["Settings › Claude tabs › Updates", "Settings › Native tabs › Models", "Settings → General"]
+        {
+            assert!(readme.contains(path), "{path}");
         }
     }
 
     #[test]
     fn review_last_test_names_the_model_even_when_claude_writes() {
         let mut st = AppState::new(Source::Demo, None, Default::default());
-        st.config.helpers.handover=false;
-        st.record_helper_run("example/model".into(),Ok(()));
-        let label=helper_check(&st,false);
+        st.config.helpers.handover = false;
+        st.record_helper_run("example/model".into(), Ok(()));
+        let label = helper_check(&st, false);
         assert!(label.contains("example/model") && !label.contains("writer"));
     }
 
