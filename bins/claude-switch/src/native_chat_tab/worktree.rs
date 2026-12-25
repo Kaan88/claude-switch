@@ -111,11 +111,13 @@ fn native_worktree_shots() {
                 chatgpt: false,
                 provider: None,
                 cold_minutes: None,
+                speed_tiers: Default::default(),
                 models: vec![NativeModel {
                     id: "fixture".into(),
                     window: Default::default(),
                     efforts: Vec::new(),
                     image_input: None,
+                    gateway_provider: None,
                     default_effort: None,
                 }],
             }];

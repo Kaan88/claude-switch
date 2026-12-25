@@ -95,14 +95,17 @@ fn cached_tokens_are_counted_once_in_every_format() {
     ];
     for (format, reply, written, (input, uncached)) in reports {
         let (u, saved, _) = counts("cached", format, vec![reply]);
+        let reasoning = (format == Format::OpenAi).then_some(12);
         assert_eq!(
             u,
-            [Usage { input, output: 20, cache_read: Some(61_000), cache_write: written, calls: 1 }],
+            [Usage { input, output: 20, reasoning, cache_read: Some(61_000), cache_write: written, calls: 1 }],
             "{format:?}"
         );
         assert_eq!((u[0].uncached(), u[0].context(0)), (uncached, 62_020), "{format:?}");
         // In the file, Claude Code's way: the input without the cached part, which is beside it.
         assert_eq!(saved[0]["input_tokens"], uncached, "{format:?}");
+        assert_eq!(saved[0]["reasoning_tokens"], json!(reasoning), "{format:?}");
+        assert_eq!(saved[0]["output_tokens"], 20, "{format:?}");
         assert_eq!(saved[0]["cache_read_input_tokens"], 61_000, "{format:?}");
         assert_eq!(saved[0]["cache_creation_input_tokens"], json!(written), "{format:?}");
     }
@@ -116,8 +119,11 @@ fn a_count_that_is_not_reported_is_not_zero() {
     assert!(saved[0].get("cache_read_input_tokens").is_none(), "{}", saved[0]);
     let mut zero = plain;
     zero["prompt_tokens_details"] = json!({"cached_tokens": 0});
+    zero["completion_tokens_details"] = json!({"reasoning_tokens": 0});
     let (u, saved, _) = counts("zero", Format::OpenAi, vec![chat(zero)]);
     assert_eq!(u[0].cache_read, Some(0), "reported as none");
+    assert_eq!(u[0].reasoning, Some(0));
+    assert_eq!(saved[0]["reasoning_tokens"], 0);
     assert_eq!(saved[0]["cache_read_input_tokens"], 0);
     // No usage at all.
     let (u, saved, _) = counts("none", Format::OpenAi, vec![fake::openai_turn(&["Hi."], &[], None)]);
@@ -145,7 +151,7 @@ fn a_turns_sum_is_not_the_context() {
 #[test]
 fn counts_add_up_without_turning_unreported_into_zero() {
     let silent = Usage { input: 10, output: 1, calls: 1, ..Usage::default() };
-    let told = Usage { input: 100, output: 2, cache_read: Some(60), cache_write: None, calls: 1 };
+    let told = Usage { input: 100, output: 2, cache_read: Some(60), cache_write: None, calls: 1, ..Usage::default() };
     assert_eq!(silent.plus(silent).cache_read, None);
     let both = silent.plus(told);
     assert_eq!((both.input, both.cache_read, both.cache_write, both.calls), (110, Some(60), None, 2));
@@ -207,4 +213,29 @@ fn a_turn_resumed_after_reopening_still_shares_the_turns_sum_over_its_calls() {
     assert!(dir.join("new.txt").is_file(), "the allowed call ran once the session was opened again");
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
+}
+/// Some services count thinking outside `completion_tokens`. Only their own total says so: then it
+/// is output too, as everywhere else.
+#[test]
+fn thinking_reported_beside_completion_tokens_is_part_of_the_output() {
+    let read = |completion: i64, total: Option<i64>| {
+        let mut usage = serde_json::json!({
+            "prompt_tokens": 100,
+            "completion_tokens": completion,
+            "completion_tokens_details": {"reasoning_tokens": 40}
+        });
+        if let Some(total) = total {
+            usage["total_tokens"] = total.into();
+        }
+        let usage = oi_kit_provider_types::formats::openai::get_usage(&usage);
+        assert_eq!(usage.reasoning_tokens, Some(40));
+        (usage.output_tokens, usage.total_tokens)
+    };
+    assert_eq!(read(0, Some(140)), (Some(40), Some(140)));
+    assert_eq!(read(10, Some(150)), (Some(50), Some(150)));
+    // OpenAI's own form: already in `completion_tokens`.
+    assert_eq!(read(50, Some(150)), (Some(50), Some(150)));
+    assert_eq!(read(50, None), (Some(50), Some(150)));
+    // A total that fits neither says nothing.
+    assert_eq!(read(10, Some(999)), (Some(10), Some(999)));
 }

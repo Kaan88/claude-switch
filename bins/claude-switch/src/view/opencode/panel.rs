@@ -78,6 +78,7 @@ pub(super) enum PanelEvent {
 enum PanelHit {
     Detail(Hit),
     StopChild(String, i64),
+    RetryMcp(String, u64),
     EndChild(String, i64),
     CancelChild,
     ToggleChip,
@@ -642,6 +643,16 @@ impl SidePanel {
         }
         match pressed {
             PanelHit::Detail(hit) => Some(PanelEvent::Detail(hit)),
+            PanelHit::RetryMcp(name, generation) => {
+                if self.native
+                    && matches!(&panels.mcp, McpLoadState::Ready(list) if list.iter().any(|s|
+                    s.name == name && matches!(s.status, McpStatus::Failed(_, g) if g == generation)))
+                {
+                    Some(PanelEvent::Command(Command::Panel(PanelRequest::RetryMcp { name, generation })))
+                } else {
+                    Some(PanelEvent::Redraw)
+                }
+            }
             PanelHit::StopChild(id, started) => {
                 self.confirm_child = Some((id, started));
                 Some(PanelEvent::Redraw)
@@ -1222,7 +1233,14 @@ impl SidePanel {
                 RailRow::Shell(i) => {
                     let shell = &panels.shells[*i];
                     let card = Card::from_session(
-                        if shell.script { "Script" } else { "Shell" }.into(),
+                        if shell.is_call {
+                            agent_card::MCP_TASK
+                        } else if shell.script {
+                            "Script"
+                        } else {
+                            "Shell"
+                        }
+                        .into(),
                         shell.title.clone(),
                         status(shell.state, "Finished", self.native),
                         shell.started,
@@ -1320,7 +1338,7 @@ impl SidePanel {
                         room,
                     );
                 }
-                RailRow::Mcp { name, status_label, dot_tone } => {
+                RailRow::Mcp { name, status_label, dot_tone, retry } => {
                     let dot_color = match dot_tone {
                         McpDotTone::Connected => ink.add,
                         McpDotTone::Pending => pal.accent,
@@ -1329,8 +1347,15 @@ impl SidePanel {
                         McpDotTone::Failed => pal.danger,
                     };
                     p.rbox(Rect::new(r.x + 8.0, r.cy() - 4.0, 8.0, 8.0), 4.0, dot_color);
-                    let sw = p.text_right(Face::Ui, 11.0, r.right() - 6.0, r.cy(), status_label, pal.muted);
-                    p.text(Face::Ui, 12.0, r.x + 22.0, r.cy(), name, pal.text, (r.w - sw - 30.0).max(0.0));
+                    let mut right = r.right() - 6.0;
+                    if let Some((id, generation)) = retry {
+                        let button = Rect::new(right - 46., r.y + 1., 46., r.h - 2.);
+                        let hot = add_hit(button, PanelHit::RetryMcp(id.clone(), *generation));
+                        runs::paint_action(p, pal, button, "Retry", hot);
+                        right = button.x - 5.;
+                    }
+                    let sw = p.text_right(Face::Ui, 11.0, right, r.cy(), status_label, pal.muted);
+                    p.text(Face::Ui, 12.0, r.x + 22.0, r.cy(), name, pal.text, (right - r.x - sw - 24.0).max(0.0));
                 }
             }
         }
@@ -1379,7 +1404,9 @@ impl SidePanel {
 
     pub(super) fn selected(&self, panels: &PanelSnapshot) -> Side {
         self.side.unwrap_or_else(|| {
-            if !panels.children.is_empty() || !panels.flows.is_empty() || !panels.workers.is_empty() {
+            if self.native && !panels.todos.is_empty() {
+                Side::Tasks
+            } else if !panels.children.is_empty() || !panels.flows.is_empty() || !panels.workers.is_empty() {
                 Side::Agents
             } else if self.shell_count.0 > 0 {
                 Side::Shells
@@ -1563,14 +1590,24 @@ impl SidePanel {
                 let h = p.paragraph_height(Face::Ui, 11., text_w, note) + 6.;
                 out.push(h, RailRow::MutedNote(note.clone()));
             }
-            let estimate = ctx.side_cost_nanos.map(|_| true).or(ctx.estimated);
-            let cost_val = match estimate {
-                Some(false) => "unknown".to_owned(),
-                Some(true) => format!("~{} (estimate)", format_usd(ctx.total_cost_usd())),
-                None if ctx.descendant_cost_nanos > 0 => format!("{} (+sub)", format_usd(ctx.total_cost_usd())),
-                None => format_usd(ctx.total_cost_usd()),
+            let usd = ctx.total_cost_usd();
+            let cost_val = match ctx.estimated.or(ctx.side_cost_nanos.map(|_| true)) {
+                Some(false) if usd > 0. => format!("~{} (incomplete)", format_usd(usd)),
+                Some(false) => "unknown (incomplete)".to_owned(),
+                Some(true) => format!("~{} (estimate)", format_usd(usd)),
+                None => format_usd(usd),
             };
             out.push(ROW_H, RailRow::Stat { label: Cow::Borrowed("Cost"), value: cost_val, tone: StatTone::Normal });
+            if ctx.descendant_count > 0 {
+                out.push(
+                    ROW_H,
+                    RailRow::Stat {
+                        label: Cow::Borrowed("Subagents"),
+                        value: format!("~{} (known)", format_usd(ctx.descendant_cost_nanos as f64 / 1e9)),
+                        tone: StatTone::Muted,
+                    },
+                );
+            }
             if ctx.side_tokens > 0 {
                 out.push(
                     ROW_H,
@@ -1609,8 +1646,8 @@ impl SidePanel {
                     format!("In {}", format_compact_tokens(b.input)),
                     format!("Out {}", format_compact_tokens(b.output)),
                 ];
-                if b.reasoning > 0 {
-                    parts.push(format!("Reason {}", format_compact_tokens(b.reasoning)));
+                if let Some(thinking) = b.reasoning {
+                    parts.push(format!("Thinking {}", format_compact_tokens(thinking)));
                 }
                 if cache > 0 {
                     parts.push(format!("Cache {}", format_compact_tokens(cache)));
@@ -1621,7 +1658,7 @@ impl SidePanel {
             }
         }
 
-        // 2. MCP servers (status only; loading, empty, failed, needs-auth all visible)
+        // 2. MCP server statuses and retry for failed native servers
         let mcp_note = match &panels.mcp {
             McpLoadState::Loading => "…".to_owned(),
             McpLoadState::Ready(list) => {
@@ -1648,7 +1685,7 @@ impl SidePanel {
                             McpStatus::Pending => McpDotTone::Pending,
                             McpStatus::Disabled => McpDotTone::Disabled,
                             McpStatus::NeedsAuth(_) => McpDotTone::NeedsAuth,
-                            McpStatus::Failed(_) => McpDotTone::Failed,
+                            McpStatus::Failed(..) => McpDotTone::Failed,
                             McpStatus::Other(_) => McpDotTone::Disabled,
                         };
                         out.push(
@@ -1657,6 +1694,12 @@ impl SidePanel {
                                 name: srv.display_name().to_owned(),
                                 status_label: srv.status.label().to_owned(),
                                 dot_tone,
+                                retry: match srv.status {
+                                    McpStatus::Failed(_, generation) if self.native => {
+                                        Some((srv.name.clone(), generation))
+                                    }
+                                    _ => None,
+                                },
                             },
                         );
                         if let Some(err) = srv.status.error() {
@@ -1665,7 +1708,7 @@ impl SidePanel {
                                 h,
                                 RailRow::WarningLine {
                                     text: err.to_owned(),
-                                    danger: matches!(srv.status, McpStatus::Failed(_)),
+                                    danger: matches!(srv.status, McpStatus::Failed(..)),
                                 },
                             );
                         }
@@ -1802,6 +1845,7 @@ enum RailRow {
         name: String,
         status_label: String,
         dot_tone: McpDotTone,
+        retry: Option<(String, u64)>,
     },
 }
 

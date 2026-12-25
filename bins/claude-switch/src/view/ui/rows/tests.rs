@@ -176,6 +176,7 @@ fn both_views_say_runs_in_words_show_edits_as_rows_and_put_only_successful_named
     ];
     let project = |chat, open| {
         let mut rows = Rows {
+            summaries: Default::default(),
             list: vec![],
             previous: BTreeMap::new(),
             end: 0.0,
@@ -336,6 +337,7 @@ fn a_run_reads_in_words_by_kind_and_a_call_a_card_asks_about_waits() {
     let project = |awaiting, open: bool| {
         let pal = &mdshared_ui::theme::DARK;
         let mut rows = Rows {
+            summaries: Default::default(),
             list: vec![],
             previous: BTreeMap::new(),
             end: 0.0,
@@ -393,6 +395,7 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
         tool("Grep", ToolState::Ok, None),
         notice(NoticeKind::StopHook, "Stop hook feedback:\nRun the tests first."),
         notice(NoticeKind::Compaction, claude_switch_core::compact::THIN_SUMMARY),
+        notice(NoticeKind::Compaction, "## Goal\n\n> Finish the export.\n\n## Next\n\nTest it."),
     ]
     .into_iter()
     .enumerate()
@@ -403,6 +406,7 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
     let project = |open: BTreeSet<ItemId>, tools: BTreeSet<ItemId>| {
         let pal = &mdshared_ui::theme::DARK;
         let mut rows = Rows {
+            summaries: Default::default(),
             list: vec![],
             previous: BTreeMap::new(),
             end: 0.0,
@@ -432,6 +436,14 @@ fn notices_are_compact_rows_that_expand_and_thoughts_are_steps_that_do_not_split
     assert_eq!(hook.h, CHAT_TOOL_H);
     assert_eq!(closed[3].style, Style::Card, "a compaction keeps its card");
     assert!(closed[3].title.contains("Thin summary"));
+    let summary = &closed[4];
+    assert_eq!(
+        (summary.style, summary.open, summary.title.as_str(), summary.target.as_str(), summary.body.is_none()),
+        (Style::Tool, false, "Context compacted", "Finish the export.", true),
+        "a written summary starts folded and names its first words, not its heading"
+    );
+    let unfolded = project(BTreeSet::new(), [id(9)].into());
+    assert!(unfolded[4].open && unfolded[4].body.is_some(), "a click shows the whole summary");
     let open = project([id(1)].into(), [id(1), id(7)].into());
     let thought = open.iter().find(|r| r.id == Id::Tool(id(1))).unwrap();
     assert_eq!((thought.title.as_str(), thought.kind, thought.step), ("Thought", Kind::Thought, Some((true, false))));
@@ -480,6 +492,7 @@ fn incoming_rows_expand_but_do_not_get_message_actions_or_split_changed_files() 
     for chat in [false, true] {
         for open in [false, true] {
             let mut rows = Rows {
+                summaries: Default::default(),
                 list: vec![],
                 previous: BTreeMap::new(),
                 end: 0.0,
@@ -542,6 +555,7 @@ fn hiding_a_confirmed_rename_keeps_message_times_rewind_and_card_bodies_on_their
     model.groups = crate::view::model::group(&model.items);
     for chat in [true, false] {
         let mut rows = Rows {
+            summaries: Default::default(),
             previous: Default::default(),
             list: vec![],
             end: 0.,
@@ -646,6 +660,7 @@ fn command_replies_read_on_their_row_and_longer_output_is_a_mono_card() {
     let project = |tools: BTreeSet<ItemId>| {
         let pal = &mdshared_ui::theme::DARK;
         let mut rows = Rows {
+            summaries: Default::default(),
             list: vec![],
             previous: BTreeMap::new(),
             end: 0.0,
@@ -734,6 +749,7 @@ fn coloured_command_output_is_a_terminal_grid_that_reads_and_copies_as_plain_tex
     model.groups = super::super::super::model::group(&model.items);
     let pal = &mdshared_ui::theme::DARK;
     let mut rows = Rows {
+        summaries: Default::default(),
         list: vec![],
         previous: BTreeMap::new(),
         end: 0.0,
@@ -762,6 +778,7 @@ fn coloured_command_output_is_a_terminal_grid_that_reads_and_copies_as_plain_tex
 fn a_grid_is_laid_out_again_only_when_its_columns_change() {
     let pal = &mdshared_ui::theme::DARK;
     let mut rows = Rows {
+        summaries: Default::default(),
         list: vec![],
         previous: BTreeMap::new(),
         end: 0.0,
@@ -825,6 +842,7 @@ fn a_denied_call_says_who_refused_it_instead_of_failed() {
     model.groups = super::super::super::model::group(&model.items);
     let pal = &mdshared_ui::theme::DARK;
     let mut rows = Rows {
+        summaries: Default::default(),
         list: vec![],
         previous: BTreeMap::new(),
         end: 0.0,
@@ -896,6 +914,7 @@ fn chat_keeps_room_for_buttons_under_each_prompt_and_each_turns_last_answer() {
     for (chat, agent) in [(true, false), (false, false), (true, true)] {
         model.agent = agent.then(|| "agent-1".to_owned());
         let mut rows = Rows {
+            summaries: Default::default(),
             list: vec![],
             previous: BTreeMap::new(),
             end: 0.0,
@@ -980,6 +999,7 @@ fn a_sent_messages_pastes_are_cards_where_switch_recorded_them_and_copy_gives_it
     records.lock().unwrap().record("session-s", 20, &one(0..only.len()), 2);
     let project = |chat: bool, records: &Arc<Mutex<Records>>, session: &str| {
         let mut rows = Rows {
+            summaries: Default::default(),
             list: vec![],
             previous: BTreeMap::new(),
             end: 0.0,
@@ -1062,6 +1082,7 @@ fn native_titles(items: Vec<Item>) -> Vec<String> {
     let tools = BTreeSet::new();
     let pal = &mdshared_ui::theme::DARK;
     let mut rows = Rows {
+        summaries: Default::default(),
         list: vec![],
         previous: BTreeMap::new(),
         end: 0.0,

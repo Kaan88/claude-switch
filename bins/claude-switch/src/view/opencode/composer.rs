@@ -13,6 +13,7 @@ use native_bar::OverflowItem;
 pub(super) use native_bar::current_model_variants;
 #[cfg(test)]
 pub(super) use native_bar::native_effort_label;
+pub(super) use native_bar::short_model_name;
 pub(crate) use pictures::ReviewDraft;
 use recall::{HistoryPopup, PromptRecall};
 
@@ -41,6 +42,7 @@ use crate::opencode_chat::types::{
 };
 use crate::view::{look, pasted};
 use cards::Cards;
+use claude_switch_core::config::{shown_model, split_version};
 use claude_switch_core::goal;
 
 use super::slash::{SlashDispatch, SlashMenu, SlashOutcome, SlashResolution};
@@ -2868,7 +2870,7 @@ fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, ModelArgErr
     let q = arg.trim();
     let lower = q.to_ascii_lowercase();
     let build = |m: &crate::opencode_chat::types::ModelInfo| model_with_effort(status, m);
-    let qualified = |m: &crate::opencode_chat::types::ModelInfo| format!("{}/{}", m.provider, m.id);
+    let qualified = |m: &crate::opencode_chat::types::ModelInfo| format!("{}/{}", m.provider, shown_model(&m.id));
     let ambiguous_msg = |many: &[&crate::opencode_chat::types::ModelInfo]| {
         let names: Vec<String> = many.iter().take(4).map(|m| qualified(m)).collect();
         ModelArgError::Ambiguous(format!(
@@ -2893,8 +2895,9 @@ fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, ModelArgErr
     }
 
     // 2. Exact unqualified model id or name: must be unique across endpoints; never silently pick the first.
+    // From here on only what the picker offers: a hidden alias takes its full name.
     let exact_unqualified: Vec<_> =
-        status.models.iter().filter(|m| m.id.eq_ignore_ascii_case(q) || m.name.eq_ignore_ascii_case(q)).collect();
+        picker_models(status).filter(|m| m.id.eq_ignore_ascii_case(q) || m.name.eq_ignore_ascii_case(q)).collect();
     match exact_unqualified.as_slice() {
         [only] => return Ok(build(only)),
         many if many.len() > 1 => return Err(ambiguous_msg(many)),
@@ -2902,15 +2905,17 @@ fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, ModelArgErr
     }
 
     // 3. Substring match across model id, display name, or endpoint/model.
-    let matches: Vec<_> = status
-        .models
-        .iter()
+    let mut matches: Vec<_> = picker_models(status)
         .filter(|m| {
-            m.id.to_ascii_lowercase().contains(&lower)
+            shown_model(&m.id).to_ascii_lowercase().contains(&lower)
                 || m.name.to_ascii_lowercase().contains(&lower)
                 || qualified(m).to_ascii_lowercase().contains(&lower)
         })
         .collect();
+    // Part of a name means the model itself: a faster version is run only where its speed is named.
+    if matches.iter().any(|m| split_version(&m.id).is_none()) {
+        matches.retain(|m| split_version(&m.id).is_none());
+    }
     match matches.as_slice() {
         [only] => Ok(build(only)),
         [] => Err(ModelArgError::NotFound(format!("No model matches \"{q}\". Type /model to pick from the list."))),
@@ -3231,7 +3236,9 @@ pub(super) fn model_chip_label(status: &Status) -> String {
         return "Model ▾".into();
     };
     let info = current_model_info(status);
-    let base = info.map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() }).unwrap_or(cur.id.as_str());
+    let base = info
+        .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
+        .map_or_else(|| shown_model(&cur.id), Into::into);
     match &cur.variant {
         Some(v) if !v.is_empty() => format!("{base} · {v} ▾"),
         _ => match default_effort(status) {
@@ -3300,8 +3307,16 @@ fn build_sessions_cascade(anchor: Rect, status: &Status, list: Option<&SessionLi
     cascade
 }
 
+pub(super) fn picker_models(status: &Status) -> impl Iterator<Item = &crate::opencode_chat::types::ModelInfo> {
+    status.models.iter().filter(|model| {
+        !model.hidden_alias
+            || status.model.as_ref().is_some_and(|cur| cur.provider == model.provider && cur.id == model.id)
+    })
+}
+
 fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
-    if status.models.is_empty() && status.native_models_note.is_none() {
+    let visible = || picker_models(status);
+    if visible().next().is_none() && status.native_models_note.is_none() {
         let msg = if matches!(status.link, LinkState::Connecting | LinkState::Starting) {
             "Loading models…"
         } else {
@@ -3312,7 +3327,7 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
     }
 
     let mut providers: Vec<&str> = Vec::new();
-    for m in &status.models {
+    for m in visible() {
         if !providers.contains(&m.provider.as_str()) {
             providers.push(&m.provider);
         }
@@ -3327,7 +3342,7 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
             }
             nodes.push(MarkedNode::new(h.heading()));
         }
-        for info in status.models.iter().filter(|m| m.provider == *provider) {
+        for info in visible().filter(|m| m.provider == *provider) {
             let is_cur = status.model.as_ref().is_some_and(|m| m.provider == info.provider && m.id == info.id);
             let label = if info.name.is_empty() { info.id.clone() } else { info.name.clone() };
             if is_cur && status.native_model_unlisted {
@@ -3337,12 +3352,15 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
                     None => format!("{label} (not listed)"),
                 };
                 nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(cur), unlisted_label).radio(true)));
-            } else if info.variants.is_empty() {
+            } else if info.variants.is_empty() && info.note.is_none() {
                 let choice = ModelRef { provider: info.provider.clone(), id: info.id.clone(), variant: None };
                 nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(choice), label).radio(is_cur)));
             } else {
                 let cur_variant = status.model.as_ref().filter(|_| is_cur).and_then(|m| m.variant.as_deref());
                 let mut children: Vec<MarkedNode<PickerChoice>> = Vec::with_capacity(info.variants.len() + 1);
+                if let Some(note) = &info.note {
+                    children.push(MarkedNode::new(Item::new(PickerChoice::Empty, note.clone()).heading()));
+                }
                 let default_ref = ModelRef { provider: info.provider.clone(), id: info.id.clone(), variant: None };
                 let default_label = native_bar::default_effort_label(info.default_variant.as_deref());
                 children.push(MarkedNode::new(
@@ -3374,7 +3392,7 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
     }
 
     let mut cascade = Cascade::new_marked(nodes, anchor).min_width(240.0).keys_cancel_wait(true);
-    if status.models.len() > MODEL_SEARCH_THRESHOLD {
+    if visible().count() > MODEL_SEARCH_THRESHOLD {
         cascade = cascade.root_filter("Search models…");
         if let Some(root) = cascade.menu_mut(0) {
             root.set_filter_undo(true);

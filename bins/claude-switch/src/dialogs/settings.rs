@@ -112,15 +112,26 @@ pub(crate) fn merge_native_models(
 ) -> bool {
     let endpoint = &cfg.endpoints[index];
     let mut merged = native_providers::read_again(endpoint, read.models);
-    // A failed read says nothing new about what this endpoint accepts.
-    if read.fallback {
-        for model in &mut merged {
-            model.image_input = endpoint.models.iter().find(|old| old.id == model.id).and_then(|old| old.image_input);
+    for model in &mut merged {
+        let old = endpoint.models.iter().find(|old| old.id == model.id);
+        // A failed read says nothing new about what this endpoint accepts.
+        if read.fallback {
+            model.image_input = old.and_then(|old| old.image_input);
+        }
+        // Nor about the backend of a model, as a list says nothing of one it leaves out.
+        if read.fallback || read.kept.contains(&model.id) {
+            model.gateway_provider = old.and_then(|old| old.gateway_provider);
         }
     }
     let mut changed = endpoint.models != merged;
     if changed {
         cfg.replace_models(index, merged);
+    }
+    let endpoint = &mut cfg.endpoints[index];
+    // Also when it names none: the file then says so, unlike one that never had them.
+    if !read.fallback && endpoint.chatgpt && endpoint.speed_tiers.as_ref() != Some(&read.speed_tiers) {
+        endpoint.speed_tiers = Some(read.speed_tiers);
+        changed = true;
     }
     for (name, size) in read.base_windows {
         changed |= cfg.report_window(index, name, size);

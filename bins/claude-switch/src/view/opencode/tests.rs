@@ -120,6 +120,8 @@ fn ready_status() -> Status {
                 id: "claude-sonnet-4".into(),
                 name: "Claude Sonnet 4".into(),
                 variants: vec!["low".into(), "high".into()],
+                hidden_alias: false,
+                note: None,
                 default_variant: None,
             },
             ModelInfo {
@@ -128,6 +130,8 @@ fn ready_status() -> Status {
                 id: "gpt-5".into(),
                 name: "GPT-5".into(),
                 variants: Vec::new(),
+                hidden_alias: false,
+                note: None,
                 default_variant: None,
             },
         ],
@@ -148,6 +152,8 @@ fn many_models() -> Vec<ModelInfo> {
             id: "claude-sonnet-4".into(),
             name: "Claude Sonnet 4".into(),
             variants: vec!["low".into(), "high".into(), "max".into()],
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         },
         ModelInfo {
@@ -156,6 +162,8 @@ fn many_models() -> Vec<ModelInfo> {
             id: "claude-opus-4".into(),
             name: "Claude Opus 4".into(),
             variants: vec!["medium".into(), "high".into()],
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         },
         ModelInfo {
@@ -164,6 +172,8 @@ fn many_models() -> Vec<ModelInfo> {
             id: "claude-haiku-4".into(),
             name: "Claude Haiku 4".into(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         },
         ModelInfo {
@@ -172,6 +182,8 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gpt-5".into(),
             name: "GPT-5".into(),
             variants: vec!["medium".into(), "high".into()],
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         },
         ModelInfo {
@@ -180,6 +192,8 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gpt-5-mini".into(),
             name: "GPT-5 Mini".into(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         },
         ModelInfo {
@@ -188,6 +202,8 @@ fn many_models() -> Vec<ModelInfo> {
             id: "o3".into(),
             name: "o3".into(),
             variants: vec!["low".into(), "high".into()],
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         },
         ModelInfo {
@@ -196,6 +212,8 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gemini-2.5-pro".into(),
             name: "Gemini 2.5 Pro".into(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         },
         ModelInfo {
@@ -204,6 +222,8 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gemini-2.5-flash".into(),
             name: "Gemini 2.5 Flash".into(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         },
         ModelInfo {
@@ -212,6 +232,8 @@ fn many_models() -> Vec<ModelInfo> {
             id: "deepseek-r1".into(),
             name: "DeepSeek R1".into(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         },
         ModelInfo {
@@ -220,6 +242,8 @@ fn many_models() -> Vec<ModelInfo> {
             id: "deepseek-v3".into(),
             name: "DeepSeek V3".into(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         },
     ];
@@ -816,6 +840,21 @@ fn send_and_stop_buttons_follow_running_and_draft_rules() {
 }
 
 #[test]
+fn a_sent_message_brings_back_the_end_a_click_on_a_row_had_left() {
+    let port = FakePort::new();
+    port.push_status(ready_status());
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    let now = Instant::now();
+    pane.text("next question", now);
+    draw_frame(&mut pane, &dark_pal(), 900.0, 700.0, 1.0, now);
+    pane.ui.fold_paused = true;
+    let send = pane.composer.hit_rect(ToolbarHit::Send).unwrap();
+    click(&mut pane, send, now);
+    assert!(matches!(port.take_commands().as_slice(), [Command::Send { .. }]));
+    assert!(!pane.ui.fold_paused, "`Ui::sent` was told");
+}
+
+#[test]
 fn connection_and_run_states_behave_and_offer_correct_actions() {
     let port = FakePort::new();
     let mut st = ready_status();
@@ -1036,6 +1075,8 @@ fn the_wheel_scrolls_the_open_model_list_the_right_way_round() {
             id: format!("model-{i}"),
             name: format!("Model {i}"),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         })
         .collect();
@@ -1109,6 +1150,8 @@ fn the_wheel_scrolls_the_field_menus_the_right_way_round() {
             id: format!("model-{i}"),
             name: format!("Model {i}"),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         })
         .collect();
@@ -1141,6 +1184,8 @@ fn effort_menu_and_chip_show_resolved_default_and_keep_explicit_choice() {
             id: "sonnet[1m]".into(),
             name: "sonnet[1m]".into(),
             variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            hidden_alias: false,
+            note: None,
             default_variant: Some("medium".into()),
             images: Some(true),
         },
@@ -1149,6 +1194,8 @@ fn effort_menu_and_chip_show_resolved_default_and_keep_explicit_choice() {
             id: "gpt-5".into(),
             name: "gpt-5".into(),
             variants: vec!["low".into(), "medium".into(), "high".into()],
+            hidden_alias: false,
+            note: None,
             default_variant: None,
             images: Some(true),
         },
@@ -1896,6 +1943,8 @@ fn touched_model_picker_stays_frozen_across_hover_highlight_submenu_search_and_s
                 id: (*id).into(),
                 name: (*id).into(),
                 variants: if with_variants { vec!["low".into(), "high".into()] } else { Vec::new() },
+                hidden_alias: false,
+                note: None,
                 default_variant: None,
                 images: None,
             })
@@ -2020,6 +2069,8 @@ fn picture_metadata_update_never_rebuilds_open_model_picker() {
             id: "alpha".into(),
             name: "alpha".into(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
             images: None,
         },
@@ -2028,6 +2079,8 @@ fn picture_metadata_update_never_rebuilds_open_model_picker() {
             id: "beta".into(),
             name: "beta".into(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
             images: None,
         },
@@ -3402,7 +3455,7 @@ fn side_panel_toggles_opens_diff_and_respects_lost_press() {
             step_breakdown: Some(TokenBreakdown {
                 input: 40_000,
                 output: 3_000,
-                reasoning: 1_000,
+                reasoning: Some(1_000),
                 cache_read: 4_000,
                 cache_write: 0,
             }),
@@ -4550,7 +4603,7 @@ fn native_shell_badge_and_tail_follow_the_launch_call_only() {
         id: "sh1".into(),
         state: ChildState::Running,
         title: "cargo test".into(),
-        started: Some(1),
+        started: claude_switch_core::transcript::timestamp_ms("2026-12-16T10:15:05Z"),
         ended: None,
         is_call: false,
         script: false,
@@ -4566,6 +4619,50 @@ fn native_shell_badge_and_tail_follow_the_launch_call_only() {
     pane.drain();
     assert!(pane.model.shells.is_empty());
     assert!(!pane.model.shell_tails.contains_key(&tool));
+}
+
+/// Some providers count their call IDs from the start again: a newer call with the ID of the one
+/// that a background row came from is not that call, whether or not the real one is loaded.
+#[test]
+fn a_background_row_never_points_at_a_newer_call_with_the_same_id() {
+    use crate::opencode_chat::panels::{ChildState, Shell};
+    use claude_switch_core::transcript::{ShellKind, timestamp_ms};
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+    let (launch, newer) = (ItemId { offset: 1, block: 0 }, ItemId { offset: 5, block: 0 });
+    let later = Item { timestamp: Some("2026-12-16T10:20:00Z".into()), ..shell_tool_item() };
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: vec![(launch, shell_tool_item()), (newer, later)],
+        remove: vec![],
+    });
+    let row = |id: &str, started: &str| Shell {
+        id: id.into(),
+        state: ChildState::Running,
+        title: "test/run".into(),
+        started: timestamp_ms(started),
+        ended: None,
+        is_call: true,
+        script: false,
+    };
+    let mut st = ready_status();
+    st.panels.shells = vec![row("call_1", "2026-12-16T10:15:06Z"), row("call_2", "2026-12-16T10:20:01Z")];
+    for id in ["call_1", "call_2"] {
+        st.panels.work.calls.insert(id.into(), "oc_shell_1".into());
+    }
+    port.push_status(st);
+    assert!(pane.drain());
+    let rows = |pane: &OpenCodePane| -> Vec<_> {
+        assert!(pane.model.shells.iter().all(|s| s.kind == ShellKind::McpCall));
+        pane.model.shells.iter().map(|s| (s.id.clone(), s.tool)).collect()
+    };
+    assert_eq!(rows(&pane), [("call_1".into(), launch), ("call_2".into(), newer)]);
+
+    port.push(Update::Items { message_ids: Default::default(), reset: false, upsert: vec![], remove: vec![launch] });
+    pane.drain();
+    assert_eq!(rows(&pane), [("call_2".into(), newer)], "the real call is not loaded");
 }
 
 #[test]

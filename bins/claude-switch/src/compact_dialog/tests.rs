@@ -562,9 +562,11 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     });
     let mut dialog = Compact::new(&st, source.clone(), None);
@@ -594,9 +596,11 @@ fn a_native_endpoint_writes_the_handover_after_its_own_consent() {
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     });
     let source = st.selected_session().unwrap().clone();

@@ -41,6 +41,10 @@ since it sees only your last message. You cannot ask that agent anything; ask th
 when the task cannot go on without them. Say nothing about long instruction files: the other \
 agent does.";
 
+/// What the chat's model can do when a subagent's faster version left the list: a running or ended
+/// subagent takes no other model.
+pub(crate) const NEW_SUBAGENT: &str = "Start a new subagent on another model.";
+
 fn model_default(default: &str) -> String {
     format!("If left out, model defaults to {default} unless the named agent specifies a model.")
 }
@@ -69,6 +73,22 @@ pub fn description(default: &str, models: &[String], agents: &[AgentFile], wake:
         }
     }
     text
+}
+
+/// What Task says of the faster versions among its models, with the list's own words for each.
+pub(crate) fn versions_note(config: &Config) -> String {
+    let offered: Vec<String> = config
+        .versions_offered()
+        .into_iter()
+        .map(|v| v.note.map_or(v.name.clone(), |note| format!("{} ({})", v.name, note.trim_end_matches('.'))))
+        .collect();
+    if offered.is_empty() {
+        return String::new();
+    }
+    format!(
+        " These are faster versions of a model: {}. Set one only when the user or an agent file asks for that speed.",
+        offered.join(", ")
+    )
 }
 
 /// The levels at least one model of the endpoint takes, low to max: what Task offers.
@@ -138,15 +158,15 @@ pub struct ChildAsk {
 /// (`news::launch`) and its id, as providers use call ids again.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ChildRecord {
-    id: String,
-    launch: String,
-    call: String,
+    pub(crate) id: String,
+    pub(crate) launch: String,
+    pub(crate) call: String,
     kind: String,
     title: String,
     model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effort: Option<String>,
-    started_ms: i64,
+    pub(crate) started_ms: i64,
     /// How and when it ended; without them the session was closed while it ran.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_state")]
     state: Option<ChildState>,
@@ -472,6 +492,7 @@ pub struct Subagents {
     /// Every key the parent used: kept out of a child's file and of what it shows too.
     used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     dir: Option<PathBuf>,
+    pub(crate) costs: crate::history::child_cost::Shared,
     undo: Arc<crate::undo::Undo>,
     limit: Mutex<usize>,
     running: Mutex<Vec<Arc<str>>>,
@@ -529,6 +550,7 @@ impl Subagents {
             key_loader,
             used,
             dir,
+            costs: Arc::default(),
             undo,
             limit: Mutex::new(DEFAULT_LIMIT),
             running: Mutex::default(),
@@ -551,9 +573,52 @@ impl Subagents {
         self.closing.load(Ordering::SeqCst)
     }
 
-    /// The models an agent may run on, the tab's own among them.
-    pub(crate) fn models(&self) -> &[String] {
-        &self.config.subagent_models
+    /// The models an agent may run on, the tab's own among them, by name.
+    pub(crate) fn model_names(&self) -> Vec<String> {
+        self.config.model_names()
+    }
+
+    /// What Task says of the faster versions, for the workflows' help.
+    pub(crate) fn versions_note(&self) -> String {
+        versions_note(&self.config)
+    }
+
+    /// What an agent runs on when nothing names a model for it, in words. The speed is the chat's
+    /// alone: an agent is fast only where a version is named.
+    pub(crate) fn unnamed_model(&self) -> &'static str {
+        if self.config.split_version(&self.config.model).is_some() {
+            "this chat's model at normal speed"
+        } else {
+            "this chat's model"
+        }
+    }
+
+    /// Whether `child` can go on: on its own model and at its own speed, or not at all.
+    fn can_go_on(&self, child: &Child, asked: &str) -> Result<(), String> {
+        let own = self.config.model_name(&child.model);
+        if !asked.is_empty()
+            && !asked.eq_ignore_ascii_case(&own)
+            && self.find_model(Some(asked)).as_ref() != Some(&child.model)
+        {
+            return Err(format!(
+                "That subagent runs on {own}, not on {asked}. Leave model out to go on with it, or start a new subagent."
+            ));
+        }
+        match self.config.split_version(&child.model) {
+            Some(_) if !self.config.versions.offers(&child.model) => {
+                Err(format!("{} {NEW_SUBAGENT}", crate::config::not_listed(&own)))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The listed model or the faster version `asked` for. An alias finds a model only: a version
+    /// is run where it is named in full.
+    fn find_model(&self, asked: Option<&str>) -> Option<String> {
+        if let Some(version) = asked.and_then(|name| self.config.version_named(name.trim())) {
+            return Some(version);
+        }
+        crate::agents::resolve_model(asked, &self.config.subagent_models)
     }
 
     /// A workflow can schedule agents without another model tool call or approval.
@@ -588,20 +653,27 @@ impl Subagents {
         model: Option<&str>,
         effort: Option<&str>,
     ) -> Result<(String, Option<Effort>), String> {
-        let models = &self.config.subagent_models;
         let model = match model {
-            None => self.config.model.clone(),
-            Some(asked) => crate::agents::resolve_model(Some(asked), models).ok_or_else(|| {
-                format!("There is no model {asked} on this endpoint. These are: {}.", models.join(", "))
+            None => self.config.base_model().to_owned(),
+            Some(asked) => self.find_model(Some(asked)).ok_or_else(|| {
+                self.config.version_gone(asked).unwrap_or_else(|| {
+                    format!("There is no model {asked} on this endpoint. These are: {}.", self.model_names().join(", "))
+                })
             })?,
         };
         let Some(asked) = effort else { return Ok((model, None)) };
-        let levels = self.config.subagent_efforts.get(&model).map(Vec::as_slice).unwrap_or_default();
+        let levels = self.levels(&model);
+        let name = self.config.model_name(&model);
         match Effort::from_wire(asked).filter(|e| levels.iter().any(|l| l == e.wire())) {
             Some(level) => Ok((model, Some(level))),
-            None if levels.is_empty() => Err(format!("{model} has no effort levels to choose. Leave effort out.")),
-            None => Err(format!("{model} has no effort {asked}. It takes: {}.", levels.join(", "))),
+            None if levels.is_empty() => Err(format!("{name} has no effort levels to choose. Leave effort out.")),
+            None => Err(format!("{name} has no effort {asked}. It takes: {}.", levels.join(", "))),
         }
+    }
+
+    /// The effort levels `model` takes; a faster version takes its model's.
+    fn levels(&self, model: &str) -> &[String] {
+        self.config.subagent_efforts.get(self.config.base_of(model)).map(Vec::as_slice).unwrap_or_default()
     }
 
     /// The level a child on `model` runs at when nothing names one for it: the chat's own choice,
@@ -1242,6 +1314,7 @@ impl Subagents {
             if children[old].run.lock().unwrap().result.is_none() {
                 return Err("That subagent is still working.".into());
             }
+            self.can_go_on(&children[old], &text("model"))?;
             Some(children.remove(old))
         } else {
             None
@@ -1258,31 +1331,33 @@ impl Subagents {
                 std::iter::once("general-purpose").chain(self.agents.iter().map(|a| a.name.as_str())).collect();
             format!("There is no agent named {kind}. These are: {}.", names.join(", "))
         });
+        let in_file = agent.as_ref().and_then(|a| a.model.as_deref());
+        let named = Some(text("model")).filter(|m| !m.is_empty());
+        if previous.is_none()
+            && let Some(gone) = named.as_deref().or(in_file).and_then(|name| self.config.version_gone(name))
+        {
+            refused.get_or_insert(gone);
+        }
         let model = previous
             .as_ref()
             .map(|c| c.model.clone())
-            .or_else(|| Some(text("model")))
-            .filter(|m| !m.is_empty())
-            .or_else(|| {
-                crate::agents::resolve_model(
-                    agent.as_ref().and_then(|a| a.model.as_deref()),
-                    &self.config.subagent_models,
-                )
-            })
-            .unwrap_or_else(|| self.config.model.clone());
+            .or_else(|| named.map(|name| self.config.version_named(&name).unwrap_or(name)))
+            .or_else(|| self.find_model(in_file))
+            .unwrap_or_else(|| self.config.base_model().to_owned());
         let mut effort = agent.as_ref().and_then(|a| a.effort);
         // One that goes on keeps its own, as it keeps its model.
         let asked = text("effort");
         if previous.is_none() && !asked.is_empty() {
-            let levels = self.config.subagent_efforts.get(&model).map(Vec::as_slice).unwrap_or_default();
+            let levels = self.levels(&model);
+            let name = self.config.model_name(&model);
             match Effort::from_wire(&asked).filter(|e| levels.iter().any(|l| l == e.wire())) {
                 Some(level) => effort = Some(level),
                 None if levels.is_empty() => {
-                    refused.get_or_insert_with(|| format!("{model} has no effort levels to choose. Leave effort out."));
+                    refused.get_or_insert_with(|| format!("{name} has no effort levels to choose. Leave effort out."));
                 }
                 None => {
                     let levels = levels.join(", ");
-                    refused.get_or_insert_with(|| format!("{model} has no effort {asked}. It takes: {levels}."));
+                    refused.get_or_insert_with(|| format!("{name} has no effort {asked}. It takes: {levels}."));
                 }
             }
         }
@@ -1438,11 +1513,11 @@ impl Subagents {
         let mut changed = Vec::new();
         if parent.is_some() && windows.0 != parent {
             windows.0 = parent;
-            changed.push(self.config.model.clone());
+            changed.push(self.config.base_model().to_owned());
         }
         for (model, size) in subagent_windows {
             if windows.1.get(&model) != Some(&size) {
-                changed.push(model.clone());
+                changed.push(self.config.base_of(&model).to_owned());
                 windows.1.insert(model, size);
             }
         }
@@ -1452,7 +1527,7 @@ impl Subagents {
         }
         let children = self.children.lock().unwrap().clone();
         for child in children {
-            if changed.contains(&child.model)
+            if changed.iter().any(|model| model == self.config.base_of(&child.model))
                 && let Some(session) = child.session.get()
             {
                 session.set_context_window(self.window_for(&child.model));
@@ -1460,9 +1535,11 @@ impl Subagents {
         }
     }
 
+    /// A model's window is the same at every speed, so an agent on the chat's model has the chat's.
     pub(crate) fn window_for(&self, model: &str) -> Option<u64> {
         let (parent, subagent_windows) = &*self.windows.lock().unwrap();
-        if model == self.config.model { *parent } else { subagent_windows.get(model).copied() }
+        let model = self.config.base_of(model);
+        if model == self.config.base_model() { *parent } else { subagent_windows.get(model).copied() }
     }
 
     async fn run_child(&self, child: &Child) -> Result<String, String> {
@@ -1555,9 +1632,19 @@ impl Subagents {
             let mut changed = !events.is_empty();
             for e in events {
                 match e {
-                    Event::Usage(usage) | Event::OtherUsage(usage) if child.lean.is_some() => {
+                    Event::Usage(usage) | Event::OtherUsage(usage) => {
                         if let Some(lean) = &child.lean {
                             (lean.usage)(usage);
+                        }
+                        let nanos = crate::history::child_cost::price(session.catalogue(), &child.model, &usage);
+                        self.costs.lock().unwrap().note(&child.id, nanos);
+                        if matches!(e, Event::OtherUsage(_))
+                            && !session.record_child_extra(nanos)
+                            && let Some(relay) = self.relay.get()
+                        {
+                            relay(Event::Warning(
+                                "Could not save extra subagent cost; reopened totals may be incomplete.".into(),
+                            ));
                         }
                     }
                     Event::Ask { id, name, input } => {

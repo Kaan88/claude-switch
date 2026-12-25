@@ -504,7 +504,9 @@ impl Plan {
 }
 
 /// What `{"help": true}` answers: the format, written to be read once and then be in the cache.
-pub(crate) fn help(models: &[String], saved: &[String]) -> String {
+/// `unnamed` is what an agent without a model runs on; `versions` says what the faster ones among
+/// `models` are and when one may be set.
+pub(crate) fn help(models: &[String], saved: &[String], unnamed: &str, versions: &str) -> String {
     let mut text = String::from(
         r#"A workflow is a plan that runs in the background. Its steps run in order; a list of steps inside "steps" runs at the same time. Only the result step's output comes back to you; the rest stays readable on demand.
 
@@ -524,15 +526,16 @@ Control:
   {"id":"loop","repeat":{"max":3,"until":"id","steps":[...]}}   again until that step gives nothing.
 {{id}} in a prompt or text stands for an earlier step's output, {{item}} for the agent's own item.
 
-An agent sees only its prompt: nothing of this conversation, no instruction files, and no tools unless "tools" names them (Read, Grep, Glob, Bash, BashOutput, KillShell, Edit, Write, WebFetch). Its calls follow this chat's permission rules and may ask the user. Give agents the text with read steps rather than tools: that is far cheaper. Put what the agents of a step share on the lines before the one with {{item}}: a large shared part is sent once and then read from the cache. Leave model and effort out for this chat's own. Name a smaller model and low effort for the wide steps, and no stronger model than this chat's unless the user asks for one. Ask for short replies in a fixed line format, so that a lines step can filter them without a model.
+An agent sees only its prompt: nothing of this conversation, no instruction files, and no tools unless "tools" names them (Read, Grep, Glob, Bash, BashOutput, KillShell, Edit, Write, WebFetch). Its calls follow this chat's permission rules and may ask the user. Give agents the text with read steps rather than tools: that is far cheaper. Put what the agents of a step share on the lines before the one with {{item}}: a large shared part is sent once and then read from the cache. Leave model and effort out for {{unnamed}} and this chat's effort. Name a smaller model and low effort for the wide steps, and no stronger model than this chat's unless the user asks for one. Ask for short replies in a fixed line format, so that a lines step can filter them without a model.
 
 A workflow pays off for wide work: many files or items, or several independent checks of the same material. Work that fits in a few tool calls is cheaper done here.
 
 Other calls: {"plan":...,"dry_run":true} checks a plan and says what it would start, without starting it. {"id":"flow_...","action":"status"} shows steps, agents and usage; "read" with "step":"id" gives a step's whole output; "stop", "pause" and "resume" do that. {"saved":"name","args":{...}} runs the plan in .claude/switch-workflows/name.json, where {{arg.NAME}} takes an argument.
 Limits: budget.agents at most 24, budget.tokens at most 2000000 (input not read from the cache, plus output), max_calls 8 if left out and at most 300: an agent that edits and builds needs 50 or more. At a limit the run ends and gives what it has."#,
-    );
+    )
+    .replace("{{unnamed}}", unnamed);
     if !models.is_empty() {
-        text.push_str(&format!("\nModels: {}. Left out: this chat's.", models.join(", ")));
+        text.push_str(&format!("\nModels: {}. Left out: {unnamed}.{versions}", models.join(", ")));
     }
     if !saved.is_empty() {
         text.push_str(&format!("\nSaved workflows: {}.", saved.join(", ")));

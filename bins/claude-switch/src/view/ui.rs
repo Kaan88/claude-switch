@@ -248,6 +248,12 @@ pub struct Ui {
     unread: unread::Unread,
     /// Lay the rows out again though nothing in `cache` changed, keeping their shaped text.
     relayout: bool,
+    /// The row opened or closed since the last layout, which says whether the view is still at
+    /// the end.
+    refollow: Option<Id>,
+    /// A click that opened or closed a row stopped following the end, and the reader has not
+    /// moved since: a message they send brings the end back (`sent`).
+    pub(in crate::view) fold_paused: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -285,6 +291,8 @@ pub(super) fn chat_pad(width: f32) -> f32 {
 }
 /// The round "jump to latest" button.
 const JUMP: f32 = 34.0;
+/// The foot of the conversation it keeps while it shows.
+const COVER: f32 = JUMP + 20.0;
 /// A queued message: its bubble, the word under it and the gap after; then the row of Send now.
 const QUEUED_BUBBLE: f32 = 34.0;
 /// The characters of a queued message its bubble shows at most.
@@ -340,6 +348,7 @@ impl Ui {
     pub(in crate::view) fn restore_reading_offset(&mut self, offset: f32) {
         self.offset = offset;
         self.follow.pause();
+        self.fold_paused = false;
         self.suspend_motion();
     }
 
@@ -365,6 +374,7 @@ impl Ui {
     fn navigate(&mut self) {
         self.cancel_unread_scroll();
         self.navigated = true;
+        self.fold_paused = false;
         self.restore_row = None;
     }
 
@@ -773,6 +783,7 @@ impl Ui {
             self.copied = None;
             self.expanded.clear();
             self.tool_expanded.clear();
+            self.find_opened_none();
             self.tool_jump = None;
             self.selection = None;
             self.overlay = None;
@@ -892,8 +903,8 @@ impl Ui {
             self.measure_cut(p, m);
             self.layout(m, pal, p.scale);
             self.follow_jump_wanted(m);
-            self.find_refresh(now, false);
-            self.covered = if self.jump_shown() { JUMP + 20.0 } else { 0.0 };
+            self.find_frame(m, pal, p.scale, now);
+            self.covered = if self.jump_shown() { COVER } else { 0.0 };
             if let Some(line) = self.visible_empty_line(m) {
                 p.text(Face::Ui, 13.0, self.body.x, self.body.y + 14.0, line, pal.muted, self.body.w);
             }
@@ -1008,6 +1019,7 @@ impl Ui {
                 .rows
                 .get(self.rows.partition_point(|r| r.bottom() <= self.offset))
                 .map(|r| (r.id.clone(), self.offset - r.top));
+            let summaries = self.rows.iter_mut().filter_map(|r| Some((r.id.clone(), r.summary.take()?))).collect();
             let previous =
                 if self.cache.is_some_and(|(_, _, w, s, colors)| w == self.body.w && s == scale && colors == *pal) {
                     self.rows.drain(..).filter_map(|r| Some((r.id, r.body?))).collect()
@@ -1017,6 +1029,7 @@ impl Ui {
             let cells = self.grid.font.metrics(grid::FONT_SIZE, scale);
             let mut r = Rows {
                 previous,
+                summaries,
                 list: Vec::new(),
                 end: self.cut_top,
                 width: self.body.w,
@@ -1066,6 +1079,22 @@ impl Ui {
             }
         }
         self.max = (self.rows_end() + self.queued_room(m) + self.working_room(m) - self.body.h).max(0.0);
+        if let Some(id) = self.refollow.take() {
+            self.offset = self.offset.clamp(0.0, self.max);
+            self.follow.scrolled(self.offset, self.max);
+            // The "jump to latest" button may show from now on: a line at the foot of the
+            // conversation moves up just enough not to be under it.
+            if self.jump_shown()
+                && let Some(row) = self.rows.iter().find(|r| r.id == id)
+            {
+                let (end, foot) = (row.top + row.head, self.offset + self.body.h);
+                if row.top < foot && end > foot - COVER {
+                    self.offset = (end - foot + COVER + self.offset).min(self.max);
+                    self.follow.scrolled(self.offset, self.max);
+                }
+            }
+            self.fold_paused &= !self.follow.active();
+        }
         if let Some((id, pending)) = &mut self.tool_jump
             && *pending
             && self.body.h > 0.0

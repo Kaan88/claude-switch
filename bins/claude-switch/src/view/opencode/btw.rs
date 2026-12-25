@@ -22,6 +22,8 @@ pub struct SideQuestion {
     limit: f32,
     side_tokens: u64,
     side_cost_nanos: Option<u64>,
+    /// An answer had no known price: the total leaves it out.
+    side_unpriced: bool,
 }
 
 #[cfg(test)]
@@ -62,6 +64,26 @@ fn side_usage_is_counted_once_without_replacing_turn_context() {
     assert_eq!(context.total_cost_usd(), 0.003);
 }
 
+#[cfg(test)]
+#[test]
+fn an_answer_without_a_known_price_leaves_the_total_incomplete() {
+    use crate::opencode_chat::panels::ContextUsage;
+
+    let mut side = SideQuestion::default();
+    for (cost_nanos, complete) in [(Some(500_000), Some(true)), (None, Some(false)), (Some(500_000), Some(false))] {
+        let job = mdshared_app::job::Job::start(|| {}, move |_, _| Ok(SideAnswer { cost_nanos, ..Default::default() }));
+        side.start(SideJob::new(job.unwrap(), Default::default()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !side.collect() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let mut context = ContextUsage { estimated: Some(true), ..Default::default() };
+        side.apply_usage(&mut context);
+        assert_eq!(context.estimated, complete, "{cost_nanos:?}");
+    }
+}
+
 impl SideQuestion {
     pub fn cursor(&self, x: f32, y: f32) -> Cursor {
         if self.copy.contains(x, y) || self.close.contains(x, y) { Cursor::Hand } else { Cursor::Default }
@@ -73,6 +95,7 @@ impl SideQuestion {
             open: true,
             side_tokens: self.side_tokens,
             side_cost_nanos: self.side_cost_nanos,
+            side_unpriced: self.side_unpriced,
             ..Self::default()
         };
     }
@@ -85,6 +108,8 @@ impl SideQuestion {
             self.side_tokens = self.side_tokens.saturating_add(answer.usage.input).saturating_add(answer.usage.output);
             if let Some(cost) = answer.cost_nanos {
                 self.side_cost_nanos = Some(self.side_cost_nanos.unwrap_or(0).saturating_add(cost));
+            } else {
+                self.side_unpriced = true;
             }
         }
         self.answer = Some(result);
@@ -94,6 +119,9 @@ impl SideQuestion {
     pub fn apply_usage(&self, context: &mut crate::opencode_chat::panels::ContextUsage) {
         context.side_tokens = self.side_tokens;
         context.side_cost_nanos = self.side_cost_nanos;
+        if self.side_unpriced {
+            context.estimated = Some(false);
+        }
     }
 
     pub fn dismiss(&mut self) {

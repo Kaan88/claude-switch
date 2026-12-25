@@ -15,6 +15,8 @@ pub(super) struct ChildBox {
     enabled: bool,
     pressed: bool,
     refused: bool,
+    /// A message went since the last frame (`Ui::sent`).
+    pub(super) just_sent: bool,
     scale: f32,
 }
 
@@ -196,6 +198,7 @@ impl ChildBox {
         }
         self.refused = !port.send(Command::MessageChild { id: id.clone(), text: self.field.text().to_owned() });
         if !self.refused {
+            self.just_sent = true;
             self.field = TextField::new();
             self.field.set_undo(true);
         }

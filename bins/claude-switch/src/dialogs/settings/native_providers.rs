@@ -414,7 +414,14 @@ fn model(l: Listed, old: &[NativeModel]) -> NativeModel {
     if let Some(value) = l.window.filter(|_| l.live_window) {
         window.report(value);
     }
-    NativeModel { window, id: l.id, efforts: l.efforts, image_input: l.image_input, default_effort: l.default_effort }
+    NativeModel {
+        window,
+        id: l.id,
+        efforts: l.efforts,
+        image_input: l.image_input,
+        default_effort: l.default_effort,
+        gateway_provider: l.gateway_provider,
+    }
 }
 
 /// Put names the user gave first. Only explicit endpoint reports update a window.
@@ -480,6 +487,7 @@ fn named_models(e: &mut Endpoint, text: &str) -> Vec<NativeModel> {
             efforts: m.efforts.clone(),
             image_input: m.image_input,
             default_effort: m.default_effort.clone(),
+            gateway_provider: m.gateway_provider,
         })
         .collect();
     merged(e, rest)
@@ -800,6 +808,7 @@ mod tests {
             live_window: false,
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         };
         assert_eq!(names(&merged(e, vec![live("Phi-4"), live("mine")])), ["mine", "gpt-5", "Phi-4"]);
@@ -831,6 +840,7 @@ mod tests {
                 live_window: true,
                 efforts: vec!["low".into()],
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             }]
         };
@@ -856,6 +866,53 @@ mod tests {
     }
 
     #[test]
+    fn a_named_model_keeps_its_gateway_backend_until_the_list_says_otherwise() {
+        claude_switch_agent::runtime::install_crypto();
+        use claude_switch_agent::{Config, Secret, fake::FakeModel, probe};
+        use claude_switch_core::config::{GatewayProvider, NativeAgent};
+        use serde_json::json;
+        let server = FakeModel::start(vec![]);
+        let choice = providers::Choice { id: "lmstudio".into(), values: Default::default() };
+        let mut config = Config::for_provider(choice, Secret::new("fake"), "");
+        config.reroute = Some(server.url.clone());
+        let mut cfg = NativeAgent::default();
+        cfg.add_endpoint(Endpoint {
+            provider: Some(Provider { id: "lmstudio".into(), typed: vec!["opus".into()], ..Default::default() }),
+            format: NativeFormat::Provider,
+            ..Default::default()
+        });
+        let route = |id: &str, by: &str| json!({"id": id, "owned_by": "model-gateway", "gateway_provider": by});
+        let read = |data: serde_json::Value| {
+            server.set_models(200, json!({"data": data}));
+            probe::models_named_checked(&config, &["opus".into()]).unwrap()
+        };
+        let backend = |cfg: &NativeAgent, id: &str| {
+            cfg.endpoints[0].models.iter().find(|m| m.id == id).expect("kept").gateway_provider
+        };
+        let all = json!([route("opus", "Claude"), route("named-gpt", "Codex")]);
+        crate::dialogs::merge_native_models(&mut cfg, 0, read(all.clone()));
+        assert_eq!(backend(&cfg, "opus"), Some(GatewayProvider::Claude));
+
+        // The gateway leaves Claude's models out while that account is down.
+        crate::dialogs::merge_native_models(&mut cfg, 0, read(json!([route("named-gpt", "Codex")])));
+        assert_eq!(backend(&cfg, "opus"), Some(GatewayProvider::Claude), "the list left it out");
+
+        // The built-in list, shown when a read fails, knows no backends.
+        let mut failed = read(all);
+        failed.fallback = true;
+        for model in &mut failed.models {
+            model.gateway_provider = None;
+        }
+        crate::dialogs::merge_native_models(&mut cfg, 0, failed);
+        assert_eq!(backend(&cfg, "opus"), Some(GatewayProvider::Claude), "the read failed");
+        assert_eq!(backend(&cfg, "named-gpt"), Some(GatewayProvider::Codex), "the read failed");
+
+        // Listed without a backend, it is that server's own model.
+        crate::dialogs::merge_native_models(&mut cfg, 0, read(json!([{"id": "opus"}])));
+        assert_eq!(backend(&cfg, "opus"), None);
+    }
+
+    #[test]
     fn a_model_with_a_typed_window_stays_when_the_list_leaves_it_out() {
         let live = |id: &str| Listed {
             id: id.into(),
@@ -863,6 +920,7 @@ mod tests {
             live_window: true,
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         };
         let had = |id: &str, manual: bool| NativeModel {

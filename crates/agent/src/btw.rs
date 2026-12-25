@@ -86,7 +86,8 @@ async fn answer(settings: &Settings, history: &Conversation, question: &str) -> 
     let failed = || "The model could not answer the side question.".to_owned();
     // No conversation header, provider-session state, tool definitions or Session runner.
     let client = crate::provider::build(config).map_err(|_| failed())?;
-    let window = client.provider.get_context_limit(&config.model, config.context_window.map(|w| w as usize)).await;
+    let window =
+        client.provider.get_context_limit(config.base_model(), config.context_window.map(|w| w as usize)).await;
     let output = model.max_output_tokens().max(0) as usize;
     let question = redactor.text(question);
     let ask = Message::user().with_text(format!("{INSTRUCTIONS}\n\n{question}"));

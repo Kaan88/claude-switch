@@ -49,6 +49,7 @@ fn model(id: &str) -> NativeModel {
         window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     }
 }
@@ -63,6 +64,7 @@ fn endpoint(name: &str, url: &str) -> Endpoint {
         chatgpt: false,
         models: vec![model("sonnet"), model("other")],
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     }
 }
@@ -3635,6 +3637,7 @@ fn cancel_native_handover_stops_in_flight_handover_summary() {
     f.st.drain_opencode_chats(Instant::now());
     let shown = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
     assert!(shown.native_handover_writing && shown.native_writing, "the tab says so");
+    assert!(f.st.native_tab_tip(id).unwrap().contains("Writing the handover"));
 
     // Cancel while the handover summary is actively writing. Its worker holds the session: it ends
     // although the model still has not answered.
