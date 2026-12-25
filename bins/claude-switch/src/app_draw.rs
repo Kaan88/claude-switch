@@ -82,7 +82,11 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
             st.draw_session_view(cx, p, area, &pal);
         }
     } else if st.tabs.workers_shown() {
-        crate::worker_details::draw(st, p, area);
+        if st.tabs.worker_details {
+            crate::worker_details::draw(st, p, area);
+        } else {
+            crate::view::other_jobs::draw(st, p, area);
+        }
         let at = *st.feed_poll.get_or_insert(cx.now() + crate::worker_details::POLL);
         cx.wake_at(at);
     } else {

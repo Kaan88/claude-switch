@@ -462,7 +462,8 @@ pub struct Tabs {
     pub list: Vec<Tab>,
     /// The active chat or terminal, or None for Sessions.
     pub active: Option<u64>,
-    /// Worker details opened from the current chat.
+    /// Details opened from a chat or from Agents › Other jobs.
+    pub(crate) other_jobs: Option<crate::view::other_jobs::OtherJobs>,
     pub worker_details: bool,
     next: u64,
     /// Bumped whenever the shown tab changes (switching, opening a focused tab, closing the shown
@@ -488,7 +489,15 @@ impl Tabs {
     }
 
     pub fn workers_shown(&self) -> bool {
-        self.worker_details && self.active.is_some()
+        self.worker_details || self.other_jobs.is_some()
+    }
+
+    pub(crate) fn back_from_workers(&mut self) {
+        if self.worker_details {
+            self.worker_details = false;
+        } else {
+            self.other_jobs = None;
+        }
     }
 
     /// The fixed tabs in strip order.
@@ -575,6 +584,7 @@ impl Tabs {
         if focus {
             self.active = Some(id);
             self.worker_details = false;
+            self.other_jobs = None;
             self.selection_gen += 1;
         }
         id
@@ -616,6 +626,7 @@ impl Tabs {
         if self.active == Some(id) {
             self.active = if i == 0 { None } else { Some(self.list[i - 1].id) };
             self.worker_details = false;
+            self.other_jobs = None;
             self.selection_gen += 1;
         }
         Some(tab)
@@ -628,6 +639,7 @@ impl Tabs {
         if id == SESSIONS {
             self.active = None;
             self.worker_details = false;
+            self.other_jobs = None;
             if self.shown_id() != before {
                 self.selection_gen += 1;
             }
@@ -637,6 +649,7 @@ impl Tabs {
         if there {
             self.active = Some(id);
             self.worker_details = false;
+            self.other_jobs = None;
             if self.shown_id() != before {
                 self.selection_gen += 1;
             }

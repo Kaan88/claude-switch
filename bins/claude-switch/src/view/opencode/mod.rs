@@ -108,6 +108,7 @@ pub enum PaneEvent {
     OpenLink(String),
     /// Show a worker job in Details.
     WorkerJob(String, Option<PathBuf>),
+    OtherJobs,
     DiffComment(crate::opencode_chat::panels::DiffComment),
     Fork {
         prompt: String,
@@ -2602,6 +2603,7 @@ impl OpenCodePane {
             }
             PanelEvent::None => None,
             PanelEvent::Redraw => Some(PaneEvent::Redraw),
+            PanelEvent::OtherJobs => Some(PaneEvent::OtherJobs),
             PanelEvent::WorkerJob(job, dir) => Some(PaneEvent::WorkerJob(job, dir)),
             PanelEvent::DiffComment(location) => Some(PaneEvent::DiffComment(location)),
             PanelEvent::Command(cmd) => {
@@ -4163,6 +4165,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
             PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
             PaneEvent::OpenLink(url) => out.actions.push(HostAction::OpenLink(url)),
+            PaneEvent::OtherJobs => out.actions.push(HostAction::OtherJobs),
             PaneEvent::WorkerJob(job, dir) => out.actions.push(HostAction::ShowWorkerJob(job, dir)),
             PaneEvent::DiffComment(location) => out.actions.push(HostAction::DiffComment(location)),
             PaneEvent::Fork { prompt, draft } => out.actions.push(HostAction::Fork { prompt, draft }),
@@ -4657,6 +4660,10 @@ impl ChatPane for OpenCodePane {
         let redraw = OpenCodePane::tick(self, now);
         let save = self.composer.durable_draft() != before_draft || self.attach() != before_attach;
         InputOutcome { handled: redraw, redraw, save, checkpoint_send: false, actions: self.session_actions(now) }
+    }
+
+    fn agent_workers(&self) -> &[crate::opencode_chat::panels::WorkerRun] {
+        &self.status.panels.workers
     }
 
     fn show_worker_call(&mut self, job: &str) -> bool {

@@ -60,6 +60,7 @@ pub enum HostAction {
     OpenLink(String),
     /// Show a worker job (by id, in this bridge state folder when known) in the worker view.
     ShowWorkerJob(String, Option<PathBuf>),
+    OtherJobs,
     DiffComment(crate::opencode_chat::panels::DiffComment),
     Fork {
         prompt: String,
@@ -273,6 +274,11 @@ pub trait ChatPane {
 
     /// Runs time-based work (caret blink, drag edge-scroll, scrollbar paging) when `deadline` fires.
     fn tick(&mut self, now: Instant) -> InputOutcome;
+
+    /// The worker rows currently reachable from Agents.
+    fn agent_workers(&self) -> &[crate::opencode_chat::panels::WorkerRun] {
+        &[]
+    }
 
     /// Return to the call that launched a job from this chat, if it is still loaded.
     fn show_worker_call(&mut self, _job: &str) -> bool {
@@ -948,6 +954,11 @@ impl AppState {
                 HostAction::OpenLink(url) => {
                     if let Err(e) = open_link(&url) {
                         self.toast(format!("Could not open link: {e}"), now);
+                    }
+                }
+                HostAction::OtherJobs => {
+                    if self.tabs.active == Some(tab_id) {
+                        self.open_other_jobs();
                     }
                 }
                 HostAction::ShowWorkerJob(job, dir) => {

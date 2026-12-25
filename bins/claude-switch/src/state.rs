@@ -204,6 +204,9 @@ pub enum Target {
     /// and the texts for going on after it: in its session, in a fresh one, a full review and a
     /// check of the fixes.
     WorkerBack,
+    OtherJobs,
+    OtherJob(u64),
+    OtherJobsPage(bool),
     WorkerCall,
     WorkerResult,
     WorkerCancel,

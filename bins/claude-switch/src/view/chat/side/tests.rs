@@ -313,23 +313,28 @@ fn task_rows_expand_and_agent_cards_open_without_stale_targets() {
 
     let cards = draw(&mut side, &model, Side::Agents);
     let transcript = hit(&model, Side::Agents, 0, Part::Open);
-    assert_eq!(cards.len(), 1, "the whole card opens the agent's transcript");
+    assert_eq!(cards.len(), 2, "the whole card opens the agent's transcript, then Other jobs");
+    assert_eq!(cards[1].1, Target::OtherJobs);
     assert_eq!(cards[0].1, Target::Chat(Control::Detail(transcript)));
     assert!(cards[0].0.h > super::paint::ROW, "details are visible without expanding");
     assert_eq!(side.action(&model, TAB, Side::Agents, transcript), Some(Action::AgentTranscript("scout".into())));
     model.revision += 1;
     model.replace_agents(vec![Subagent { id: "replacement".into(), ..Default::default() }]);
     assert_eq!(side.action(&model, TAB, Side::Agents, transcript), None);
-    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 1);
+    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 2);
     model.agent = Some("replacement".into());
-    assert!(draw(&mut side, &model, Side::Agents).is_empty(), "the agent being shown does not open itself");
+    assert_eq!(
+        draw(&mut side, &model, Side::Agents).iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+        [Target::OtherJobs],
+        "the agent being shown does not open itself"
+    );
     // A followed session has a new model; revision numbers can repeat. Repaint between
     // the press and release with a different agent at the same position.
     model.agent = None;
     let old = hit(&model, Side::Agents, 0, Part::Open);
     model.generation += 1;
     model.agents[0].id = "other-session".into();
-    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 1);
+    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 2);
     assert_eq!(side.action(&model, TAB, Side::Agents, old), None);
 }
 
@@ -482,7 +487,8 @@ fn mcp_tasks_are_cards_among_the_agents() {
         details.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &DARK, frame)
     };
     let hits = draw(details, model);
-    assert_eq!(hits.len(), 5, "one agent and two hits per MCP card");
+    assert_eq!(hits.len(), 6, "one agent, two hits per MCP card, and Other jobs");
+    assert_eq!(hits[5].1, Target::OtherJobs);
     assert_eq!(hits[0].0.y, 64.0, "the running MCP card starts immediately, without an MCP heading");
     assert!(details.visible_agent_timer);
     for ((_, target), (i, part)) in

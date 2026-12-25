@@ -392,6 +392,16 @@ fn worker_pane() -> OpenCodePane {
 }
 
 #[test]
+fn other_jobs_is_reachable_in_agents_even_when_the_chat_has_no_jobs() {
+    let mut pane = worker_pane();
+    pane.status.panels.workers.clear();
+    pane.panel.side = Some(Side::Agents);
+    render_pane(&mut pane, true);
+    let r = pane.panel.hits.iter().find(|(_, h)| *h == PanelHit::OtherJobs).expect("Other jobs").0;
+    assert_eq!(click_panel(&mut pane, r.cx(), r.cy()), Some(PanelEvent::OtherJobs));
+}
+
+#[test]
 fn worker_jobs_show_in_agents_count_while_running_and_open_details() {
     let mut pane = worker_pane();
     // With nothing else in it, the Agents tab is chosen for them.

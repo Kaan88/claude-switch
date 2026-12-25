@@ -11,6 +11,7 @@ mod links;
 pub(crate) mod look;
 pub(crate) mod model;
 pub mod opencode;
+pub(crate) mod other_jobs;
 mod outputs;
 mod pasted;
 mod pictures;
