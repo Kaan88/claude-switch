@@ -68,7 +68,12 @@ fn same_fetch_host(a: &url::Url, b: &url::Url) -> bool {
     }
 }
 
-fn fetch(url: url::Url) -> Output {
+// Only the transport is shared. Each approved call handles its own URL and redirects.
+fn client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
     crate::runtime::install_crypto();
     let builder = reqwest::Client::builder();
     // Keep the loopback harness local even on machines with a system proxy.
@@ -80,6 +85,12 @@ fn fetch(url: url::Url) -> Output {
         .user_agent(concat!("claude-switch/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
+    // Publish only a successful build so a temporary failure can be retried.
+    Ok(CLIENT.get_or_init(|| client))
+}
+
+fn fetch(url: url::Url) -> Output {
+    let client = client()?;
     crate::runtime::get().block_on(async {
         let mut current = url.clone();
         let mut hops = 0usize;
