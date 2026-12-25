@@ -72,31 +72,58 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
   rest of the open session.
 - **Models:** `GET https://api.openai.com/v1/models` answers `{"models": [{"slug", "display_name",
   "visibility"}]}` with this token, not the usual `data`; only `visibility: "list"` is to be shown.
+  For `service_tiers` see "Fast and Ultrafast".
 - **Storage:** access, refresh and ID tokens stay in the system's credential store (plan decision
   D4), never in `config.json`, logs, URLs or tab rows.
 
-## Fast mode for subagents (not implemented)
+## Fast and Ultrafast
 
-- Codex's [model catalog code](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/openai_models.rs)
-  checks for `priority` in `service_tiers[].id` before sending it. Its
-  [Fast setting](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/config_types.rs)
-  maps to the request field `"service_tier": "priority"`. The
-  [API Fast guide](https://developers.openai.com/api/docs/guides/fast-mode) also accepts `fast`
-  on supported API models.
-- The [Codex pricing table](https://learn.chatgpt.com/docs/pricing#speed-multipliers) lists Fast at
-  2× the Standard rate for included usage on GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol, and
-  2.5× on GPT-6.1 Sol, GPT-6.1 Terra, GPT-6 Astra, GPT-6 Sol and GPT-6 Luna, where available.
-  The table lists 2× for purchased credits and pay-as-you-go on those models.
-- Codex's [built-in ChatGPT provider](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/model-provider-info/src/lib.rs)
-  uses the Codex backend. Switch instead reads the account's public `GET /v1/models` catalog.
-  OpenAI's [sign-in model guide](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
-  describes how that catalog identifies available models, but not how it identifies Fast entitlement
-  for a model. Switch's signed-in fixtures contain no such signal. Neither the Codex catalog nor
-  a general pricing table can tell us which models this account can run fast through Switch.
+Built against a scripted server and a made-up sign-in. **Not tried with a real account:** whether
+OpenAI's list gives Switch the tiers, whether a request is served at the tier it names, and what it
+takes from the plan are all open.
 
-Before offering Fast, verify the account catalog's Fast capability field and confirm that a request
-through this sign-in path is served at that tier and what it charges against the plan. Switch does
-not infer Fast from model names or change any requests.
+**What Codex does** (its source at `f8cc658d`):
+
+- The model list has `service_tiers` for each model, with an `id`, a `name` and a `description`.
+  `additional_speed_tiers` is the older field and marked deprecated
+  ([openai_models.rs](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/openai_models.rs)).
+- A request has the tier's id in the top-level field `service_tier`
+  (`ResponsesApiRequest` in [common.rs](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/codex-api/src/common.rs),
+  filled in by [client.rs](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/core/src/client.rs)).
+  `service_tier_for_request` in openai_models.rs drops a tier the model's list entry does not name, except `flex`.
+- Fast is the id `priority`
+  ([config_types.rs](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/config_types.rs)).
+- Codex 0.180.0's saved list names `priority` (Fast, "increased usage") for its listed models, and
+  `ultrafast` for gpt-6.2-sol too.
+
+**What is not known.** Codex reads its list from its own backend and adds `client_version`
+([models.rs](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/codex-api/src/endpoint/models.rs)).
+Switch reads `https://api.openai.com/v1/models` and sends no client version, so its list may lack
+`service_tiers`. Then no version is offered. OpenAI's
+[sign-in model guide](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+does not mention the field. The
+[Codex pricing table](https://learn.chatgpt.com/docs/pricing#speed-multipliers) lists Fast at 2× to
+2.5× the usual plan usage, depending on the model. Switch shows only the list's own words.
+
+**What Switch does:**
+
+- It offers a version only where the list's `service_tiers` names it, never by a model's name or by
+  `additional_speed_tiers`. `auto`, `default`, `flex` and `standard` are not faster and are left out.
+- A version is named `gpt-6.2-sol-fast` (`priority`) or by the tier's id, `gpt-6.2-sol-ultrafast`. If the
+  list has a model of that very name, the version is written `gpt-6.2-sol (fast)`.
+- The request names the real model and adds `service_tier` with the list's id. Nothing else in it changes.
+- Window, efforts and pictures are the model's own. A version has no cost estimate.
+- The tiers are saved beside the endpoint's models as `speedTiers`. An older Switch ignores them. A chat,
+  a subagent or a history keeps the version as `gpt-6.2-sol?service_tier=priority`, an id no listed model
+  has. An older Switch would send that id as a model name, so choose a model there first.
+- Before each request Switch checks that the list still names the version. If not, nothing is sent, the
+  chat says so, and the picker marks it "not listed". The same goes for Task.
+- Switch never picks a version itself. Defaults and the choices for summaries and reviews are models only.
+  Titles, summaries, reviews and suggested prompts of a fast chat run on its model at the usual speed.
+- Endpoints with a key and the gateway send the id as it stands.
+
+To try it: open the model picker on a signed-in chat and look for the versions, choose one, and
+compare the time and the plan usage with the same prompt on the model itself.
 
 ## Built (A8, A9)
 

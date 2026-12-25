@@ -113,15 +113,9 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
   - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
     `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
-- **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25). Switch sends no
-  service tier today. [Codex's tier field and rates](NATIVE-CHATGPT-SIGNIN.md#fast-mode-for-subagents-not-implemented) are known,
-  but Fast is not verified for the sign-in path Switch uses. To do:
-  - Verify how the signed-in model list identifies Fast access and how the Responses API applies and charges for the tier.
-    Offer it only where the account has it.
-  - The models offered to the Task tool include the fast version, named as such and with what is known of its extra cost. The
-    agent picks it only when the user or an agent file asks for it.
-  - The subagent's card shows that it ran fast, also after a restart and a resume.
-  - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
+- **Try the fast GPT versions with the real ChatGPT sign-in** (owner's account). Built and tested with fakes only. Look whether the
+  picker offers them, whether the answers come faster and what they take from the plan ("Fast and Ultrafast" in
+  `NATIVE-CHATGPT-SIGNIN.md`).
 - Measure one real task in a single chat, with subagents and as a workflow. Low usage is a requirement.
 - **Remote mode: native tabs from the phone. PUT OFF by the owner** (2026-12-24: "it's pretty useless right now ... defer this
   feature"). Start nothing here until he asks. R1, read only, is in main (#201), off by default. #213 with six more fixes stays an
@@ -161,6 +155,11 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- Fast versions of the GPT models, for chats and subagents with the ChatGPT sign-in (owner, 2026-12-25). Offered where the sign-in's
+  list names them, sent as the real model with the list's tier, and shown on the subagent's card, also after a restart. Fakes cover
+  the list, the exact request, the picker, Task, saving, restart, fork, handover, a version that is gone and other endpoints.
+  No request with a real account.
 
 - Gateway models in the native picker show their backend. Floating Claude aliases are hidden unless
   already selected. A fake model list covers the three labels, saved aliases and an unrelated

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- With a ChatGPT sign-in, chats and subagents can use the faster versions its model list names, such as `gpt-6.2-sol-fast`. The picker shows what the list says about speed and usage. Switch never picks one itself. Not yet tried with a real account.
 - The native model picker labels gateway models by backend and hides floating Claude aliases unless already selected. Use **Read models** to refresh a saved list.
 
 - An “always allow” rule removed in another Switch window now stops applying in open native tabs. If native Settings is open, this happens when you close it or save a change.

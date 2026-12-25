@@ -50,6 +50,14 @@ OpenAI's own sign-in in your browser, with no key (see `NATIVE-CHATGPT-SIGNIN.md
 are kept in the credential store and renewed on their own. **Sign out** also ends the sign-in at
 OpenAI.
 
+Where the sign-in's model list names faster versions of a model, the picker, `/model` and Task offer
+them after it, such as `gpt-6.2-sol-fast`, with the list's own words on speed and usage. The request
+names the real model and the list's tier. Switch never picks one itself, and its own requests (titles,
+summaries, reviews) stay at the usual speed. Task sets one only when you or an agent file asks. `/model`
+takes the full name; a part of a name that also fits the model means the model. If the list stops naming
+the version you chose, nothing is sent until you choose another. This has not been tried with a real
+account (see "Fast and Ultrafast" in `NATIVE-CHATGPT-SIGNIN.md`).
+
 Signed-in requests send a stable cache ID and place the system prompt first. The endpoint's
 routing token stays in memory for one turn. If the endpoint refuses the routing additions,
 Switch retries without them. A refusal of the developer role triggers a retry with `instructions`.
