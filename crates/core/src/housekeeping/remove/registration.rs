@@ -2,19 +2,38 @@
 //! its private Git directory. Leave the registration in place so a restore can use it.
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Error, Result};
+use std::io::{self, Error, Read as _, Result};
 use std::path::{Path, PathBuf};
 
-use super::super::{check_path, git, listed_worktrees};
-use crate::util::{dir_id, path_file_id, read_regular_bounded};
+use super::super::{check_path, git_checked, listed_worktrees_checked};
+use crate::util::{dir_id, open_regular_file, path_file_id, read_regular_bounded};
 
-pub(super) fn verify(repo: &Path, path: &Path) -> std::result::Result<String, String> {
-    inspect(repo, path, || Ok(())).map_err(|e| format!("Git could not confirm that this worktree can go ({e})."))
+pub(super) fn verify(repo: &Path, path: &Path, cancelled: &dyn Fn() -> bool) -> std::result::Result<String, String> {
+    inspect(repo, path, || Ok(()), cancelled)
+        .map_err(|e| format!("Git could not confirm that this worktree can go ({e})."))
 }
 
-fn text(path: &Path, limit: usize) -> Result<String> {
+fn proceed(cancelled: &dyn Fn() -> bool) -> Result<()> {
+    super::check_cancelled(cancelled).map_err(Error::other)
+}
+
+fn read_text(path: &Path, limit: usize, cancelled: &dyn Fn() -> bool) -> Result<String> {
+    proceed(cancelled)?;
     check_path(path)?;
-    String::from_utf8(read_regular_bounded(path, limit)?.0).map_err(Error::other)
+    let mut file = open_regular_file(path)?;
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 16384];
+    loop {
+        proceed(cancelled)?;
+        let n = file.read(&mut chunk)?;
+        if n == 0 {
+            return String::from_utf8(bytes).map_err(Error::other);
+        }
+        if bytes.len() + n > limit {
+            return Err(Error::other("Git record exceeds its size limit"));
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+    }
 }
 
 fn absent(path: &Path) -> Result<()> {
@@ -34,7 +53,15 @@ fn same(actual: &Path, expected: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce() -> Result<()>) -> Result<String> {
+pub(super) fn inspect(
+    repo: &Path,
+    path: &Path,
+    after_walk: impl FnOnce() -> Result<()>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    proceed(cancelled)?;
+    let text = |file: &Path, limit| read_text(file, limit, cancelled);
+    let git = |dir: &Path, args: &[&str]| git_checked(dir, args, cancelled);
     let common = repo.join(".git");
     let marker = path.join(".git");
     check_path(&common)?;
@@ -54,7 +81,7 @@ pub(super) fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce() -> Res
         return Err(Error::other("unknown repository layout"));
     }
 
-    let list = listed_worktrees(repo)?;
+    let list = listed_worktrees_checked(repo, cancelled)?;
     let base = list[0].branch.as_deref().ok_or_else(|| Error::other("the main checkout has no branch"))?;
     let mut matching = list.iter().skip(1).filter(|item| item.path == path);
     let tree = matching.next().ok_or_else(|| Error::other("Git no longer lists this worktree"))?;
@@ -88,7 +115,7 @@ pub(super) fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce() -> Res
         for name in [base, branch] {
             absent(&common.join(format!("refs/heads/{name}.lock")))?;
         }
-        history(&admin, head)
+        history(&admin, head, cancelled)
     };
     let commits = private()?;
     // Never use a replacement commit to prove reachability. Remote-tracking branches are
@@ -100,6 +127,7 @@ pub(super) fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce() -> Res
     }
     let ids = commits.iter().map(String::as_str).collect::<Vec<_>>();
     for batch in ids.chunks(128) {
+        proceed(cancelled)?;
         let mut args = vec!["--no-replace-objects", "rev-list", "-1"];
         args.extend_from_slice(batch);
         args.extend(["--not", "--branches", "--tags", "--remotes", "--"]);
@@ -107,8 +135,10 @@ pub(super) fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce() -> Res
             return Err(Error::other("the worktree's reflog still holds local commits"));
         }
     }
+    proceed(cancelled)?;
     after_walk()?;
-    if listed_worktrees(repo)? != list
+    proceed(cancelled)?;
+    if listed_worktrees_checked(repo, cancelled)? != list
         || text(&marker, 65536)? != registration
         || text(&backlink, 65536)? != back
         || text(&admin.join("commondir"), 128)?.trim_end() != "../.."
@@ -122,6 +152,7 @@ pub(super) fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce() -> Res
         .map(|id| id.map(|i| i.key()).ok_or_else(unknown))
         .into_iter()
         .collect::<Result<Vec<_>>>()?;
+    proceed(cancelled)?;
     Ok(format!("{identity:?} {admin:?} {base:?} {branch:?} {head}"))
 }
 
@@ -131,10 +162,13 @@ fn object(value: &str, n: usize) -> bool {
 
 // Recognise only the plain files layout we know. This keeps interrupted rebases, bisects,
 // merges, private refs, locks and future Git operations without guessing their names.
-fn history(admin: &Path, head: &str) -> Result<BTreeSet<String>> {
+fn history(admin: &Path, head: &str, cancelled: &dyn Fn() -> bool) -> Result<BTreeSet<String>> {
+    proceed(cancelled)?;
+    let text = |file: &Path, limit| read_text(file, limit, cancelled);
     let mut ids = BTreeSet::new();
     let bad = || Error::other("an unfinished operation or unknown file in the worktree's Git directory");
     for item in fs::read_dir(admin)? {
+        proceed(cancelled)?;
         let item = item?;
         let path = item.path();
         check_path(&path)?;
@@ -151,6 +185,7 @@ fn history(admin: &Path, head: &str) -> Result<BTreeSet<String>> {
             Some("refs") if fs::read_dir(&path)?.next().is_none() => {}
             Some("logs") => {
                 for log in fs::read_dir(path)? {
+                    proceed(cancelled)?;
                     if log?.file_name() != "HEAD" {
                         return Err(bad());
                     }
@@ -167,6 +202,7 @@ fn history(admin: &Path, head: &str) -> Result<BTreeSet<String>> {
         return Err(invalid());
     }
     for line in log.lines() {
+        proceed(cancelled)?;
         let mut fields = line.splitn(3, ' ');
         let old = fields.next().ok_or_else(invalid)?;
         let new = fields.next().ok_or_else(invalid)?;
@@ -203,21 +239,21 @@ mod tests {
         let Some(main) = repo(&t.0) else { return };
         let tree = main.with_file_name("tree");
         run(&main, &["worktree", "add", "-qb", "topic", tree.to_str().unwrap()]);
-        assert!(verify(&main, &tree).is_err());
+        assert!(verify(&main, &tree, &|| false).is_err());
         run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
-        let first = verify(&main, &tree).unwrap();
+        let first = verify(&main, &tree, &|| false).unwrap();
         run(&tree, &["branch", "-m", "renamed"]);
-        assert_ne!(first, verify(&main, &tree).unwrap());
+        assert_ne!(first, verify(&main, &tree, &|| false).unwrap());
         run(&main, &["worktree", "lock", tree.to_str().unwrap()]);
-        assert!(verify(&main, &tree).is_err());
+        assert!(verify(&main, &tree, &|| false).is_err());
         run(&main, &["worktree", "unlock", tree.to_str().unwrap()]);
         let admin = main.join(".git/worktrees/tree");
         put(&admin.join("rebase-merge/head-name"), "refs/heads/renamed\n");
-        assert!(verify(&main, &tree).is_err());
+        assert!(verify(&main, &tree, &|| false).is_err());
         fs::remove_dir_all(admin.join("rebase-merge")).unwrap();
-        assert!(verify(&main, &tree).is_ok());
+        assert!(verify(&main, &tree, &|| false).is_ok());
         put(&admin.join("gitdir"), &format!("{}\n", main.join(".git").display()));
-        assert!(verify(&main, &tree).is_err());
+        assert!(verify(&main, &tree, &|| false).is_err());
     }
 
     #[test]
@@ -228,14 +264,14 @@ mod tests {
         run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         run(&main, &["worktree", "add", "-qb", "topic", tree.to_str().unwrap()]);
         let marker = main.join(".git/worktrees/tree/MERGE_RR");
-        let clean = verify(&main, &tree).unwrap();
+        let clean = verify(&main, &tree, &|| false).unwrap();
         put(&marker, "");
-        assert_eq!(verify(&main, &tree).unwrap(), clean);
+        assert_eq!(verify(&main, &tree, &|| false).unwrap(), clean);
         put(&marker, "pending");
-        assert!(verify(&main, &tree).is_err());
+        assert!(verify(&main, &tree, &|| false).is_err());
         fs::remove_file(&marker).unwrap();
         fs::create_dir(&marker).unwrap();
-        assert!(verify(&main, &tree).is_err());
+        assert!(verify(&main, &tree, &|| false).is_err());
         fs::remove_dir(&marker).unwrap();
         let empty = main.join("empty");
         put(&empty, "");
@@ -246,7 +282,28 @@ mod tests {
             assert!(matches!(e.raw_os_error(), Some(1314)), "{e}");
             return;
         }
-        assert!(verify(&main, &tree).is_err());
+        assert!(verify(&main, &tree, &|| false).is_err());
+    }
+
+    #[test]
+    fn cancellation_after_the_history_walk_prevents_a_successful_check() {
+        let t = TempDir::new("hk-cancel-registration");
+        let Some(main) = repo(&t.0) else { return };
+        let tree = main.with_file_name("tree");
+        run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&main, &["worktree", "add", "-qb", "topic", tree.to_str().unwrap()]);
+        let stop = std::cell::Cell::new(false);
+        let result = inspect(
+            &main,
+            &tree,
+            || {
+                stop.set(true);
+                Ok(())
+            },
+            &|| stop.get(),
+        );
+        assert!(stop.get());
+        assert!(result.is_err());
     }
 
     #[test]
@@ -256,13 +313,18 @@ mod tests {
         let tree = main.with_file_name("tree");
         run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
         run(&main, &["worktree", "add", "-qb", "topic", tree.to_str().unwrap()]);
-        verify(&main, &tree).unwrap();
-        let changed = inspect(&main, &tree, || {
-            run(&tree, &["checkout", "-q", "--detach"]);
-            run(&tree, &["commit", "-q", "--allow-empty", "-m", "private"]);
-            run(&tree, &["checkout", "-q", "topic"]);
-            Ok(())
-        });
+        verify(&main, &tree, &|| false).unwrap();
+        let changed = inspect(
+            &main,
+            &tree,
+            || {
+                run(&tree, &["checkout", "-q", "--detach"]);
+                run(&tree, &["commit", "-q", "--allow-empty", "-m", "private"]);
+                run(&tree, &["checkout", "-q", "topic"]);
+                Ok(())
+            },
+            &|| false,
+        );
         assert!(changed.unwrap_err().to_string().contains("during the history check"));
     }
 
@@ -277,11 +339,11 @@ mod tests {
         run(&tree, &["commit", "-q", "--allow-empty", "-m", "private"]);
         let private = run(&tree, &["rev-parse", "HEAD"]);
         run(&tree, &["checkout", "-q", "topic"]);
-        assert!(verify(&main, &tree).unwrap_err().contains("reflog"));
+        assert!(verify(&main, &tree, &|| false).unwrap_err().contains("reflog"));
         run(&main, &["branch", "saved", private.trim()]);
-        verify(&main, &tree).unwrap();
+        verify(&main, &tree, &|| false).unwrap();
         run(&tree, &["commit", "-q", "--allow-empty", "-m", "not merged"]);
         run(&main, &["update-ref", "refs/remotes/origin/topic", "topic"]);
-        assert!(verify(&main, &tree).is_err());
+        assert!(verify(&main, &tree, &|| false).is_err());
     }
 }
