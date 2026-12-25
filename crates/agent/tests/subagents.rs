@@ -1941,3 +1941,66 @@ fn stop_ends_a_subagents_wait() {
     until(&s, &wake, "stopped", |_, s| !s.is_running());
     s.close();
 }
+
+#[test]
+fn subagent_limit_survives_immediate_close_and_model_change() {
+    let model = FakeModel::start(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let (chat, _) = open_saved(&model, dir.path());
+    chat.set_subagent_limit(2);
+    chat.set_subagent_limit(10);
+    chat.close();
+    drop(chat);
+    let (chat, _) = open_saved(&model, dir.path());
+    assert_eq!(chat.subagent_limit(), 10);
+    assert_eq!(chat.set_subagent_limit(99), 16);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "opus");
+    config.cwd = dir.path().to_path_buf();
+    let switched = chat.reopen_file(config, Arc::new(|| {}), None).unwrap();
+    assert_eq!(switched.subagent_limit(), 16);
+}
+
+#[test]
+fn subagent_limit_uses_the_setting_only_for_new_chats() {
+    let model = FakeModel::start(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str, limit: usize| {
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.path().to_path_buf();
+        config.subagent_limit = limit;
+        Session::open_file(name, config, &dir.path().join(format!("{name}.jsonl")), Arc::new(|| {})).unwrap()
+    };
+    assert_eq!(open("new", 12).subagent_limit(), 12);
+    assert_eq!(open("new", 3).subagent_limit(), 12);
+    // The original default needs no new record. An existing chat without one keeps four.
+    assert_eq!(open("old", 4).subagent_limit(), 4);
+    assert_eq!(open("old", 3).subagent_limit(), 4);
+}
+
+#[test]
+fn subagent_limit_warns_on_failed_write_and_retries_on_close() {
+    let model = FakeModel::start(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let (chat, wake) = open_saved(&model, dir.path());
+    chat.fail_history_on(Some("native-subagent-limit"));
+    chat.set_subagent_limit(10);
+    until(&chat, &wake, "failed limit save", |_, s| s.children_unsaved());
+    chat.fail_history_on(None);
+    drop(chat);
+    let (chat, _) = open_saved(&model, dir.path());
+    assert_eq!(chat.subagent_limit(), 10);
+}
+
+#[test]
+fn subagent_limit_reload_on_writer_takeover() {
+    let model = FakeModel::start(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, _) = open_saved(&model, dir.path());
+    let (reader, _) = open_saved(&model, dir.path());
+    assert!(reader.is_read_only());
+    assert_eq!(reader.set_subagent_limit(14), 4);
+    owner.set_subagent_limit(7);
+    drop(owner);
+    reader.prepare_action().unwrap();
+    assert_eq!(reader.subagent_limit(), 7);
+}
