@@ -1352,11 +1352,10 @@ fn b11_desktop_handover_pending_is_not_failure_and_settles_on_completion() {
     let Some(crate::dialogs::Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!() };
     dialog.enter_preview_for_test("## Goal\n\nPaste into Desktop.".into());
     dialog.saved = Some(saved.clone());
-    st.dialog = Some(crate::dialogs::Dialog::Compact(dialog));
 
     // Simulate a pending Windows Desktop handover job that succeeds.
-    st.desktop_handover =
-        Some(crate::actions::DesktopHandoverPending { saved: Some(saved.clone()), delete_original: true });
+    dialog.hand_to_desktop(&mut st, "Main");
+    st.dialog = Some(crate::dialogs::Dialog::Compact(dialog));
     st.desktop_job = Some(
         mdshared_app::job::Job::start(st.wake_fn(), |_, _| {
             Ok("Opened Claude Desktop as Main — handover copied to clipboard; paste it into a new chat.".into())
@@ -1385,9 +1384,8 @@ fn b11_desktop_handover_pending_is_not_failure_and_settles_on_completion() {
     let Some(crate::dialogs::Dialog::Compact(mut dialog2)) = st.dialog.take() else { panic!() };
     dialog2.enter_preview_for_test("## Goal\n\nRetry after Desktop fail.".into());
     dialog2.saved = Some(saved2.clone());
+    dialog2.hand_to_desktop(&mut st, "Main");
     st.dialog = Some(crate::dialogs::Dialog::Compact(dialog2));
-    st.desktop_handover =
-        Some(crate::actions::DesktopHandoverPending { saved: Some(saved2.clone()), delete_original: false });
     st.desktop_job = Some(
         mdshared_app::job::Job::start(st.wake_fn(), |_, _| Err("Claude Desktop failed to launch.".into())).unwrap(),
     );

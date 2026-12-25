@@ -238,7 +238,8 @@ impl AppState {
         let Some(i) = self.compact.jobs.list.iter().position(|j| j.state == State::Finished) else {
             return self.open_next_import();
         };
-        let job = self.compact.jobs.list.remove(i);
+        let mut job = self.compact.jobs.list.remove(i);
+        job.dialog.back_to_review();
         self.show_review(job.dialog, Some(now));
         true
     }
@@ -287,14 +288,13 @@ impl AppState {
             self.toast(format!("A handover of “{title}” is being written. It opens when it is ready."), now);
             return true;
         }
-        let job = self.compact.jobs.list.remove(i);
-        if let State::Failed(reason) = &job.state {
-            let mut dialog = job.dialog;
-            dialog.failed(reason.clone());
-            self.show_review(dialog, None);
+        let mut job = self.compact.jobs.list.remove(i);
+        if let State::Failed(reason) = job.state {
+            job.dialog.failed(reason);
         } else {
-            self.show_review(job.dialog, None);
+            job.dialog.back_to_review();
         }
+        self.show_review(job.dialog, None);
         true
     }
 
@@ -310,7 +310,8 @@ impl AppState {
         let Some(i) = self.compact.jobs.list.iter().position(|j| j.id == id) else { return };
         match act {
             Act::Review if self.dialog.is_none() => {
-                let job = self.compact.jobs.list.remove(i);
+                let mut job = self.compact.jobs.list.remove(i);
+                job.dialog.back_to_review();
                 self.show_review(job.dialog, None);
             }
             Act::Cancel | Act::Dismiss => {
@@ -318,10 +319,15 @@ impl AppState {
                 if let Some(work) = job.dialog.take_work() {
                     self.compact.retire(work);
                 }
-                // A written one dismissed unopened: its copy saved on arrival is deleted.
-                job.dialog.discard_arrival(self);
+                // Only the new summary is given up: the review it was to replace waits again.
+                let earlier = matches!(job.state, State::Writing | State::Failed(_)) && job.dialog.parkable();
+                if !earlier {
+                    // A written one dismissed unopened: its copy saved on arrival is deleted.
+                    job.dialog.discard_arrival(self);
+                }
                 if act == Act::Cancel {
-                    let text = format!("Handover of “{}” canceled.", job.title());
+                    let kept = if earlier { " The earlier one is kept." } else { "" };
+                    let text = format!("Handover of “{}” canceled.{kept}", job.title());
                     self.stopped_attempt(
                         job.session_id(),
                         crate::handover_progress::Phase::Summary,
@@ -329,6 +335,11 @@ impl AppState {
                         &text,
                     );
                     self.toast(text, now);
+                }
+                if earlier {
+                    job.dialog.back_to_review();
+                    job.state = State::Ready;
+                    self.compact.jobs.list.insert(i, job);
                 }
             }
             Act::Retry | Act::WithClaude => {

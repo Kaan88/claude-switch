@@ -212,6 +212,51 @@ impl Compact {
         }
     }
 
+    /// The opening of Claude Desktop with what `handed` holds has ended. True while the review
+    /// stays: it failed, the text or the name changed since, or another launch, save or summary of
+    /// this review runs, which goes on. Edits get a file of their own, marked unopened: the one
+    /// Desktop took is settled.
+    fn settle_desktop(&mut self, st: &AppState, result: Result<(), &str>) -> bool {
+        let Some((text, name)) = self.handed.take() else { return true };
+        let edited = self.preview.text() != text || self.new_name.text() != name;
+        let launching = matches!(self.review_write, Some((Some(_), _)));
+        // A launch being saved keeps the review locked and says so itself.
+        self.review_busy = launching;
+        let busy = launching || self.generating;
+        if let Err(why) = result {
+            if !busy {
+                self.error(why.to_owned());
+            }
+            return true;
+        }
+        if !edited && !busy && self.review_write.is_none() && self.phase == Phase::Preview {
+            self.acted = true;
+            self.opened(st);
+            return false;
+        }
+        if edited {
+            if !busy {
+                self.message = Some(("Desktop opened with the earlier text, not your edits.".into(), false));
+            }
+            self.keep_edits(st);
+        }
+        true
+    }
+
+    /// Saves the text as a new handover not opened yet. A save still running does that already.
+    fn keep_edits(&mut self, st: &AppState) {
+        let Source::Real(roots) = &st.source else { return };
+        if self.review_write.is_some() {
+            return;
+        }
+        (self.saved, self.arrived) = (None, None);
+        let (roots, id, text) = (roots.clone(), self.session.id.clone(), self.preview.text().to_owned());
+        let ticket =
+            crate::save_queue::submit(st.wake_fn(), move || compact_open::keep_unopened(&roots, &id, &text, None));
+        self.review_write = Some((None, ticket));
+        self.take_kept_write();
+    }
+
     /// The file of a save that outlived its launch. True when it ended.
     pub(super) fn take_kept_write(&mut self) -> bool {
         use crate::save_queue::Poll;
@@ -280,34 +325,24 @@ impl Compact {
 }
 
 impl AppState {
-    /// Claude Desktop took the handover saved as `saved`, or did not: its review, open or waiting
-    /// in the strip, closes for good or says why.
-    pub(crate) fn settle_desktop_review(&mut self, saved: Option<&std::path::Path>, result: Result<(), &str>) {
-        let open = matches!(&self.dialog, Some(Dialog::Compact(d)) if d.saved.as_deref() == saved);
-        let parked = saved
-            .is_some()
-            .then(|| self.compact.jobs.list.iter().position(|job| job.dialog.saved.as_deref() == saved))
-            .flatten();
-        match result {
-            Ok(()) => {
-                let dialog = if open {
-                    let Some(Dialog::Compact(dialog)) = self.dialog.take() else { unreachable!() };
-                    Some(dialog)
-                } else {
-                    parked.map(|i| self.compact.jobs.list.remove(i).dialog)
-                };
-                if let Some(mut dialog) = dialog {
-                    dialog.settle_desktop_opened(self);
-                }
+    /// Claude Desktop took the handover, or did not: its review, open or waiting in the strip,
+    /// closes for good, stays when there is more in it by now, or says why.
+    pub(crate) fn settle_desktop_review(&mut self, result: Result<(), &str>) {
+        if let Some(Dialog::Compact(mut dialog)) =
+            self.dialog.take_if(|d| matches!(d, Dialog::Compact(c) if c.handed.is_some()))
+        {
+            if dialog.settle_desktop(self, result) {
+                self.dialog = Some(Dialog::Compact(dialog));
             }
-            Err(why) => {
-                if let Some(Dialog::Compact(dialog)) = &mut self.dialog
-                    && open
-                {
-                    dialog.set_desktop_error(why.to_owned());
-                } else if let Some(i) = parked {
-                    self.compact.jobs.list[i].dialog.set_desktop_error(why.to_owned());
-                }
+        } else if let Some(i) = self.compact.jobs.list.iter().position(|job| job.dialog.handed.is_some()) {
+            let mut job = self.compact.jobs.list.remove(i);
+            if job.dialog.settle_desktop(self, result) {
+                self.compact.jobs.list.insert(i, job);
+            }
+        } else {
+            // It went on to Codex, whose opening decides about it.
+            for review in self.codex_openings.iter_mut().filter_map(|o| o.review.as_mut()) {
+                review.handed = None;
             }
         }
     }

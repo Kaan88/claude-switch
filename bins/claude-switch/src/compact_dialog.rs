@@ -64,7 +64,7 @@ pub(crate) fn writer_label(model: &str) -> std::borrow::Cow<'_, str> {
 const ACCOUNT: u32 = 11;
 const REFRESH: u32 = 12;
 pub(crate) const EDITOR: u32 = 13;
-const BACK: u32 = 14;
+pub(crate) const BACK: u32 = 14;
 pub(crate) const COPY: u32 = 15;
 pub(crate) const SAVE: u32 = 16;
 const PREV: u32 = 17;
@@ -257,6 +257,9 @@ pub struct Compact {
     native_target: usize,
     review_busy: bool,
     review_write: Option<ReviewWrite>,
+    /// The text and the name Claude Desktop is being opened with, until that ended. The review may
+    /// be left, reopened and edited meanwhile ([`AppState::settle_desktop_review`]).
+    handed: Option<(String, String)>,
     prepared: Option<PathBuf>,
     pub(crate) saved: Option<PathBuf>,
     /// The copy saved the moment the model's handover arrived, while it is not yet opened: a
@@ -705,6 +708,7 @@ impl Compact {
             native_target: 0,
             review_busy: false,
             review_write: None,
+            handed: None,
             prepared: None,
             saved: None,
             arrived: None,
@@ -929,6 +933,7 @@ impl Compact {
                 self.has_review = true;
                 self.phase = Phase::Preview;
                 self.saved = None;
+                self.review_focus = None;
                 self.keep_on_arrival(st);
             }
             Ok(Update::Agents(slug, agents)) if self.accounts.get(self.account).is_some_and(|a| a.0 == slug) => {
@@ -1347,31 +1352,27 @@ impl Compact {
                 Ok(true)
             }
             Ok(crate::actions::LaunchOutcome::PendingDesktop) => {
-                self.review_busy = true;
-                st.desktop_handover = Some(crate::actions::DesktopHandoverPending {
-                    saved: self.saved.clone(),
-                    delete_original: self.delete_original,
-                });
-                self.message = Some((
-                    format!(
-                        "Opening Claude Desktop as {account_name}… Handover copied to clipboard; paste it into a new chat."
-                    ),
-                    false,
-                ));
+                self.hand_to_desktop(st, &account_name);
                 Ok(false)
             }
             Err(()) => Err("Could not open Claude Desktop.".to_owned()),
         }
     }
 
-    pub(crate) fn settle_desktop_opened(&mut self, st: &mut AppState) {
-        self.acted = true;
-        self.opened(st);
-    }
-
-    pub(crate) fn set_desktop_error(&mut self, error: String) {
-        self.review_busy = false;
-        self.error(error);
+    /// The window waits for `AppState::desktop_job` to open Claude Desktop with this text.
+    pub(crate) fn hand_to_desktop(&mut self, st: &mut AppState, account_name: &str) {
+        self.review_busy = true;
+        self.handed = Some((self.preview.text().to_owned(), self.new_name.text().to_owned()));
+        st.desktop_handover = Some(crate::actions::DesktopHandoverPending {
+            saved: self.saved.clone(),
+            delete_original: self.delete_original,
+        });
+        self.message = Some((
+            format!(
+                "Opening Claude Desktop as {account_name}… Handover copied to clipboard; paste it into a new chat."
+            ),
+            false,
+        ));
     }
 
     /// The handover's file, saved marked unopened before it goes to Codex or ChatGPT so a
@@ -1564,6 +1565,7 @@ impl Compact {
             NAME_FIELD if self.name_editable() => self.focus_name(),
             EDITOR if self.name_editable() => self.focus_review(EDITOR),
             EDITOR if self.phase == Phase::Setup && !self.compact_in_place => {
+                self.review_focus = None;
                 let px = self.edit_area.x;
                 let py = self.edit_area.y;
                 let col = ((x - px) / self.cell_width).round().max(0.0) as usize;
@@ -1622,13 +1624,46 @@ impl Compact {
             }
         } else if self.phase == Phase::Preview {
             return self.review_key(k, mods, text);
-        } else if *k == KeyName::Enter && mods.ctrl && self.phase == Phase::Setup {
-            if self.compact_in_place {
-                return Some(OK);
+        } else if self.phase == Phase::Setup {
+            return self.setup_key(k, mods, text);
+        }
+        None
+    }
+
+    /// Ctrl+Enter hands over. With a written review behind this step that would replace it, so
+    /// there Tab goes from the focus box to Return to review and Hand over, and Enter presses them.
+    fn setup_key(&mut self, k: &KeyName, mods: Mods, text: Option<&str>) -> Option<u32> {
+        let idle = self.compact_in_place || self.job.is_none();
+        // As the button: nothing while it is disabled (`make_blocked`).
+        let can_write = self.compact_in_place || idle && self.make_blocked().is_none();
+        let submit = *k == KeyName::Enter && mods.ctrl;
+        if self.has_review && idle {
+            if *k == KeyName::Tab && !mods.ctrl {
+                let stops = &[EDITOR, RESUME_REVIEW, OK][usize::from(self.compact_in_place)..];
+                let last = stops.len() - 1;
+                let at = stops.iter().position(|&id| id == self.review_focus.unwrap_or(EDITOR));
+                let next = match (at, mods.shift) {
+                    (Some(i), false) => (i + 1) % stops.len(),
+                    (Some(i), true) => (i + last) % stops.len(),
+                    (None, false) => 0,
+                    (None, true) => last,
+                };
+                self.review_focus = Some(stops[next]).filter(|&id| id != EDITOR);
+                return None;
             }
-            // As the button: nothing while it is disabled (`make_blocked`).
-            return (self.make_blocked().is_none() && self.job.is_none()).then_some(OK);
-        } else if self.phase == Phase::Setup && !self.compact_in_place && self.job.is_none() {
+            if let Some(id) = self.review_focus {
+                let pressed = matches!(k, KeyName::Enter | KeyName::Space) && (id != OK || can_write);
+                return pressed.then_some(id);
+            }
+            if submit {
+                self.message = Some(("Press Tab to pick Return to review or Hand over.".into(), false));
+                return None;
+            }
+        }
+        if submit {
+            return can_write.then_some(OK);
+        }
+        if idle && !self.compact_in_place {
             self.focus.key(k, mods, text);
         }
         None
@@ -1642,7 +1677,11 @@ impl Compact {
             self.new_name.insert(text);
         } else if self.summary_focused() {
             self.preview.insert(text);
-        } else if self.phase == Phase::Setup && !self.compact_in_place && self.job.is_none() {
+        } else if self.phase == Phase::Setup
+            && !self.compact_in_place
+            && self.job.is_none()
+            && self.review_focus.is_none()
+        {
             self.focus.insert(text);
         }
     }
@@ -1880,6 +1919,14 @@ impl Compact {
     #[cfg(test)]
     pub(crate) fn editor_focused(&self) -> bool {
         !self.unfocused
+    }
+
+    /// The written review, when there is one, instead of the step it was left from.
+    pub(crate) fn back_to_review(&mut self) {
+        if self.has_review && self.phase != Phase::Preview {
+            self.phase = Phase::Preview;
+            self.message = None;
+        }
     }
 
     /// A failed background handover shown again: the setup step with the reason.

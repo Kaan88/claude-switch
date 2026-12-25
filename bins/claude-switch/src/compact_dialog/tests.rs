@@ -1031,19 +1031,192 @@ fn saved_review(scratch: &std::path::Path) -> (AppState, claude_switch_core::Roo
     (st, roots, saved)
 }
 
+/// The open review as it is while Claude Desktop opens; what is sent ends the job.
+fn opening_desktop(st: &mut AppState) -> mpsc::Sender<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("the review") };
+    dialog.hand_to_desktop(st, "Main");
+    st.dialog = Some(Dialog::Compact(dialog));
+    st.desktop_job = Some(Job::start(|| {}, move |_, _| rx.recv().unwrap()).unwrap());
+    tx
+}
+
+fn end_desktop(st: &mut AppState, tx: &mpsc::Sender<Result<String, String>>, opens: bool) {
+    tx.send(if opens { Ok("Opened.".into()) } else { Err("Desktop did not open.".into()) }).unwrap();
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while !st.take_desktop_job(Instant::now()) {
+        assert!(Instant::now() < end, "the Desktop job did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Leaves the opening review with Escape and opens it again from the strip.
+fn leave_and_reopen(st: &mut AppState) {
+    let now = Instant::now();
+    dialogs::key(st, now, &KeyName::Escape, Mods::default(), None);
+    let id = st.compact.jobs.list[0].id;
+    st.handover_act(id, crate::handover_jobs::Act::Review, now);
+}
+
+fn compact_mut(st: &mut AppState) -> &mut Compact {
+    let Some(Dialog::Compact(dialog)) = &mut st.dialog else { panic!("the review is not open") };
+    dialog
+}
+
+/// Finding: what was edited after Claude Desktop took the text went when Desktop had opened.
+#[test]
+fn edits_made_while_claude_desktop_opens_outlive_the_opening() {
+    for (parked, opens, rename) in [
+        (false, true, false),
+        (true, true, false),
+        (false, true, true),
+        (true, true, true),
+        (false, false, false),
+        (true, false, false),
+    ] {
+        let case = format!("parked {parked}, opens {opens}, rename {rename}");
+        let scratch = crate::testing::Scratch::created("cs-desktop-review-edited");
+        let (mut st, roots, saved) = saved_review(&scratch);
+        let tx = opening_desktop(&mut st);
+        leave_and_reopen(&mut st);
+        if rename {
+            compact_mut(&mut st).new_name.set_text("Edited name");
+        } else {
+            compact_mut(&mut st).edit_for_test(" Edited.");
+        }
+        if parked {
+            dialogs::key(&mut st, Instant::now(), &KeyName::Escape, Mods::default(), None);
+        }
+        end_desktop(&mut st, &tx, opens);
+        let dialog = match (&st.dialog, st.compact.jobs.list.first()) {
+            (Some(Dialog::Compact(dialog)), None) if !parked => dialog,
+            (None, Some(job)) if parked => &job.dialog,
+            _ => panic!("{case}: the edited review is gone"),
+        };
+        assert!(if rename {
+            dialog.new_name.text() == "Edited name"
+        } else {
+            dialog.preview_text().ends_with("Edited.")
+        });
+        let session = dialog.session.id.clone();
+        if opens {
+            let notice = dialog.notice_text().unwrap_or_default();
+            assert!(notice.contains("earlier text"), "{case}: {notice:?}");
+            let kept = dialog.saved.clone().expect("the edits are saved");
+            assert_ne!(kept, saved, "{case}: a revision of its own");
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), dialog.preview_text());
+            assert_eq!(compact::unopened(&roots).unwrap(), [(session, kept)], "{case}: offered after a crash");
+        } else {
+            assert_eq!(dialog.error_message(), Some("Desktop did not open."), "{case}");
+            assert_eq!(compact::unopened(&roots).unwrap(), [(session, saved)], "{case}");
+        }
+    }
+}
+
+/// The same cause: a new summary being written from the reopened review.
+#[test]
+fn a_new_summary_being_written_outlives_the_opening_of_claude_desktop() {
+    use crate::handover_jobs::State;
+    let scratch = crate::testing::Scratch::created("cs-desktop-review-rewritten");
+    let (mut st, ..) = saved_review(&scratch);
+    let tx = opening_desktop(&mut st);
+    leave_and_reopen(&mut st);
+    dialogs::click(&mut st, Instant::now(), BACK, 0.0);
+    let (write, gate) = mpsc::channel();
+    compact_mut(&mut st).start_test_generation(|| {}, gate);
+    dialogs::click(&mut st, Instant::now(), OK, 0.0);
+    assert_eq!(st.compact.jobs.list[0].state, State::Writing);
+    end_desktop(&mut st, &tx, true);
+    assert_eq!(st.compact.jobs.list.len(), 1, "the writer was dropped with its paid summary");
+    write.send(Ok("## Goal\n\nWritten again.".into())).unwrap();
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while !st.take_background_handovers() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(st.compact.jobs.list[0].state, State::Finished);
+    assert!(st.compact.jobs.list[0].dialog.preview_text().ends_with("Written again."));
+}
+
+/// The same cause: another Continue, whose text is still being saved.
+#[test]
+fn another_continue_being_saved_outlives_the_opening_of_claude_desktop() {
+    use crate::save_queue;
+    for opens in [true, false] {
+        let scratch = crate::testing::Scratch::created("cs-desktop-review-again");
+        let (mut st, ..) = saved_review(&scratch);
+        let tx = opening_desktop(&mut st);
+        leave_and_reopen(&mut st);
+        compact_mut(&mut st).edit_for_test(" Edited.");
+        save_queue::set_threaded(true);
+        let (release, wait) = mpsc::channel::<()>();
+        let _slow = save_queue::submit(|| {}, move || wait.recv());
+        dialogs::click(&mut st, Instant::now(), OK, 0.0);
+        end_desktop(&mut st, &tx, opens);
+        release.send(()).unwrap();
+        save_queue::flush();
+        save_queue::set_threaded(false);
+        let dialog = compact(&st);
+        assert!(dialog.review_busy, "opens {opens}: its text can change under the launch being saved");
+        assert!(matches!(dialog.review_write, Some((Some(OK), _))), "opens {opens}: the launch goes on");
+    }
+}
+
+#[test]
+fn the_keyboard_reaches_return_to_review_and_ctrl_enter_never_writes_over_a_review() {
+    let mut st = app();
+    let now = Instant::now();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("Summary.".into())));
+    dialog.edit_for_test(" Edited.");
+    st.dialog = Some(Dialog::Compact(Box::new(dialog)));
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    dialogs::click(&mut st, now, BACK, 0.0);
+    dialogs::key(&mut st, now, &KeyName::Enter, ctrl, None);
+    assert_eq!(compact(&st).preview_text(), "Summary. Edited.", "a new summary went over the edited one");
+    assert!(!compact(&st).is_review() && compact(&st).notice_text().is_some_and(|t| t.contains("Tab")));
+
+    let focus = compact(&st).focus.text.clone();
+    dialogs::key(&mut st, now, &KeyName::Tab, Mods::default(), None);
+    dialogs::text_input(&mut st, "x");
+    assert_eq!(compact(&st).focus.text, focus, "typing on a button edits nothing");
+    dialogs::key(&mut st, now, &KeyName::Enter, Mods::default(), None);
+    assert!(compact(&st).is_review(), "Tab, Enter returns to the review");
+    assert_eq!(compact(&st).preview_text(), "Summary. Edited.");
+
+    // The focused button shows its ring, and the line that names the keys fits.
+    for (theme, pal) in [("light", mdshared_ui::theme::LIGHT), ("dark", mdshared_ui::theme::DARK)] {
+        for (width, w, h) in [("normal", 680.0, 607.0), ("narrow", 368.0, 480.0)] {
+            dialogs::click(&mut st, now, BACK, 0.0);
+            dialogs::key(&mut st, now, &KeyName::Enter, ctrl, None);
+            dialogs::key(&mut st, now, &KeyName::Tab, Mods::default(), None);
+            let shot = format!("handover-setup-{theme}-{width}");
+            let hits = paint_review(compact_mut(&mut st), w, h, 1.0, Some(&shot), pal);
+            let hit = |id| hits.iter().find(|(_, t)| *t == Target::Dialog(id)).unwrap().0;
+            let card = 16.0 + mdshared_ui::overlay::DIALOG_PAD;
+            assert!(hit(RESUME_REVIEW).x >= card && hit(OK).right() <= w - card, "{width}: a button is cut off");
+            assert!(hit(REFRESH).x >= card && hit(REFRESH).right() <= w - card, "{width}");
+            dialogs::key(&mut st, now, &KeyName::Space, Mods::default(), None);
+            let dialog = compact_mut(&mut st);
+            dialog.message = Some(("Desktop opened with the earlier text, not your edits.".into(), false));
+            paint_review(dialog, w, h, 1.0, Some(&format!("review-handover-{theme}-{width}-desktop")), pal);
+        }
+    }
+    // Hand over is the next stop: only there does the keyboard write a new one.
+    dialogs::click(&mut st, now, BACK, 0.0);
+    dialogs::key(&mut st, now, &KeyName::Tab, Mods::default(), None);
+    dialogs::key(&mut st, now, &KeyName::Tab, Mods::default(), None);
+    dialogs::key(&mut st, now, &KeyName::Enter, Mods::default(), None);
+    assert!(compact(&st).is_review() && !compact(&st).preview_text().contains("Edited."));
+}
+
 #[test]
 fn a_review_left_while_claude_desktop_opens_waits_in_the_strip_and_settles_with_the_job() {
     for (escape, opens) in [(true, true), (false, false)] {
         let scratch = crate::testing::Scratch::created("cs-desktop-review-left");
-        let (mut st, roots, saved) = saved_review(&scratch);
+        let (mut st, roots, _) = saved_review(&scratch);
         let now = Instant::now();
-        let (tx, rx) = mpsc::channel::<Result<String, String>>();
-        st.desktop_handover =
-            Some(crate::actions::DesktopHandoverPending { saved: Some(saved.clone()), delete_original: false });
-        st.desktop_job = Some(Job::start(|| {}, move |_, _| rx.recv().unwrap()).unwrap());
-        let Some(Dialog::Compact(dialog)) = &mut st.dialog else { panic!("the review") };
-        dialog.review_busy = true;
-        dialog.message = Some(("Opening Claude Desktop…".into(), false));
+        let tx = opening_desktop(&mut st);
         if escape {
             dialogs::key(&mut st, now, &KeyName::Escape, Mods::default(), None);
         } else {
@@ -1054,12 +1227,7 @@ fn a_review_left_while_claude_desktop_opens_waits_in_the_strip_and_settles_with_
         assert_eq!(parked.state, crate::handover_jobs::State::Ready);
         assert!(!parked.dialog.review_busy && parked.dialog.message.is_none(), "its buttons work when it is back");
 
-        tx.send(if opens { Ok("Opened.".into()) } else { Err("Desktop did not open.".into()) }).unwrap();
-        let end = Instant::now() + std::time::Duration::from_secs(10);
-        while !st.take_desktop_job(now) {
-            assert!(Instant::now() < end, "the Desktop job did not end");
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
+        end_desktop(&mut st, &tx, opens);
         assert!(st.dialog.is_none());
         if opens {
             assert!(st.compact.jobs.list.is_empty(), "opened: it leaves the strip");

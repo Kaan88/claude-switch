@@ -1901,7 +1901,7 @@ impl AppState {
                     {
                         claude_switch_core::compact::mark_opened(roots, saved);
                     }
-                    self.settle_desktop_review(pending.saved.as_deref(), Ok(()));
+                    self.settle_desktop_review(Ok(()));
                     let msg = if pending.delete_original {
                         format!("{done} {}", crate::compact_dialog::DESKTOP_KEEPS)
                     } else {
@@ -1916,15 +1916,15 @@ impl AppState {
                 }
             }
             Some(Err(error)) => {
-                if let Some(pending) = &handover {
-                    self.settle_desktop_review(pending.saved.as_deref(), Err(error.as_str()));
+                if handover.is_some() {
+                    self.settle_desktop_review(Err(error.as_str()));
                 }
                 self.error("Desktop handoff", error);
             }
             None => {
                 let error = "The handoff worker stopped.".to_owned();
-                if let Some(pending) = &handover {
-                    self.settle_desktop_review(pending.saved.as_deref(), Err(error.as_str()));
+                if handover.is_some() {
+                    self.settle_desktop_review(Err(error.as_str()));
                 }
                 self.error("Desktop handoff", error);
             }
@@ -1940,8 +1940,8 @@ impl AppState {
         self.new_session_with_options(now, app, account, cwd, json, None);
     }
 
-    /// As [`Self::new_session_now`]. `worktree`: a checkout just made from `cwd`, where Claude Code
-    /// runs. It is started there like in any other folder, never with its own `--worktree`: the
+    /// As [`Self::new_session_now`]. `worktree`: the folder in a checkout just made from `cwd` where
+    /// Claude Code runs. It is started there like in any other folder, never with its own `--worktree`: the
     /// tab's folder is then the session's, which Chat, handovers and reopening go by. The default
     /// is remembered for `cwd`, the folder that was chosen.
     pub(crate) fn new_session_with_options(

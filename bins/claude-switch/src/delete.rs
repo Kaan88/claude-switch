@@ -735,6 +735,8 @@ impl AppState {
              Recycle Bin. This cannot be undone.",
             target.title, target.folder
         );
+        // Asked when a worker ends, whatever is open by then: a review keeps its edits in the strip.
+        self.park_open_review(Instant::now());
         self.confirm_scroll = 0.0;
         self.dialog = Some(Dialog::Confirm {
             title: "Delete permanently?".into(),
@@ -776,6 +778,7 @@ impl AppState {
         let text = format!(
             "This session's transcript changed since you were last asked. Confirm again to delete the updated session.\n\n{body}"
         );
+        self.park_open_review(now);
         self.confirm_scroll = 0.0;
         self.dialog = Some(Dialog::Confirm {
             title: "Delete session?".into(),

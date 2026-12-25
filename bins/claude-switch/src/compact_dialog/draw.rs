@@ -129,6 +129,7 @@ impl Compact {
                 buttons.push(("Return to review", false, RESUME_REVIEW));
             }
             d.footer(p, footer, &buttons);
+            self.setup_ring(d, p);
             return;
         }
         let busy = self.job.is_some();
@@ -168,12 +169,29 @@ impl Compact {
         // Shown even when it cannot run, so the user sees what is missing rather than no button.
         let mut buttons = vec![("Hand over", true, OK), ("Cancel", false, CANCEL)];
         if !busy {
-            buttons.push(("Refresh models", false, REFRESH));
+            const REFRESH_LABEL: &str = "Refresh models";
+            buttons.push((REFRESH_LABEL, false, REFRESH));
             if self.has_review {
                 buttons.push(("Return to review", false, RESUME_REVIEW));
+                let first = crate::dialogs::footer_layout(p, footer, &buttons, &[]).right.last().map_or(0.0, |b| b.0);
+                if first < body.x {
+                    // No room for four: this one goes over the box, on its label's line.
+                    buttons.retain(|b| b.2 != REFRESH);
+                    let w = (p.measure(Face::Semibold, 13.0, REFRESH_LABEL) + 20.0).ceil();
+                    d.button(p, Rect::new(body.right() - w, body.y + 104.0, w, 23.0), REFRESH_LABEL, false, REFRESH);
+                }
             }
         }
         d.footer_disabled(p, footer, &buttons, if ready { &[] } else { &[OK] });
+        self.setup_ring(d, p);
+    }
+
+    /// The setup step's focused button (`setup_key`).
+    fn setup_ring(&self, d: &Draw<'_>, p: &mut Painter) {
+        let Some(id) = self.review_focus else { return };
+        if let Some((r, _)) = d.hits.iter().rev().find(|(_, t)| *t == Target::Dialog(id)) {
+            mdshared_ui::focus::draw_ring(p, &d.pal, *r, 5.0);
+        }
     }
 
     fn draw_consent(&self, d: &mut Draw<'_>, p: &mut Painter, body: Rect, footer: Rect) {
@@ -470,7 +488,7 @@ impl Compact {
         self.edit_area = inner;
         self.cell_width = cell;
         // A review that opened by itself shows no caret until the editor is clicked.
-        let caret = !self.unfocused;
+        let caret = !self.unfocused && self.review_focus.is_none();
         let editor = &mut self.focus;
         editor.visible = ((inner.h / LINE).floor() as usize).max(1);
         editor.wrap(((inner.w / cell) as usize).max(1));
