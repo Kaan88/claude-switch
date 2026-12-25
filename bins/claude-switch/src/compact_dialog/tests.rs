@@ -971,3 +971,28 @@ fn failed_opencode_open_then_chatgpt_covers_and_settles_original_unopened_revisi
     compact::settle_opened(&roots, &submitted).unwrap();
     assert!(compact::unopened(&roots).unwrap().is_empty(), "settling retires the whole covered set");
 }
+
+#[test]
+fn signed_out_plan_is_not_a_handover_writer() {
+    let mut st = app();
+    st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+    let dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    assert_eq!(dialog.models, [CLAUDE_ENTRY, "native:gateway\tlocal"]);
+}
+
+#[test]
+fn signed_out_plan_is_not_a_handover_target() {
+    let mut st = app();
+    st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+    let dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    assert_eq!(dialog.native_targets, [("gateway".into(), "local".into())]);
+}
+
+#[test]
+fn signed_out_plan_is_not_a_reopened_handover_target() {
+    let mut st = app();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+    dialog.reopened(&st, None);
+    assert_eq!(dialog.native_targets, [("gateway".into(), "local".into())]);
+}
