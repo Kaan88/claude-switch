@@ -840,6 +840,33 @@ mod tests {
     }
 
     #[test]
+    fn signed_out_chatgpt_does_not_reappear_as_the_current_unlisted_model() {
+        use claude_switch_core::{config::chatgpt_secret, secret};
+        let fake = FakeModel::start(Vec::new());
+        let (mut st, roots, _scratch) = real_app("active-plan", Vec::new());
+        let name = secret::testing::Keys::new(&roots).endpoint("plan");
+        let ep = Endpoint {
+            name: name.clone(),
+            chatgpt: true,
+            base_url: fake.url.clone(),
+            format: NativeFormat::Responses,
+            models: vec![NativeModel { id: "current-gpt".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        crate::chatgpt_login::tests::save_account(&roots, &name);
+        crate::chatgpt_login::signed(&st.source, &ep).unwrap();
+        st.config.native_agent.add_endpoint(ep);
+        let tab = open_tab(&mut st, &roots.home);
+        // Another window removed the record. Sign out here too, without a live revocation.
+        secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
+        crate::chatgpt_login::logout(&roots, &name).unwrap();
+        st.sync_open_native_models();
+        open_model_picker(&mut st, tab, Instant::now());
+        assert_eq!(picker_rows(&st, tab), vec![("Sign in to ChatGPT".into(), false)]);
+        assert_eq!(st.native_model_refresh.in_flight(), 0);
+    }
+
+    #[test]
     fn failure_keeps_old_list_without_error_dialog_and_shows_picker_note() {
         let fake = FakeModel::start(Vec::new());
         fake.set_models(500, serde_json::json!({"error": "gateway down"}));
