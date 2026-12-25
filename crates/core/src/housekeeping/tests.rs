@@ -15,7 +15,7 @@ pub(super) fn git_global_config() -> std::ffi::OsString {
 /// Git in `dir`, as a fixture's author, with no system or user configuration. Without the upkeep a
 /// commit starts: on macOS and Linux it goes on in the background and touches the repository while
 /// a test compares its files.
-fn run(dir: &Path, args: &[&str]) -> String {
+pub(super) fn run(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(["-c", "maintenance.auto=false"])
         .arg("-C")
@@ -34,7 +34,7 @@ fn run(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A repository `repo` on `main` with one commit, ignoring `target/`.
-fn repo(root: &Path) -> Option<PathBuf> {
+pub(super) fn repo(root: &Path) -> Option<PathBuf> {
     if let Err(error) = check_git_version() {
         assert!(error.to_string().contains("requires Git 2.45.1"), "{error}");
         return None;
@@ -1161,6 +1161,35 @@ mod removal {
     }
 
     #[test]
+    fn confirmation_binds_the_worktree_and_names_every_ignored_file() {
+        use crate::housekeeping::remove::preview;
+        let mut place = Place::new("hk-linked");
+        let Some(main) = repo(&place.base) else { return };
+        place.in_use.home = Some(place.base.clone());
+        run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&main, &["worktree", "add", "-q", "-b", "topic", "../linked"]);
+        let path = place.base.join("linked");
+        put(&path.join("target/my draft"), "mine");
+        rest(&path);
+        let item = preview(&main, &path, &place.in_use).unwrap();
+        assert!(matches!(&item, Removal::Worktree {ignored, ..} if ignored == &[PathBuf::from("target/my draft")]));
+        place.in_use.busy.push(main.clone());
+        assert!(preview(&main, &path, &place.in_use).is_err());
+        place.in_use.busy.clear();
+        put(&path.join("target/later"), "also mine");
+        rest(&path);
+        assert_ne!(preview(&main, &path, &place.in_use).unwrap(), item);
+        assert!(place.remove(&item).is_err());
+        assert!(path.join("target/later").is_file());
+        #[cfg(windows)]
+        {
+            let fresh = preview(&main, &path, &place.in_use).unwrap();
+            place.remove(&fresh).unwrap();
+            assert!(main.join(".git/worktrees/linked").exists());
+        }
+    }
+
+    #[test]
     fn a_former_worktree_goes_only_while_nothing_but_its_marker_is_left() {
         let mut place = Place::new("hk-rm-former");
         let Some((main, done)) = former(&place) else { return };
@@ -1617,4 +1646,52 @@ fn the_real_recycle_bin_takes_whole_what_may_go_and_nothing_else() {
     rest(&note);
     assert_eq!(go(&Removal::Note(note.clone())), Ok(()));
     assert!(!note.exists());
+}
+
+#[test]
+fn a_session_only_protects_its_registered_checkout_and_the_repository_root() {
+    let t = TempDir::new("hk-siblings");
+    let Some(main) = repo(&t.0) else { return };
+    run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let trees = main.join(".claude/worktrees");
+    for branch in ["selected", "other"] {
+        run(&main, &["worktree", "add", "-qb", branch, trees.join(branch).to_str().unwrap()]);
+    }
+    let selected = trees.join("selected");
+    let other = trees.join("other/src");
+    std::fs::create_dir_all(&other).unwrap();
+    rest(&selected);
+    let check = |busy: PathBuf| {
+        let places = Places { busy: vec![busy], home: Some(t.0.clone()), ..Places::default() };
+        remove::preview(&main, &selected, &places)
+    };
+    check(other.clone()).unwrap();
+    check(t.0.join("vanished")).unwrap();
+    assert!(check(main.clone()).unwrap_err().contains("repository"));
+    assert!(check(selected.clone()).unwrap_err().contains("selected worktree"));
+    assert!(check(selected.join("gone")).is_err());
+    assert!(check(PathBuf::from("relative")).unwrap_err().contains("locate"));
+    std::fs::create_dir_all(trees.join("not-registered")).unwrap();
+    assert!(check(trees.join("not-registered")).is_err());
+    // Git may still list the sibling after its marker has been replaced.
+    put(&trees.join("other/.git"), "gitdir: /no/such/git/dir\n");
+    assert!(check(other).is_err());
+}
+
+#[test]
+fn cancelling_a_git_wait_interrupts_the_open_pipe() {
+    let t = TempDir::new("hk-cancel-wait");
+    let marker = t.0.join("started");
+    let mut command = if cfg!(windows) {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "echo yes >started & ping -n 6 127.0.0.1 >nul"]);
+        cmd
+    } else {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo yes >started; sleep 5"]);
+        cmd
+    };
+    let result =
+        timed::output_checked(command.current_dir(&t.0), std::time::Duration::from_secs(3), &|| marker.exists());
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
 }

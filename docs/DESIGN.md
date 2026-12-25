@@ -4921,8 +4921,18 @@ move or the sentence that says why the row is only reported.
   counts. The folders under such a hash lie two deep; the scan does not look for them, and the page says so.
   A configuration that cannot be read, or that uses `include`, keeps every build folder while
   something works there. What a user put deeper down by hand is not recognized, and the question says so.
-- **Git worktrees** are only listed, with their state and a command to copy. Two reviews found what is
-  still missing for a safe removal; the conditions are in `docs/TODO.md`.
+- **Git worktrees** on Windows can go to the Recycle Bin when both the repository and the linked
+  checkout are idle. A tab inside a sibling checkout is exempt only with a matching Git marker and
+  backlink. A missing folder outside the selected checkout does not keep it busy. Uncertain paths
+  still block the move. An empty regular `MERGE_RR` left by Git is harmless. Any contents or a link
+  keep the checkout. The worker checks cancellation between file chunks and while waiting for Git.
+  The worker checks a full day of rest throughout the tree, reads tracked bytes
+  against Git blobs, and names every ignored file in the question. It keeps links, nested repositories,
+  oversized lists, unknown layouts and files that require checkout transformations. Remote-tracking
+  branches are the local evidence of a push. No fetch runs. A private reflog commit needs another ref.
+  The preview binds the folder identity, branch, HEAD, registration and ignored paths. The move repeats
+  those checks with a held directory, including inside the bin callback. Git keeps its registration
+  until it prunes missing folders. Restore promptly. The shell move by path is not an atomic Git operation.
 - **Folders that once were worktrees** go when Git still does not list them and they hold nothing but the
   `.git` file, which still names the same repository.
 - **Handover notes** go when they have no unopened marker, are older than 24 hours, and neither

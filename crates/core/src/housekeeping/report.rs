@@ -48,7 +48,7 @@ impl GroupKind {
     pub fn about(self) -> &'static str {
         match self {
             Self::BuildFolders => "Cargo makes its output again with the next build",
-            Self::Worktrees => "Only listed; Git takes one away with git worktree remove",
+            Self::Worktrees => "On Windows, only idle, clean worktrees with merged and pushed commits can go",
             Self::FormerWorktrees => "Git no longer knows them; removable when nothing but its marker is left",
             Self::HandoverNotes => "Removable a day after they were saved, unless they wait to be opened",
             Self::SessionMarks => "Names and pins of sessions that are gone; Switch clears them after 90 days",
@@ -377,11 +377,11 @@ fn worktree_item(w: &Worktree) -> ReportItem {
         safety,
         action: ItemAction::CopyCommand(command),
         open_folder: (!w.gone).then(|| w.path.clone()),
-        removal: Err(worktree_stays(w)),
+        removal: w.removal.clone().unwrap_or_else(|| Err(worktree_stays(w))),
     }
 }
 
-/// Worktrees are only listed: Switch cannot yet tell for certain that nobody needs one.
+/// Explain a missing or ineligible checkout.
 fn worktree_stays(w: &Worktree) -> String {
     let state = if w.gone {
         return "Its folder is already gone. Copy command gives a preview of what Git would clear.".into();
@@ -398,7 +398,11 @@ fn worktree_stays(w: &Worktree) -> String {
     } else {
         "Its commits are merged and pushed."
     };
-    format!("{state} Switch only lists worktrees; git worktree remove takes one away.")
+    if cfg!(windows) {
+        format!("{state} Switch only lists worktrees that cannot safely go.")
+    } else {
+        format!("{state} Switch only lists worktrees here. Moving worktrees is available only on Windows.")
+    }
 }
 
 fn worktree_assessment(w: &Worktree) -> (Safety, String) {
@@ -409,6 +413,13 @@ fn worktree_assessment(w: &Worktree) -> (Safety, String) {
         return (Safety::LikelySafe, "Folder gone · stale Git registration can be pruned".into());
     }
 
+    match &w.removal {
+        Some(Ok(Removal::Worktree { ignored, .. })) => {
+            return (Safety::LikelySafe, format!("Clean, merged and pushed. {} ignored files.", ignored.len()));
+        }
+        Some(Err(why)) => return (Safety::Keep, why.clone()),
+        _ => {}
+    }
     let mut parts: Vec<String> = Vec::new();
     if w.busy {
         parts.push("In use".into());
@@ -647,7 +658,17 @@ mod tests {
             size,
             busy: false,
             history_error: None,
+            head: String::new(),
+            removal: None,
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_clean_worktree_explains_the_platform_limit() {
+        let why = worktree_item(&wt("clean", 0, Some(true), 0)).removal.unwrap_err();
+        assert!(why.contains("only on Windows"), "{why}");
+        assert!(!why.contains("cannot safely"));
     }
 
     #[test]

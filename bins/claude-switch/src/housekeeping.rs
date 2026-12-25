@@ -58,7 +58,7 @@ enum Line {
         detail: String,
         expanded: bool,
     },
-    Item(ReportItem),
+    Item(Box<ReportItem>),
     /// A plain line of guidance or an error.
     Note {
         text: String,
@@ -567,7 +567,7 @@ impl Housekeeping {
             if let Some(hint) = group.empty_hint.filter(|_| shown.is_empty()) {
                 self.lines.push(Line::Note { text: hint.into(), error: false });
             }
-            self.lines.extend(shown.into_iter().cloned().map(Line::Item));
+            self.lines.extend(shown.into_iter().cloned().map(Box::new).map(Line::Item));
         }
         self.lines.extend(report.problems.iter().map(|p| Line::Note { text: p.clone(), error: true }));
         let max_scroll = self.lines.len().saturating_sub(self.rows_in_view);
@@ -708,6 +708,8 @@ fn demo() -> Found {
         size,
         busy: false,
         history_error: None,
+        head: String::new(),
+        removal: None,
     };
     let build =
         Build { path: drive.join("cargo-build").join("tiles"), drive: drive.clone(), size: 14_800_000_000, kept: None };
@@ -955,6 +957,15 @@ impl Housekeeping {
                 text.push_str(&format!("{}, {size}:\n", Report::counted(kind, of.len())));
                 for pick in of {
                     text.push_str(&format!("{}\n", pick.removal.path().display()));
+                    if let Removal::Worktree { ignored, .. } = &pick.removal {
+                        text.push_str(&format!(
+                            "Switch leaves the Git registration in place. {} ignored files will move with it.\n",
+                            ignored.len()
+                        ));
+                        for file in ignored {
+                            text.push_str(&format!("  {}\n", file.display()));
+                        }
+                    }
                 }
                 text.push('\n');
             }

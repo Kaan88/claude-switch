@@ -62,11 +62,8 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
     move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item, shared sessions and settings).
   - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one". Small.
 
-- **Remove Git worktrees in Housekeeping** (cut from `fix/housekeeping` after two reviews, 2026-12-23). They are listed only.
-  Conditions of both reviews: the folder is held and its identity, HEAD, registration, lock, merged and pushed state and any
-  unfinished operation are checked again right before the move; a rest period, since an agent in the repository's root can
-  work in a worktree by path; commits only the worktree's own reflog knows keep it; files Git ignores are counted and named
-  in the question; no repository inside it, below `target` neither; and one real worktree moved by hand on Windows.
+- Before merging Windows worktree removal, move one real idle, merged, pushed checkout to the Recycle Bin,
+  restore it and check its Git registration and ignored files.
 
 - **Worker jobs through the gateway instead of the workers bridge** (owner, 2026-12-22, "if all well"). First one Sol job as a
   native subagent, checking: edits in a worktree without repeated questions, a long job, Stop, closing Switch, and whether a
@@ -207,6 +204,10 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live
   provider, real cache expiry or running Windows window check.
+
+- Housekeeping checks idle Windows worktrees and lists ignored files before removal. A real Windows move
+  and restore are still outstanding. Covered sibling sessions, Git rerere markers, checkout conversions
+  and cancelling file and Git waits. Other systems only list registered worktrees.
 
 - **Claude Code 2.1.332 to 2.1.353** (#223). Chat recognizes the auto mode retry prompt and Code Mode calls, checks
   `claude agents` before reporting a possible wait and opens `/changelog` and `/workflows` in the terminal. Further accounts
