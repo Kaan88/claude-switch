@@ -690,6 +690,7 @@ fn tab_activity_keeps_the_ball_lit_for_subagent_worker_and_mcp_call() {
             dir: PathBuf::from("/tmp"),
             state: BridgeState::Running,
             session: None,
+            reply: None,
             review: None,
             owner_gone: false,
             started_ms: 1_000,
