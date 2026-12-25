@@ -1,6 +1,6 @@
-> **Roadmap, updated 2026-12-22 with what was built and decided.** First written by Fable before any
-> of it was built; section 1 now says where each item stands and what is left, and sections 3 to 9 keep the original
-> reasoning with notes added as items were built. M1 is the plan
+> **Roadmap, updated 2026-12-25.** Section 1 gives the current state; sections 3 to 9 keep the original
+> plan, including the OpenCode tab comparison. Follow [TODO.md](TODO.md) for the owner's work order.
+> M1 is the plan
 > ([NATIVE-AGENT-PLAN.md](NATIVE-AGENT-PLAN.md), N0 to N9). `B` = `bins/claude-switch/src`, `C` =
 > `crates/core/src`. Days are focused days with agents coding and the owner reviewing. Carrying on
 > from another machine: [NATIVE-AGENT-HANDOFF.md](NATIVE-AGENT-HANDOFF.md).
@@ -55,7 +55,7 @@ came before native tabs, and the next one waits until all open work is done (own
 | S2 | `/sessions`, `/model`, custom commands from Claude Code's folders (E4) | merged (#162, `ae4285d4` and `da3093f8`) |
 | S3 | Undo and redo from copies of edited files (E1) | merged (#162, `a680a0fc`) |
 | S4 | Files: the turn's diff | merged (#162, `30b40825`) |
-| S5 | Background shells and the Shells panel (no Stop button in the panel yet) | merged (#162, `6a3d81cc`) |
+| S5 | Background shells, output and Stop in the Shells panel | merged (#162, `6a3d81cc`; panel controls in #241) |
 | S6 | Earlier pages for long conversations | merged (#162, `9c50611d`) |
 
 ### M4. Subagents, MCP, workers, browser, ChatGPT sign-in: merged, two need the PC
@@ -72,18 +72,18 @@ came before native tabs, and the next one waits until all open work is done (own
 | A8 | Responses wire format | merged (#162, `c747a67b`); typed developer input, cache routing and reasoning kept per endpoint in #175 |
 | A9 | "Sign in with ChatGPT": OAuth in the browser, tokens in the credential store, refresh | merged (#162, `899ad40a`); the owner signed in on 2026-12-20 and measured 99.9% cache reads with the request additions of #175 |
 
-### M5. Long sessions, in and out: merged, two need the PC
+### M5. Long sessions, in and out: merged; memory numbers need the PC
 
 | | Item | State |
 |---|---|---|
-| L1 | Compaction on Switch's own handover writer and the Settings handover model (E2); the Settings point is the cap; an early summary from half the point once the tab has waited its endpoint's cold wait; "Wait for a cold cache" in Settings, per endpoint | merged (#162, `ffa1cae2`); the wait per endpoint in #166; within a turn, in the background and with recent messages kept in #174 |
+| L1 | Compaction on Switch's own handover writer and the Settings handover model (E2); the Settings point is the default cap (a per-tab override is available); an early summary from half the point once the tab has waited its endpoint's cold wait; "Wait for a cold cache" in Settings, per endpoint | merged (#162, `ffa1cae2`); the wait per endpoint in #166; within a turn, in the background and with recent messages kept in #174 |
 | | "Errors and fixes" field in the handover summary, shared with Claude tabs (E2) | merged (#157) |
 | L2 | Handover into a native tab | merged (#162, `f1fbcda0`) |
 | L3 | A native endpoint as summary writer and search model | merged (#162, `a60bcaaa` and `76c1de77`) |
 | L4 | One-off conversion of the owner's OpenCode history (E6) | Retired. The `crates/agent/examples/convert_opencode` example from #162 was removed in #232. |
 | L5 | WebFetch | merged (#162, `900baad1`) |
 | L6 | Skills from Claude Code's folders | merged (#162, `bbc8dac1`) |
-| L7 | Docs: `docs/NATIVE-AGENT.md` and the README. The default flip waits on the owner (E7) | merged (#162, `b2a4276d`); the flip is owner's word |
+| L7 | Native tab docs and README | merged (#162, `b2a4276d`); #232 later removed OpenCode tabs |
 | L8 | Memory comparison again with subagents and MCP running, fixes from use | needs the PC |
 | L9 | WebSearch: providers in Settings (SearXNG, Brave, Tavily, Exa), SearXNG first (E8) | merged (#162, `24a11ef1`) |
 
@@ -96,15 +96,15 @@ came before native tabs, and the next one waits until all open work is done (own
 | | Headless binary on `crates/agent`, for claude-workers as an engine: `claude-switch-headless` ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). The bridge's side is separate work | merged (#165), not shipped in a release; with one writer per session, tests for recovering tool results before continuing, and a check for staged undo before sending |
 | | Native submission recovery with one ID from checkpoint to history | merged (#182), with queued prompts recovered for review and recorded prompts skipped |
 | | Global instructions and skills of Switch's own, with notices about long files (E13) | merged (#170, through #179); automatic loads share the session's checks, startup has a bounded global read, model picks wait through startup, retry and restored approvals, and rebuilds preserve the prompt |
-| | Removing the OpenCode chat backend | owner's word (E7) |
+| | Removing the OpenCode terminal and chat tabs | merged (#232); the pane remains for native tabs |
 | | Summarising in the background | merged (#174), for native tabs and headless jobs |
 | | Parity with Claude tabs, first part (sessions opened off the window's thread, among others) | merged (#184) |
 | | Permission modes in the tab's menu, with **Open** as the default (owner, 2026-12-22); an unanswered card is refused after five minutes | merged (#185, #187); approvals shared with subagents, by worktree and by part of a script in #188 |
+| | Native audit follow-ups: shared rows and decoder, Details controls, Plan mode, composer commands, queued sends and Task messages | merged (#233, #238, #241, #244, #250); remaining gaps in [TODO.md](TODO.md) |
 
-**The freeze is lifted for native tabs** (owner, 2026-12-20, night): "do all items related to native tabs now", and "if
-native tabs finish before 9 am, make a release and start on other items". There is no separate test build. The release
-needs **every** item below, OpenCode candidates included; otherwise it waits for the owner. Windows auto mode is in it
-only if every protection test passes in the VM and the outside review is clean, off until switched on in a tab.
+The owner lifted the native-tab freeze on 2026-12-20. The next release follows [TODO.md](TODO.md); memory
+work comes just before it. Windows Sandbox stays locked until the VM suite passes, the review is clean and
+the owner approves rollout.
 
 **All of these branches are merged** (2026-12-20 and 2026-12-21), and no release was made of them. The pull requests:
 through #179 `native/wake-on-finish` (#168), `native/global-instructions` (#170), `native/all-providers` (#171),
@@ -123,7 +123,7 @@ through #179 `native/wake-on-finish` (#168), `native/global-instructions` (#170)
 | `native/memory` | the memory round (`OPENCODE-BORROW.md`): the measuring harness, item A (streamed pieces without copying the conversation, done and measured) and item C (one wake at a time: built, measured, out again, it brought no clear gain); the other items wait for the other branches |
 | `native/composer` | Native composer parity with Claude tabs: configured toolbar slots/order (Model, Effort, Context, Mode including All tools, Handover, Clear with work protection, pinned `/` commands, Details, fixed Send/Stop slots, narrow-width overflow), Up/Down prompt recall with draft preservation and Ctrl+R search, local slash commands (`/compact`, `/clear`, `/new`, `/context`, `/permissions`, `/goal`, `/tasks`, `/effort`, `/model`) with argument choices and typo guard while keeping attachments, non-image file and folder path attachments, Shift+Enter markdown list continuation, Ctrl+Shift+C transcript copy, welcome starter actions, composer menu and palette goal entry points, persistent pasted-text cards across send and reopen, and Settings › Chat next-prompt suggestions accepted with Tab |
 
-Not in it: the Settings redesign (with the owner), MXC on Linux and macOS (after Windows is stable).
+The Settings redesign landed in #245. MXC on Linux and macOS still waits until Windows is stable.
 
 Agreed on 2026-12-20 for the first usable version, all three built:
 
@@ -152,19 +152,18 @@ build. What that needs, to be checked before the move:
 - the test build in a folder of its own, so that building Switch never replaces or ends the running one;
 - the way back: the session handed over to a Claude tab if the test build fails.
 
-### What is left (2026-12-22)
+### What is left (2026-12-25)
 
-- **Sandbox:** more work inside it without asking (web, MCP, project settings), and a list of allowed sites for its network.
-- **Windows sandbox:** the VM suite, the outside review and the owner's approval.
-- **Reviewed mode:** a model that judges calls. Not started.
-- **Parity with Claude tabs:** the message box, the transcript, the panels and the larger parts of the audit.
-- **Models:** refreshing saved model lists, and the provider beside gateway models (`docs/TODO.md`).
-- **Small gaps:** no Stop button for a background shell in the panel, no agent picker for the tab, no cost for gateway
-  names such as `sonnet[1m]`.
-- **Memory:** items B, E, F and H to N, and the rest of D and G, in `OPENCODE-BORROW.md`.
-- **On the owner's PC:** the memory numbers (N9, L8), the workers bridge (A5), the browser (A6), his OpenCode history (L4).
-- **Headless binary:** a run against a real model, the bridge's side, and shipping it.
-- **Owner's word:** the default flip and the removal of the OpenCode chat backend (E7).
+- **Permissions:** stages 1–4 are merged, including sandbox network sites. The owner used Open mode and
+  wants to judge the stage 3 prompt fixes in Windows Sandbox. First he must approve a disposable VM copy;
+  then the [VM suite](NATIVE-WINDOWS-SANDBOX.md), outside review and rollout approval.
+- **Reviewed mode:** stage 5 compares a named model's advice with the user's choice in a local log.
+  It does not make permission decisions. That phase is not started.
+- **Interface audit and models:** see [TODO.md](TODO.md) for the remaining details and work order.
+- **Memory and PC trials:** compare N9 and L8 just before release; see [OPENCODE-BORROW.md](OPENCODE-BORROW.md).
+  A real workers bridge job and Browse in Chrome and Firefox still need the PC.
+- **Worker jobs through the gateway:** try one Sol job as a native subagent first (see TODO).
+  The headless binary is merged; shipping it and using it from the bridge are separate.
 
 ### After native tabs are stable on Windows
 
@@ -204,9 +203,9 @@ compaction keeps about 15,000 recent tokens word for word (touches E2); a droppe
 
 - **Added:** the browser (A6), ChatGPT sign-in (A7 to A9, with Responses pulled forward from M6),
   web search (L9), the gateway session header, the "Errors and fixes" field.
-- **Changed:** compaction is Switch's own handover writer, not oi-kit's (E2); history import is a
-  one-off converter, not a feature (E6); OpenCode stays the default and stays in the code until
-  the owner says native tabs work as well or better (E7), so M5 no longer ends with the flip.
+- **Changed:** compaction is Switch's own handover writer, not oi-kit's (E2); history import was a
+  one-off converter, not a feature (E6). The owner first deferred retirement (E7), then removed
+  both OpenCode tab kinds in #232.
 - **Moved:** sandboxing with auto mode went from parked to M6, started now (E11).
 - **Gate dropped:** M2 started without waiting for the N9 numbers (E0).
 
@@ -508,30 +507,14 @@ can use. Items inside a milestone are in order.
   E3's "no allow-all for commands" held there until Open mode (owner, 2026-12-22).
 - Native agents reuse finished handover parts. Claude tabs still write their handovers on demand.
 
-## 5. The retirement point
+## 5. OpenCode retirement
 
-**OpenCode stays as it is until the owner says native tabs work as well or better** (E7,
-2026-12-19). Nothing below is built before his word. What he will weigh:
+The owner originally wanted to use native tabs before changing the defaults (E7). Both OpenCode tab
+kinds, the chat backend and the one-off converter were later removed in #232. The pane remains for native
+tabs; Claude tabs remain. OpenCode can still write handovers and search summaries if chosen, and
+claude-workers can still run OpenCode jobs. See [OPENCODE-CHAT.md](OPENCODE-CHAT.md).
 
-1. M2 to M5 are released and the owner has used native tabs daily.
-2. The memory targets (D6) hold in L8's run.
-3. His old OpenCode history is converted (L4, a one-off script).
-
-What flipping the defaults would change, once he says so:
-
-- The handover preview's main alternative button is **In native agent**. **In OpenCode** moves into
-  the menu beside Codex.
-- The ⋯ menu and palette list **New native agent tab…** first. **New OpenCode tab…** stays below.
-- **Show OpenCode sessions** defaults to off for a new install. An existing setting is kept.
-- The summary writer and search model default stays Haiku. Where the owner chose OpenCode, the
-  choice is kept, and the native provider is offered.
-- `docs/OPENCODE-CHAT.md` gets a first line saying it is no longer the default.
-
-What does not change at that point: OpenCode tabs, chat and terminal, keep working for anyone who
-has OpenCode. Nothing is removed until M6. Claude tabs are never touched by any of this.
-
-Outside Switch: claude-workers can still run OpenCode as a worker engine. That is its own
-decision, after M6's headless binary.
+The memory comparison is still due before the next release; it no longer gates OpenCode tab removal.
 
 ## 6. The skip list
 
@@ -585,7 +568,7 @@ decision, after M6's headless binary.
 | E4 | Where agents, commands and skills live | (a) Claude Code's folders (`.claude/agents`, `.claude/commands`, `.claude/skills`, user and project); (b) OpenCode's; (c) our own | **(a).** The owner's Claude tabs already use them, and the file shapes are close to what is needed. **Owner chose this, 2026-12-19.** |
 | E5 | MCP config | (a) a global list in Switch's own config, plus the project's `.mcp.json` with approval per server; (b) read OpenCode's config live | **(a)**, with a one-time import from OpenCode's. A project file must never start a server unasked. **Owner chose this, 2026-12-19.** |
 | E6 | Old OpenCode history | (a) one-off import through the running server; (b) leave it in OpenCode | **(a)**, read-only until continued, no syncing afterwards. Cut it if the owner has nothing there he wants. **Owner chose no feature: convert his history once for him, after the rest, 2026-12-19.** |
-| E7 | What "retire" means | (a) flip defaults at M5, remove the chat backend in M6; (b) remove at M5; (c) flip only, keep forever | **(a).** The OpenCode terminal tab stays in any case; it is small. **Owner chose: leave OpenCode as it is until he is satisfied native tabs work as well or better; no default flip and no removal before his word, 2026-12-19.** |
+| E7 | What "retire" means | (a) flip defaults at M5, remove the chat backend in M6; (b) remove at M5; (c) flip only, keep forever | **(a).** The original plan would keep the terminal tab. **Owner chose: leave OpenCode as it is until he is satisfied native tabs work as well or better; no default flip and no removal before his word, 2026-12-19.** Both OpenCode tab kinds were later removed in #232. |
 | E8 | Web search | (a) none built in; (b) a built-in tool with a search key | **(a).** An MCP server covers it. **Owner will host SearXNG and asked for the best fit: (b), a built-in tool over a list of providers he can add to, SearXNG first (no extra process per tab), 2026-12-19.** |
 | E9 | Cost shown | (a) tokens always, cost when oi-kit's catalogue has a price; (b) tokens only | **(a)**, marked as an estimate.  **Owner chose this, 2026-12-19.** |
 | E10 | Subagents' defaults | model: the parent's or a set cheaper one; how many at once | **The parent's model, at most 4 at once**, both in Settings. **Owner chose: the tab's model by default, 4 at once changeable from the chat, and a call or agent file may name a higher or lower model, 2026-12-19.** |
