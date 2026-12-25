@@ -1827,10 +1827,13 @@ the usage pop-up) and the keyboard has not been used anywhere in the app for 1.5
 someone typing a sentence goes on typing where they are; several open one after another, in the
 order they finished. It opens over the Chat composer or a terminal with the dialog focused, not its
 editor or name field: typing edits nothing until a click in one of them, or Tab (to the name
-field). For its first 300 ms it also ignores keys and typed text, and clicks on Open in CLI
-and the delete box, so a key already on its way (an Enter half-typed into the composer)
-cannot act in it. The delete box starts off and where it continues (in place or a
-new tab) is checked again, as each time the review opens. When the window is not in front, its
+field). For its first 300 ms it also ignores keys, typed text and clicks that would
+start a continuation or change the deletion choice, so a key already on its way cannot act in it.
+The name and editable summary take the full width. **Continue in** chooses Claude, Native or Codex;
+choosing a destination or a model does not start it. Claude shows the account and the available
+CLI or Desktop options; Native shows its model. Copy, Save as and ChatGPT (when installed) stay
+separate and fold behind a menu in narrow windows. Only Claude CLI offers to delete the original,
+and the existing checks still wait for delivery before deleting anything. When the window is not in front, its
 taskbar button flashes (and, when it is hidden in the notification area, a notice says the handover
 is ready); it never takes the focus from another program.
 
@@ -1851,8 +1854,9 @@ The sweep checks for a missing file under the same lock as the publisher. Retent
 handovers, even when another window saves twenty later revisions. The handover is listed under the session's
 **Handovers…** at once, and the model's work survives a crash. Open keeps that same
 file when the text was not edited (an edited text is kept as a new file and the arrival copy is
-deleted) and remove the mark. Discarding the review deletes the copy: ✕ in the strip, or going
-back to the setup and closing the dialog; a handover written again replaces the unopened copy of
+deleted) and removes the mark. Back returns to setup without throwing away the summary or its
+edits; **Return to review** brings them back. Closing the review leaves it in the strip;
+✕ in the strip discards its copy. A handover written again replaces the unopened copy of
 the one before only after the replacement is saved. Only a file of the handover folder that
 still has its mark is deleted.
 

@@ -190,6 +190,11 @@ pub fn draw_overlays(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter, w
         st.animation.moving_overlay(bounds);
         draw_menu_tip(st, p, window);
     }
+    if let Some(crate::dialogs::Dialog::Compact(dialog)) = &mut st.dialog
+        && let Some(bounds) = dialog.draw_summary_menu(p, &pal, window)
+    {
+        st.animation.overlay(bounds);
+    }
     if let Some(palette) = &mut st.palette {
         let t = cx.anim().value_from("palette-enter", 0.0_f32, 1.0, document::MENU.enter);
         if palette.edit_menu_open() {

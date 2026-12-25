@@ -115,7 +115,7 @@ impl AppState {
             let id = self.compact.jobs.next_id();
             self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Ready });
         } else {
-            // Dropped without opening it (back to the setup, then closed): its saved copy goes.
+            // Only an acted-on or empty setup dialog reaches here; written reviews are parked.
             dialog.discard_arrival(self);
         }
     }

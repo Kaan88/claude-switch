@@ -118,17 +118,17 @@ impl Compact {
             self.load_agents(st);
         }
         if choice == Choice::NativeTarget {
-            self.native_target_focus = 0;
-            if !self.session.is_native() {
-                self.delete_original = false;
-            }
+            self.native_target_focus = self.native_target;
+        }
+        if choice == Choice::Account && self.phase == Phase::Preview {
+            self.native_target_focus = if self.account < self.accounts.len() { self.account } else { 0 };
         }
         self.scroll = match choice {
             Choice::Model => self.model,
             Choice::Account if self.account < self.accounts.len() => self.account,
             Choice::Account => 0,
             Choice::Agent => self.agent,
-            Choice::NativeTarget => 0,
+            Choice::NativeTarget => self.native_target,
         }
         .min(self.count().saturating_sub(PAGE));
     }
@@ -203,17 +203,7 @@ impl Compact {
                 self.set_account(st, i);
             }
             Some(Choice::Agent) if i <= self.agents.len() => self.agent = i,
-            Some(Choice::NativeTarget) if i < self.native_targets.len() => {
-                let target = self.native_targets[i].clone();
-                match self.open_in_native(st, Some(target)) {
-                    Ok(()) => {
-                        self.acted = true;
-                        self.opened(st);
-                        return false;
-                    }
-                    Err(e) => self.error(e),
-                }
-            }
+            Some(Choice::NativeTarget) if i < self.native_targets.len() => self.native_target = i,
             _ => {}
         }
         true

@@ -401,11 +401,9 @@ fn bug5_continue_in_folder_on_open_native_tab_stays_native() {
 }
 
 #[test]
-fn bug8_open_in_button_only_opens_menu_when_native_endpoints_exist() {
-    use crate::compact_dialog::{CHATGPT, CODEX, DESKTOP, NATIVE, OPEN_IN};
+fn choosing_a_handover_destination_does_not_open_a_tab() {
+    use crate::compact_dialog::{CHATGPT, CODEX_DESTINATION, NATIVE_DESTINATION, NATIVE_MODEL, SWITCH_APP};
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
-
-    assert_ne!(OPEN_IN, NATIVE, "OPEN_IN and NATIVE dialog ids must never collide");
 
     let mut st = AppState::new(Source::Demo, Some(false), Default::default());
     st.apply_scan(crate::demo::scan(&st.config));
@@ -427,36 +425,25 @@ fn bug8_open_in_button_only_opens_menu_when_native_endpoints_exist() {
     dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
     dialog.enter_preview_for_test("## Goal\n\nContinue from native.".into());
 
-    // Render review so `open_in_at` is populated.
+    // The available destinations and sharing action have independent hits.
     let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(1400, 900));
     let mut hits = Vec::new();
     let mut draw = crate::dialogs::Draw::for_test(&mut hits, *st.pal());
     dialog.draw(&mut draw, &mut Painter::new(&mut bmp, &mut gfx, 1.0), 1400.0, 900.0);
-    assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(OPEN_IN)), "Open in… button drawn");
-
-    // Clicking "Open in… ▾" MUST only open the menu — never launch a native tab!
-    let tabs_before = st.tabs.list.len();
-    let stays_open = dialog.click(&mut st, Instant::now(), OPEN_IN, 0.0);
-    assert!(stays_open, "clicking Open in… must keep the dialog open");
-    assert_eq!(st.tabs.list.len(), tabs_before, "Bug 8: clicking Open in… must not start any session");
-    let Some((MenuKind::HandoverMore, menu)) = st.menu.take() else {
-        panic!("clicking Open in… must open MenuKind::HandoverMore");
-    };
-    let items: Vec<(&str, u32)> = menu.items.iter().map(|i| (i.label.as_str(), i.id)).collect();
-    assert_eq!(
-        items,
-        vec![
-            ("In Claude Desktop", DESKTOP),
-            ("In Codex CLI", CODEX),
-            ("In ChatGPT app", CHATGPT),
-            ("In native agent…", NATIVE),
-        ]
-    );
+    for id in [CODEX_DESTINATION, NATIVE_DESTINATION, CHATGPT, SWITCH_APP] {
+        assert!(hits.iter().any(|(_, t)| *t == Target::Dialog(id)), "missing {id}");
+    }
+    let tabs = st.tabs.list.len();
+    let now = Instant::now();
+    assert!(dialog.click(&mut st, now, NATIVE_DESTINATION, 0.0));
+    assert!(dialog.click(&mut st, now, NATIVE_MODEL, 0.0));
+    assert!(dialog.click(&mut st, now, 101, 0.0));
+    assert_eq!(st.tabs.list.len(), tabs, "nothing starts until Continue");
 }
 
 #[test]
 fn handover_from_open_native_tab_supports_desktop_and_picking_another_native_model() {
-    use crate::compact_dialog::{DESKTOP, DESKTOP_KEEPS, NATIVE};
+    use crate::compact_dialog::{DESKTOP, DESKTOP_KEEPS, NATIVE_DESTINATION, NATIVE_MODEL};
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 
     let mut st = AppState::new(Source::Demo, Some(false), Default::default());
@@ -484,10 +471,12 @@ fn handover_from_open_native_tab_supports_desktop_and_picking_another_native_mod
     assert!(!dialog.is_compact_in_place(), "native session must not offer Claude in-place /compact");
     dialog.enter_preview_for_test("## Goal\n\nSwitch to gpt-5.4.".into());
 
-    // 2. Clicking NATIVE with 2 models opens the native model picker (stays open); picking option 1 opens gpt-5.4 beside the source tab!
+    // 2. Pick a native model, then continue in a new tab beside the source.
     let now = Instant::now();
-    assert!(dialog.click(&mut st, now, NATIVE, 0.0), "multiple native models opens picker");
-    assert!(!dialog.click(&mut st, now, 100 + 1, 0.0), "picking model #2 opens tab and closes dialog");
+    assert!(dialog.click(&mut st, now, NATIVE_DESTINATION, 0.0));
+    assert!(dialog.click(&mut st, now, NATIVE_MODEL, 0.0));
+    assert!(dialog.click(&mut st, now, 101, 0.0));
+    assert!(!dialog.click(&mut st, now, crate::dialogs::OK, 0.0));
     assert_eq!(st.tabs.list.len(), 2, "new native tab opened");
     let new_tab = &st.tabs.list[1];
     assert_eq!(new_tab.native.as_ref().unwrap().model, "gpt-5.4");
@@ -822,7 +811,7 @@ fn native_handover_archives_reversibly_only_on_delivery_and_never_deletes() {
 
 #[test]
 fn finding78_handover_dialog_carries_goal_across_native_and_claude() {
-    use crate::compact_dialog::NATIVE;
+    use crate::compact_dialog::{NATIVE_DESTINATION, NATIVE_MODEL};
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
 
     let mut st = AppState::new(Source::Demo, Some(false), Default::default());
@@ -849,8 +838,10 @@ fn finding78_handover_dialog_carries_goal_across_native_and_claude() {
     let Some(crate::dialogs::Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!() };
     dialog.enter_preview_for_test("## Goal\n\nShip full native tab parity.".into());
     let now = Instant::now();
-    assert!(dialog.click(&mut st, now, NATIVE, 0.0));
-    assert!(!dialog.click(&mut st, now, 100 + 1, 0.0));
+    assert!(dialog.click(&mut st, now, NATIVE_DESTINATION, 0.0));
+    assert!(dialog.click(&mut st, now, NATIVE_MODEL, 0.0));
+    assert!(dialog.click(&mut st, now, 101, 0.0));
+    assert!(!dialog.click(&mut st, now, crate::dialogs::OK, 0.0));
     let dst_tab = st.tabs.list[1].id;
     let dst_id = st.tabs.get(dst_tab).unwrap().native.as_ref().unwrap().session.clone();
     // Drive the demo pane so its send gate accepts the armed handover prompt.
@@ -931,7 +922,7 @@ fn write_native_parity_shots() {
 }
 
 fn render_native_parity_shots(out_dir: Option<&Path>) {
-    use crate::compact_dialog::OPEN_IN;
+    use crate::compact_dialog::NATIVE_DESTINATION;
     use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
     use mdshared_ui::anim::Animator;
     use mdshared_ui::gfx::Face;
@@ -1099,7 +1090,7 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
             }
         }
 
-        // 4. Handover review dialog with Open in… menu open (1080x620 @ 1.0x) + Quick Switcher (640x400 @ 1.5x).
+        // 4. Handover review with Native selected (1080x620 @ 1.0x) + Quick Switcher (640x400 @ 1.5x).
         {
             st.ask_compact_session(native.clone(), false);
             let Some(crate::dialogs::Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!() };
@@ -1115,14 +1106,11 @@ fn render_native_parity_shots(out_dir: Option<&Path>) {
                 let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
                 p.fill(win, pal.page);
                 let mut draw = crate::dialogs::Draw::for_test(&mut hits, pal);
+                assert!(dialog.click(&mut st, Instant::now(), NATIVE_DESTINATION, 0.0));
                 dialog.draw(&mut draw, &mut p, w, h);
-                assert!(dialog.click(&mut st, Instant::now(), OPEN_IN, 0.0));
-                if let Some((_, mut menu)) = st.menu.take() {
-                    menu.draw_in(&mut p, &pal, win);
-                }
             }
             if let Some(dir) = &out_dir {
-                write_bmp_png(&dir.join(format!("handover-open-in-{theme_name}.png")), &bmp);
+                write_bmp_png(&dir.join(format!("handover-native-{theme_name}.png")), &bmp);
             }
         }
         {
@@ -1331,7 +1319,7 @@ fn b6_native_handover_delete_original_starts_unticked_and_requires_explicit_opt_
     let Some(crate::dialogs::Dialog::Compact(dlg_native)) = st.dialog.take() else { panic!("expected Compact dialog") };
     assert!(!dlg_native.delete_original, "native source handover must start with delete_original unticked");
 
-    // 2. Handover FROM a Claude session INTO Native resets delete_original to false unless explicitly toggled.
+    // 2. Native does not offer deletion even if Claude CLI is set to delete.
     let claude_session = st.sessions[st.by_id[claude_id]].clone();
     st.ask_compact_session(claude_session, false);
     let Some(crate::dialogs::Dialog::Compact(mut dlg_claude)) = st.dialog.take() else {
@@ -1339,11 +1327,13 @@ fn b6_native_handover_delete_original_starts_unticked_and_requires_explicit_opt_
     };
     assert!(dlg_claude.delete_original, "Claude source inherits config default for Claude CLI");
     dlg_claude.enter_preview_for_test("## Goal\n\nMove to native.".into());
-    assert!(dlg_claude.click(&mut st, Instant::now(), crate::compact_dialog::NATIVE, 0.0));
-    assert!(
-        !dlg_claude.delete_original,
-        "switching to Native target without explicit opt-in must reset delete_original to unticked"
-    );
+    assert!(dlg_claude.click(&mut st, Instant::now(), crate::compact_dialog::NATIVE_DESTINATION, 0.0));
+    let mut hits = Vec::new();
+    let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(680, 607));
+    let mut draw = crate::dialogs::Draw::for_test(&mut hits, *st.pal());
+    dlg_claude.draw(&mut draw, &mut Painter::new(&mut bmp, &mut gfx, 1.0), 680.0, 607.0);
+    assert!(!hits.iter().any(|(_, t)| *t == Target::Dialog(crate::compact_dialog::DELETE_ORIGINAL)));
+    assert!(dlg_claude.delete_original, "the Claude CLI choice stays while it is not applicable");
 }
 
 #[test]
@@ -1610,7 +1600,8 @@ fn b16_native_target_picker_keyboard_down_enter_picks_highlighted_second_target(
     st.ask_compact_session(session, false);
     let Some(crate::dialogs::Dialog::Compact(mut dlg)) = st.dialog.take() else { panic!() };
     dlg.enter_preview_for_test("## Goal\n\nSend to second target.".into());
-    assert!(dlg.click(&mut st, Instant::now(), crate::compact_dialog::NATIVE, 0.0));
+    assert!(dlg.click(&mut st, Instant::now(), crate::compact_dialog::NATIVE_DESTINATION, 0.0));
+    assert!(dlg.click(&mut st, Instant::now(), crate::compact_dialog::NATIVE_MODEL, 0.0));
     assert_eq!(dlg.native_target_focus, 0);
 
     // Press Down once: focus moves to index 1 even though scroll stays 0 (fewer than a page of items).
@@ -1619,7 +1610,8 @@ fn b16_native_target_picker_keyboard_down_enter_picks_highlighted_second_target(
 
     // Press Enter: dispatches OPTION + 1 (SecondEP / model-second), NOT FirstEP / model-first!
     let action = dlg.key(&KeyName::Enter, Mods::default(), None).expect("Enter selects focused target");
-    let _ = dlg.click(&mut st, Instant::now(), action, 0.0);
+    assert!(dlg.click(&mut st, Instant::now(), action, 0.0));
+    assert!(!dlg.click(&mut st, Instant::now(), crate::dialogs::OK, 0.0));
     let opened = st.tabs.list.last().and_then(|t| t.native.as_ref()).expect("native tab opened");
     assert_eq!(opened.endpoint, "SecondEP", "Enter must dispatch the visibly selected second endpoint");
     assert_eq!(opened.model, "model-second", "Enter must dispatch the visibly selected second model");

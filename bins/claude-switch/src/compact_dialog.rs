@@ -3,6 +3,7 @@ pub(crate) mod agents;
 mod choices;
 mod draw;
 pub(crate) mod editor;
+mod review;
 mod save_reply;
 use crate::compact_open::{self, names};
 use crate::compact_runner as runner;
@@ -14,6 +15,7 @@ pub use draw::draw_history_row;
 use editor::Editor;
 use mdshared_app::job::Job;
 use mdshared_ui::keys::{KeyName, Mods};
+use mdshared_ui::textarea::{Area, TabKey, TextArea};
 use mdshared_ui::textfield::{FieldHit, TextField};
 use mdshared_ui::{gfx::Rect, platform};
 use std::path::PathBuf;
@@ -79,11 +81,14 @@ pub(crate) const CODEX: u32 = 25;
 pub(crate) const CHATGPT: u32 = 26;
 /// "In native agent" (roadmap M5 L2): a new native tab in the session's folder.
 pub(crate) const NATIVE: u32 = 27;
-/// "Open in… ▾": opens the menu of handover destinations (`elsewhere_actions`).
-pub(crate) const OPEN_IN: u32 = 28;
-/// "In Claude Desktop": opens Claude Desktop as the chosen account with the handover copied.
+/// Claude Desktop opens as the chosen account with the summary copied.
 pub(crate) const DESKTOP: u32 = 29;
-const OPEN_IN_LABEL: &str = "Open in…  ▾";
+const CLAUDE_DESTINATION: u32 = 30;
+pub(crate) const NATIVE_DESTINATION: u32 = 31;
+pub(crate) const CODEX_DESTINATION: u32 = 32;
+pub(crate) const SWITCH_APP: u32 = 33;
+pub(crate) const NATIVE_MODEL: u32 = 34;
+const RESUME_REVIEW: u32 = 35;
 const OPTION: u32 = 100;
 const PAGE: usize = 7;
 
@@ -178,6 +183,8 @@ enum Phase {
     History,
 }
 
+type ReviewWrite = (u32, crate::save_queue::Ticket<Result<PathBuf, String>>);
+
 pub struct Compact {
     pub(crate) session: Session,
     source_tab: Option<u64>,
@@ -238,7 +245,17 @@ pub struct Compact {
     /// The focus put in the box when the transcript was read: the session's own `/compact`
     /// focus (kind `None`) or the Settings text for the kind picked for this session.
     picked: Option<(Option<compact::FocusKind>, String)>,
-    preview: Editor,
+    preview: TextArea,
+    summary_area: Option<Area>,
+    has_review: bool,
+    review_focus: Option<u32>,
+    review_stops: Vec<u32>,
+    destination: u32,
+    use_desktop: bool,
+    native_target: usize,
+    review_busy: bool,
+    review_write: Option<ReviewWrite>,
+    prepared: Option<PathBuf>,
     pub(crate) saved: Option<PathBuf>,
     /// The copy saved the moment the model's handover arrived, while it is not yet opened: a
     /// crash keeps it (offered again at the next start); discarding the review deletes it.
@@ -257,8 +274,6 @@ pub struct Compact {
     pub(crate) delete_original: bool,
     /// Where the review's “More ▾” was drawn, when Copy and Save as… were folded into it.
     more_at: Option<Rect>,
-    /// Where "Open in… ▾" was drawn, when it was not folded into More.
-    open_in_at: Option<Rect>,
     /// `job` writes the handover: the dialog closes and it goes on in the background.
     generating: bool,
     /// The handover was opened (in the CLI or elsewhere): closing does not keep it.
@@ -348,7 +363,8 @@ impl AppState {
                 if self.compact.demo_long {
                     text.push_str(&"\nSynthetic handover evidence.".repeat(600));
                 }
-                dialog.preview.set(text);
+                dialog.preview.set_text(&text);
+                dialog.has_review = true;
             }
         }
     }
@@ -674,7 +690,20 @@ impl Compact {
             note: None,
             focus: Editor::default(),
             picked: None,
-            preview: Editor::default(),
+            preview: TextArea::new()
+                .labels(mdshared_ui::textfield::EditLabels::default())
+                .tab_key(TabKey::MoveFocus)
+                .timer_name("handover-summary"),
+            summary_area: None,
+            has_review: false,
+            review_focus: None,
+            review_stops: Vec::new(),
+            destination: CLAUDE_DESTINATION,
+            use_desktop: false,
+            native_target: 0,
+            review_busy: false,
+            review_write: None,
+            prepared: None,
             saved: None,
             arrived: None,
             history: Vec::new(),
@@ -689,7 +718,6 @@ impl Compact {
             // Claude CLI handovers keep main's default (ticked); native sources show no delete box.
             delete_original: !is_native_source,
             more_at: None,
-            open_in_at: None,
             generating: false,
             acted: false,
             opening_codex: None,
@@ -706,7 +734,7 @@ impl Compact {
 
     /// "Open in JSON mode" can be changed: offered, and the handover opens a new tab.
     pub(super) fn json_enabled(&self) -> bool {
-        self.json_offered && !self.in_place
+        self.claude_cli() && self.json_offered && !self.in_place
     }
 
     /// Open in CLI opens the handover's new tab in JSON mode.
@@ -895,7 +923,8 @@ impl Compact {
                     let model = self.models.get(self.model).cloned().unwrap_or_default();
                     st.record_helper_run(model, Ok(()));
                 }
-                self.preview.set(text);
+                self.preview.set_text(&text);
+                self.has_review = true;
                 self.phase = Phase::Preview;
                 self.saved = None;
                 self.keep_on_arrival(st);
@@ -1137,7 +1166,7 @@ impl Compact {
         }
         let (tx, rx) = mpsc::channel();
         let reply = save_reply::Reply::new(tx, st.wake_fn());
-        let text = self.preview.text.clone();
+        let text = self.preview.text().to_owned();
         platform::pick_save_async(&PathBuf::from("handover.md"), move |file| {
             let result = file
                 .map(|path| {
@@ -1164,7 +1193,9 @@ impl Compact {
         if let Some(notice) = &dropped {
             st.toast(notice.clone(), now);
         }
-        let Some((account, _)) = self.accounts.get(self.account) else { return Err("Choose an account.".into()) };
+        let Some((account, _)) = self.accounts.get(self.account).cloned() else {
+            return Err("Choose an account.".into());
+        };
         // Checked again here: one may have started in its tab since the dialog opened (C2).
         if let Some(why) = st.handover_continuing(&self.session.id) {
             return Err(why);
@@ -1180,14 +1211,9 @@ impl Compact {
             st.toast(format!("Demo: would open “{name}”{deleted}"), now);
             return Ok(());
         };
-        compact_open::validate_prompt(&self.preview.text)?;
+        compact_open::validate_prompt(self.preview.text())?;
         use crate::handover_progress::Phase as Step;
-        let saved = match compact_open::keep_unopened(
-            roots,
-            &self.session.id,
-            &self.preview.text,
-            self.arrived.as_deref().or(self.saved.as_deref()),
-        ) {
+        let saved = match self.take_review_text(roots) {
             Ok(saved) => saved,
             Err(why) => {
                 st.stopped_attempt(&self.session.id, Step::Save, now, &why);
@@ -1198,13 +1224,13 @@ impl Compact {
         self.arrived = Some(saved.clone());
         let basis = self.data.as_ref().map(|data| data.basis());
         let target = if self.import.is_none() {
-            st.in_place_target(&self.session.id, Some(account), self.source_tab)
+            st.in_place_target(&self.session.id, Some(&account), self.source_tab)
         } else {
             None
         };
         if let (Some(tab), Some(basis)) = (target, basis) {
             let names = (self.name.clone(), name);
-            let text = self.preview.text.clone();
+            let text = self.preview.text().to_owned();
             st.continue_in_place(tab, &self.session, names, &text, (saved, basis))
                 .inspect_err(|why| st.stopped_attempt(&self.session.id, Step::Fresh, now, why))?;
             // Deleted once the tab has followed Claude Code to the new session (`in_place_done`).
@@ -1228,8 +1254,8 @@ impl Compact {
             compact_open::HandoverOpen {
                 session: self.session.clone(),
                 names: (self.name.clone(), name),
-                account: account.clone(),
-                text: self.preview.text.clone(),
+                account,
+                text: self.preview.text().to_owned(),
                 saved,
                 agent: self.agent_name().map(str::to_owned),
                 percent: None,
@@ -1254,23 +1280,18 @@ impl Compact {
             return Err(why);
         }
         st.auto_give_way(&self.session.id);
-        compact_open::validate_prompt(&self.preview.text)?;
+        compact_open::validate_prompt(self.preview.text())?;
         let new_name = if self.new_name.text() == self.suggested_name {
             names::suggest(&self.name)
         } else {
             names::validate(self.new_name.text())?.to_owned()
         };
         if let Source::Real(roots) = &st.source {
-            let saved = compact_open::keep_unopened(
-                roots,
-                &self.session.id,
-                &self.preview.text,
-                self.arrived.as_deref().or(self.saved.as_deref()),
-            )?;
+            let saved = self.take_review_text(roots)?;
             self.saved = Some(saved.clone());
             self.arrived = Some(saved);
         }
-        st.continue_in_native_target(&self.session, &self.preview.text, target, Some(&new_name), self.saved.clone())?;
+        st.continue_in_native_target(&self.session, self.preview.text(), target, Some(&new_name), self.saved.clone())?;
         if !self.session.is_native() && self.delete_original {
             st.toast(NATIVE_KEEPS.into(), Instant::now());
         }
@@ -1287,21 +1308,16 @@ impl Compact {
             return Err(why);
         }
         st.auto_give_way(&self.session.id);
-        compact_open::validate_prompt(&self.preview.text)?;
+        compact_open::validate_prompt(self.preview.text())?;
         let Some((slug, account_name)) = self.accounts.get(self.account).cloned() else {
             return Err("Choose an account.".into());
         };
         if let Source::Real(roots) = &st.source {
-            let saved = compact_open::keep_unopened(
-                roots,
-                &self.session.id,
-                &self.preview.text,
-                self.arrived.as_deref().or(self.saved.as_deref()),
-            )?;
+            let saved = self.take_review_text(roots)?;
             self.saved = Some(saved.clone());
             self.arrived = Some(saved);
         }
-        platform::set_clipboard_text(&self.preview.text);
+        platform::set_clipboard_text(self.preview.text());
         if st.source.is_demo() {
             st.toast(
                 format!(
@@ -1329,6 +1345,7 @@ impl Compact {
                 Ok(true)
             }
             Ok(crate::actions::LaunchOutcome::PendingDesktop) => {
+                self.review_busy = true;
                 st.desktop_handover = Some(crate::actions::DesktopHandoverPending {
                     saved: self.saved.clone(),
                     delete_original: self.delete_original,
@@ -1351,6 +1368,7 @@ impl Compact {
     }
 
     pub(crate) fn set_desktop_error(&mut self, error: String) {
+        self.review_busy = false;
         self.error(error);
     }
 
@@ -1362,15 +1380,10 @@ impl Compact {
             return Err(why);
         }
         st.auto_give_way(&self.session.id);
-        compact_open::validate_prompt(&self.preview.text)?;
+        compact_open::validate_prompt(self.preview.text())?;
         Ok(match &st.source {
             Source::Real(roots) => {
-                let saved = compact_open::keep_unopened(
-                    roots,
-                    &self.session.id,
-                    &self.preview.text,
-                    self.arrived.as_deref().or(self.saved.as_deref()),
-                )?;
+                let saved = self.take_review_text(roots)?;
                 self.saved = Some(saved.clone());
                 self.arrived = Some(saved.clone());
                 saved
@@ -1401,7 +1414,7 @@ impl Compact {
                 }
                 Source::Demo => None,
             };
-            let (_, whole) = st.continue_in_chatgpt(&self.session, &self.preview.text, &saved, on_ok)?;
+            let (_, whole) = st.continue_in_chatgpt(&self.session, self.preview.text(), &saved, on_ok)?;
             let deferred = !st.source.is_demo();
             if deferred {
                 // The worker's `on_ok` owns settling `saved` on acceptance; refusal leaves it
@@ -1414,7 +1427,7 @@ impl Compact {
             }
             return Ok(!deferred);
         }
-        match st.continue_in_codex(&self.session, &self.preview.text, &saved)? {
+        match st.continue_in_codex(&self.session, self.preview.text(), &saved)? {
             crate::codex_open::CodexStart::Demo(_) => {
                 if self.delete_original {
                     st.toast(ELSEWHERE_KEEPS.into(), now);
@@ -1430,7 +1443,7 @@ impl Compact {
 
     /// The new session name takes the mouse only where a click would focus it.
     pub(crate) fn name_editable(&self) -> bool {
-        self.phase == Phase::Preview && self.choice.is_none()
+        self.phase == Phase::Preview && self.choice.is_none() && !self.review_busy
     }
 
     pub(crate) fn name_parts(&mut self) -> (&mut TextField, Option<FieldHit>) {
@@ -1444,84 +1457,74 @@ impl Compact {
 
     pub(crate) fn focus_name(&mut self) {
         if self.name_editable() {
-            self.name_focused = true;
-            self.unfocused = false;
+            self.focus_review(NAME_FIELD);
         }
     }
 
     /// False closes the dialog; the caller hands it to `AppState::compact_closed`, which keeps
     /// a handover being written, or a written one not acted on, and cancels anything else.
     pub fn click(&mut self, st: &mut AppState, now: Instant, id: u32, x: f32) -> bool {
-        if self.settling(now) && matches!(id, OK | CODEX | CHATGPT | NATIVE | DESKTOP | DELETE_ORIGINAL | JSON_BOX) {
+        if self.acted
+            || self.review_busy
+            || self.settling(now) && matches!(id, OK | CODEX | CHATGPT | NATIVE | DESKTOP | DELETE_ORIGINAL | JSON_BOX)
+        {
             return true;
+        }
+        if self.name_editable() && self.review_stops.contains(&id) {
+            self.focus_review(id);
         }
         match id {
             CANCEL => return false,
+            RESUME_REVIEW if self.phase == Phase::Setup && self.has_review => {
+                self.phase = Phase::Preview;
+                self.focus_review(EDITOR);
+                self.message = None;
+            }
             OK if matches!(self.phase, Phase::Setup | Phase::Consent) => {
                 self.make(st, self.phase == Phase::Consent);
                 if self.generating || self.acted {
                     return false;
                 }
             }
-            OK if self.phase == Phase::Preview && self.choice.is_none() => match self.open(st, now) {
-                Ok(()) => {
-                    self.acted = true;
-                    self.opened(st);
-                    return false;
+            OK if self.phase == Phase::Preview && self.choice.is_none() => {
+                let target = self.review_target();
+                if self.queue_review(st, target) {
+                    return true;
                 }
-                Err(e) => self.error(e),
-            },
-            NATIVE if self.phase == Phase::Preview && self.choice.is_none() && self.native => {
-                if self.native_targets.len() > 1 {
-                    self.pick(Choice::NativeTarget, st);
-                } else {
-                    let target = self.native_targets.first().cloned();
-                    match self.open_in_native(st, target) {
-                        Ok(()) => {
-                            self.acted = true;
-                            self.opened(st);
-                            return false;
-                        }
-                        Err(e) => self.error(e),
+                return self.execute_review(st, now, target);
+            }
+            NATIVE | DESKTOP | CODEX | CHATGPT if self.phase == Phase::Preview && self.choice.is_none() => {
+                if (id == NATIVE && self.native)
+                    || (id == DESKTOP && self.desktop)
+                    || (id == CODEX && self.offers.codex)
+                    || (id == CHATGPT && self.offers.chatgpt)
+                {
+                    if self.queue_review(st, id) {
+                        return true;
                     }
+                    return self.execute_review(st, now, id);
                 }
             }
-            DESKTOP if self.phase == Phase::Preview && self.choice.is_none() && self.desktop => {
-                match self.open_in_desktop(st, now) {
-                    Ok(true) => {
-                        self.acted = true;
-                        self.opened(st);
-                        return false;
-                    }
-                    Ok(false) => {}
-                    Err(e) => self.error(e),
-                }
+            CLAUDE_DESTINATION | NATIVE_DESTINATION | CODEX_DESTINATION if self.name_editable() => {
+                self.select_destination(id);
             }
-            CODEX | CHATGPT
-                if self.phase == Phase::Preview
-                    && self.choice.is_none()
-                    && (if id == CODEX { self.offers.codex } else { self.offers.chatgpt }) =>
-            {
-                match self.open_elsewhere(st, now, id == CHATGPT) {
-                    Ok(opened_now) => {
-                        self.acted = true;
-                        if opened_now {
-                            self.opened(st);
-                        }
-                        return false;
-                    }
-                    Err(e) => self.error(e),
-                }
+            SWITCH_APP if self.name_editable() && self.destination == CLAUDE_DESTINATION && self.desktop => {
+                self.use_desktop = !self.use_desktop;
+            }
+            NATIVE_MODEL if self.name_editable() && self.destination == NATIVE_DESTINATION => {
+                self.pick(Choice::NativeTarget, st);
             }
             BACK if self.choice.take().is_some() => {}
             BACK if matches!(self.phase, Phase::Consent | Phase::Preview) => {
                 self.phase = Phase::Setup;
+                self.preview.cancel();
+                self.review_focus = None;
                 self.name_focused = false;
                 self.unfocused = false;
                 self.message = None;
             }
             COPY if self.phase == Phase::Preview => {
-                platform::set_clipboard_text(&self.preview.text);
+                platform::set_clipboard_text(self.preview.text());
                 self.message = Some(("Handover copied.".into(), false));
             }
             SAVE if self.phase == Phase::Preview => self.export(st),
@@ -1530,26 +1533,15 @@ impl Compact {
                     use mdshared_ui::menu::{Item, Menu};
                     let items = [("Copy", COPY), ("Save as…", SAVE)]
                         .into_iter()
-                        .chain(self.elsewhere_actions())
+                        .chain(self.offers.chatgpt.then_some(("In ChatGPT app", CHATGPT)))
                         .map(|(label, id)| Item::new(id, label))
                         .collect();
                     let menu = Menu::new(items, at.x, at.bottom(), false).around(at);
                     st.menu = Some((crate::state::MenuKind::HandoverMore, menu));
                 }
             }
-            OPEN_IN if self.phase == Phase::Preview => {
-                if let Some(at) = self.open_in_at {
-                    use mdshared_ui::menu::{Item, Menu};
-                    let items = self.elsewhere_actions().into_iter().map(|(label, id)| Item::new(id, label)).collect();
-                    let menu = Menu::new(items, at.x, at.bottom(), false).around(at);
-                    st.menu = Some((crate::state::MenuKind::HandoverMore, menu));
-                }
-            }
             DELETE_ORIGINAL
-                if self.phase == Phase::Preview
-                    && self.choice.is_none()
-                    && self.import.is_none()
-                    && !self.session.is_native() =>
+                if self.phase == Phase::Preview && self.choice.is_none() && self.claude_cli() && self.can_delete() =>
             {
                 self.delete_original = !self.delete_original;
             }
@@ -1566,21 +1558,16 @@ impl Compact {
             {
                 self.pick(Choice::Account, st);
             }
-            AGENT if self.phase == Phase::Preview => self.pick(Choice::Agent, st),
-            NAME_FIELD if self.phase == Phase::Preview && self.choice.is_none() => {
-                self.name_focused = true;
-                self.unfocused = false;
-            }
-            EDITOR if !(self.phase == Phase::Setup && self.compact_in_place) => {
-                self.name_focused = false;
-                self.unfocused = false;
+            AGENT if self.phase == Phase::Preview && self.claude_cli() => self.pick(Choice::Agent, st),
+            NAME_FIELD if self.name_editable() => self.focus_name(),
+            EDITOR if self.name_editable() => self.focus_review(EDITOR),
+            EDITOR if self.phase == Phase::Setup && !self.compact_in_place => {
                 let px = self.edit_area.x;
                 let py = self.edit_area.y;
                 let col = ((x - px) / self.cell_width).round().max(0.0) as usize;
                 let row = ((st.mouse.1 - py) / draw::LINE).floor().max(0.0) as usize;
-                let editor = self.editor();
-                let byte = editor.row_byte(editor.scroll + row, col);
-                editor.move_to(byte, false);
+                let byte = self.focus.row_byte(self.focus.scroll + row, col);
+                self.focus.move_to(byte, false);
             }
             NEXT | PREV => {
                 self.page(id == NEXT);
@@ -1603,7 +1590,7 @@ impl Compact {
     }
 
     pub fn key(&mut self, k: &KeyName, mods: Mods, text: Option<&str>) -> Option<u32> {
-        if self.settling(Instant::now()) {
+        if self.review_busy || self.settling(Instant::now()) {
             return None;
         }
         if *k == KeyName::Escape {
@@ -1615,7 +1602,9 @@ impl Compact {
         if self.choice == Some(Choice::Agent) {
             return self.agent_key(k);
         }
-        if self.choice == Some(Choice::NativeTarget) {
+        if self.choice == Some(Choice::NativeTarget)
+            || self.phase == Phase::Preview && self.choice == Some(Choice::Account)
+        {
             return self.native_target_key(k);
         }
         if self.choice.is_some() || self.phase == Phase::History {
@@ -1625,64 +1614,31 @@ impl Compact {
                 KeyName::Enter if self.choice.is_some() => return Some(OPTION + self.scroll as u32),
                 _ => {}
             }
-        } else if self.phase == Phase::Preview && matches!(k, KeyName::Char('a' | 'A')) && mods.alt && !mods.ctrl {
-            return Some(AGENT);
-        } else if self.phase == Phase::Preview
-            && !self.session.is_native()
-            && matches!(k, KeyName::Char('d' | 'D'))
-            && mods.alt
-            && !mods.ctrl
-        {
-            return Some(DELETE_ORIGINAL);
-        } else if self.phase == Phase::Preview && matches!(k, KeyName::Char('j' | 'J')) && mods.alt && !mods.ctrl {
-            return self.json_enabled().then_some(JSON_BOX);
-        } else if self.phase == Phase::Preview && *k == KeyName::Tab && !mods.ctrl && !mods.alt {
-            // From the dialog itself, Tab goes to the name field first.
-            self.name_focused = !self.name_focused || self.unfocused;
-            self.unfocused = false;
-            if self.name_focused {
-                self.new_name.select_all();
-            }
-        } else if self.phase == Phase::Preview && self.unfocused {
-            // Keys for the dialog itself (Esc, Alt+A, Alt+D) are above; nothing is typed.
-        } else if self.phase == Phase::Preview && self.name_focused {
-            if *k == KeyName::Enter {
-                self.name_focused = false;
-            } else {
-                self.new_name.handle_key(k, mods, text, true);
-            }
+        } else if self.phase == Phase::Preview {
+            return self.review_key(k, mods, text);
         } else if *k == KeyName::Enter && mods.ctrl && self.phase == Phase::Setup {
             if self.compact_in_place {
                 return Some(OK);
             }
             // As the button: nothing while it is disabled (`make_blocked`).
             return (self.make_blocked().is_none() && self.job.is_none()).then_some(OK);
-        } else if self.phase == Phase::Preview
-            || (self.phase == Phase::Setup && !self.compact_in_place && self.job.is_none())
-        {
-            self.editor().key(k, mods, text);
+        } else if self.phase == Phase::Setup && !self.compact_in_place && self.job.is_none() {
+            self.focus.key(k, mods, text);
         }
         None
     }
 
     pub fn text_input(&mut self, text: &str) {
-        if self.settling(Instant::now()) || self.unfocused {
+        if self.review_busy || self.settling(Instant::now()) || self.choice.is_some() {
             return;
         }
-        if self.choice.is_none()
-            && (self.phase == Phase::Preview
-                || (self.phase == Phase::Setup && !self.compact_in_place && self.job.is_none()))
-        {
-            if self.name_focused {
-                self.new_name.insert(text);
-            } else {
-                self.editor().insert(text);
-            }
+        if self.name_has_keys() {
+            self.new_name.insert(text);
+        } else if self.summary_focused() {
+            self.preview.insert(text);
+        } else if self.phase == Phase::Setup && !self.compact_in_place && self.job.is_none() {
+            self.focus.insert(text);
         }
-    }
-
-    fn editor(&mut self) -> &mut Editor {
-        if self.phase == Phase::Preview { &mut self.preview } else { &mut self.focus }
     }
 
     fn page(&mut self, next: bool) {
@@ -1702,13 +1658,15 @@ impl Compact {
             };
             if self.choice == Some(Choice::Agent) {
                 self.agent_focus = self.agent_focus.clamp(self.scroll, self.scroll + PAGE - 1);
-            } else if self.choice == Some(Choice::NativeTarget) {
+            } else if self.choice == Some(Choice::NativeTarget)
+                || self.phase == Phase::Preview && self.choice == Some(Choice::Account)
+            {
                 let max_row = self.count().saturating_sub(1);
                 self.native_target_focus =
                     self.native_target_focus.clamp(self.scroll, (self.scroll + PAGE - 1).min(max_row));
             }
-        } else {
-            self.editor().wheel(dy);
+        } else if self.phase == Phase::Setup {
+            self.focus.wheel(dy);
         }
     }
 }
@@ -1751,13 +1709,14 @@ impl Compact {
 
     /// A written handover not acted on: closing the review keeps it in the strip.
     pub(crate) fn parkable(&self) -> bool {
-        self.phase == Phase::Preview && !self.acted && !self.preview.text.is_empty()
+        self.has_review && !self.acted && !self.generating
     }
 
     /// A handover written by an earlier run and never opened, offered again as a review.
     pub(crate) fn unopened(st: &AppState, session: Session, text: String, file: PathBuf) -> Self {
         let mut this = Self::new(st, session, None);
-        this.preview.set(text);
+        this.preview.set_text(&text);
+        this.has_review = true;
         this.phase = Phase::Preview;
         this.saved = Some(file.clone());
         this.arrived = Some(file);
@@ -1768,7 +1727,7 @@ impl Compact {
     /// Open or Keep loses nothing. A handover written again replaces the earlier unopened copy.
     fn keep_on_arrival(&mut self, st: &AppState) {
         let Source::Real(roots) = &st.source else { return };
-        match compact::save_unopened(roots, &self.session.id, &self.preview.text) {
+        match compact::save_unopened(roots, &self.session.id, self.preview.text()) {
             Ok(file) => {
                 self.saved = Some(file.clone());
                 if let Some(earlier) = self.arrived.replace(file) {
@@ -1893,6 +1852,14 @@ impl Compact {
         self.refresh_paid(st);
         self.choice = None;
         self.settle_until = settle_from.map(|at| at + crate::handover_jobs::SETTLE);
+        if self.has_review && self.phase != Phase::Setup {
+            self.phase = Phase::Preview;
+        }
+        if !self.destination_available(self.destination) {
+            self.destination = CLAUDE_DESTINATION;
+        }
+        self.native_target = self.native_target.min(self.native_targets.len().saturating_sub(1));
+        self.review_focus = None;
         self.unfocused = settle_from.is_some();
         if self.unfocused {
             self.name_focused = false;
@@ -1928,7 +1895,7 @@ impl Compact {
     }
 
     pub(crate) fn preview_text(&self) -> &str {
-        &self.preview.text
+        self.preview.text()
     }
 
     pub(crate) fn account_slug(&self) -> Option<&str> {
@@ -1953,12 +1920,14 @@ impl Compact {
     }
 
     pub(crate) fn edit_for_test(&mut self, text: &str) {
-        self.preview.move_to(self.preview.text.len(), false);
+        let end = self.preview.text().len();
+        self.preview.select_range(end..end);
         self.preview.insert(text);
     }
 
     pub(crate) fn enter_preview_for_test(&mut self, text: String) {
-        self.preview.set(text);
+        self.preview.set_text(&text);
+        self.has_review = true;
         self.phase = Phase::Preview;
         self.choice = None;
     }

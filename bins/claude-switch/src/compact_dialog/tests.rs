@@ -34,7 +34,7 @@ fn preview_names_the_continuation_without_editing_markdown_and_refuses_a_blank_n
     dialog.key(&KeyName::Tab, Mods::default(), None);
     dialog.text_input("My edited name 😺");
     assert_eq!(dialog.new_name.text(), "My edited name 😺");
-    assert_eq!(dialog.preview.text, "## Goal\n\nContinue the work.");
+    assert_eq!(dialog.preview.text(), "## Goal\n\nContinue the work.");
     dialog.new_name.select_all();
     dialog.key(&KeyName::Backspace, Mods::default(), None);
     assert!(dialog.click(&mut st, now, OK, 0.0), "invalid names leave the editor open");
@@ -119,7 +119,7 @@ fn preview_offers_default_first_and_changing_account_clears_the_explicit_agent()
     assert_eq!(dialog.agent_name(), None);
     dialog.click(&mut st, now, AGENT, 0.0);
     assert_eq!(dialog.agents[0].name, "work-reviewer");
-    assert_eq!(dialog.preview.text, "An editable handover");
+    assert_eq!(dialog.preview.text(), "An editable handover");
 }
 
 fn app() -> AppState {
@@ -165,15 +165,17 @@ fn a_handover_is_saved_on_arrival_and_discarding_it_deletes_the_copy() {
     assert!(compact::list(&roots, &id).unwrap().is_empty());
     assert!(compact::unopened(&roots).unwrap().is_empty());
 
-    // Back to the setup and closed: dropped, so its copy goes too.
+    // Back to setup and close also parks the review, including edits.
     let session = st.sessions.iter().find(|s| s.id == id).unwrap().clone();
     st.ask_compact_for(session, None, true);
     let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("expected handover dialog") };
-    dialog.phase = Phase::Setup;
     dialog.apply(&mut st, Ok(Update::Preview("third".into())));
-    dialog.phase = Phase::Setup;
+    dialog.preview.set_text("edited third");
+    assert!(dialog.click(&mut st, Instant::now(), BACK, 0.0));
     st.compact_closed(dialog, Instant::now());
-    assert!(compact::list(&roots, &id).unwrap().is_empty());
+    let parked = &st.compact.jobs.list[0].dialog;
+    assert_eq!(parked.preview.text(), "edited third");
+    assert_eq!(compact::list(&roots, &id).unwrap().len(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -311,9 +313,9 @@ fn demo_requires_provider_consent_and_preview_before_the_open_action() {
     assert_eq!(compact(&st).accounts[compact(&st).account].0, "work");
     assert!(st.config.compact.consents.contains("demo"));
     assert!(compact(&st).job.is_none());
-    let before = claude_switch_core::compact::size(&compact(&st).preview.text);
+    let before = claude_switch_core::compact::size(compact(&st).preview.text());
     dialogs::text_input(&mut st, "edit ");
-    assert_eq!(claude_switch_core::compact::size(&compact(&st).preview.text).0, before.0 + 5);
+    assert_eq!(claude_switch_core::compact::size(compact(&st).preview.text()).0, before.0 + 5);
     assert!(st.tabs.list.is_empty());
     click(&mut st, OK);
     assert!(st.dialog.is_none());
@@ -349,6 +351,17 @@ fn delete_the_original_is_on_each_time_and_toggles_by_click_or_alt_d() {
 
 /// The review at `w` x `h` and `scale`: the footer's buttons, by id, as drawn.
 fn draw_review(dialog: &mut Compact, w: f32, h: f32, scale: f32, shot: Option<&str>) -> Vec<(Rect, Target)> {
+    paint_review(dialog, w, h, scale, shot, mdshared_ui::theme::DARK)
+}
+
+fn paint_review(
+    dialog: &mut Compact,
+    w: f32,
+    h: f32,
+    scale: f32,
+    shot: Option<&str>,
+    pal: mdshared_ui::theme::Palette,
+) -> Vec<(Rect, Target)> {
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::{Gfx, Painter};
     let mut gfx = Gfx::new();
@@ -356,8 +369,8 @@ fn draw_review(dialog: &mut Compact, w: f32, h: f32, scale: f32, shot: Option<&s
     let mut hits = Vec::new();
     {
         let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-        p.fill(Rect::new(0.0, 0.0, w, h), mdshared_ui::theme::DARK.page);
-        let mut d = dialogs::Draw::for_test(&mut hits, mdshared_ui::theme::DARK);
+        p.fill(Rect::new(0.0, 0.0, w, h), pal.page);
+        let mut d = dialogs::Draw::for_test(&mut hits, pal);
         dialog.draw(&mut d, &mut p, w, h);
     }
     if let (Some(shot), Ok(dir)) = (shot, std::env::var("CS_SHOT_DIR")) {
@@ -367,68 +380,60 @@ fn draw_review(dialog: &mut Compact, w: f32, h: f32, scale: f32, shot: Option<&s
 }
 
 #[test]
-fn review_footer_fits_from_the_smallest_window_to_a_wide_one_at_every_scale() {
-    use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
+fn review_places_the_editable_summary_above_destinations_and_keeps_actions_reachable() {
+    use mdshared_ui::theme::{DARK, LIGHT};
     let mut st = app();
     let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
-    let text = "## Goal\n\n> Localize Sfera subtitle projects into Turkish, working from the English EMT plus German \
-                audio evidence, then verify and write by code. Two jobs completed back to back.\n";
-    dialog.apply(&mut st, Ok(Update::Preview(text.repeat(4))));
-    let footer_ids = [OK, CANCEL, BACK, COPY, SAVE, OPEN_IN, MORE];
-    // Without, then with Codex and the ChatGPT app installed ("Open in… ▾" joins the left group
-    // and the card widens to 880 px; every action shows from a 900 px window).
-    // Segoe UI's labels unfold at 760 px without them; Noto Sans (Linux) and the Mac's font are
-    // wider, and fold behind More until the next size.
-    let unfolded_plain = if cfg!(windows) { 760.0 } else { 900.0 };
-    for (offered, card_w, unfolded_from) in [(false, 760.0_f32, unfolded_plain), (true, 880.0, 900.0)] {
-        dialog.offers = crate::codex_open::Offers { codex: offered, chatgpt: offered };
-        // 620 px is narrower than the window can be made: it stands for a card with less room.
-        for (w, h) in [(620.0, 480.0), (760.0, 480.0), (900.0, 600.0), (1400.0, 900.0)] {
-            for scale in [1.0, 1.25, 1.5, 2.0] {
-                let shot = (scale == 1.0).then(|| format!("cs-review-{w}x{h}"));
-                let hits = draw_review(&mut dialog, w, h, scale, shot.as_deref());
-                let card = dialog_card(card_w.min(w - 28.0), 480.0_f32.min(h - 24.0), w, h);
-                let buttons: Vec<_> = hits
-                    .iter()
-                    .filter_map(|(r, t)| match t {
-                        Target::Dialog(id) if footer_ids.contains(id) => Some((*id, *r)),
-                        _ => None,
-                    })
-                    .collect();
-                for (id, r) in &buttons {
-                    assert!(
-                        r.x >= card.x + DIALOG_PAD - 0.5 && r.right() <= card.right() - DIALOG_PAD + 0.5,
-                        "{w}x{h}@{scale}: {id} {r:?}"
-                    );
-                    assert!(
-                        r.y >= card.bottom() - DIALOG_FOOTER && r.bottom() <= card.bottom(),
-                        "{w}x{h}@{scale}: {id}"
-                    );
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nFix the export.\n\nTest the midnight boundary.".into())));
+    dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
+    for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
+        for (width, w, h) in [("normal", 680.0, 607.0), ("narrow", 368.0, 607.0), ("short", 368.0, 480.0)] {
+            for scale in [1.0, 1.5, 2.0] {
+                let shot = (scale == 1.0).then(|| format!("review-handover-{theme}-{width}"));
+                let hits = paint_review(&mut dialog, w, h, scale, shot.as_deref(), pal);
+                let hit = |id| hits.iter().find(|(_, t)| *t == Target::Dialog(id)).unwrap().0;
+                assert!(hit(NAME_FIELD).bottom() < hit(EDITOR).y);
+                assert!(hit(EDITOR).bottom() < hit(CLAUDE_DESTINATION).y, "{w}x{h}");
+                assert!(hit(ACCOUNT).bottom() < hit(OK).y);
+                for id in [OK, CANCEL, BACK] {
+                    let r = hit(id);
+                    assert!(r.x >= 0.0 && r.right() <= w && r.bottom() <= h, "{id}: {r:?}");
                 }
-                for (i, (a, ra)) in buttons.iter().enumerate() {
-                    for (b, rb) in &buttons[i + 1..] {
-                        assert!(ra.right() <= rb.x || rb.right() <= ra.x, "{w}x{h}@{scale}: {a} overlaps {b}");
-                    }
-                }
-                let has = |id| buttons.iter().any(|(b, _)| *b == id);
-                assert!(has(OK) && has(CANCEL) && has(BACK), "{w}x{h}");
-                // Copy and Save as… are either both shown or both behind More.
-                assert!(
-                    (has(COPY) && has(SAVE) && has(OPEN_IN) == offered && !has(MORE))
-                        || (!has(COPY) && !has(SAVE) && !has(OPEN_IN) && has(MORE)),
-                    "{w}x{h}"
-                );
-                if w >= unfolded_from {
-                    assert!(has(COPY), "every action shows: {w}x{h}, offered {offered}");
+                if w < 400.0 {
+                    assert!(hit(MORE).bottom() <= hit(OK).y);
                 }
             }
         }
     }
-    // A narrower card folds them; More offers both.
-    draw_review(&mut dialog, 620.0, 480.0, 1.0, None);
-    assert!(dialog.more_at.is_some());
+    draw_review(&mut dialog, 368.0, 607.0, 1.0, None);
     assert!(dialog.click(&mut st, Instant::now(), MORE, 0.0));
-    let Some((crate::state::MenuKind::HandoverMore, _)) = &st.menu else { panic!("More opens its menu") };
+    let Some((crate::state::MenuKind::HandoverMore, menu)) = &st.menu else { panic!("More opens its menu") };
+    assert_eq!(menu.items.iter().map(|item| item.id).collect::<Vec<_>>(), [COPY, SAVE, CHATGPT]);
+}
+
+#[test]
+fn destination_changes_and_back_keep_the_edited_summary_and_name() {
+    let mut st = app();
+    let now = Instant::now();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("Initial summary.".into())));
+    dialog.offers.codex = true;
+    dialog.preview.select_all();
+    dialog.text_input("Edited summary.\nSecond line.");
+    draw_review(&mut dialog, 680.0, 607.0, 1.0, None);
+    dialog.key(&KeyName::Tab, Mods::default(), None);
+    dialog.text_input("Edited name");
+    dialog.key(&KeyName::Tab, Mods::default(), None);
+    dialog.key(&KeyName::Tab, Mods::default(), None);
+    dialog.key(&KeyName::Right, Mods::default(), None);
+    assert_eq!(dialog.destination, CODEX_DESTINATION);
+    assert!(!dialog.json_enabled());
+    assert!(st.tabs.list.is_empty(), "selecting Codex does not start it");
+    assert!(dialog.click(&mut st, now, BACK, 0.0));
+    assert!(dialog.parkable(), "closing setup should park the existing review");
+    assert!(dialog.click(&mut st, now, RESUME_REVIEW, 0.0));
+    assert_eq!(dialog.new_name.text(), "Edited name");
+    assert_eq!(dialog.preview.text(), "Edited summary.\nSecond line.");
 }
 
 #[test]
@@ -549,7 +554,7 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
     let now = Instant::now();
     let source = st.selected_session().unwrap().clone();
     let dialog = Compact::new(&st, source.clone(), None);
-    assert!(!dialog.native && !dialog.elsewhere_actions().iter().any(|(_, id)| *id == NATIVE), "no endpoint yet");
+    assert!(!dialog.destination_available(NATIVE_DESTINATION), "no endpoint yet");
     st.config.native_agent.endpoints.push(NativeEndpoint {
         name: "Claude".into(),
         format: NativeFormat::Anthropic,
@@ -568,10 +573,12 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
         provider: None,
     });
     let mut dialog = Compact::new(&st, source.clone(), None);
-    assert!(dialog.elsewhere_actions().iter().any(|(_, id)| *id == NATIVE));
+    assert!(dialog.destination_available(NATIVE_DESTINATION));
     dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nContinue.".into())));
     let before = st.tabs.list.len();
-    dialog.click(&mut st, now, NATIVE, 0.0);
+    assert!(dialog.click(&mut st, now, NATIVE_DESTINATION, 0.0));
+    assert_eq!(st.tabs.list.len(), before, "selecting a destination does not open it");
+    assert!(!dialog.click(&mut st, now, OK, 0.0));
     assert_eq!(st.tabs.list.len(), before + 1, "a native tab opened");
     assert!(st.tabs.list.iter().any(|t| t.native.is_some()));
     assert!(st.by_id.contains_key(&source.id));
@@ -671,29 +678,11 @@ Continue."
     );
     let shown = |hits: &[(Rect, Target)], id| hits.iter().any(|(_, t)| *t == Target::Dialog(id));
     let hits = draw_review(&mut dialog, 1400.0, 900.0, 1.0, None);
-    assert!(!shown(&hits, OPEN_IN), "not installed: not offered");
-    assert!(dialog.click(&mut st, now, CODEX, 0.0), "a stray id does nothing");
-    for (codex, chatgpt, labels) in [
-        (true, true, &["In Codex CLI", "In ChatGPT app"][..]),
-        (true, false, &["In Codex CLI"][..]),
-        (false, true, &["In ChatGPT app"][..]),
-    ] {
-        dialog.offers = crate::codex_open::Offers { codex, chatgpt };
-        // Full width: Copy and Save as… stay buttons beside Open in….
-        let hits = draw_review(&mut dialog, 1400.0, 900.0, 1.0, None);
-        assert!(shown(&hits, COPY) && shown(&hits, SAVE) && shown(&hits, OPEN_IN) && !shown(&hits, MORE));
-        st.menu = None;
-        assert!(dialog.click(&mut st, now, OPEN_IN, 0.0));
-        let Some((_, menu)) = &st.menu else { panic!("Open in… opens its menu") };
-        let got: Vec<_> = menu.items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(got, labels);
-    }
-    // A narrow card folds them all into More.
-    draw_review(&mut dialog, 620.0, 480.0, 1.0, None);
-    assert!(dialog.click(&mut st, now, MORE, 0.0));
-    let Some((_, menu)) = &st.menu else { panic!("More opens its menu") };
-    let labels: Vec<_> = menu.items.iter().map(|i| i.label.as_str()).collect();
-    assert_eq!(labels, ["Copy", "Save as…", "In ChatGPT app"]);
+    assert!(!shown(&hits, CODEX_DESTINATION) && !shown(&hits, CHATGPT));
+    assert!(dialog.click(&mut st, now, CODEX_DESTINATION, 0.0), "a stray id does nothing");
+    dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
+    let hits = draw_review(&mut dialog, 1400.0, 900.0, 1.0, None);
+    assert!(shown(&hits, CODEX_DESTINATION) && shown(&hits, CHATGPT));
 }
 
 #[test]
@@ -732,7 +721,7 @@ fn an_imported_session_tells_the_summary_its_paths_fixes_the_note_and_keeps_the_
     assert!(dialog.focus.text.contains(r"`C:\Users\anna\tiles` is now `/home/kaan/tiles`"));
     dialog.apply(&mut st, Ok(Update::Preview(r"Edit C:\Users\anna\tiles\src\main.rs and E:\data\x.bin".into())));
     assert_eq!(
-        dialog.preview.text,
+        dialog.preview.text(),
         concat!(
             r"Imported from Windows: `C:\Users\anna\tiles` is now `/home/kaan/tiles`; ",
             "other Windows paths may not exist here.\n\n",
@@ -948,7 +937,7 @@ fn failed_open_then_chatgpt_covers_and_settles_original_unopened_revision() {
 
     // Edit the preview and try a native tab: the edited file is saved and covers `original`, then
     // opening fails.
-    dialog.preview.set("## Goal\n\nEdited before opening.".into());
+    dialog.preview.set_text("## Goal\n\nEdited before opening.");
     assert!(dialog.open_in_native(&mut st, None).is_err());
     let edited = dialog.arrived.clone().unwrap();
     assert_ne!(edited, original);
@@ -957,7 +946,7 @@ fn failed_open_then_chatgpt_covers_and_settles_original_unopened_revision() {
 
     // Now submit to ChatGPT (`keep_for_elsewhere`): the newly marked file must cover both
     // earlier ones and retire their marks immediately, and settling it leaves nothing unopened.
-    dialog.preview.set("## Goal\n\nEdited again for ChatGPT.".into());
+    dialog.preview.set_text("## Goal\n\nEdited again for ChatGPT.");
     let submitted = dialog.keep_for_elsewhere(&mut st).unwrap();
     assert_ne!(submitted, edited);
     assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), submitted.clone())]);
