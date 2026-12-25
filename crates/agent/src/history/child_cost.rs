@@ -23,7 +23,13 @@ pub struct ChildCost {
 pub(crate) struct Tally {
     ids: HashSet<String>,
     total: ChildCost,
+    /// What is noted while a worker reads the journals again ([`Tally::rereading`]).
+    since: Option<Box<Tally>>,
 }
+
+/// One for the session and those that replace it on another model: a subagent that still reports
+/// to the session before is counted too.
+pub(crate) type Shared = std::sync::Arc<crate::panics::Mutex<Tally>>;
 
 impl Tally {
     pub(crate) fn note(&mut self, id: &str, nanos: Option<u64>) {
@@ -37,6 +43,30 @@ impl Tally {
             }
             None => self.total.estimated = Some(false),
         }
+        if let Some(since) = &mut self.since {
+            since.note(id, nanos);
+        }
+    }
+
+    /// The journals are read again up to now, and [`Self::reread`] takes what they say. Until
+    /// then this goes on from what it had.
+    pub(crate) fn rereading(&mut self) {
+        self.since = Some(Box::default());
+    }
+
+    pub(crate) fn reread(&mut self, mut read: Self) {
+        if let Some(since) = self.since.take() {
+            read.ids.extend(since.ids);
+            read.total = ChildCost {
+                nanos: read.total.nanos.saturating_add(since.total.nanos),
+                count: read.ids.len(),
+                estimated: match (read.total.estimated, since.total.estimated) {
+                    (Some(false), _) | (_, Some(false)) => Some(false),
+                    (read, since) => read.or(since),
+                },
+            };
+        }
+        *self = read;
     }
 
     pub(crate) fn total(&self) -> ChildCost {
@@ -115,6 +145,8 @@ pub(super) fn write(mut output: impl Write, session: &str, charges: &[Charge]) -
 /// Only follow recorded child IDs in real local journal directories. Use the run identities for
 /// new records and a timestamp cutoff for old journals, which did not record their run identity.
 pub(super) fn collect(path: &Path, children: &[ChildRecord], cutoff: Option<&str>, charges: &mut Vec<Charge>) {
+    #[cfg(test)]
+    READS.set(READS.get() + 1);
     let mut next = vec![(path.to_path_buf(), children.to_vec())];
     let mut visited = HashSet::new();
     while let Some((parent, records)) = next.pop() {
@@ -170,6 +202,12 @@ pub(super) fn collect(path: &Path, children: &[ChildRecord], cutoff: Option<&str
             next.push((path, nested));
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread read the journals: the window's must not.
+    pub(crate) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

@@ -1584,6 +1584,24 @@ impl History {
         child_cost::Tally::read(&charges, catalogue)
     }
 
+    /// [`Self::read_child_costs`] for a worker, as the journals can be large: they are read when it
+    /// is called, and it holds neither this instance nor its writer. What is spent after this was
+    /// made is left out: the session notes that itself.
+    pub(crate) fn child_costs_until_now(
+        &self,
+        records: Vec<ChildRecord>,
+        catalogue: String,
+    ) -> impl FnOnce() -> child_cost::Tally + Send + use<> {
+        let mut charges = self.cost.lock().unwrap().inherited_children.clone();
+        let path = self.path().to_path_buf();
+        let until = stamp(clock_ms());
+        move || {
+            child_cost::collect(&path, &records, None, &mut charges);
+            charges.retain(|charge| charge.before(Some(&until)));
+            child_cost::Tally::read(&charges, &catalogue)
+        }
+    }
+
     pub(crate) fn set_cost_run(&self, launch: Option<String>, call: String) {
         *self.child_cost_run.lock().unwrap() = launch.map(|launch| (launch, call));
     }

@@ -1174,7 +1174,7 @@ impl Session {
     /// A session kept in memory only, with the given history.
     pub fn open(id: impl Into<String>, config: Config, history: Conversation, wake: Wake) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        Self::with_store(id.into(), config, history, None, wake, false, None, &std::collections::HashSet::new())
+        Self::with_store(id.into(), config, history, None, wake, false, None, &std::collections::HashSet::new(), None)
     }
 
     /// A session kept in a JSONL file: read back if it exists, every change appended to it.
@@ -1270,6 +1270,7 @@ impl Session {
                 true,
                 key_loader,
                 &std::collections::HashSet::new(),
+                None,
             ),
         }
     }
@@ -1299,6 +1300,7 @@ impl Session {
             defer_client,
             key_loader,
             &std::collections::HashSet::new(),
+            None,
         )
     }
 
@@ -1343,7 +1345,7 @@ impl Session {
             turn_done: _,         // dropped: switch_model requires !state.running
             file,                 // carried via file.replace_writer
             undo: _,              // carried: staged undo reloaded from history file
-            subagents: _,         // waited for: window waits for active children before switching
+            subagents,            // waited for before switching; what they cost is carried below
             workflows: _,         // waited for with them; the next session reads their state files
             temp_undo: _,         // dropped: file-backed sessions always have temp_undo == false
             titling: _,           // dropped: derived from file.title().is_some() in with_store
@@ -1397,6 +1399,7 @@ impl Session {
                             key_loader.is_some(),
                             key_loader,
                             skip_live,
+                            subagents.as_ref().map(|s| s.costs.clone()),
                         )?;
                         file.replaced_by(next);
                         session.inner.store.count_on(store);
@@ -1505,7 +1508,15 @@ impl Session {
         if let Some(s) = &self.inner.subagents {
             s.set_limit(file.opening_limit.lock().unwrap().unwrap_or(crate::subagents::DEFAULT_LIMIT));
             let records = std::mem::take(&mut *file.children.lock().unwrap());
-            *s.costs.lock().unwrap() = file.read_child_costs(&records, self.catalogue());
+            // Off this thread, which is the window's: it shows what it had until the worker is done.
+            s.costs.lock().unwrap().rereading();
+            let read = file.child_costs_until_now(records.clone(), self.catalogue().to_owned());
+            let (costs, events) = (s.costs.clone(), self.inner.events.clone());
+            crate::runtime::get().spawn_blocking(move || {
+                let read = read();
+                costs.lock().unwrap().reread(read);
+                events.push([Event::Children]);
+            });
             s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref());
             if let Some(w) = &self.inner.workflows {
                 w.restore(&conversation, self.inner.undo.staged_message_id().as_deref());
@@ -1551,6 +1562,8 @@ impl Session {
         }
     }
 
+    /// `child_costs`: what the subagents cost so far, from the session this one replaces. Without
+    /// it their journals are read here.
     #[allow(clippy::too_many_arguments)]
     fn with_store(
         id: String,
@@ -1561,6 +1574,7 @@ impl Session {
         defer_client: bool,
         key_loader: Option<KeyLoader>,
         skip_live: &std::collections::HashSet<String>,
+        child_costs: Option<crate::history::child_cost::Shared>,
     ) -> anyhow::Result<Session> {
         // What the session loads by itself (instructions, skills) is checked against the tools'
         // rules, so the context comes first.
@@ -1713,7 +1727,7 @@ impl Session {
             let mut seen = std::collections::HashSet::new();
             config.subagent_models.retain(|id| seen.insert(id.clone()));
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
-            Arc::new(crate::subagents::Subagents::new(
+            let mut subagents = crate::subagents::Subagents::new(
                 &id,
                 config.clone(),
                 dir,
@@ -1721,7 +1735,11 @@ impl Session {
                 used.clone(),
                 undo.clone(),
                 tools.context(),
-            ))
+            );
+            if let Some(costs) = &child_costs {
+                subagents.costs = costs.clone();
+            }
+            Arc::new(subagents)
         });
         if let Some(s) = &subagents {
             let saved = file.as_ref().and_then(|f| *f.opening_limit.lock().unwrap());
@@ -1770,7 +1788,9 @@ impl Session {
             s.set_relay(Arc::new(move |e| relayed.push([e])));
             if let Some(file) = &file {
                 let records = std::mem::take(&mut *file.children.lock().unwrap());
-                *s.costs.lock().unwrap() = file.read_child_costs(&records, config.catalogue());
+                if child_costs.is_none() {
+                    *s.costs.lock().unwrap() = file.read_child_costs(&records, config.catalogue());
+                }
                 if !records.is_empty() {
                     s.restore(records, &store.snapshot(), undo.staged_message_id().as_deref());
                 }
@@ -6112,6 +6132,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod child_costs;
 mod keys;
 mod panel;
 mod reload;

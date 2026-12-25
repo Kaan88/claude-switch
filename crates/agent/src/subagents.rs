@@ -472,7 +472,7 @@ pub struct Subagents {
     /// Every key the parent used: kept out of a child's file and of what it shows too.
     used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     dir: Option<PathBuf>,
-    pub(crate) costs: Mutex<crate::history::child_cost::Tally>,
+    pub(crate) costs: crate::history::child_cost::Shared,
     undo: Arc<crate::undo::Undo>,
     limit: Mutex<usize>,
     running: Mutex<Vec<Arc<str>>>,
@@ -530,7 +530,7 @@ impl Subagents {
             key_loader,
             used,
             dir,
-            costs: Mutex::default(),
+            costs: Arc::default(),
             undo,
             limit: Mutex::new(DEFAULT_LIMIT),
             running: Mutex::default(),
