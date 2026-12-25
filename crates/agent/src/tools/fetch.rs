@@ -232,46 +232,57 @@ mod tests {
     #[test]
     #[ignore = "memory_harness: count local HTTP connections for repeated WebFetch calls"]
     fn memory_harness_webfetch_keep_alive() {
-        use std::io::{BufRead as _, BufReader, Write as _};
-        use std::net::TcpListener;
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
 
         const REQUESTS: usize = 8;
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let runtime = crate::runtime::get();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let address = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let mut served = 0;
+        let (stop, mut done) = tokio::sync::oneshot::channel();
+        let server = runtime.spawn(async move {
+            // Hyper can open another connection before a previous one returns to the pool.
+            // Keep accepting while idle connections wait for their next request.
+            let mut clients = tokio::task::JoinSet::new();
             let mut sockets = 0;
-            while served < REQUESTS {
-                let (stream, _) = listener.accept().unwrap();
+            loop {
+                let (stream, _) = tokio::select! {
+                    _ = &mut done => break,
+                    result = listener.accept() => result.unwrap(),
+                };
                 sockets += 1;
-                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
-                let mut reader = BufReader::new(stream);
-                while served < REQUESTS {
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).unwrap() == 0 {
-                        break;
-                    }
-                    assert_eq!(line, format!("GET /page/{served} HTTP/1.1\r\n"));
+                clients.spawn(async move {
+                    let mut reader = BufReader::new(stream);
                     loop {
-                        line.clear();
-                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
-                        if line == "\r\n" {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap() == 0 {
                             break;
                         }
+                        let page = line.strip_prefix("GET /page/").unwrap().strip_suffix(" HTTP/1.1\r\n").unwrap();
+                        let page = page.to_owned();
+                        loop {
+                            line.clear();
+                            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{page}", page.len());
+                        reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
                     }
-                    reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
-                    served += 1;
-                }
+                });
             }
+            clients.shutdown().await;
             sockets
         });
         for n in 0..REQUESTS {
             let url = format!("http://{address}/page/{n}");
-            assert_eq!(super::fetch(url.parse().unwrap()).unwrap(), format!("{url}\n\nok"));
+            assert_eq!(super::fetch(url.parse().unwrap()).unwrap(), format!("{url}\n\n{n}"));
         }
-        let sockets = server.join().unwrap();
+        stop.send(()).unwrap();
+        let sockets = runtime.block_on(server).unwrap();
         println!("WebFetch: {REQUESTS} pages, {sockets} TCP connections");
-        assert_eq!(sockets, 1);
+        assert!(sockets < REQUESTS, "no connection was reused");
     }
 
     #[test]
