@@ -484,6 +484,8 @@ pub struct AppState {
     pub native_page: crate::dialogs::NativeRead,
     /// The open native agent tabs' meters and handovers (`native_chat_tab`).
     pub(crate) native_lives: crate::native_chat_tab::Lives,
+    /// Rows whose native chat got a new name since the last scan: the name before, and the new one.
+    pub(crate) native_names: std::collections::HashMap<String, (String, String)>,
     /// Per-endpoint background model refresh timestamps and in-flight jobs.
     pub(crate) native_model_refresh: crate::native_chat_tab::model_refresh::State,
     /// Search credentials read on the opener or changed by Settings.
@@ -724,6 +726,7 @@ impl AppState {
             mcp_servers: Default::default(),
             native_page: Default::default(),
             native_lives: Default::default(),
+            native_names: Default::default(),
             remote: Default::default(),
             native_model_refresh: Default::default(),
             search_key_job: None,
@@ -1019,6 +1022,7 @@ impl AppState {
         self.known_logins = scan.known_logins;
         self.install_launch_profiles(scan.launch_profiles);
         self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        self.keep_native_names();
         self.follow_started_owners();
         self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
         if !self.scanned && self.source.is_demo() {

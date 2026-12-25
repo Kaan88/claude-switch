@@ -333,6 +333,8 @@ fn native_tab_menu_has_full_parity_and_no_opencode_wording() {
     st.rename_tab(Instant::now(), tab_id, "Renamed Native Tab");
     assert_eq!(st.marks.name(&native.id), Some("Renamed Native Tab"));
     assert_eq!(st.tabs.get(tab_id).and_then(|t| t.rename.as_deref()), None);
+    let named = crate::attention::tab_name(&st, st.tabs.get(tab_id).unwrap());
+    assert_eq!(named, "Renamed Native Tab", "the head of its notifications");
 
     // Tab handover point override applies cleanly to native tabs and omits Claude-only "Where it continues".
     st.tab_handover_point_menu(tab_id, Rect::default());

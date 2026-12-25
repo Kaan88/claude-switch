@@ -459,6 +459,8 @@ impl AppState {
             return false;
         }
         if self.save_marks() {
+            // A request for a chat's name may be out: its answer must find the user's.
+            self.tell_native_names();
             return true;
         }
         self.marks = previous;

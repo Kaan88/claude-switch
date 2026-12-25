@@ -391,7 +391,7 @@ pub struct Notifications {
 pub(crate) fn tab_name(st: &AppState, tab: &Tab) -> String {
     tab.rename
         .as_deref()
-        .or_else(|| tab.session.as_deref().and_then(|id| st.marks.name(id)))
+        .or_else(|| tab.session.as_deref().or_else(|| tab.native_session_id()).and_then(|id| st.marks.name(id)))
         .map_or_else(|| tab.title().into_owned(), str::to_owned)
 }
 

@@ -2503,6 +2503,49 @@ fn native_row_moves_working_folder_without_losing_history() {
     assert_eq!(row.cwd, new);
 }
 
+/// The model's name is in the tab, the sidebar and the next notification at once, with no scan of
+/// the files in between, also when a scan read them before the name was written.
+#[test]
+fn a_new_name_reaches_the_tab_the_sidebar_and_the_notification() {
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![say("Planned."), fake::Reply::Gate(gate, Box::new(say("Garden plan")))]);
+    let (mut st, id, _) = tab_with_history("new-name", &model);
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+    let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
+    live_session(&st, id).send("Plan the garden");
+    wait(&mut st, "the name is asked for", |_| model.model_requests().len() == 2);
+    let scan = st.source.scan(&st.config, &mut claude_switch_core::sessions::ScanCache::default());
+    st.apply_scan(scan.clone());
+    let listed = |st: &AppState| st.title_of(&st.sessions[st.by_id[&session]]).to_owned();
+    assert_eq!(listed(&st), "Plan the garden");
+    release.send(()).unwrap();
+    wait(&mut st, "the tab has the name", |st| st.tabs.get(id).unwrap().title() == "Garden plan");
+    assert_eq!(listed(&st), "Garden plan");
+    assert_eq!(crate::attention::tab_name(&st, st.tabs.get(id).unwrap()), "Garden plan");
+    st.apply_scan(scan);
+    assert_eq!(listed(&st), "Garden plan", "after a scan from before");
+}
+
+#[test]
+fn the_model_is_not_asked_to_name_a_chat_the_user_named() {
+    let model = FakeModel::start(Vec::new());
+    model.set_handler(|_| fake::anthropic_turn(&["Done."], &[], Tokens::default()));
+    let (mut st, id, _) = tab_with_history("own-name", &model);
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+    st.rename_tab(Instant::now(), id, "My garden");
+    let session = live_session(&st, id);
+    for _ in 0..9 {
+        session.send("Plan the garden");
+        wait(&mut st, "the turn ended", |st| {
+            !session.is_running() && st.native_lives[&id].meter.idle.load(Ordering::Relaxed)
+        });
+    }
+    let named = claude_switch_agent::session::AdmittedCall::Title;
+    assert!(!session.admitted_calls().contains(&named), "{:?}", session.admitted_calls());
+    assert_eq!(crate::attention::tab_name(&st, st.tabs.get(id).unwrap()), "My garden");
+}
+
 #[test]
 fn native_sessions_are_listed_searched_and_opened_from_the_list() {
     let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);

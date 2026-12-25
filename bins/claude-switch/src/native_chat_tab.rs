@@ -12,6 +12,7 @@ pub(crate) mod worktree;
 mod goals;
 mod limits;
 pub(crate) mod mode;
+mod names;
 pub use mode::NativeMode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
