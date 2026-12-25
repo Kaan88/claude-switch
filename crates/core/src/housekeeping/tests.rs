@@ -103,6 +103,26 @@ fn an_unused_new_worktree_is_taken_back_and_one_with_work_in_it_is_kept() {
 }
 
 #[test]
+fn a_subfolder_has_its_own_place_in_a_new_worktree_when_the_commit_has_it() {
+    let t = TempDir::new("hk-worktree place");
+    let Some(main) = repo(&t.0) else { return };
+    let (kept, new) = (main.join("docs").join("my nötes"), main.join("not committed"));
+    put(&kept.join("a.txt"), "a");
+    run(&main, &["add", "."]);
+    run(&main, &["commit", "-q", "-m", "notes"]);
+    std::fs::create_dir_all(&new).unwrap();
+    let tree = add_worktree(&kept, "place").unwrap();
+    assert_eq!(folder_in_worktree(&main, &tree), Ok(tree.path.clone()));
+    assert_eq!(folder_in_worktree(&kept, &tree), Ok(tree.path.join("docs").join("my nötes")));
+    assert_eq!(folder_in_worktree(&new, &tree), Err("not committed".into()));
+    // From a subfolder of a worktree it is the same place again, and taking back works from there.
+    let second = add_worktree(&tree.path.join("docs"), "place-two").unwrap();
+    assert_eq!(folder_in_worktree(&tree.path.join("docs"), &second), Ok(second.path.join("docs")));
+    undo_worktree(&tree.path.join("docs"), "place-two", &second).unwrap();
+    assert!(!second.path.exists());
+}
+
+#[test]
 fn new_worktrees_report_gitlinks_without_fetching_submodules() {
     let t = TempDir::new("hk-worktree-submodule");
     let Some(main) = repo(&t.0) else { return };

@@ -23,7 +23,7 @@ pub use report::{
     Group, GroupKind, ItemAction, OrphanMark, Report, ReportItem, SMALL_GROUP_BYTES, Safety, powershell_path, report,
     shell_path,
 };
-pub use worktree_add::{CreatedWorktree, add_worktree, check_worktree_name, undo_worktree};
+pub use worktree_add::{CreatedWorktree, add_worktree, check_worktree_name, folder_in_worktree, undo_worktree};
 
 /// Where to look.
 #[derive(Clone, Debug, Default)]

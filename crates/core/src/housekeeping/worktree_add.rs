@@ -89,6 +89,21 @@ pub fn add_worktree(source: &Path, name: &str) -> io::Result<CreatedWorktree> {
     Ok(CreatedWorktree { path: target, has_submodules })
 }
 
+/// Where `source` is in the worktree [`add_worktree`] just made from it: the same subfolder of the
+/// checkout. `Err` with that subfolder (`docs/notes`) when the commit does not have it.
+pub fn folder_in_worktree(source: &Path, created: &CreatedWorktree) -> Result<PathBuf, String> {
+    let Ok(prefix) = git(source, &["rev-parse", "--show-prefix"]) else {
+        return Err(source.file_name().unwrap_or_default().to_string_lossy().into_owned());
+    };
+    let place = prefix.trim_end_matches(['\n', '\r']).trim_end_matches('/');
+    let folder = place.split('/').filter(|part| !part.is_empty()).fold(created.path.clone(), |at, part| at.join(part));
+    // A link in the commit may lead out of the checkout.
+    let inside = super::canonical(&folder)
+        .zip(super::canonical(&created.path))
+        .is_some_and(|(folder, top)| folder.is_dir() && folder.starts_with(top));
+    if inside { Ok(folder) } else { Err(place.to_owned()) }
+}
+
 /// Takes back the worktree [`add_worktree`] just made for `source` as `name`, when nothing was
 /// started in it. Never forced: Git keeps a checkout with changes and a branch with new commits.
 pub fn undo_worktree(source: &Path, name: &str, created: &CreatedWorktree) -> io::Result<()> {

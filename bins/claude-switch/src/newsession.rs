@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use claude_switch_core::App;
 use claude_switch_core::config::ChatEngine;
-use claude_switch_core::housekeeping::{CreatedWorktree, add_worktree, undo_worktree};
+use claude_switch_core::housekeeping::{CreatedWorktree, add_worktree, folder_in_worktree, undo_worktree};
 use claude_switch_core::sessions::folder_key;
 use mdshared_app::job::{Cancel, Job};
 use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
@@ -92,12 +92,20 @@ struct NewWorktree {
     project: PathBuf,
     name: String,
     made: Option<CreatedWorktree>,
+    /// Where the session starts in it: the project folder's own place in its checkout.
+    start: PathBuf,
+    /// That place, when the commit does not have it and `start` is the worktree's top.
+    missing: Option<String>,
 }
 
 impl NewWorktree {
     fn make(project: &Path, name: String) -> Result<Self, String> {
         let made = add_worktree(project, &name).map_err(|e| worktree_refusal(&e.to_string()))?;
-        Ok(Self { project: project.to_owned(), name, made: Some(made) })
+        let (start, missing) = match folder_in_worktree(project, &made) {
+            Ok(folder) => (folder, None),
+            Err(place) => (made.path.clone(), Some(place)),
+        };
+        Ok(Self { project: project.to_owned(), name, made: Some(made), start, missing })
     }
 }
 
@@ -343,7 +351,15 @@ impl AppState {
                 match (picker.accounts.get(picker.account), tree.made.take()) {
                     (Some((slug, _)), Some(made)) => {
                         let json = picker.json_wanted();
-                        self.new_session_with_options(now, App::Cli, slug, &tree.project, json, Some(&made.path));
+                        self.new_session_with_options(now, App::Cli, slug, &tree.project, json, Some(&tree.start));
+                        if let Some(place) = &tree.missing {
+                            self.toast(
+                                format!(
+                                    "“{place}” is not in the last commit: the session starts at the new worktree's top."
+                                ),
+                                now,
+                            );
+                        }
                         if made.has_submodules {
                             self.toast(SUBMODULES.into(), now);
                         }
@@ -787,7 +803,9 @@ impl NewSession {
         self.json = !self.json;
     }
 
+    /// A choice changed: the check for the old ones, and what was said about them, go.
     fn cancel_check(&mut self) {
+        self.launch_error = None;
         if let Some(check) = self.checking.take() {
             check.job.cancel();
         }

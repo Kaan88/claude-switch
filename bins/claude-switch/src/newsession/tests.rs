@@ -1103,34 +1103,47 @@ fn a_folder_without_a_saved_default_keeps_the_app_that_was_chosen() {
     assert_eq!(picker(&st).app, App::Cli, "a saved default still applies");
 }
 
-/// A repository with one commit at `root`/project, untouched by this machine's Git settings.
+/// Git in `dir`, untouched by this machine's settings. Its output.
+#[cfg(windows)]
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let mut command = std::process::Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    let out = command
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "NUL")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=NUL"])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A repository with one commit at `root`/project.
 #[cfg(windows)]
 fn project_repo(root: &Path) -> PathBuf {
     let project = root.join("project");
     std::fs::create_dir_all(&project).unwrap();
-    for args in [&["init", "--quiet"][..], &["commit", "--quiet", "--allow-empty", "-m", "first"]] {
-        let mut command = std::process::Command::new("git");
-        for (name, _) in std::env::vars_os() {
-            if name.to_string_lossy().starts_with("GIT_") {
-                command.env_remove(name);
-            }
-        }
-        let out = command
-            .current_dir(&project)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "NUL")
-            .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=NUL"])
-            .args(args)
-            .output()
-            .expect("git runs");
-        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
-    }
+    git_in(&project, &["init", "--quiet"]);
+    git_in(&project, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
     project
 }
 
 /// Ticks "Use a new worktree" and presses Start. A stand-in runs where Claude Code would.
 #[cfg(windows)]
 fn start_in_worktree(st: &mut AppState, folder: &Path, json: bool) {
+    press_start_in_worktree(st, folder, json);
+    settle_new_session(st, Instant::now());
+}
+
+/// As [`start_in_worktree`], with Git still at work.
+#[cfg(windows)]
+fn press_start_in_worktree(st: &mut AppState, folder: &Path, json: bool) {
     let now = Instant::now();
     st.config.embedded_terminal = true;
     st.new_session_folder_picked(folder);
@@ -1140,7 +1153,25 @@ fn start_in_worktree(st: &mut AppState, folder: &Path, json: bool) {
     }
     dialogs::click(st, now, WORKTREE_BOX, 0.0);
     dialogs::click(st, now, OK, 0.0);
-    settle_new_session(st, now);
+}
+
+/// The window after a restart with `st`'s saved tabs.
+#[cfg(windows)]
+fn restarted(st: &AppState, scratch: &Path) -> AppState {
+    use crate::resume_tabs;
+    let text = resume_tabs::saved_text(&st.tabs);
+    let mut next = real_dialog(scratch);
+    next.dialog = None;
+    next.config.embedded_terminal = true;
+    let file = resume_tabs::saved_tabs_path_for_test(&next.source).unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+    next.scanned = true;
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    resume_tabs::restore_from_saved_file(&mut next);
+    next.settle_profile_jobs(Instant::now());
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    next
 }
 
 #[cfg(windows)]
@@ -1153,7 +1184,6 @@ fn assert_new_worktree(tree: &Path, project: &Path) {
 #[test]
 #[cfg(windows)]
 fn a_new_worktree_opens_an_ordinary_claude_tab_that_comes_back_after_a_restart() {
-    use crate::resume_tabs;
     let scratch = crate::testing::Scratch::created("cs-new-worktree-cli");
     let project = project_repo(&scratch);
     let mut st = real_dialog(&scratch);
@@ -1170,22 +1200,11 @@ fn a_new_worktree_opens_an_ordinary_claude_tab_that_comes_back_after_a_restart()
     assert_eq!(st.marks.folder_default(&folder_key(&tree)), None);
 
     // A restart: the saved tab comes back in the same worktree, and no second one is made.
-    let text = resume_tabs::saved_text(&st.tabs);
-    let mut next = real_dialog(&scratch);
-    next.dialog = None;
-    next.config.embedded_terminal = true;
-    let file = resume_tabs::saved_tabs_path_for_test(&next.source).unwrap();
-    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
-    std::fs::write(&file, text).unwrap();
-    next.scanned = true;
-    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
-    resume_tabs::restore_from_saved_file(&mut next);
-    next.settle_profile_jobs(Instant::now());
+    let next = restarted(&st, &scratch);
     let tab = next.tabs.shown().expect("the tab is back");
     assert_eq!(tab.cwd.as_deref(), Some(tree.as_path()));
     assert_eq!(tab.pane.as_ref().unwrap().chat.draft(), Some(draft));
     assert_eq!(std::fs::read_dir(tree.parent().unwrap()).unwrap().count(), 1);
-    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
 }
 
 #[test]
@@ -1238,4 +1257,135 @@ fn a_worktree_that_cannot_be_made_keeps_the_window_with_its_choices_and_says_why
         "{:?}",
         picker.launch_error
     );
+}
+
+/// Finding: a reason said for one folder stayed after another one, or no worktree, was chosen.
+#[test]
+fn a_reason_goes_when_the_folder_or_the_worktree_box_changes() {
+    let now = Instant::now();
+    for how in ["a listed folder", "a browsed folder", "the worktree box"] {
+        let mut st = state_with(&numbered(4));
+        let Some(Dialog::NewSession(picker_)) = &mut st.dialog else { panic!() };
+        picker_.launch_error = Some("This folder is not a Git repository.".into());
+        match how {
+            "a listed folder" => dialogs::click(&mut st, now, ROW + 1, 0.0),
+            "a browsed folder" => st.new_session_folder_picked(Path::new(&numbered(4)[2])),
+            _ => dialogs::click(&mut st, now, WORKTREE_BOX, 0.0),
+        }
+        assert_eq!(picker(&st).launch_error, None, "{how}");
+    }
+}
+
+/// Finding: a subfolder of a repository, here with spaces in its name, became the worktree's top.
+#[test]
+#[cfg(windows)]
+fn a_new_worktree_of_a_subfolder_starts_in_the_same_folder_and_comes_back_there() {
+    let scratch = crate::testing::Scratch::created("cs-new worktree sub");
+    let project = project_repo(&scratch);
+    let inner = Path::new("docs").join("my notes");
+    std::fs::create_dir_all(project.join(&inner)).unwrap();
+    std::fs::write(project.join(&inner).join("a.txt"), "a").unwrap();
+    git_in(&project, &["add", "."]);
+    git_in(&project, &["commit", "--quiet", "-m", "notes"]);
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &project.join(&inner), false);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    let cwd = st.tabs.shown().expect("the new tab").cwd.clone().expect("the session's folder");
+    assert!(cwd.ends_with(&inner), "started in {}", cwd.display());
+    assert_new_worktree(cwd.ancestors().nth(2).unwrap(), &project);
+    assert_eq!(crate::termapp::RESTORE_TEST_CWD.with(|cwd| cwd.take()).as_deref(), Some(cwd.as_path()));
+    assert_eq!(st.marks.folder_default(&folder_key(&project.join(&inner))), Some(("main", App::Cli)));
+    // An unused tab is saved for its draft.
+    let draft = crate::view::chat::Draft { text: "Not sent yet".into(), ..Default::default() };
+    assert!(st.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat.restore_draft(draft));
+    let next = restarted(&st, &scratch);
+    assert_eq!(next.tabs.shown().expect("the tab is back").cwd.as_deref(), Some(cwd.as_path()));
+
+    // One that no commit has: the worktree's top, and it is said.
+    let drafts = project.join("new drafts");
+    std::fs::create_dir_all(&drafts).unwrap();
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &drafts, false);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    assert_new_worktree(st.tabs.shown().unwrap().cwd.as_deref().unwrap(), &project);
+    assert!(st.toasts.find(|t| t.contains("“new drafts” is not in the last commit")).is_some());
+}
+
+#[test]
+#[cfg(windows)]
+fn a_new_worktree_can_start_from_another_worktree() {
+    let scratch = crate::testing::Scratch::created("cs-new-worktree-from-worktree");
+    let project = project_repo(&scratch);
+    let first = NewWorktree::make(&project, "claude-first".into()).unwrap().made.take().unwrap().path;
+    git_in(&first, &["commit", "--quiet", "--allow-empty", "-m", "only here"]);
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &first, false);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    let tree = st.tabs.shown().expect("the new tab").cwd.clone().unwrap();
+    assert_ne!(tree, first);
+    assert_new_worktree(&tree, &project);
+    assert_eq!(git_in(&tree, &["rev-parse", "HEAD"]), git_in(&first, &["rev-parse", "HEAD"]), "from its commit");
+    assert_ne!(git_in(&tree, &["rev-parse", "HEAD"]), git_in(&project, &["rev-parse", "HEAD"]));
+}
+
+/// Git is held in the middle of making the worktree (its post-checkout hook waits) while the
+/// start is given up: nothing starts, and the worktree is taken back once Git is done.
+#[test]
+#[cfg(windows)]
+fn giving_up_while_git_works_starts_nothing_and_leaves_no_worktree() {
+    for how in ["cancel", "another choice", "close"] {
+        let scratch = crate::testing::Scratch::created("cs-new-worktree-giving-up");
+        let project = project_repo(&scratch);
+        let (started, release) = (scratch.join("started"), scratch.join("release"));
+        let shell = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let hooks = project.join(".git").join("test-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(
+            hooks.join("post-checkout"),
+            format!(
+                "#!/bin/sh\n: > '{}'\nn=0\nwhile [ ! -f '{}' ] && [ $n -lt 40 ]; do sleep 0.25; n=$((n+1)); done\n",
+                shell(&started),
+                shell(&release)
+            ),
+        )
+        .unwrap();
+        git_in(&project, &["config", "core.hooksPath", &shell(&hooks)]);
+        let mut st = real_dialog(&scratch);
+        press_start_in_worktree(&mut st, &project, false);
+        crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < end, "{how}: {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until("Git did not reach its hook", &|| started.exists());
+        let trees = project.join(".claude").join("worktrees");
+        assert_eq!(std::fs::read_dir(&trees).unwrap().count(), 1, "{how}: Git is making it");
+        assert!(!st.take_new_session_job(Instant::now()), "{how}: still at work");
+        match how {
+            "cancel" => {
+                dialogs::key(&mut st, Instant::now(), &KeyName::Escape, Mods::default(), None);
+                assert!(st.dialog.is_none());
+            }
+            "another choice" => {
+                dialogs::click(&mut st, Instant::now(), JSON_BOX, 0.0);
+                assert!(picker(&st).checking.is_none() && picker(&st).worktree);
+            }
+            _ => {}
+        }
+        assert!(st.tabs.list.is_empty());
+        let st = (how != "close").then_some(st);
+        std::fs::write(&release, "").unwrap();
+        let branches = project.join(".git").join("refs").join("heads");
+        until("the unused worktree was left behind", &|| {
+            std::fs::read_dir(&trees).unwrap().count() == 0
+                && !std::fs::read_dir(&branches)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with("worktree-"))
+        });
+        assert!(st.is_none_or(|st| st.tabs.list.is_empty()), "{how}: nothing started");
+    }
 }
