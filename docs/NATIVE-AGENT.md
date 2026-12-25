@@ -319,7 +319,10 @@ skills, and the tools of the tab's MCP servers.
 - **Undo** keeps a file if it was changed outside the tools between edits in the same turn. In a folder
   that tells `Notes.txt` from `notes.txt`, also on Windows and macOS, they are two files,
   and so are two files of one name in folders that it tells apart in that way.
-- **WebFetch** reads one page of text, up to 5 MiB, within 30 seconds, and gives the model at most
+- **WebFetch** reuses its HTTP client for up to one minute. The next call builds a new client
+  and reads proxy settings again. A request in progress keeps its existing connection settings.
+  Approval and redirect checks still apply. It reads one page of text, up to 5 MiB, within 30 seconds,
+  and gives the model at most
   100,000 characters, and says when it cut the page. It cannot sign in or run scripts. A redirect to
   another host, to another port or from `https` to `http` is not followed: the model is told the
   address and has to ask for it.

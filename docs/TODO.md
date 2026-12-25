@@ -263,6 +263,10 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ## Completed follow-ups
 
+- Native memory round, B, E and N. Measured saved-session allocations, preview capacity and WebFetch
+  connections in release builds. See `docs/OPENCODE-BORROW.md` for results and the work that depends
+  on the shared transcript changes. No owner-PC comparison against OpenCode or Windows window trial.
+
 - **Claude Code 2.1.332 to 2.1.353** (#223). Chat recognizes the auto mode retry prompt and Code Mode calls, checks
   `claude agents` before reporting a possible wait and opens `/changelog` and `/workflows` in the terminal. Further accounts
   share `rules` and can sync notification previews. The recorded second form page (`ask340_form_page2.ansi`) now accepts
