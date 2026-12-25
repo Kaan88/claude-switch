@@ -216,7 +216,7 @@ pub(crate) async fn run_in_step(
     // A command typed by the user has no model waiting for a later report.
     use oi_kit_agent::machine::MachineSession as _;
     let wake = cx.wake && !step.and_then(|s| s.conversation()).is_some_and(crate::session::command::command_turn);
-    let mut foreground = wake.then(|| cx.shells.foreground());
+    let mut foreground = wake.then(|| cx.shells.foreground(step.and_then(|s| s.conversation())));
     let (in_time, waited) = match &mut foreground {
         Some(wait) => tokio::select! {
             biased;
