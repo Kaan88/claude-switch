@@ -251,8 +251,8 @@ pub(crate) struct Login {
 
 fn login_accounts(roots: &Roots, name: &str) -> Result<Accounts, String> {
     // An I/O error is not permission to discard a working credential.
-    let value =
-        secret::read_long(roots, &chatgpt_secret(name)).map_err(|_| "The ChatGPT sign-in could not be read.")?;
+    let value = secret::read_long_checked(roots, &chatgpt_secret(name))
+        .map_err(|_| "The ChatGPT sign-in could not be read.")?;
     Ok(match value {
         None => Accounts::default(),
         Some(text) => Accounts::decode(&text).unwrap_or_else(|_| Accounts { damaged: true, ..Default::default() }),

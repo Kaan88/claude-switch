@@ -204,10 +204,23 @@ const COMES_WHOLE: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// A long value saved with [`save_long`]; `None` when there is none or a piece is missing.
 pub fn read_long(roots: &crate::Roots, name: &str) -> io::Result<Option<String>> {
+    read_pieces(roots, name, false)
+}
+
+/// Like [`read_long`], but only an absent count means no value. A sign-in with an
+/// unreadable piece must not look like a sign-out or be overwritten as a new account.
+pub fn read_long_checked(roots: &crate::Roots, name: &str) -> io::Result<Option<String>> {
+    read_pieces(roots, name, true)
+}
+
+fn read_pieces(roots: &crate::Roots, name: &str, checked: bool) -> io::Result<Option<String>> {
     let until = std::time::Instant::now() + COMES_WHOLE;
     loop {
         let Some(count) = entry::read_dated(roots, &count(name))? else { return Ok(None) };
         let (n, generation) = counted(&count.value);
+        if checked && (n == 0 || (count.value.contains('@') && generation.is_none())) {
+            return Err(io::Error::other("The saved entry has an invalid count."));
+        }
         if n == 0 {
             return Ok(None);
         }
@@ -219,6 +232,9 @@ pub fn read_long(roots: &crate::Roots, name: &str) -> io::Result<Option<String>>
             whole = whole.zip(piece).map(|(whole, piece)| whole + &piece.value);
         }
         if whole.is_some() || std::time::Instant::now() >= until {
+            if checked && whole.is_none() {
+                return Err(io::Error::other("The saved entry is incomplete."));
+            }
             return Ok(whole);
         }
         #[cfg(test)]
@@ -880,6 +896,9 @@ mod tests {
         // It stays like that: there is no value, rather than half of one.
         remove(2);
         assert!(super::read_long(&roots, &name).unwrap().is_none());
+        assert!(super::read_long_checked(&roots, &name).is_err());
+        super::remove_long(&roots, &name).unwrap();
+        assert!(super::read_long_checked(&roots, &name).unwrap().is_none());
     }
 
     /// Two windows renew one ChatGPT sign-in, one after the other and both at once: each always
