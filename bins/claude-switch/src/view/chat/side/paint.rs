@@ -83,6 +83,7 @@ pub(super) enum Line {
     McpBody(usize),
     /// A section's head: its name, a note at the right (a count), and whether it is folded.
     Section {
+        part: Part,
         title: &'static str,
         note: String,
         folded: bool,
@@ -127,11 +128,11 @@ pub(super) enum Line {
     AgentTool(String),
 }
 
-pub(super) struct Lines {
+pub(in crate::view) struct Lines {
     /// Each line's top, height, the page its targets belong to, and what it is.
     lines: Vec<(f32, f32, Side, Line)>,
-    pub(super) height: f32,
-    reveal: Option<(f32, f32)>,
+    pub(in crate::view) height: f32,
+    pub(in crate::view) reveal: Option<(f32, f32)>,
     /// The page the lines being added belong to.
     side: Side,
 }
@@ -275,6 +276,41 @@ impl Details {
         }
         self.reveal = None;
         self.offset = self.offset.clamp(0.0, self.max);
+        let mut hits = self.paint_lines(p, pal, &f, &rows, body);
+        let track = Rect::new(body.right() + 1.0, body.y, GUTTER - 1.0, body.h);
+        self.scrollbar = Scrollbar::new(track, self.max);
+        if let Some(bar) = self.scrollbar {
+            let target = Target::Chat(Control::DetailScroll);
+            let dragging = self.grab.is_some();
+            let hot = dragging || f.hover == Some(target);
+            let alpha = self.visibility.observe(self.offset, hot, f.now, f.motion);
+            bar.draw(p, pal, self.offset, hot, dragging, alpha);
+            hits.push((track, target));
+        } else {
+            self.hide_scrollbar();
+        }
+        hits
+    }
+
+    /// The native rail owns the scrolling region, including the turn diff
+    /// that follows the session's file list. Share the rows and hit tests.
+    pub(in crate::view) fn rail_lines(&mut self, p: &mut Painter, f: &Frame<'_>, width: f32) -> Lines {
+        self.refresh(f.model, f.cwd, f.side);
+        let rows = self.lines(p, f, (width - INDENT - 9.).max(1.));
+        self.reveal = None;
+        rows
+    }
+
+    pub(in crate::view) fn paint_lines(
+        &mut self,
+        p: &mut Painter,
+        pal: &Palette,
+        f: &Frame<'_>,
+        rows: &Lines,
+        body: Rect,
+    ) -> Vec<(Rect, Target)> {
+        let width = (body.w - INDENT - 9.0).max(1.0);
+        self.visible_shells.clear();
         let c = p.clip(body);
         let mut hits = Vec::new();
         if rows.lines.is_empty() {
@@ -450,9 +486,9 @@ impl Details {
                     detail.draw(p, text.x, text.y, None, pal);
                     self.visible_agent_timer |= card.has_timer() && text.y > body.y;
                 }
-                Line::Section { title, note, folded } => {
+                Line::Section { title, note, folded, part } => {
                     let row = Rect::new(r.x, r.y + 2.0, r.w, r.h - 4.0);
-                    let hot = button(row, 0, Part::Fold);
+                    let hot = button(row, 0, *part);
                     if hot {
                         p.rbox(row, 5.0, pal.hover);
                     }
@@ -555,18 +591,6 @@ impl Details {
             }
         }
         p.restore(c);
-        let track = Rect::new(body.right() + 1.0, body.y, GUTTER - 1.0, body.h);
-        self.scrollbar = Scrollbar::new(track, self.max);
-        if let Some(bar) = self.scrollbar {
-            let target = Target::Chat(Control::DetailScroll);
-            let dragging = self.grab.is_some();
-            let hot = dragging || f.hover == Some(target);
-            let alpha = self.visibility.observe(self.offset, hot, f.now, f.motion);
-            bar.draw(p, pal, self.offset, hot, dragging, alpha);
-            hits.push((track, target));
-        } else {
-            self.hide_scrollbar();
-        }
         hits
     }
 
@@ -582,7 +606,7 @@ impl Details {
             }
             out.side = side;
             let folded = self.folded.contains(&side);
-            out.push(SECTION, Line::Section { title, note, folded });
+            out.push(SECTION, Line::Section { title, note, folded, part: Part::Fold });
             !folded
         };
         if !m.tasks.is_empty() {
@@ -614,6 +638,45 @@ impl Details {
     /// One page, as the Session view shows it under its tab.
     fn lines(&self, p: &mut Painter, f: &Frame<'_>, width: f32) -> Lines {
         let mut out = Lines { lines: Vec::new(), height: 0.0, reveal: None, side: f.side };
+        if self.claude {
+            let folded = !self.expanded.contains(&Key::Context);
+            let note = f.model.chat.effective_context().map_or_else(|| "Unknown".into(), |n| format!("{n} tokens"));
+            out.push(SECTION, Line::Section { part: Part::Context, title: "Context", note, folded });
+            if !folded {
+                out.detail(p, width, format!("Model · {}", f.model.chat.model.as_deref().unwrap_or("Not reported")));
+                out.detail(p, width, "Last context usage reported by Claude Code.".into());
+            }
+            let folded = !self.expanded.contains(&Key::Servers);
+            let note = self.servers.as_ref().map_or_else(
+                || "Unknown".into(),
+                |servers| {
+                    format!("{}/{} connected", servers.iter().filter(|(_, s)| s == "connected").count(), servers.len())
+                },
+            );
+            out.push(SECTION, Line::Section { part: Part::Servers, title: "MCP", note, folded });
+            if !folded {
+                match self.servers.as_deref() {
+                    Some([]) => out.detail(p, width, "No servers reported.".into()),
+                    None => out.detail(p, width, "Server status unavailable. Use /mcp in Claude Code.".into()),
+                    Some(servers) => {
+                        for (name, state) in servers.iter() {
+                            out.detail(
+                                p,
+                                width,
+                                format!(
+                                    "{} · {}",
+                                    name.chars().filter(|c| !c.is_control()).take(100).collect::<String>(),
+                                    state.chars().filter(|c| !c.is_control()).take(32).collect::<String>()
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            out.push(13., Line::Rule);
+        } else if f.side == Side::Files && !self.files.is_empty() {
+            out.detail(p, width, "Changed files · from tool results".into());
+        }
         self.side_lines(&mut out, p, f, width, f.side);
         out
     }

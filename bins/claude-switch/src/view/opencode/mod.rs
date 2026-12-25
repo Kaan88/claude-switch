@@ -644,6 +644,11 @@ impl OpenCodePane {
                         || self.status.native_model_unlisted != st.native_model_unlisted
                         || self.status.native_models_note != st.native_models_note;
                     let held = self.holds_messages();
+                    if st.panels.work.notice != self.status.panels.work.notice
+                        && let Some(reason) = st.panels.work.notice
+                    {
+                        self.composer.set_notice(reason);
+                    }
                     self.status = *st;
                     if held {
                         self.settle_target_notice();
@@ -652,6 +657,7 @@ impl OpenCodePane {
                         self.composer.refresh_model_picker(&self.status);
                     }
                     self.side_question.apply_usage(&mut self.status.panels.context);
+                    self.workers.set_dirs(&self.status.worker_dirs);
                     self.workers.want(&self.status.panels.workers, Instant::now());
                     self.workers.fill(&mut self.status.panels.workers);
                     self.panel.observe_order(&self.status.panels);
@@ -672,6 +678,10 @@ impl OpenCodePane {
                     changed = true;
                 }
             }
+        }
+        self.model.native_details(&self.status.details);
+        if self.panel.native && changed {
+            self.panel.sync_shells(&mut self.model, &self.status.panels);
         }
         self.sync_ime_surface(had_preedit);
         changed
@@ -1527,6 +1537,8 @@ impl OpenCodePane {
             composer_box,
             self.ui.motion.sending() || outgoing_rect.h > 0.0 || asks_rect.h > 0.0 || revert_rect.h > 0.0,
             hide_toggle_chip,
+            &self.model,
+            &self.folder,
             &self.status.panels,
             diff,
             bg_mouse,
@@ -1534,6 +1546,11 @@ impl OpenCodePane {
             motion,
         );
 
+        if self.window_focused
+            && let Some(request) = self.panel.read_shell(&self.model, &self.status.panels, now)
+        {
+            let _ = self.port.send(Command::Panel(request));
+        }
         // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu, panel modals.
         if let Some(menu) = &mut self.conv_menu {
             menu.draw_in(p, pal, area);
@@ -2562,6 +2579,16 @@ impl OpenCodePane {
 
     fn handle_panel_event(&mut self, event: PanelEvent) -> Option<PaneEvent> {
         match event {
+            PanelEvent::Detail(hit) => {
+                let side = self.panel.selected(&self.status.panels);
+                if let crate::view::chat::side::Activated::Stop(tool) =
+                    self.panel.shared.activate(&mut self.ui, &mut self.model, 0, side, hit)
+                    && let Some(request) = self.panel.stop_shell(tool, &self.model, &self.status.panels)
+                {
+                    let _ = self.port.send(Command::Panel(request));
+                }
+                Some(PaneEvent::Redraw)
+            }
             PanelEvent::None => None,
             PanelEvent::Redraw => Some(PaneEvent::Redraw),
             PanelEvent::WorkerJob(job, dir) => Some(PaneEvent::WorkerJob(job, dir)),
@@ -3512,6 +3539,15 @@ impl OpenCodePane {
                 ui::Release::Branch(item_id) => self.branch_at(item_id).or(Some(PaneEvent::Redraw)),
                 ui::Release::Rewind(item_id) => {
                     self.open_revert_for_item(item_id, now);
+                    Some(PaneEvent::Redraw)
+                }
+                ui::Release::Shell(id) => {
+                    self.panel.open_tab(crate::view::chat::Side::Shells);
+                    self.panel.shared.select_shell(id, self.model.generation);
+                    Some(PaneEvent::Redraw)
+                }
+                ui::Release::ShellList => {
+                    self.panel.open_tab(crate::view::chat::Side::Shells);
                     Some(PaneEvent::Redraw)
                 }
                 ui::Release::ViewChild(id) => self.handle_panel_event(PanelEvent::Command(Command::ViewChild(id))),
@@ -4612,6 +4648,12 @@ impl ChatPane for OpenCodePane {
         InputOutcome { handled: redraw, redraw, save, checkpoint_send: false, actions: self.session_actions(now) }
     }
 
+    fn worker_deadline(&self) -> Option<Instant> {
+        self.workers.deadline()
+    }
+    fn tick_workers(&mut self, now: Instant) {
+        self.workers.tick(now);
+    }
     fn deadline(&self) -> Option<Instant> {
         self.next_deadline()
     }

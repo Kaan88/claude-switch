@@ -406,10 +406,10 @@ fn an_opencode_jobs_row_offers_its_output_in_the_workers_tab() {
         details.expanded.insert(Key::Mcp(task.id.clone()));
     }
     assert_eq!(details.mcp_action(&opencode, Part::Workers), Some(Action::WorkerJob("job_4".into())));
-    assert_eq!(details.mcp_action(&other, Part::Workers), None, "only the bridge's jobs are in the Workers tab");
+    assert_eq!(details.mcp_action(&other, Part::Workers), None, "only the bridge's jobs are in Details");
 }
 
-/// A press held on the tab must not act when its button comes up over the Workers tab.
+/// A press held on the tab must not act when its button comes up over a worker job.
 #[test]
 fn a_worker_link_leaves_the_tab_as_a_tab_switch_does() {
     use crate::app::PressOwner;
@@ -900,4 +900,33 @@ fn a_scrollbar_drag_does_not_survive_hiding_the_panel_and_a_track_click_closes_p
     assert!(app.detail_scroll_press(Some(target), track.cx(), track.y + 1.0));
     chat(&mut app).details.hide_scrollbar();
     assert_eq!(app.chat_move(track.cx(), track.bottom()), None, "no grab is left to drag");
+}
+
+#[test]
+fn native_shell_stop_needs_confirmation_for_the_current_shell() {
+    use claude_switch_core::transcript::{BackgroundShell, ShellKind, ShellStatus};
+    let mut model = Model::in_memory();
+    model.native_children = Some(Default::default());
+    let tool = ItemId { offset: 1, block: 0 };
+    model.shells.push(BackgroundShell {
+        kind: ShellKind::Command,
+        tool,
+        id: "sh1".into(),
+        command: "check".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    let mut details = Details::default();
+    details.select_shell(tool, model.generation);
+    let press = |details: &Details, model: &Model, part| {
+        details.action(model, TAB, Side::Shells, hit(model, Side::Shells, 0, part))
+    };
+    assert_eq!(press(&details, &model, Part::Stop), Some(Action::ConfirmStop(tool, "sh1".into())));
+    assert_eq!(press(&details, &model, Part::End), None);
+    details.confirm_shell = Some((tool, "sh1".into()));
+    assert_eq!(press(&details, &model, Part::End), Some(Action::ShellStop(tool)));
+    model.shells[0].id = "sh2".into();
+    assert_eq!(press(&details, &model, Part::End), None);
 }

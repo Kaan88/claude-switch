@@ -296,6 +296,7 @@ impl AppState {
         let banner = self.tabs.shown().filter(greets).and_then(|t| super::welcome::banner(&t.term.screen));
         // An asleep JSON tab has no terminal drawer either (it wakes as a JSON tab).
         let stream = self.tabs.shown().is_some_and(|t| t.stream.is_some() || t.memory.asleep().is_some_and(|a| a.json));
+        let servers = self.tabs.shown().and_then(|t| t.stream.as_ref()?.session.mcp_servers.clone());
         let handover_override = self.tabs.shown().and_then(|t| t.auto.point);
         let Some(pane) = self.tabs.shown_mut().and_then(|t| t.pane.as_mut()) else { return frame };
         let chat = &mut pane.chat;
@@ -428,6 +429,8 @@ impl AppState {
             };
             chat.details.draw_tabs(p, pal, &mut panel, self.pressed, &mut self.hits);
             chat.details.panels = chat.stream_gate.is_none();
+            chat.details.claude = true;
+            chat.details.servers = servers;
             detail_hits = chat.details.draw(p, pal, panel);
             if let Some(deadline) = chat.details.visibility.deadline() {
                 let wake = if let Some(start) = chat.details.visibility.fade_start().filter(|&at| motion && at > now) {

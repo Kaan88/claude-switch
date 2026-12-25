@@ -262,6 +262,8 @@ pub struct Session {
     pub capabilities: Vec<String>,
     pub slash_commands: Vec<String>,
     pub terminal_slash_commands: Vec<String>,
+    /// Server names and statuses from the most recent init. Never retain configuration.
+    pub mcp_servers: Option<std::sync::Arc<[(String, String)]>>,
     pub mcp_pending: bool,
     /// The newest `system/init` listed claude.ai connectors (`claude.ai …` servers) that were not
     /// connected: their tools (artifacts among them) are missing from that turn.
@@ -330,6 +332,7 @@ impl Session {
             capabilities: Vec::new(),
             slash_commands: Vec::new(),
             terminal_slash_commands: Vec::new(),
+            mcp_servers: None,
             mcp_pending: false,
             connectors_missing: false,
             connectors_state: ConnectorState::Fine,
@@ -980,6 +983,7 @@ impl Session {
                 self.terminal_slash_commands = init.terminal_slash_commands;
                 self.mcp_pending = init.mcp_servers.iter().any(|(_, s)| s == "pending");
                 let state = connectors_state(&init.mcp_servers);
+                self.mcp_servers = Some(init.mcp_servers.clone().into());
                 let missing = state != ConnectorState::Fine;
                 if state != self.connectors_state {
                     self.connectors_missing = missing;
