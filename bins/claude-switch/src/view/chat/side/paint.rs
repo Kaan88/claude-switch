@@ -395,12 +395,11 @@ impl Details {
                 Line::Actions(index, actions) => {
                     let mut x = r.x + if *side == Side::Agents { indent } else { 4.0 };
                     for (label, part) in actions {
-                        let w = p.measure(Face::Semibold, 10.5, label) + 12.0;
+                        let w = super::workflows::action_width(p, label);
                         let b = Rect::new(x, r.y + 2.0, w.min((r.right() - x).max(0.0)), r.h - 4.0);
                         if b.w > 5.0 {
                             let hot = button(b, *index, *part);
-                            p.rbox(b, 4.0, if hot { pal.hover } else { pal.bar });
-                            p.text_center(Face::Semibold, 10.5, b, label, pal.text);
+                            super::workflows::paint_action(p, pal, b, label, hot);
                         }
                         x += w + 4.0;
                     }
@@ -542,29 +541,12 @@ impl Details {
                 }
                 Line::Flow(..) => {}
                 Line::Phase { title, note, current } => {
-                    let x = r.x + indent + 4.0;
-                    let right = r.right() - 6.0;
-                    let note_w = p.text_right(Face::Ui, 10.5, right, r.cy() + 1.0, note, pal.muted);
-                    let ink = if *current { pal.accent } else { pal.muted };
-                    p.text(Face::Semibold, 11.5, x, r.cy() + 1.0, title, ink, (right - note_w - x - 8.0).max(0.0));
+                    super::workflows::paint_phase(p, pal, r, r.x + indent + 4.0, title, note, *current);
                 }
                 Line::FlowAgent { hash, mark, label, note, busy } => {
                     let row = Rect::new(r.x + indent, r.y + 1.0, (r.w - indent).max(0.0), r.h - 2.0);
                     let hot = button(row, 0, Part::WfAgent(*hash));
-                    if hot {
-                        p.rbox(row, 5.0, pal.hover);
-                    }
-                    let ink = if *busy { pal.accent } else { pal.muted };
-                    p.text_center(Face::Ui, 11.5, Rect::new(row.x + 2.0, row.y, 18.0, row.h), mark, ink);
-                    let right = row.right() - 6.0;
-                    let note_w = if note.is_empty() {
-                        0.0
-                    } else {
-                        p.text_right(Face::Ui, 10.5, right, row.cy(), note, pal.muted) + 8.0
-                    };
-                    let x = row.x + 24.0;
-                    let text = if *busy || hot { pal.text } else { pal.muted };
-                    p.text(Face::Ui, 11.5, x, row.cy(), label, text, (right - note_w - x).max(0.0));
+                    super::workflows::paint_agent(p, pal, row, hot, mark, label, note, *busy);
                 }
                 Line::AgentTool(call) => {
                     let x = r.x + indent + 24.0;

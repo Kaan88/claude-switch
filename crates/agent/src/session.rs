@@ -72,6 +72,9 @@ impl Drop for Inner {
         self.events.parts.close();
         // This can run while a panic unwinds, when a second one would end the program.
         let _ = panics::caught_now(|| self.save_last());
+        if let Some(w) = &self.workflows {
+            let _ = panics::caught_now(|| w.close());
+        }
         if let Some(s) = &self.subagents {
             let _ = panics::caught_now(|| s.close_all(true));
         }
@@ -486,6 +489,8 @@ struct Inner {
     file: Option<Arc<History>>,
     undo: Arc<crate::undo::Undo>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
+    /// The session's workflows ([`crate::workflows`]); a subagent's session has none.
+    workflows: Option<Arc<crate::workflows::Workflows>>,
     /// The undo folder is a temporary one (a session kept in memory): removed with the session.
     temp_undo: bool,
     /// A title request is out or done: asked once per session.
@@ -881,6 +886,9 @@ struct Events {
     window_told: Arc<AtomicBool>,
     /// Model calls of the running turn whose usage came as zeros, since the last real count.
     uncounted: Arc<std::sync::atomic::AtomicU32>,
+    /// Model calls of the session's turns whose token counts came, since it was opened: what a
+    /// workflow takes the calls of its agent that gave none from ([`crate::config::CallGate`]).
+    counted_calls: Arc<std::sync::atomic::AtomicU32>,
     /// The same as the queue's.
     silence: Silence,
 }
@@ -985,7 +993,20 @@ impl Budget {
         Ok(())
     }
 
-    fn calling(&self, who: Caller) -> anyhow::Result<()> {
+    /// `size` works out what the request about to be sent takes, in tokens; asked only for a gate.
+    fn calling(
+        &self,
+        who: Caller,
+        gate: Option<&crate::config::CallGate>,
+        size: &dyn Fn() -> u64,
+    ) -> anyhow::Result<()> {
+        // A workflow's agent: its own limits first, so that a call they refuse is not counted.
+        if let Some(gate) = gate
+            && let Err(why) = (gate.0)(self.events.counted_calls.load(Ordering::Relaxed), size())
+        {
+            self.denied.store(true, Ordering::Release);
+            anyhow::bail!(why);
+        }
         let calls = &self.events.calls;
         if let Err(why) = calls.calling(who) {
             self.denied.store(why == RESERVED || calls.exhausted(), Ordering::Release);
@@ -1074,6 +1095,7 @@ impl Observer for Events {
             return None;
         }
         let mut usage = Usage::from_provider(usage, 1 + self.uncounted.swap(0, Relaxed));
+        self.counted_calls.fetch_add(usage.calls, Relaxed);
         // What the running compaction measures its point against: the context after the newest of
         // these calls (their average when the gateway summed them).
         self.usage.measure(&mut usage);
@@ -1265,6 +1287,7 @@ impl Session {
             file,                 // carried via file.replace_writer
             undo: _,              // carried: staged undo reloaded from history file
             subagents: _,         // waited for: window waits for active children before switching
+            workflows: _,         // waited for with them; the next session reads their state files
             temp_undo: _,         // dropped: file-backed sessions always have temp_undo == false
             titling: _,           // dropped: derived from file.title().is_some() in with_store
             notes: _,             // carried by Meter::inherit_notices -> inherit_instruction_notes
@@ -1425,6 +1448,9 @@ impl Session {
         if let Some(s) = &self.inner.subagents {
             let records = std::mem::take(&mut *file.children.lock().unwrap());
             s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref());
+            if let Some(w) = &self.inner.workflows {
+                w.restore(&conversation, self.inner.undo.staged_message_id().as_deref());
+            }
             self.inner.events.push([Event::Children]);
         }
         let title = file.title();
@@ -1522,6 +1548,7 @@ impl Session {
             wake,
             steering: Arc::default(),
             uncounted: Arc::default(),
+            counted_calls: Arc::default(),
             usage: Arc::default(),
             parts: Arc::default(),
             window_told: Arc::default(),
@@ -1635,6 +1662,14 @@ impl Session {
         if let Some(s) = &subagents {
             tools = tools.with_subagents(s.clone(), &config, s.agents());
         }
+        // Their agents are the session's subagents, and their state files lie beside those agents' own.
+        let workflows = subagents.as_ref().map(|s| {
+            let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
+            Arc::new(crate::workflows::Workflows::new(s.clone(), tools.context().clone(), dir, &config))
+        });
+        if let Some(w) = &workflows {
+            tools = tools.with_workflows(w.clone());
+        }
         tools = tools.with_skills(skills);
         tools = tools.with_search(config.search.clone());
         tools = tools.without(&config.tools_without).settled();
@@ -1672,6 +1707,11 @@ impl Session {
                     }
                 }));
             }
+        }
+        if let Some(w) = &workflows {
+            let events = events.clone();
+            w.set_notify(Arc::new(move || events.push([Event::Children])));
+            w.restore(&store.snapshot(), undo.staged_message_id().as_deref());
         }
         if own_mcp {
             let events = events.clone();
@@ -1761,6 +1801,7 @@ impl Session {
             unsaved: Mutex::default(),
             ask_reasons,
             subagents,
+            workflows,
             notes: Mutex::new(notes),
             calls,
             caller,
@@ -1910,6 +1951,12 @@ impl Session {
         // The subagents the undone turns started go with them, along with any background shells
         // they started (including after a model switch or MCP restart).
         if let Some(at) = at {
+            // The runs first: each then knows why its agents end.
+            if let Some(workflows) = &self.inner.workflows {
+                workflows.discard_from(at, false);
+                // And a run of an earlier turn that one of these let go on.
+                workflows.undone_turns(&prompts);
+            }
             if let Some(children) = &self.inner.subagents {
                 children.discard_from(at, false);
             }
@@ -1939,6 +1986,9 @@ impl Session {
             && let Some(children) = &self.inner.subagents
         {
             children.bring_back();
+            if let Some(workflows) = &self.inner.workflows {
+                workflows.bring_back();
+            }
         }
         self.inner.tools.context().shells.clear_undone_launches();
         drop(reservation);
@@ -2483,6 +2533,9 @@ impl Session {
         self.inner.events.parts.close();
         drop(sealed);
         drop(state);
+        if let Some(w) = &self.inner.workflows {
+            w.close();
+        }
         if let Some(s) = &self.inner.subagents {
             s.close_all(true);
         }
@@ -2536,6 +2589,9 @@ impl Session {
         self.inner.events.parts.close();
         drop(sealed);
         drop(state);
+        if let Some(w) = &self.inner.workflows {
+            w.close();
+        }
         if let Some(s) = &self.inner.subagents {
             s.close_all(true);
         }
@@ -2571,15 +2627,88 @@ impl Session {
         self.inner.subagents.as_ref().map(|s| s.list()).unwrap_or_default()
     }
 
-    /// Whether any subagent of this session is waiting, running, or asking.
-    pub fn has_active_children(&self) -> bool {
-        self.inner.subagents.as_ref().is_some_and(|s| s.has_active())
+    /// How many of this session's model calls have given token counts ([`crate::config::CallGate`]).
+    pub(crate) fn counted_calls(&self) -> u32 {
+        self.inner.events.counted_calls.load(Ordering::Relaxed)
     }
 
-    /// Stops all active subagents of this session without pausing or stopping the parent turn.
+    /// Whether any subagent of this session is waiting, running, or asking, or a workflow of it is
+    /// under way (a paused one too: it goes on with its agents).
+    pub fn has_active_children(&self) -> bool {
+        self.inner.subagents.as_ref().is_some_and(|s| s.has_active())
+            || self.inner.workflows.as_ref().is_some_and(|w| w.has_active())
+    }
+
+    /// Whether a workflow of this session is paused: it holds what waits for the subagents to
+    /// finish, and does not finish by itself.
+    pub fn has_paused_workflow(&self) -> bool {
+        self.workflows().iter().any(|f| f.state == crate::workflows::FlowState::Paused)
+    }
+
+    /// Stops all active subagents of this session without pausing or stopping the parent turn,
+    /// and the workflows that run with them. It is the user's word and the turn goes on, so the
+    /// runs are held as by Stop on their cards: only the user lets them go on.
     pub fn stop_children(&self) {
+        if let Some(w) = &self.inner.workflows {
+            w.stop_all(true);
+        }
         if let Some(s) = &self.inner.subagents {
             s.stop_all();
+        }
+    }
+
+    /// The session's workflows, oldest first: each with its steps, agents and usage.
+    pub fn workflows(&self) -> Vec<crate::workflows::FlowInfo> {
+        self.inner.workflows.as_ref().map(|w| w.list()).unwrap_or_default()
+    }
+
+    /// The user stops the workflow `id`: what it has so far stays, and it can go on later, by
+    /// [`Self::resume_workflow`] and not by the model's own call. `false` when it does not run.
+    pub fn stop_workflow(&self, id: &str) -> bool {
+        self.inner.workflows.as_ref().is_some_and(|w| w.stop(id, true))
+    }
+
+    /// The user pauses the workflow `id`: no new agent of it starts until it is resumed, by
+    /// [`Self::resume_workflow`] and not by the model's own call; those that run finish. `false`
+    /// when it does not run.
+    pub fn pause_workflow(&self, id: &str) -> bool {
+        self.inner.workflows.as_ref().is_some_and(|w| w.pause(id, true))
+    }
+
+    /// Goes on with the workflow `id`: a paused one starts agents again, and one that ended
+    /// without being done runs again with the replies it has. Its result is told to the model
+    /// when it ends, as for any run in the background.
+    pub fn resume_workflow(&self, id: &str) -> Result<String, String> {
+        let workflows = self.inner.workflows.as_ref().ok_or("This session has no workflows.")?;
+        // An action of the user's, as a message is: a window that only read the chat takes it
+        // over first, and then has the run as its file has it now ([`Workflows::restore`]).
+        drop(self.action_state().map_err(|e| e.to_string())?);
+        let anchor = crate::shown::shown(&self.inner.store.snapshot()).into_iter().rev().find_map(|s| match s.kind {
+            crate::shown::ShownKind::Prompt(_) => s.message_id,
+            _ => None,
+        });
+        let said = workflows.resume(id, anchor)?;
+        // Their own word, as a message of theirs is: the run's end is told when it comes, also
+        // where the session waited for the user (after a restart, or a turn that failed).
+        self.inner.state.lock().unwrap().quiet = false;
+        Ok(said)
+    }
+
+    /// Whether the model may start a workflow by itself ([`crate::Config::workflows`]).
+    pub fn workflows_free(&self) -> bool {
+        self.inner.workflows.as_ref().is_some_and(|w| w.free())
+    }
+
+    /// Lets the model start workflows by itself, or only when the user asks. From the next
+    /// request: the tool's description says which, so that request reads no cache. `false` when
+    /// nothing changed.
+    pub fn set_workflows_free(&self, free: bool) -> bool {
+        match &self.inner.workflows {
+            Some(w) if w.free() != free => {
+                w.set_free(free);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -3543,6 +3672,9 @@ impl Session {
         };
         // Stop children AFTER cancelling `state.cancel` and setting `calls.stopped` so a
         // racing `Subagents::start` cannot slip in between `stop_all()` and `cancel.cancel()`.
+        if let Some(w) = &self.inner.workflows {
+            w.stop_all(false);
+        }
         if let Some(s) = &self.inner.subagents {
             s.stop_all();
         }
@@ -4029,6 +4161,10 @@ impl Session {
             self.inner.tools.context().shells.begin_close();
         }
         // Step 3: end children (running and finished) with the same unified close sequence.
+        // A run that is under way stays as its file has it, to go on in the next session on it.
+        if let Some(w) = &self.inner.workflows {
+            w.close();
+        }
         if let Some(s) = &self.inner.subagents {
             s.close_all(background);
         }
@@ -4241,6 +4377,9 @@ impl Inner {
             if let Some(file) = &self.file {
                 let since = std::time::UNIX_EPOCH + std::time::Duration::from_secs(undone);
                 claude_switch_core::compact::forget_parts_since(file.path(), since);
+            }
+            if let Some(workflows) = &self.workflows {
+                workflows.discard_from(at, true);
             }
             if let Some(children) = &self.subagents {
                 children.discard_from(at, true);
@@ -4811,7 +4950,8 @@ impl Inner {
                     calling: {
                         let budget = budget.clone();
                         let who = self.caller;
-                        Box::new(move || budget.calling(who))
+                        let gate = self.config.call_gate.clone();
+                        Box::new(move |size: &dyn Fn() -> u64| budget.calling(who, gate.as_ref(), size))
                     },
                 },
             ));
