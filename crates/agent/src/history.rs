@@ -1587,6 +1587,18 @@ impl History {
         Ok(())
     }
 
+    pub(crate) fn update_title(&self, old: &str, title: &str) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let mut current = self.title.lock().unwrap();
+        let end = FileEnd::read(&mut state.file)?;
+        if current.as_deref() != Some(old) || state.end.as_ref() != Some(&end) {
+            return Err(moved());
+        }
+        self.write(&mut state, json!({"type":"ai-title","aiTitle":title,"sessionId":self.session_id}), false)?;
+        *current = Some(title.to_owned());
+        Ok(())
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
