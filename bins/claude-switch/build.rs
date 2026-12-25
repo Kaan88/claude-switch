@@ -11,13 +11,6 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=ProgramFiles(x86)");
 
-    // Apply the same heap to the release harness and the application.
-    let manifest =
-        PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("package directory")).join("segment-heap.manifest");
-    println!("cargo:rerun-if-changed={}", manifest.display());
-    println!("cargo:rustc-link-arg=/MANIFEST:EMBED");
-    println!("cargo:rustc-link-arg=/MANIFESTINPUT:{}", manifest.display());
-
     let rc = find_rc().expect("Windows SDK resource compiler (rc.exe) is required");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo OUT_DIR"));
     let icon = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("Cargo CARGO_MANIFEST_DIR"))
