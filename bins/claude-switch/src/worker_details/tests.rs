@@ -797,8 +797,7 @@ fn the_review_and_brief_use_the_open_tabs_masks() {
 fn a_selected_folder_does_not_grant_access_after_revocation() {
     let scratch = crate::testing::Scratch::created("worker-approved");
     demo_jobs(&scratch, now_ms()).unwrap();
-    let mut w = WorkerDetails::default();
-    w.demo = Some(DemoFolder(crate::testing::unique("unused-demo")));
+    let mut w = WorkerDetails { demo: Some(DemoFolder(crate::testing::unique("unused-demo"))), ..Default::default() };
     w.set_project(vec![scratch.to_path_buf()]);
     w.select_asked("job_k3x_4-tile-cache", Some(&scratch));
     w.poll(|| {});
@@ -810,4 +809,42 @@ fn a_selected_folder_does_not_grant_access_after_revocation() {
     w.poll(|| {});
     settle(&mut w);
     assert!(w.selected_job().is_none() && w.output.is_none());
+}
+
+#[test]
+fn a_worker_reply_without_findings_also_waits_for_saved_keys() {
+    let scratch = crate::testing::Scratch::created("cs-worker-reply");
+    let state = usage_jobs(&scratch);
+    let mut jobs = Scanner::default().scan(&state, usize::MAX, |_, _| true).unwrap();
+    jobs.truncate(1);
+    jobs[0].review = None;
+    jobs[0].reply = Some("result private-fixture".into());
+    let mut keys = Keys::default();
+    keys.hide(&mut jobs, &Redactor::default(), || Err("locked".into()));
+    assert!(jobs[0].reply.is_none());
+    keys.failed = None;
+    jobs[0].reply = Some("result private-fixture".into());
+    keys.hide(&mut jobs, &Redactor::default(), || {
+        Ok(Redactor::new(&claude_switch_agent::Secret::new("private-fixture")))
+    });
+    assert_eq!(jobs[0].reply.as_deref(), Some("result [key removed]"));
+}
+
+#[test]
+fn a_running_workers_output_is_masked_before_drawing_and_copying() {
+    let scratch = crate::testing::Scratch::created("worker-log-masks");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let id = "job_k3x_4-tile-cache";
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
+    w.masks = Redactor::new(&claude_switch_agent::Secret::new("example-private-value"));
+    let path = scratch.join(format!("{id}.jsonl"));
+    std::fs::write(&path, "{\"type\":\"text\",\"part\":{\"text\":\"example-private-value\"}}\n").unwrap();
+    w.select_asked(id, Some(&scratch));
+    w.poll(|| {});
+    settle(&mut w);
+    w.poll(|| {});
+    settle(&mut w);
+    let entries = &w.output.as_ref().unwrap().entries;
+    assert_eq!(entries.back().unwrap().text, "[key removed]");
+    assert!(!output_text(entries, false).contains("example-private-value"));
 }

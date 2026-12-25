@@ -204,6 +204,8 @@ pub enum Target {
     /// and the texts for going on after it: in its session, in a fresh one, a full review and a
     /// check of the fixes.
     WorkerBack,
+    WorkerCall,
+    WorkerResult,
     WorkerCancel,
     WorkerCopy,
     WorkerContinue,

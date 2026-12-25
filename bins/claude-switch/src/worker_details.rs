@@ -35,7 +35,7 @@ const PAD: f32 = 24.0;
 const LABEL_W: f32 = 104.0;
 
 /// Every job, and the listed ones.
-type Jobs = (Arc<Vec<BridgeJob>>, Vec<BridgeJob>);
+type Jobs = (Arc<Vec<BridgeJob>>, Vec<BridgeJob>, Option<Redactor>);
 /// The folders read, whether one of them exists, and their jobs.
 type ScanResult = (Vec<PathBuf>, bool, io::Result<Jobs>);
 
@@ -52,6 +52,9 @@ fn mask_job(job: &mut BridgeJob, masks: &Redactor) {
         if value.as_ref().is_some_and(|s| masks.text(s) != s.as_str()) {
             *value = None;
         }
+    }
+    if let Some(reply) = &mut job.reply {
+        *reply = masks.ended_text(&masks.text(reply));
     }
     if let Some(review) = &mut job.review {
         for line in &mut Arc::make_mut(review).lines {
@@ -71,7 +74,7 @@ struct Keys {
     /// Those known so far; a closed tab's stay.
     masks: Redactor,
     /// The lists of findings that were there when the saved keys were last read.
-    seen: HashSet<(JobKey, Option<u64>)>,
+    seen: HashSet<(JobKey, Option<u64>, Option<u64>)>,
     /// When the saved keys could not be read.
     failed: Option<Instant>,
 }
@@ -81,14 +84,16 @@ impl Keys {
     /// not seen before. While that fails the list is left out, so that it is not saved with a key.
     fn hide(&mut self, jobs: &mut [BridgeJob], open: &Redactor, saved: impl FnOnce() -> Result<Redactor, String>) {
         self.masks.also(open);
-        let list = |job: &BridgeJob| job.review.is_some().then(|| (key(job), job.finished_ms));
+        // Running jobs also have a log. Recheck a replaced reply even if the
+        // bridge retained the original completion timestamp.
+        let version = |job: &BridgeJob| (key(job), job.finished_ms, job.reply.as_ref().map(|_| job.saved_ms));
         if self.failed.is_none_or(|at| at.elapsed() >= KEYS_AGAIN)
-            && jobs.iter().filter_map(list).any(|l| !self.seen.contains(&l))
+            && jobs.iter().map(version).any(|l| !self.seen.contains(&l))
         {
             match saved() {
                 Ok(saved) => {
                     self.masks.also(&saved);
-                    self.seen = jobs.iter().filter_map(list).collect();
+                    self.seen = jobs.iter().map(version).collect();
                     self.failed = None;
                 }
                 Err(e) => {
@@ -98,8 +103,9 @@ impl Keys {
             }
         }
         for job in jobs {
-            if list(job).is_some_and(|l| !self.seen.contains(&l)) {
+            if !self.seen.contains(&version(job)) {
                 job.review = None;
+                job.reply = None;
             }
             if !self.masks.is_empty() {
                 mask_job(job, &self.masks);
@@ -138,6 +144,7 @@ pub struct WorkerDetails {
     usage: usage_view::Reads,
     masks: Redactor,
     keys: Arc<Mutex<Keys>>,
+    output_masks: Option<Redactor>,
     /// Whose saved keys are hidden too; the demo has none.
     roots: Option<claude_switch_core::Roots>,
     /// The folder was read at least once.
@@ -150,6 +157,7 @@ pub struct WorkerDetails {
     /// The details pane scrolls when the window is too short for the facts and the output.
     details_area: Rect,
     details_scroll: f32,
+    full_result: bool,
     details_max: f32,
     output: Option<Output>,
     /// The window's wake, kept from the last poll for reads started between polls.
@@ -173,6 +181,7 @@ impl WorkerDetails {
 
 /// The selected job's output: its event log's tail, read off the window's thread.
 struct Output {
+    masks: Redactor,
     id: String,
     dir: PathBuf,
     path: PathBuf,
@@ -212,6 +221,7 @@ fn backoff(failures: u32) -> u32 {
 impl Output {
     fn new(job: &BridgeJob) -> Self {
         Self {
+            masks: Redactor::default(),
             id: job.id.clone(),
             dir: job.dir.clone(),
             path: job.log.clone(),
@@ -336,7 +346,19 @@ impl Output {
         self.history_len = self.entries.len();
         self.pending.clone_from(&tail.pending);
         self.entries.extend(self.pending.rows(self.live));
+        self.mask_from(have);
         self.cut = tail.cut;
+    }
+
+    fn mask_from(&mut self, start: usize) {
+        if self.masks.is_empty() {
+            return;
+        }
+        for entry in self.entries.iter_mut().skip(start) {
+            for field in [&mut entry.title, &mut entry.text] {
+                *field = self.masks.ended_text(&self.masks.text(field));
+            }
+        }
     }
 
     fn trim_pending(&mut self) {
@@ -349,6 +371,7 @@ impl Output {
             self.live = live;
             self.trim_pending();
             self.entries.extend(self.pending.rows(live));
+            self.mask_from(self.history_len);
         }
     }
 
@@ -453,7 +476,7 @@ impl WorkerDetails {
                     keys.hide(&mut all, &masks, || roots.as_ref().map_or_else(|| Ok(Redactor::default()), saved_keys));
                     let pending = all.iter().take_while(|j| j.pending()).count();
                     let listed = all.iter().take(pending + ENDED).cloned().collect();
-                    (Arc::new(all), listed)
+                    (Arc::new(all), listed, keys.failed.is_none().then(|| keys.masks.clone()))
                 });
                 (dirs, present, jobs)
             })
@@ -482,7 +505,7 @@ impl WorkerDetails {
             match result {
                 Some((dirs, present, Ok(jobs))) => {
                     (self.dirs, self.present) = (dirs, present);
-                    (self.all, self.jobs) = jobs;
+                    (self.all, self.jobs, self.output_masks) = jobs;
                     self.error = None;
                 }
                 Some((dirs, present, Err(e))) => {
@@ -543,11 +566,22 @@ impl WorkerDetails {
             self.output = None;
             return;
         };
+        let Some(masks) = &self.output_masks else {
+            self.output = None;
+            return;
+        };
         let live = job.live();
         if self.output.as_ref().is_none_or(|o| o.id != job.id || o.dir != job.dir) {
             self.output = Some(Output::new(job));
         } else if let Some(output) = &mut self.output {
             output.set_live(live);
+        }
+        if let Some(o) = &mut self.output
+            && &o.masks != masks
+        {
+            o.masks = masks.clone();
+            o.mask_from(0);
+            o.heights.clear();
         }
     }
 
@@ -578,6 +612,7 @@ impl WorkerDetails {
             self.selected = Some(id.to_owned());
             self.selected_dir = dir;
             self.details_scroll = 0.0;
+            self.full_result = false;
             self.follow_selection();
             self.follow_usage();
         }
@@ -878,6 +913,23 @@ impl AppState {
     pub fn workers_activate(&mut self, t: Target) {
         match t {
             Target::WorkerBack => self.tabs.worker_details = false,
+            Target::WorkerResult => self.workers.full_result = !self.workers.full_result,
+            Target::WorkerCall => {
+                let Some(job) = self.workers.selected_job() else { return };
+                let Some(tab) = self.tabs.active.and_then(|id| self.tabs.get_mut(id)) else { return };
+                if tab.opencode_chat.as_mut().is_some_and(|p| p.show_worker_call(&job.id))
+                    || tab.pane.as_mut().is_some_and(|p| p.show_worker_call(&job.id))
+                {
+                    self.tabs.worker_details = false;
+                } else {
+                    self.workers.notice = Some((
+                        key(job),
+                        Severity::Info,
+                        "Call unavailable",
+                        "The call is no longer in this chat.".into(),
+                    ));
+                }
+            }
             Target::WorkerCancel => self.ask_cancel_worker(),
             Target::WorkerContinue | Target::WorkerFresh | Target::WorkerReview | Target::WorkerCheck => {
                 let Some(job) = self.workers.selected_job() else { return };
@@ -898,9 +950,13 @@ impl AppState {
             }
             Target::WorkerCopy => {
                 if let Some(text) = self.worker_output_text() {
-                    mdshared_ui::platform::set_clipboard_text(&text);
+                    let copied = mdshared_ui::platform::set_clipboard_text(&text);
                     if let Some(job) = self.workers.selected_job().map(key) {
-                        self.workers.notice = Some((job, Severity::Info, "Output copied", String::new()));
+                        self.workers.notice = Some(if copied {
+                            (job, Severity::Info, "Output copied", String::new())
+                        } else {
+                            (job, Severity::Warning, "Could not copy", "Try again.".into())
+                        });
                     }
                 }
             }
@@ -912,7 +968,7 @@ impl AppState {
     pub(crate) fn worker_output_text(&self) -> Option<String> {
         let job = self.workers.selected_job()?;
         let o = self.workers.output.as_ref().filter(|o| o.id == job.id && o.dir == job.dir && !o.entries.is_empty())?;
-        Some(output_text(&o.entries, o.cut))
+        Some(self.workers.masks.text(&output_text(&o.entries, o.cut)).into_owned())
     }
 
     fn ask_cancel_worker(&mut self) {
@@ -1090,6 +1146,13 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect, i
     p.text(Face::Ui, 12., x, y, &row_who(&job), pal.muted, w);
     y += 20.;
     let now = now_ms();
+    for (label, time) in [("Started", Some(job.started_ms)), ("Finished", job.finished_ms)] {
+        if let Some(time) = time.filter(|t| *t != 0) {
+            p.text(Face::Ui, 12., x, y + 9., label, pal.muted, LABEL_W - 8.);
+            p.text(Face::Ui, 13., x + LABEL_W, y + 9., &crate::details::local_date_time(time), pal.text, w - LABEL_W);
+            y += 22.;
+        }
+    }
     let facts = detail_facts(&job, now);
     for (label, value) in facts {
         if matches!(value.as_str(), "" | "none" | "none yet" | "unknown") {
@@ -1101,6 +1164,35 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect, i
         y += 22.0;
     }
     y += 12.0;
+    let mut bx = x;
+    for (target, label) in [
+        (Target::WorkerCall, "Show call"),
+        (Target::WorkerResult, if st.workers.full_result { "Less" } else { "Full result" }),
+    ] {
+        if target == Target::WorkerResult && job.reply.is_none() {
+            continue;
+        }
+        let width = (p.measure(Face::Semibold, 13., label) + 28.).min(w);
+        if bx + width > x + w {
+            bx = x;
+            y += 36.;
+        }
+        let r = Rect::new(bx, y, width, 30.);
+        draw_dialog_button(p, pal, r, label, false, st.hover == Some(target), st.pressed == Some(target));
+        st.hits.push((r, target));
+        bx += width + 6.;
+    }
+    y += 42.;
+    if let Some(reply) = &job.reply {
+        let preview;
+        let text = if st.workers.full_result {
+            reply.as_str()
+        } else {
+            preview = reply.lines().take(4).collect::<Vec<_>>().join("\n").chars().take(320).collect::<String>();
+            &preview
+        };
+        y += p.paragraph_wrapped(Face::Ui, 13., x, y, w, text, pal.text, Wrap::Words) + 16.;
+    }
     if let Some((_, severity, title, text)) =
         st.workers.notice.clone().filter(|((dir, id), ..)| *id == job.id && *dir == job.dir)
     {

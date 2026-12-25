@@ -741,7 +741,7 @@ fn unified_patch_reader_keeps_hunk_offsets_and_caps_the_whole_patch() {
 #[test]
 fn hidden_worker_deadline_is_serviced_without_ticking_the_hidden_ui() {
     let mut app = demo();
-    let now = Instant::now();
+    let now = Instant::now() + Duration::from_secs(10);
     let log = Rc::new(RefCell::new(SpyLog { worker_due: Some(now), ..Default::default() }));
     let mut pane =
         SpyPane::new(Attach { folder: app.sessions[0].cwd.clone(), ..Default::default() }, None, log.clone());

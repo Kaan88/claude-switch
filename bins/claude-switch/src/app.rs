@@ -196,6 +196,8 @@ impl AppState {
             }
             Target::TabClose(id) => self.ask_close_tab(id),
             Target::WorkerBack
+            | Target::WorkerCall
+            | Target::WorkerResult
             | Target::WorkerCancel
             | Target::WorkerCopy
             | Target::WorkerContinue
