@@ -136,6 +136,25 @@ fn background_commands_have_no_interactive_input() {
     assert!(out.contains("without interactive input") || out.contains("noninteractive"), "{out}");
 }
 
+fn foreground_pid(path: &std::path::Path) -> Option<u32> {
+    // Set-Content and shell redirection create the file before the PID is visible.
+    // Both writers finish the line, so a partial number cannot identify another process.
+    let text = std::fs::read_to_string(path).ok()?;
+    let line = text.strip_suffix('\n')?;
+    Some(line.trim().parse().expect("invalid foreground child PID"))
+}
+
+#[test]
+fn the_foreground_pid_is_ready_only_after_the_shell_writes_the_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("fg-child.pid");
+    assert_eq!(foreground_pid(&path), None);
+    for (text, expected) in [("", None), ("12", None), ("1234\r\n", Some(1234)), ("5678\n", Some(5678))] {
+        std::fs::write(&path, text).unwrap();
+        assert_eq!(foreground_pid(&path), expected);
+    }
+}
+
 #[test]
 fn stop_ends_foreground_command_with_descendants_while_background_shell_continues() {
     use claude_switch_agent::fake::{self, Call, FakeModel, Tokens};
@@ -194,7 +213,10 @@ fn stop_ends_foreground_command_with_descendants_while_background_shell_continue
     let deadline = Instant::now() + Duration::from_secs(25);
     let mut answered_bg = false;
     let mut answered_fg = false;
-    while !fg_pid_file.is_file() {
+    let fg_pid = loop {
+        if let Some(pid) = foreground_pid(&fg_pid_file) {
+            break pid;
+        }
         for ev in session.drain() {
             if let Event::Ask { id, .. } = ev {
                 if id == "bg" && !answered_bg {
@@ -208,8 +230,7 @@ fn stop_ends_foreground_command_with_descendants_while_background_shell_continue
         }
         assert!(Instant::now() < deadline, "foreground child did not start");
         let _ = rx.recv_timeout(Duration::from_millis(50));
-    }
-    let fg_pid: u32 = std::fs::read_to_string(&fg_pid_file).unwrap().trim().parse().unwrap();
+    };
 
     // Press Stop: foreground command and its descendant must end; background shell follows existing rule (keeps running).
     session.stop();

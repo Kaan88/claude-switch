@@ -56,22 +56,8 @@ pub(super) struct Tasks {
 }
 
 impl Tasks {
-    pub fn call(&mut self, tool: &str, name: &str, input: &Value) {
-        if let Some(call) = Call::parse(name, input) {
-            self.pending.insert(tool.into(), call);
-        }
-    }
-
     pub fn pend(&mut self, tool: &str, call: Call) {
         self.pending.insert(tool.into(), call);
-    }
-
-    pub fn results(&mut self, content: &Value, structured: &Value) -> bool {
-        let mut changed = false;
-        for outcome in outcomes(content, structured) {
-            changed |= self.outcome(outcome, false);
-        }
-        changed
     }
 
     /// Applies a result to the call it answers, `rewound` when that call is in a turn a rewind

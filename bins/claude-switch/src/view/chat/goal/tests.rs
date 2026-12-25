@@ -4211,6 +4211,26 @@ fn the_rollover_ask_is_followed_to_its_enter_and_reports_to_no_goal() {
 }
 
 #[test]
+fn the_rollover_ask_goes_and_is_entered_behind_a_minimized_window() {
+    use crate::auto_handover::Note;
+    let mut f = live();
+    ask_note(&mut f);
+    let progress = |f: &mut Live| {
+        f.now += SECOND / 10;
+        let now = f.now;
+        f.app.progress_chat_tabs_with_reader(now, false, true, false, false);
+        f.app.rollover_ask_tick(now, true);
+    };
+    f.now += SECOND;
+    progress(&mut f);
+    assert_eq!(f.writes(), ask_paste());
+    input_holds(&mut f, &claude_switch_core::rollover::ask(95, false));
+    progress(&mut f);
+    assert_eq!(f.writes(), [b"\r".to_vec()]);
+    assert!(matches!(f.tab().auto.note, Some(Note::Asked { .. })));
+}
+
+#[test]
 fn the_rollover_ask_goes_in_a_tab_whose_goal_is_paused() {
     use crate::auto_handover::Note;
     let mut f = live();

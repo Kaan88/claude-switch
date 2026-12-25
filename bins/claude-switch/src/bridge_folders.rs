@@ -98,6 +98,18 @@ pub(crate) fn dirs() -> Vec<PathBuf> {
     with_folders(|f| f.dirs().to_vec())
 }
 
+/// The folders as the config files set them now, for one read off the window's thread: at start
+/// [`dirs`] gives the default alone while another thread's first look is still under way.
+pub(crate) fn dirs_now() -> Vec<PathBuf> {
+    now(SHARED.lock().ok().and_then(|shared| shared.as_ref().map(|s| s.folders.clone())))
+}
+
+fn now(folders: Option<Folders>) -> Vec<PathBuf> {
+    let Some(mut folders) = folders else { return vec![bridge::folder()] };
+    folders.refresh();
+    folders.dirs().to_vec()
+}
+
 /// The folders with those OpenCode's config sets first (for an OpenCode chat's jobs).
 pub(crate) fn opencode_first() -> Vec<PathBuf> {
     with_folders(Folders::opencode_first)
@@ -106,4 +118,21 @@ pub(crate) fn opencode_first() -> Vec<PathBuf> {
 /// The folders for Claude Code tabs only (default + `.claude.json` + approved `.mcp.json`).
 pub(crate) fn claude_dirs() -> Vec<PathBuf> {
     with_folders(Folders::claude_dirs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_read_at_start_has_the_folders_no_look_has_found_yet() {
+        let scratch = crate::testing::Scratch::created("cs-bridge-folders-now");
+        let (default, set) = (scratch.join("default"), scratch.join("set"));
+        let file = scratch.join("opencode.json");
+        let config = serde_json::json!({"mcp": {"w": {"environment": {"WORKERS_STATE_DIR": set}}}});
+        std::fs::write(&file, config.to_string()).unwrap();
+        let mut folders = Folders::new(default.clone(), scratch.to_path_buf());
+        folders.set_files(vec![(file, Kind::OpenCode)]);
+        assert_eq!(now(Some(folders)), [default, set]);
+    }
 }

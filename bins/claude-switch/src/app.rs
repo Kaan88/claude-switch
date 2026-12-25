@@ -123,6 +123,7 @@ impl AppState {
             self.opencode_chat_deadline(),
             self.oc_history.deadline(),
             self.undo_hide.as_ref().map(|u| u.until),
+            self.copy_undo_deadline(),
             self.marks_flush_at,
             self.memory_look,
             self.autosave.due,
@@ -136,6 +137,7 @@ impl AppState {
             self.handover_held(cx.now()),
             self.typing.due(),
             self.cc_update_deadline(cx.now()),
+            self.idle_offer_deadline(cx.now()),
             self.native_cold_deadline(),
             self.native_open_deadline(),
             self.remote.deadline(),
@@ -194,7 +196,13 @@ impl AppState {
                 self.request_window_close(cx);
             }
             Target::TabClose(id) => self.ask_close_tab(id),
-            Target::Worker(_) | Target::WorkerCancel | Target::WorkerCopy => self.workers_activate(t),
+            Target::Worker(_)
+            | Target::WorkerCancel
+            | Target::WorkerCopy
+            | Target::WorkerContinue
+            | Target::WorkerFresh
+            | Target::WorkerReview
+            | Target::WorkerCheck => self.workers_activate(t),
             Target::RestoreTabs => self.begin_tab_restore(now),
             Target::RestoreOpenCode { chat } => self.restore_with_opencode(now, chat),
             Target::DismissTabs => self.dismiss_tab_restore(),
@@ -295,6 +303,7 @@ impl AppState {
                 }
             }
             Target::UndoHide => self.undo_hidden(now),
+            Target::UndoCopy(tab) => self.undo_account_copy(now, tab),
             Target::SearchInConversations => self.toggle_conversation_search(now),
             Target::SearchField(field) => self.pick_field(field),
             Target::ShellCopy => {

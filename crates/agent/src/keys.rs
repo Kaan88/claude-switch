@@ -5,9 +5,11 @@
 //! its identity, and a key saved for another address is not given out.
 
 use claude_switch_core::Roots;
-use claude_switch_core::config::{Endpoint, NativeAgent};
+use claude_switch_core::config::{Endpoint, NativeAgent, chatgpt_secret, search_secret};
+use claude_switch_core::secret;
 
 use crate::Secret;
+use crate::redact::Redactor;
 
 /// Key variables known before the providers of oi-kit's list were read here.
 const KNOWN_KEY_VARIABLES: &[&str] =
@@ -32,6 +34,31 @@ pub fn for_endpoint(roots: &Roots, e: &Endpoint) -> Result<Secret, String> {
         Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(e.to_string()),
         Err(e) => Err(format!("The saved key could not be read: {e}")),
     }
+}
+
+/// Takes every key saved for `agent` out of a text: its endpoints', whatever address each is for,
+/// its search providers' and its ChatGPT sign-ins' tokens. An error when one cannot be read: it
+/// is then not known what to take out.
+pub fn stored(roots: &Roots, agent: &NativeAgent) -> Result<Redactor, String> {
+    let mut keys = Redactor::default();
+    let named = agent.endpoints.iter().filter(|e| !e.chatgpt).map(|e| (e.secret(), &e.key_env));
+    for (name, var) in named.chain(agent.search.iter().map(|p| (search_secret(&p.name), &p.key_env))) {
+        let saved = secret::read_key(roots, &name).map_err(|e| format!("A saved key could not be read: {e}"))?;
+        let set = var.as_ref().and_then(|var| std::env::var(var).ok());
+        saved.into_iter().chain(set).for_each(|key| keys.add(&Secret::new(key)));
+    }
+    for e in agent.endpoints.iter().filter(|e| e.chatgpt) {
+        let unread = || "The ChatGPT sign-in could not be read.".to_owned();
+        let Some(text) = secret::read_long(roots, &chatgpt_secret(&e.name)).map_err(|_| unread())? else { continue };
+        let saved: serde_json::Value = serde_json::from_str(&text).map_err(|_| unread())?;
+        // Without a grant the user is signed out.
+        if let Some(grant) = saved.get("grant") {
+            let grant = grant.as_str().and_then(crate::chatgpt::Grant::from_json).ok_or_else(unread)?;
+            let tokens = [Some(grant.access), Some(grant.refresh), grant.id_token];
+            tokens.into_iter().flatten().for_each(|token| keys.add(&Secret::new(token)));
+        }
+    }
+    Ok(keys)
 }
 
 /// Variables a native session's commands and MCP servers run without: Claude Code's and
@@ -90,6 +117,47 @@ mod tests {
         saved.queue_remove("A").unwrap();
         assert!(for_endpoint(&roots, &endpoint(&a_name, "http://a.invalid")).unwrap().is_empty());
         saved.remove_queued("A").unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn every_saved_key_is_taken_out_of_a_text_and_one_that_cannot_be_read_is_an_error() {
+        use claude_switch_core::config::SearchProvider;
+        let (roots, dir) = place("stored");
+        let saved = secret::testing::Keys::new(&roots);
+        // One saved for an address its endpoint no longer has, and one whose removal waits.
+        saved.save_at("A", Some("http://old.invalid"), "fixture-key-of-a").unwrap();
+        saved.save("B", "fixture-key-of-b").unwrap();
+        saved.queue_remove("B").unwrap();
+        // A search provider's and a sign-in's entries have names the guard does not make.
+        let own = saved.endpoint("own");
+        let agent = NativeAgent {
+            endpoints: vec![
+                endpoint(&saved.endpoint("A"), "http://new.invalid"),
+                endpoint(&saved.endpoint("B"), "http://b.invalid"),
+                endpoint(&saved.endpoint("None"), "http://c.invalid"),
+                Endpoint { chatgpt: true, ..endpoint(&own, "http://d.invalid") },
+            ],
+            search: vec![SearchProvider { name: own.clone(), ..SearchProvider::default() }],
+            ..NativeAgent::default()
+        };
+        secret::save(&roots, &search_secret(&own), "fixture-key-of-search").unwrap();
+        let grant = serde_json::json!({"clientId": "c", "access": "fixture-access", "refresh": "fixture-refresh",
+            "idToken": null, "expiresAt": 1});
+        let grant = serde_json::json!({"grant": grant.to_string()}).to_string();
+        secret::save_long(&roots, &chatgpt_secret(&own), &grant).unwrap();
+
+        let keys = stored(&roots, &agent);
+        secret::remove(&roots, &search_secret(&own)).unwrap();
+        secret::remove_long(&roots, &chatgpt_secret(&own)).unwrap();
+        let keys = keys.unwrap();
+        for key in ["key-of-a", "key-of-b", "key-of-search", "access", "refresh"] {
+            assert_eq!(keys.text(&format!("fixture-{key}")), "[key removed]", "{key}");
+        }
+        let failing = saved.unreliable_reads("A", false);
+        assert!(stored(&roots, &agent).is_err());
+        drop(failing);
+        saved.remove_queued("B").unwrap();
         let _ = std::fs::remove_dir_all(dir);
     }
 

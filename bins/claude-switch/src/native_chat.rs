@@ -28,6 +28,7 @@ use crate::opencode_chat::types::{
     SessionTarget, Status, Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
+use claude_switch_agent::session::OpeningContext;
 use claude_switch_agent::subagents::ChildState as SubState;
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
@@ -39,6 +40,7 @@ use std::path::{Path, PathBuf};
 mod notices;
 
 use notices::Notice;
+mod flows;
 pub(crate) mod goal;
 mod kept;
 pub(crate) mod limit;
@@ -609,6 +611,11 @@ pub const WAITS_FOR_SUMMARY: &str = "The model changes once the summary finishes
 pub const WAITS_FOR_CHILDREN: &str = "The model changes once running subagents finish.";
 /// Said when a handover is requested while background subagents are still running.
 pub const HANDOVER_WAITS_FOR_CHILDREN: &str = "The handover starts once running subagents finish.";
+/// Said for both where what they wait for is a paused workflow: that does not finish by itself.
+pub const WAITS_FOR_PAUSED_WORKFLOW: &str =
+    "The model changes once the paused workflow is resumed or stopped, in the Agents tab.";
+pub const HANDOVER_WAITS_FOR_PAUSED_WORKFLOW: &str =
+    "The handover starts once the paused workflow is resumed or stopped, in the Agents tab.";
 /// Said when a handover is requested while messages sent before it still wait to go in.
 pub const HANDOVER_WAITS_FOR_SENDS: &str = "The handover starts once the messages you sent before it have gone in.";
 /// Said while a requested handover's summary is being written.
@@ -682,7 +689,8 @@ pub struct NativePort {
 
 enum Reverted {
     Staged(Staged, bool),
-    Redone(Vec<PathBuf>),
+    /// The files left as they are, and the size with the turns brought back.
+    Redone(Vec<PathBuf>, OpeningContext),
 }
 
 struct Inner {
@@ -690,6 +698,8 @@ struct Inner {
     revert_gate: Option<std::sync::mpsc::Receiver<()>>,
     revert_hold: Option<claude_switch_agent::session::PendingRevert>,
     reverting: Option<mdshared_app::job::Job<Result<Reverted, String>>>,
+    /// The size being read again after a takeover, with the conversation's version it is of.
+    context_read: Option<mdshared_app::job::Job<(u64, OpeningContext)>>,
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
     /// The time limit of the picture check the line waits for.
@@ -1022,7 +1032,10 @@ impl NativePort {
             status.notice = Some(notice);
         }
         status.client_commands = Some(CLIENT_COMMANDS);
-        status.panels.context.limit = context_window;
+        let opened = session.opening_context();
+        status.panels.context.tokens = opened.tokens;
+        status.panels.context.tokens_estimated = opened.estimated;
+        status.panels.context.compacted_waiting = opened.compacted;
         let (recorded_cost_nanos, recorded_estimated) = session.opening_cost();
         if recorded_cost_nanos > 0 || recorded_estimated.is_some() {
             status.panels.context.total_cost_nanos = recorded_cost_nanos;
@@ -1073,6 +1086,7 @@ impl NativePort {
             revert_gate: None,
             revert_hold: None,
             reverting: None,
+            context_read: None,
             mask_revision: 0,
             mcp_waiting: Vec::new(),
             viewing: None,
@@ -1094,6 +1108,7 @@ impl NativePort {
         inner.mcp_panel();
         inner.shells();
         // Those the session's file recorded.
+        inner.apply_window(context_window);
         inner.children();
         inner.load_commands();
         NativePort { inner: Mutex::new(inner), wake }
@@ -1238,7 +1253,7 @@ impl Inner {
         let context = &mut self.status.panels.context;
         context.limit = window;
         context.percent = match (context.tokens, window.filter(|w| *w > 0)) {
-            (Some(tokens), Some(w)) => Some(((100 * tokens) as f64 / w as f64).round() as u32),
+            (Some(tokens), Some(w)) => Some((100.0 * tokens as f64 / w as f64).round() as u32),
             _ => None,
         };
         self.status_changed = true;
@@ -2057,7 +2072,11 @@ impl Inner {
         let rows: Vec<Child> = list
             .iter()
             .map(|c| Child {
-                model: Some(ModelRef { provider: endpoint.clone(), id: c.model.clone(), variant: None }),
+                model: Some(ModelRef {
+                    provider: endpoint.clone(),
+                    id: c.model.clone(),
+                    variant: c.effort.map(|e| e.wire().to_owned()),
+                }),
                 id: c.id.clone(),
                 parent: self.session.id().to_owned(),
                 name: c.kind.clone(),
@@ -2081,6 +2100,17 @@ impl Inner {
         }
         if *self.status.panels.children != rows {
             self.status.panels.children = Arc::new(rows);
+            self.status_changed = true;
+        }
+        // The workflows whose agents some of those are, and whether the agent may start one by itself.
+        let flows = flows::rows(&self.session.workflows(), &|text| self.session.mask_text(text));
+        if *self.status.panels.flows != flows {
+            self.status.panels.flows = Arc::new(flows);
+            self.status_changed = true;
+        }
+        let free = Some(self.session.workflows_free());
+        if self.status.native_workflows != free {
+            self.status.native_workflows = free;
             self.status_changed = true;
         }
         // The rows of the calls open them.
@@ -2410,7 +2440,7 @@ impl Inner {
                 self.revert_job(RevertBusy::Clearing, move |session| {
                     session
                         .redo_if(restore_files, |staged| confirmed_undo(staged, &expected, session))
-                        .map(Reverted::Redone)
+                        .map(|left| Reverted::Redone(left, session.read_context()))
                 });
             }
             Command::Model(m) => {
@@ -2446,6 +2476,8 @@ impl Inner {
                         self.notice(WAIT);
                     } else if self.meter.writing.load(std::sync::atomic::Ordering::Acquire) {
                         self.notice(WAITS_FOR_SUMMARY);
+                    } else if self.session.has_paused_workflow() {
+                        self.notice(WAITS_FOR_PAUSED_WORKFLOW);
                     } else if self.session.has_active_children() {
                         self.notice(WAITS_FOR_CHILDREN);
                     }
@@ -2457,7 +2489,10 @@ impl Inner {
                     self.meter.selection_invalid.store(false, std::sync::atomic::Ordering::Release);
                     self.session.switching(false);
                     self.session.selection_invalid(false);
-                    if matches!(self.status.notice.as_deref(), Some(WAIT | WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN)) {
+                    if matches!(
+                        self.status.notice.as_deref(),
+                        Some(WAIT | WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN | WAITS_FOR_PAUSED_WORKFLOW)
+                    ) {
                         self.status.notice = None;
                         self.status_changed = true;
                     }
@@ -2485,6 +2520,22 @@ impl Inner {
                     self.built = None;
                     self.status_changed = true;
                 }
+            }
+            Command::Workflow { id, act } => {
+                use crate::opencode_chat::panels::FlowAct;
+                let done = match act {
+                    FlowAct::Pause => self.session.pause_workflow(&id),
+                    FlowAct::Stop => self.session.stop_workflow(&id),
+                    FlowAct::Resume => self.session.resume_workflow(&id).map_err(|why| self.notice(&why)).is_ok(),
+                };
+                if done {
+                    self.children();
+                }
+            }
+            Command::Workflows(on) => {
+                // From the next request: the tool's description says which.
+                self.session.set_workflows_free(on);
+                self.children();
             }
             Command::RefreshDiff => self.turn_diff(),
             Command::AsksShown => self.asking_sessions(|s| s.asks_shown(std::time::Instant::now())),
@@ -2742,6 +2793,8 @@ impl Inner {
                     let tokens = u.context(self.meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
                     self.meter.tokens.store(tokens, std::sync::atomic::Ordering::Relaxed);
                     context.tokens = Some(tokens);
+                    context.tokens_estimated = false;
+                    context.compacted_waiting = false;
                     context.limit = self.context_window;
                     context.percent = self
                         .context_window
@@ -3017,6 +3070,38 @@ impl Inner {
         }
     }
 
+    /// Another window may have gone on with the chat before this one took it over: the size is
+    /// unknown until a worker has read it, or until the next answer.
+    fn read_context(&mut self) {
+        // The message that took it over has its answer already.
+        if self.meter.tokens.load(std::sync::atomic::Ordering::Relaxed) > 0 {
+            return;
+        }
+        self.show_context(OpeningContext::default());
+        let (session, wake) = (self.session.clone(), self.wake.clone());
+        self.context_read =
+            mdshared_app::job::Job::start(move || wake(), move |_, _| (session.version(), session.read_context())).ok();
+    }
+
+    fn finish_context_read(&mut self) {
+        let Some(read) = self.context_read.as_ref().and_then(|job| job.finished()) else { return };
+        self.context_read = None;
+        if let Some((version, context)) = read
+            && version == self.session.version()
+        {
+            self.show_context(context);
+        }
+    }
+
+    /// Shows a size read from the conversation. Automatic compaction does not count from it.
+    fn show_context(&mut self, read: OpeningContext) {
+        let context = &mut self.status.panels.context;
+        context.tokens = read.tokens;
+        context.tokens_estimated = read.estimated;
+        context.compacted_waiting = read.compacted;
+        self.apply_window(self.context_window);
+    }
+
     /// An undo took the undone turns out of the conversation, and what was measured of the context
     /// counted them: from nothing again, as after a compaction. Kept, a later turn whose calls
     /// the gateway sums would be held at the old size by it.
@@ -3026,6 +3111,9 @@ impl Inner {
         self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
         let context = &mut self.status.panels.context;
         context.tokens = None;
+        context.tokens_estimated = false;
+        context.compacted_waiting = false;
+        context.step_breakdown = None;
         context.percent = None;
         self.status_changed = true;
     }
@@ -3061,6 +3149,9 @@ impl Inner {
                 self.meter.full.store(false, std::sync::atomic::Ordering::Relaxed);
                 let context = &mut self.status.panels.context;
                 context.tokens = None;
+                context.tokens_estimated = false;
+                context.compacted_waiting = true;
+                context.step_breakdown = None;
                 context.percent = None;
                 if self.status.notice.as_deref() == Some(CONTEXT_FULL) {
                     self.status.notice = None;
@@ -3350,8 +3441,10 @@ impl Inner {
         let read_only = self.session.is_read_only();
         if self.was_read_only && !read_only {
             self.drop_recorded();
+            self.read_context();
         }
         self.was_read_only = read_only;
+        self.finish_context_read();
         // An undo waits for the turn's end, which may come with no event left to say so.
         if self.pending_undo.is_some() && !self.session.is_running() && !self.session.is_asking() {
             let (message_id, files) = self.pending_undo.take().unwrap();
@@ -3433,7 +3526,11 @@ impl Inner {
         let switch_waiting = switching;
         if self.status.native_switch_waiting != switch_waiting {
             self.status.native_switch_waiting = switch_waiting;
-            if !switch_waiting && matches!(self.status.notice.as_deref(), Some(WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN))
+            if !switch_waiting
+                && matches!(
+                    self.status.notice.as_deref(),
+                    Some(WAITS_FOR_SUMMARY | WAITS_FOR_CHILDREN | WAITS_FOR_PAUSED_WORKFLOW)
+                )
             {
                 self.status.notice = None;
             }
@@ -3642,10 +3739,13 @@ impl Inner {
         self.reverting = None;
         self.status.revert_busy = None;
         self.status_changed = true;
-        self.release_revert(!matches!(result, Some(Ok(Reverted::Redone(_)))));
+        self.release_revert(!matches!(result, Some(Ok(Reverted::Redone(..)))));
         match result.unwrap_or_else(|| Err("Undo or Redo was interrupted.".into())) {
-            Ok(Reverted::Redone(left)) => {
+            Ok(Reverted::Redone(left, context)) => {
                 self.status.revert = None;
+                // A reading still under way may be of the conversation without them.
+                self.context_read = None;
+                self.show_context(context);
                 self.built = self.built.map(|_| u64::MAX);
                 self.turn_diff();
                 self.status_changed = true;

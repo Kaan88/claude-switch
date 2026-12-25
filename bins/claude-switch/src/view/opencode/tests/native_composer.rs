@@ -2444,6 +2444,8 @@ fn opencode_preserves_background_running_slash_catalog_and_ctrl_shift_c() {
             directory: PathBuf::new(),
             dir: PathBuf::new(),
             state: claude_switch_core::bridge::State::Running,
+            session: None,
+            review: None,
             owner_gone: false,
             started_ms: 0,
             running_ms: Some(0),
@@ -2721,4 +2723,82 @@ fn refused_shortcut_send_reports_a_send_failure() {
     port.set_reject_sends(true);
     pane.stage_prompt_with_cleanup(PromptText::from("check"), false, super::super::composer::DraftCleanup::Keep);
     assert_eq!(pane.composer.limit_notice(), Some("Could not send right now — try again."));
+}
+
+#[test]
+fn idle_offer_guards_the_button_and_send_now_but_allows_compact() {
+    use super::super::OutgoingHit;
+    use crate::opencode_chat::types::{Outgoing, SendState};
+    use crate::opencode_chat_tab::ChatPane;
+    let mut status = native_status();
+    status.next_prompt = Some("Check the change".into());
+    status.outgoing.push(Outgoing { id: "held".into(), text: "Held prompt".into(), state: SendState::Held });
+    let (mut pane, port) = make_native_pane(status);
+    let now = Instant::now();
+    pane.set_idle_notice(Some("Continue here"));
+    pane.composer.native_prefs.prompt_suggestions = true;
+    draw_at(&mut pane, 1100, 640, true);
+    pane.key(Some(&KeyName::Tab), Mods::default(), None, false, now);
+    assert_eq!(pane.draft(), "Check the change");
+    let scratch = crate::testing::Scratch::created("idle-file");
+    let file = scratch.join("notes.txt");
+    std::fs::write(&file, "notes").unwrap();
+    pane.composer.attach_files(&[file]);
+    let deadline = now + std::time::Duration::from_secs(10);
+    while pane.unsaved_pictures() {
+        pane.composer.collect_pictures();
+        assert!(Instant::now() < deadline);
+        std::thread::yield_now();
+    }
+    let before = ChatPane::draft(&pane).unwrap();
+    assert!(before.prompt.full.contains("notes.txt"));
+    draw_at(&mut pane, 1100, 640, true);
+    let button = pane.composer.hit_rect(ToolbarHit::Send).unwrap();
+    click(&mut pane, button);
+    pane.activate_outgoing(OutgoingHit::SendNow("held".into()), now);
+    assert!(port.take_commands().is_empty());
+    assert_eq!(ChatPane::draft(&pane), Some(before));
+    assert!(!pane.awaiting_checkpoint());
+    pane.composer.clear_draft();
+    pane.text("/compact", now);
+    pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+    assert!(matches!(port.take_commands().as_slice(), [Command::Compact { .. }]));
+}
+
+/// A native chat's effort menu ends with Workflows, where a Claude tab's has Ultracode: checked
+/// while the agent may start workflows by itself, and choosing it tells the session.
+#[test]
+fn the_native_effort_menu_turns_workflows_on_and_off_for_the_chat() {
+    let open = |status: &Status| {
+        let (mut pane, port) = make_native_pane(status.clone());
+        draw_at(&mut pane, 1100, 640, true);
+        let r = pane.composer.hit_rect(ToolbarHit::Effort).unwrap();
+        let _ = pane.pointer_press(r.cx(), r.cy(), Button::Left, 1, Mods::default(), Instant::now());
+        assert_eq!(pane.composer.picker_kind(), Some(PickerKind::Effort));
+        draw_at(&mut pane, 1100, 640, true);
+        (pane, port)
+    };
+    let mut status = native_status();
+    // A status that says nothing of it (OpenCode's, or a native one before its session does).
+    let (pane, _) = open(&status);
+    let levels = pane.composer.picker_menu_items(0);
+    assert_eq!(levels.len(), 5, "{levels:?}");
+    assert!(!levels.iter().any(|(label, _)| *label == "Workflows"));
+    for on in [false, true] {
+        status.native_workflows = Some(on);
+        let (mut pane, port) = open(&status);
+        let items = pane.composer.picker_menu_items(0);
+        assert_eq!(items[..5], levels[..], "the levels stay as they are");
+        assert_eq!(items[5], ("Workflows", on));
+        let (row, label) = pane.composer.picker_row(5);
+        assert_eq!(label, "Workflows");
+        let _ = pane.pointer_press(row.cx(), row.cy(), Button::Left, 1, Mods::default(), Instant::now());
+        assert_eq!(port.take_commands(), [Command::Workflows(!on)], "it asks for the other state");
+        assert_eq!(pane.composer.picker_kind(), None);
+    }
+    // A model without effort levels still has the switch.
+    status.models[0].variants.clear();
+    status.model.as_mut().unwrap().variant = None;
+    let (pane, _) = open(&status);
+    assert_eq!(pane.composer.picker_menu_items(0), [("No effort levels for this model", false), ("Workflows", true)]);
 }

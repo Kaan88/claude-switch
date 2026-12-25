@@ -400,6 +400,9 @@ impl AppState {
                     cx.request_redraw_all();
                 }
                 time("release_held", || self.release_held_handovers(cx));
+                if self.rect_of(Target::IdleHandoverAccept).is_some() != self.shown_idle_offer(now).is_some() {
+                    cx.request_redraw_all();
+                }
                 if self.native_cold_deadline().is_some_and(|at| at <= now) {
                     time("native_points", || self.check_native_points(now));
                 }
@@ -413,6 +416,9 @@ impl AppState {
                     time("take_usage_jobs", || self.take_usage_jobs(now));
                 }
                 if self.undo_hide.take_if(|undo| undo.until <= now).is_some() {
+                    cx.request_redraw_all();
+                }
+                if self.tick_copy_undo(now) {
                     cx.request_redraw_all();
                 }
                 // A resize alone sends no move: the window's place is read again before a check
@@ -586,6 +592,7 @@ impl AppState {
                     | time("take_new_session_job", || self.take_new_session_job(cx.now()))
                     | time("take_codex_openings", || self.take_codex_openings(cx.now()))
                     | time("take_duplicates_jobs", || self.take_duplicates_jobs(cx.now()))
+                    | time("take_housekeeping_jobs", || self.take_housekeeping_jobs(cx.now()))
                     | time("take_delete_jobs", || self.take_delete_jobs(cx.now()))
                     | time("take_claude_code_jobs", || crate::dialogs::take_claude_code_jobs(self))
                     | time("take_native_handovers", || self.take_native_handovers())
@@ -768,7 +775,7 @@ impl AppState {
             opening.job.cancel();
         }
         self.duplicates.cancel_scan();
-        if self.duplicates.changing() {
+        if self.duplicates.changing() | self.housekeeping_holds_close(cx.now()) {
             return true;
         }
         self.finish_exit(cx);

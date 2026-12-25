@@ -323,6 +323,35 @@ fn runs_as(
     config.accounts.iter().find(|a| plain(&a.cli_dir) == plain(dir)).map(|a| a.slug.clone())
 }
 
+/// The account for a handover without `--as`: the current one. While that has only paid extra usage
+/// left, the one the session runs as; when that is not known either, the user has to name one.
+fn unnamed_account(
+    config: &claude_switch_core::Config,
+    readings: &claude_switch_core::usage::Cache,
+    runs_as: Option<&str>,
+    now: u64,
+) -> Result<String, String> {
+    let current = config.current.as_str();
+    if !readings.get(current).is_some_and(|r| r.only_paid(now)) {
+        return Ok(current.to_owned());
+    }
+    runs_as.map(str::to_owned).ok_or_else(|| {
+        let name = claude_switch_core::account(config, current).map_or(current, |a| a.name.as_str());
+        format!("{name} has only paid extra usage left, which this handover would use. Name the account with --as.")
+    })
+}
+
+/// The account asked to write before the one the handover opens as: the one the session runs as,
+/// unless that has only paid extra usage left and another one was named.
+fn writes_first<'a>(
+    readings: &claude_switch_core::usage::Cache,
+    runs_as: Option<&'a str>,
+    opens_as: &str,
+    now: u64,
+) -> Option<&'a str> {
+    runs_as.filter(|own| *own == opens_as || !readings.get(*own).is_some_and(|r| r.only_paid(now)))
+}
+
 /// This command runs inside a Claude Code session (its tools set `CLAUDECODE`): the skill or the
 /// Chat chip asked for the handover, not a person at a terminal.
 fn in_claude_code() -> bool {
@@ -339,7 +368,12 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
         return Ok(None);
     }
     let (model, program) = ready_writer(&options, &sr.config)?;
-    let SessionReady { roots, config, session, account } = sr;
+    let SessionReady { roots, config, session, mut account } = sr;
+    if options.account.is_none() && (options.open || model.is_none()) {
+        use claude_switch_core::usage;
+        let readings = usage::load_cache(&roots.config_file().with_file_name(usage::CACHE_NAME));
+        account = unnamed_account(&config, &readings, caller.runs_as.as_deref(), usage::now_ms())?;
+    }
     if !options.job {
         log_start(&roots, &config, &session, &account, "command");
     }
@@ -365,11 +399,11 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
             // The account the session runs as, as the dialog uses: its tab's, which the skill's
             // process inherits as `CLAUDE_CONFIG_DIR` (a further account's); else the one it
             // opens as (`--as`, else the current one). The transcript's folder cannot say.
+            use claude_switch_core::usage;
+            let readings = usage::load_cache(&roots.config_file().with_file_name(usage::CACHE_NAME));
+            let first = writes_first(&readings, caller.runs_as.as_deref(), account, usage::now_ms());
             let accounts: Vec<_> =
-                claude_switch_core::helpers::writer_accounts(&config, caller.runs_as.as_deref(), account)
-                    .into_iter()
-                    .cloned()
-                    .collect();
+                claude_switch_core::helpers::writer_accounts(&config, first, account).into_iter().cloned().collect();
             compact_runner::make_with_claude(&program, &accounts, &data, &focus, || false)?
         }
     };
@@ -378,7 +412,7 @@ fn run(options: Options) -> Result<Option<String>, Failed> {
         return Ok(None);
     }
     compact_open::validate_prompt(&text)?;
-    let file = compact::save(&roots, &session.id, &text).map_err(|e| format!("Could not keep the handover: {e}"))?;
+    let file = keep_for_window(&roots, &session.id, &text)?;
     let exe = std::env::current_exe().map_err(|_| "Could not locate Claude Switch.")?;
     let name = file.file_name().and_then(|n| n.to_str()).ok_or("Invalid saved handover path.")?;
     let (agent, dropped) = resolve_agent(&roots, &config, account, &session, options.agent.as_deref());
@@ -450,6 +484,15 @@ fn resolve_agent(
         found,
         &target.name,
     )
+}
+
+/// Saves the handover that a window is to open, marked as not opened yet: the window that opens it
+/// takes the mark over and settles it on delivery. The mark must not look like that of a window that
+/// still delivers it, so this process gives up its hold at once.
+fn keep_for_window(roots: &Roots, id: &str, text: &str) -> Result<std::path::PathBuf, String> {
+    let file = compact::save_unopened(roots, id, text).map_err(|e| format!("Could not keep the handover: {e}"))?;
+    compact::release_owner(roots);
+    Ok(file)
 }
 
 fn print(roots: &Roots, id: &str, text: &str, save: bool, mut out: impl Write) -> Result<(), String> {
@@ -793,6 +836,19 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[test]
+    fn a_handover_for_a_window_is_marked_unopened_until_that_window_delivers_it() {
+        let scratch = crate::testing::Scratch::new("cs-cli-open-mark");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let file = keep_for_window(&roots, "session", "the handover").unwrap();
+        // Offered at the next start, and free for the window to take over while this process waits.
+        assert_eq!(compact::unopened_left(&roots).unwrap(), [("session".to_owned(), file.clone())]);
+        compact::mark_unopened(&roots, &file).unwrap();
+        compact::settle_opened(&roots, &file).unwrap();
+        assert!(compact::unopened(&roots).unwrap().is_empty() && file.is_file());
+        compact::release_owner(&roots);
+    }
+
     /// Release review of 0.1.17, 3: a Claude-written summary from the skill runs on the account
     /// of the session's tab (its `CLAUDE_CONFIG_DIR`), not on Switch's current account.
     #[test]
@@ -1058,6 +1114,41 @@ mod tests {
             find(&mixed, "ses_newer_native", Some(Path::new("C:\\Moved"))).unwrap().cwd,
             PathBuf::from("C:/Moved")
         );
+    }
+
+    #[test]
+    fn without_as_an_account_with_only_paid_extra_usage_left_is_not_taken() {
+        use claude_switch_core::usage::{Cache, Limit, Reading};
+        let config = crate::demo::config();
+        let own = config.accounts.iter().find(|a| a.slug != config.current).unwrap().slug.clone();
+        let reading = |used, extra| Reading {
+            read_at: 1000,
+            limits: vec![Limit::legacy("seven_day", used, Some(100))],
+            breakdown: Vec::new(),
+            extra,
+        };
+        let pick = |used, extra, runs_as: Option<&str>| {
+            unnamed_account(&config, &Cache::from([(config.current.clone(), reading(used, extra))]), runs_as, 1000)
+        };
+        assert_eq!(pick(100.0, true, Some(&own)), Ok(own.clone()), "the account the session is on already");
+        assert!(pick(100.0, true, None).unwrap_err().contains("only paid extra usage left"));
+        for (used, extra) in [(99.0, true), (100.0, false)] {
+            assert_eq!(pick(used, extra, Some(&own)), Ok(config.current.clone()));
+        }
+        assert_eq!(unnamed_account(&config, &Cache::new(), None, 1000), Ok(config.current.clone()));
+    }
+
+    #[test]
+    fn a_named_account_writes_when_the_sessions_own_has_only_paid_extra_usage_left() {
+        use claude_switch_core::usage::{Cache, Limit, Reading};
+        let first = |used, extra, opens_as: &str| {
+            let limits = vec![Limit::legacy("seven_day", used, Some(100))];
+            let reading = Reading { read_at: 1000, limits, breakdown: Vec::new(), extra };
+            writes_first(&Cache::from([("main".to_owned(), reading)]), Some("main"), opens_as, 1000)
+        };
+        assert_eq!(first(100.0, true, "work"), None);
+        assert_eq!(first(100.0, true, "main"), Some("main"), "nobody named another one");
+        assert_eq!(first(99.0, true, "work"), Some("main"), "its plan still pays");
     }
 
     #[test]

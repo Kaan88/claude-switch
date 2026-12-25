@@ -120,7 +120,9 @@ pub(crate) fn started_job(answer: &str) -> Option<&str> {
 
 /// How one piece of work ended, in a sentence.
 fn summary(b: &Background) -> String {
-    let what = if b.is_agent() {
+    let what = if b.is_flow() {
+        "Workflow"
+    } else if b.is_agent() {
         "Subagent"
     } else if b.is_call() {
         "Background call"
@@ -165,6 +167,8 @@ fn result_now(b: &Background, read: usize) -> (String, String, usize) {
                 "It may have done its work, failed or been interrupted. Do not simply start it again: look first at \
                  what it left behind."
             }
+        } else if b.is_flow() {
+            crate::workflows::LOST
         } else if b.is_agent() {
             "Start a new subagent if you still need the result."
         } else if b.is_call() {
@@ -217,6 +221,9 @@ fn result_now(b: &Background, read: usize) -> (String, String, usize) {
             note.push_str("It wrote nothing that you have not read.");
         }
         return (text.to_owned(), note, range.end);
+    }
+    if b.is_flow() {
+        return (text.to_owned(), note + crate::workflows::CUT, read);
     }
     if b.is_agent() {
         return (

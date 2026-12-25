@@ -122,7 +122,7 @@ fn cache_atomically_replaces_the_file_with_just_measurements() {
 fn stale_windows_cannot_drop_another_accounts_reading_or_roll_back_a_newer_one() {
     let t = TempDir::new("usage-cache-merge");
     let path = t.roots().config_file().with_file_name(CACHE_NAME);
-    let row = |read_at| Reading { read_at, limits: Vec::new(), breakdown: Vec::new() };
+    let row = |read_at| Reading { read_at, limits: Vec::new(), breakdown: Vec::new(), extra: false };
     save_cache(&path, &Cache::from([("main".into(), row(9))])).unwrap();
     save_cache(&path, &Cache::from([("main".into(), row(4)), ("work".into(), row(7))])).unwrap();
     assert_eq!(load_cache(&path), Cache::from([("main".into(), row(9)), ("work".into(), row(7))]));
@@ -170,6 +170,30 @@ fn modern_limits_win_and_breakdown_and_severity_survive_the_cache() {
     save_cache(&path, &cache).unwrap();
     assert_eq!(load_cache(&path), cache);
     assert!(!fs::read_to_string(&path).unwrap().contains("synthetic-token"));
+}
+
+#[test]
+fn paid_extra_usage_is_kept_only_while_it_is_on_and_not_used_up() {
+    let read = |extra: Value| {
+        let body = json!({"limits":[{"kind":"seven_day", "percent":100}], "extra_usage":extra});
+        decode(body.to_string().as_bytes(), "fixture-token", 3).unwrap()
+    };
+    for (extra, left) in [
+        (json!({"is_enabled":true, "monthly_limit":5000, "used_credits":1250.0, "utilization":25.0}), true),
+        (json!({"is_enabled":true, "monthly_limit":null, "used_credits":1250.0, "utilization":null}), true),
+        (json!({"is_enabled":true, "monthly_limit":5000, "used_credits":5000.0, "utilization":100.0}), false),
+        (json!({"is_enabled":false, "monthly_limit":null, "used_credits":null, "utilization":null}), false),
+        (json!({"utilization":25.0}), false),
+        (Value::Null, false),
+    ] {
+        let reading = read(extra.clone());
+        assert_eq!(reading.extra, left, "{extra}");
+        let dir = TempDir::new("usage-extra");
+        let path = dir.roots().config_file().with_file_name(CACHE_NAME);
+        let cache = Cache::from([("main".into(), reading)]);
+        save_cache(&path, &cache).unwrap();
+        assert_eq!(load_cache(&path), cache, "{extra}");
+    }
 }
 
 #[test]

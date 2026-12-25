@@ -304,6 +304,8 @@ mod tests {
             directory: Default::default(),
             dir: Default::default(),
             state,
+            session: None,
+            review: None,
             owner_gone,
             started_ms: 1_000,
             running_ms: None,

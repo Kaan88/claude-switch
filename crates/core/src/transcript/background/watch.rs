@@ -308,10 +308,12 @@ impl BackgroundWatch {
 
 impl Work {
     fn record(&mut self, kind: LineKind, record: &Value, monitor_only: bool) {
-        if let Some(payload) = incoming::task_payload(kind, record) {
+        let mut delivery = false;
+        for payload in incoming::task_payloads(kind, record) {
+            delivery = true;
             if let Some(id) = super::expired_monitor(payload) {
                 self.monitors.finish(id, super::ShellStatus::Finished(None), time(record));
-                return;
+                continue;
             }
             let header = super::delivery_header(payload);
             let field = |name| incoming::field(header, name);
@@ -325,6 +327,8 @@ impl Work {
                     self.report(field("task-id"), field("tool-use-id"), time(record));
                 }
             }
+        }
+        if delivery {
             return;
         }
         if kind == LineKind::System && record["subtype"] == "task_notification" {
@@ -648,6 +652,23 @@ mod tests {
             BackgroundProgress::Ready(open) => Ok(open),
             _ => panic!("an unbudgeted scan must finish"),
         }
+    }
+
+    #[test]
+    fn two_reports_in_one_delivery_close_both_jobs() {
+        let dir = TempDir::new("two-reports");
+        let path = dir.0.join("session.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let mut append = |r| writeln!(file, "{r}").unwrap();
+        let mut blocks = Vec::new();
+        for id in ["b1", "b2"] {
+            append(call(id, "PowerShell", json!({"command":"build"})));
+            append(result(id, json!("no output path"), json!({"backgroundTaskId":id})));
+            blocks.push(json!({"type":"text","text":notify(id,"completed")["message"]["content"]}));
+        }
+        assert_eq!(open(&path).unwrap(), Some(BackgroundWork::Shell));
+        append(json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":blocks}}));
+        assert_eq!(open(&path).unwrap(), None);
     }
 
     #[test]

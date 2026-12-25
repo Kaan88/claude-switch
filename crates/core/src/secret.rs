@@ -8,7 +8,8 @@ use std::io;
 mod entry;
 mod native;
 pub use native::{
-    bind_endpoints, finish_removals, queue_remove, read_at, read_unbound, removal_pending, remove_queued, save_at,
+    bind_endpoints, finish_removals, queue_remove, read_at, read_key, read_unbound, removal_pending, remove_queued,
+    save_at,
 };
 
 /// The credential store's name for an endpoint's key.

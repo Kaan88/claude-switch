@@ -226,13 +226,13 @@ pub(crate) fn drain(
                 }
             }
             Event::Asked { request_id } => {
-                if !handover_read(st, &mut pane.chat, resume_id.as_deref(), &request_id) {
+                if !handover_read(st, &pane.chat, resume_id.as_deref(), &request_id) {
                     attention.signal(attended);
                 }
             }
             Event::TurnEnded { .. } => {
                 pane.chat.layout_notice = None;
-                // The handover's first turn is over: its one Read is not answered any more.
+                // The handover's first turn is over: Reads of its file are not answered any more.
                 pane.chat.drop_handover_read("the first turn ended");
                 attention.signal(attended);
                 pane.turn_ended();
@@ -439,28 +439,46 @@ pub(super) fn queued_action(tab: &mut Tab, now: Instant, n: usize, send_now: boo
     sync_queued(&mut pane.chat, &st.session);
 }
 
-/// An in-place handover's first message asks to read its saved file: that one request, of the main
-/// conversation, for exactly that file in the handover's new session, is allowed by its id, once
-/// (the authorization a new tab gets as `--allowedTools=Read(<file>)`). Any other request is shown.
-/// Whether it was that one.
+/// An in-place handover's first message asks to read its saved file: a request of the main
+/// conversation for exactly that file in the handover's new session is allowed by its id, until
+/// that turn ends (the authorization a new tab gets as `--allowedTools=Read(<file>)`; a long file
+/// takes several). Any other request is shown. Whether it was such a one.
 fn handover_read(
-    st: &mut crate::stream_tab::StreamTab,
-    chat: &mut super::Chat,
+    st: &crate::stream_tab::StreamTab,
+    chat: &super::Chat,
     session: Option<&str>,
     request_id: &str,
 ) -> bool {
     let Some(read) = chat.handover_read.as_ref() else { return false };
     let Some(ask) = st.session.ask(request_id) else { return false };
     let path = ask.input_value().get("file_path").and_then(|p| p.as_str()).map(str::to_owned);
-    let ours = ask.tool == "Read"
+    ask.tool == "Read"
+        && !ask.needs_user
         && ask.agent_id.is_none()
         && ask.unreadable.is_none()
-        && path.is_some_and(|p| read.stream_matches(session, &p));
-    if !ours {
+        && path.is_some_and(|p| read.stream_matches(session, &p))
+}
+
+// The stream can wake outside the window tick. Drain only records requests.
+// The tick decides whether the window permits the answer, then checks the
+// still-pending request by id again.
+pub(super) fn allow_handover_reads(
+    st: &mut crate::stream_tab::StreamTab,
+    chat: &super::Chat,
+    session: Option<&str>,
+) -> bool {
+    let ours: Vec<_> = st
+        .session
+        .asks()
+        .filter(|ask| handover_read(st, chat, session, &ask.request_id))
+        .map(|ask| ask.request_id.clone())
+        .collect();
+    if ours.is_empty() {
         return false;
     }
-    chat.handover_read = None;
-    st.session.allow(request_id, &[]);
+    for request_id in ours {
+        st.session.allow(&request_id, &[]);
+    }
     st.flush();
     true
 }

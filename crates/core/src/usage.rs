@@ -359,7 +359,13 @@ fn decode(body: &[u8], bearer: &str, read_at: u64) -> Result<Reading, Error> {
     };
     limits.sort_by(|a, b| (a.slot, &a.label).cmp(&(b.slot, &b.label)));
     let breakdown = breakdown(&raw["seven_day_breakdown"]["rows"], Some(bearer), "display_name", "percent_of_limit");
-    Ok(Reading { read_at, limits, breakdown })
+    Ok(Reading { read_at, limits, breakdown, extra: extra_usage(&raw["extra_usage"]) })
+}
+
+/// Paid extra usage is turned on and its own limit is not reached. Without a figure (no monthly
+/// limit) being on is enough: Claude's refusal tells when it ran out after all.
+fn extra_usage(extra: &Value) -> bool {
+    extra["is_enabled"] == true && percent(&extra["utilization"]).is_none_or(|used| used < 100.0)
 }
 
 fn breakdown(rows: &Value, bearer: Option<&str>, name: &str, measure: &str) -> Vec<Breakdown> {
@@ -429,6 +435,26 @@ pub struct Reading {
     pub read_at: u64,
     pub limits: Vec<Limit>,
     pub breakdown: Vec<Breakdown>,
+    /// Paid extra usage is left, so the account still answers once a limit is used up.
+    pub extra: bool,
+}
+
+impl Reading {
+    /// The session or week is used up and has not reset by `now` (ms). Without a reset time only a
+    /// reading of the last minutes tells.
+    pub fn full(&self, now: u64) -> bool {
+        let fresh = now.saturating_sub(self.read_at) <= 300_000;
+        self.limits.iter().any(|l| {
+            matches!(l.slot, Slot::Session | Slot::Week)
+                && l.used >= 100.0
+                && l.reset.map_or(fresh, |at| at > (now / 1000) as i64)
+        })
+    }
+
+    /// The account still answers, but only for money: Switch never picks it by itself.
+    pub fn only_paid(&self, now: u64) -> bool {
+        self.extra && self.full(now)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -472,7 +498,7 @@ pub fn load_cache(path: &Path) -> Cache {
             };
             limits.sort_by(|a, b| (a.slot, &a.label).cmp(&(b.slot, &b.label)));
             let breakdown = breakdown(&record["breakdown"], None, "label", "percent");
-            Some((slug, Reading { read_at, limits, breakdown }))
+            Some((slug, Reading { read_at, limits, breakdown, extra: record["extra"] == true }))
         })
         .collect()
 }
@@ -495,7 +521,11 @@ pub fn save_cache(path: &Path, readings: &Cache) -> std::io::Result<()> {
                 .map(|l| json!({"label": l.label, "slot": l.slot.id(), "used": l.used, "reset": l.reset, "severity": l.severity}))
                 .collect();
             let breakdown: Vec<_> = reading.breakdown.iter().map(|r| json!({"label": r.label, "percent": r.percent})).collect();
-            (slug.clone(), json!({"read_at": reading.read_at, "limits": limits, "breakdown": breakdown}))
+            let mut record = json!({"read_at": reading.read_at, "limits": limits, "breakdown": breakdown});
+            if reading.extra {
+                record["extra"] = json!(true);
+            }
+            (slug.clone(), record)
         })
         .collect();
     let mut bytes = serde_json::to_vec(&accounts).map_err(std::io::Error::other)?;

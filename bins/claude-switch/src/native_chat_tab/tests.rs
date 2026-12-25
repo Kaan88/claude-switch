@@ -4914,6 +4914,8 @@ fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
             s.panels.context.total_cost_nanos > 0 && s.run == crate::opencode_chat::types::RunState::Idle
         }) && st.native_session(id).is_some_and(|s| !s.is_running())
     });
+    // The cost is told before the turn is over, and the model changes only after that.
+    wait(&mut st, "the turn is over", |st| !st.native_session(id).unwrap().is_running());
     let cost_before = st
         .tabs
         .get(id)
@@ -5982,3 +5984,27 @@ pub(super) fn cold_mode(case: &str, open: impl FnOnce(&mut AppState, &std::path:
     assert_eq!(tab.folder.as_ref(), Some(&folder));
     assert_eq!(tab.native.as_ref().unwrap().mode, NativeMode::Edits);
 }
+
+#[test]
+fn a_native_summary_never_goes_to_an_account_with_only_paid_extra_usage_left() {
+    use claude_switch_core::usage::{CACHE_NAME, Cache, Limit, Reading, now_ms, save_cache};
+    let scratch = crate::testing::Scratch::created("cs-native-paid-writer");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let settings = crate::demo::config();
+    let writes = || AppState::summary_owners(&roots, &settings).into_iter().map(|a| a.slug).collect::<Vec<_>>();
+    let file = roots.config_file().with_file_name(CACHE_NAME);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let read = |used, age| {
+        let now = now_ms();
+        let limits = vec![Limit::legacy("seven_day", used, Some((now / 1000) as i64 + 3600))];
+        let reading = Reading { read_at: now - age, limits, breakdown: Vec::new(), extra: true };
+        save_cache(&file, &Cache::from([(settings.current.clone(), reading)])).unwrap();
+    };
+    assert_eq!(writes(), std::slice::from_ref(&settings.current));
+    read(99.0, 2000);
+    assert_eq!(writes(), std::slice::from_ref(&settings.current));
+    read(100.0, 0);
+    assert!(writes().is_empty(), "the tab's own model writes");
+}
+
+mod idle;

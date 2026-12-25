@@ -411,11 +411,12 @@ impl AppState {
             cx.request_redraw_all();
         }
         let window_allows_writes = self.chat_window_allows_writes(minimized);
+        let only_minimized = minimized && self.chat_window_allows_writes(false);
         let shown_reader = !minimized && self.session_visible(cx.size().0);
-        if self.progress_chat_tabs_with_reader(now, window_allows_writes, shown_reader, !minimized) {
+        if self.progress_chat_tabs_with_reader(now, window_allows_writes, only_minimized, shown_reader, !minimized) {
             cx.request_redraw_all();
         }
-        if self.handover_reads_tick(now, window_allows_writes) {
+        if self.handover_reads_tick_in(now, window_allows_writes, only_minimized) {
             cx.request_redraw_all();
         }
         if self.cli_rename_tick(now, window_allows_writes) {
@@ -445,7 +446,8 @@ impl AppState {
                 cx.request_redraw_all();
             }
         }
-        if self.rollover_ask_tick(now, window_allows_writes) {
+        // As the handover it is for, it does not wait for a minimized window.
+        if self.rollover_ask_tick(now, window_allows_writes || only_minimized) {
             cx.request_redraw_all();
         }
         if self.rollover_asking() {
@@ -482,7 +484,7 @@ impl AppState {
 
     #[cfg(test)]
     pub(super) fn progress_chat_tabs(&mut self, now: Instant, window_allows_writes: bool) -> bool {
-        self.progress_chat_tabs_with_reader(now, window_allows_writes, true, true)
+        self.progress_chat_tabs_with_reader(now, window_allows_writes, false, true, true)
     }
 
     /// Starts the calls that ask Claude Code what a silent tab does (`cli_state`).
@@ -503,13 +505,16 @@ impl AppState {
     }
 
     /// `mark_reads`: the window is not minimized, so hidden tabs' turning marks are seen.
-    fn progress_chat_tabs_with_reader(
+    /// `only_minimized`: that alone keeps the window from taking writes.
+    pub(super) fn progress_chat_tabs_with_reader(
         &mut self,
         now: Instant,
         window_allows_writes: bool,
+        only_minimized: bool,
         shown_reader: bool,
         mark_reads: bool,
     ) -> bool {
+        self.release_automatic(now, window_allows_writes, only_minimized);
         let active = self.tabs.active;
         let menus_off = !self.config.chat.answer_menus;
         let asks_cli = !cfg!(test) && !self.source.is_demo();
@@ -517,6 +522,7 @@ impl AppState {
         let mut followed = false;
         for tab in &mut self.tabs.list {
             let shown = Some(tab.id) == active;
+
             if let Some(pane) = &mut tab.pane
                 && let Some((_, until)) = pane.chat.layout_notice.as_mut()
             {
@@ -672,7 +678,8 @@ impl AppState {
             // The decision once per tick: the steps reuse it while nothing changed what it reads
             // (a reaction that changed the reason, or a recall into the box, decides afresh).
             let decided = (!reacted && !recalled).then_some(decision);
-            let advanced = Self::advance_submission_in_tab(tab, now, may_write, window_allows_writes, decided);
+            let advanced =
+                Self::advance_submission_in_tab(tab, now, may_write, window_allows_writes, only_minimized, decided);
             // A panel command was entered (or given up): the drawer it opened gets the keyboard.
             let advanced = advanced
                 | tab.pane.as_mut().is_some_and(|pane| {
@@ -1427,11 +1434,8 @@ impl AppState {
         // idle handover offer is active so the user can choose Hand over or Continue here without
         // paying the full cache rewrite first.
         let check_idle = control == Control::Send && !chat.editor_locked() && !chat.shell_mode;
-        if check_idle && self.shown_idle_offer(cx.now()).is_some() {
-            self.toast(
-                "This tab's prompt cache has expired: choose Hand over or Continue here above.".into(),
-                cx.now(),
-            );
+        if check_idle && let Some(notice) = self.idle_send_notice(cx.now()) {
+            self.toast(notice.into(), cx.now());
             cx.request_redraw_all();
             return;
         }

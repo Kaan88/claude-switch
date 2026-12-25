@@ -174,6 +174,8 @@ pub enum Target {
     ArchiveSelected,
     ArchiveHandover(usize),
     UndoHide,
+    /// Undo on the note of an account copy, by its tab.
+    UndoCopy(u64),
     /// The empty list's offer to look for the search inside conversations.
     SearchInConversations,
     /// A field chip under the filter chips; `None` is All.
@@ -199,10 +201,16 @@ pub enum Target {
     Dialog(u32),
     /// A tab of the strip, by its id ([`crate::tabs::SESSIONS`] for the list), and its close button.
     Tab(u64),
-    /// A job in the Workers tab's list, by its place, and the selected job's Cancel and Copy output.
+    /// A job in the Workers tab's list, by its place, and the selected job's Cancel, Copy output
+    /// and the texts for going on after it: in its session, in a fresh one, a full review and a
+    /// check of the fixes.
     Worker(usize),
     WorkerCancel,
     WorkerCopy,
+    WorkerContinue,
+    WorkerFresh,
+    WorkerReview,
+    WorkerCheck,
     TabClose(u64),
     /// The terminal of the tab shown.
     Terminal,
@@ -376,6 +384,8 @@ pub struct AppState {
     /// A save of the marks under way on the writer thread (`save_marks_soon`).
     pub(crate) marks_job: Option<crate::session_marks::MarksJob>,
     pub undo_hide: Option<crate::session_marks::UndoHide>,
+    pub(crate) copy_undos: Vec<crate::copy_undo::CopyUndo>,
+    pub(crate) copy_removals: Vec<crate::copy_undo::CopyRemoval>,
     pub archive_picks: HashSet<String>,
     pub archive_count: usize,
     /// Where deleted sessions go: the Recycle Bin (in tests, a folder of the test's own).
@@ -460,6 +470,8 @@ pub struct AppState {
     pub dialog: Option<Dialog>,
     /// Generation counter for housekeeping scans so stale results are dropped.
     pub housekeeping_gen: u64,
+    /// Rows of Housekeeping on their way to the Recycle Bin.
+    pub housekeeping_work: Option<crate::housekeeping::Work>,
     pub(crate) housekeeping_clipboard: Option<std::sync::mpsc::Sender<crate::housekeeping::ClipboardJob>>,
     pub settings_category: Option<&'static str>,
     /// What Settings › Claude Code › Advanced read, and its search and account.
@@ -653,6 +665,8 @@ impl AppState {
             marks_hold_key: false,
             marks_job: None,
             undo_hide: None,
+            copy_undos: Vec::new(),
+            copy_removals: Vec::new(),
             search_scope: None,
             archive_picks: HashSet::new(),
             archive_count: 0,
@@ -706,6 +720,7 @@ impl AppState {
             info_over_dialog: Default::default(),
             dialog: None,
             housekeeping_gen: 0,
+            housekeeping_work: None,
             housekeeping_clipboard: None,
             settings_category: None,
             cc_page: Default::default(),

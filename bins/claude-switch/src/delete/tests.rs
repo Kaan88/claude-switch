@@ -289,7 +289,7 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     put(
         &r.transcript,
         &format!(
-            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"parentUuid\":null,\"sessionId\":\"{ID}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
         ),
     );
     let original = r.st.sessions[0].clone();
@@ -307,9 +307,11 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     put(
         &copy,
         &format!(
-            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{NEW}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"parentUuid\":null,\"sessionId\":\"{NEW}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
         ),
     );
+    // The original's folder goes only when the copy has its files too.
+    put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
     let title = r.st.title_of(&original).to_owned();
     assert!(r.st.check_copy_deletes(Instant::now()));
     r.deleted();
@@ -318,6 +320,127 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
     // The copy is the same session: it keeps the original's name and is its continuation.
     assert_eq!(r.st.marks.name(NEW), Some(title.as_str()));
     assert_eq!(r.st.marks.parent(NEW), Some(ID));
+}
+
+#[test]
+fn a_copy_without_the_whole_history_or_the_folder_keeps_its_original() {
+    let turn = |id: &str, uuid: &str, parent: Option<&str>| {
+        let line = serde_json::json!({"type": "user", "uuid": uuid, "parentUuid": parent, "sessionId": id,
+            "message": {"role": "user", "content": uuid}});
+        format!("{line}\n")
+    };
+    let first = |id: &str| turn(id, "turn-first", None);
+    let last = |id: &str| turn(id, "turn-last", Some("turn-first"));
+    for (name, copied, why) in [
+        ("copy-short", last(NEW), "whole conversation"),
+        ("copy-wrong-id", first(ID) + &last(NEW), "whole conversation"),
+        ("copy-no-folder", first(NEW) + &last(NEW), "saved tool outputs"),
+    ] {
+        let mut r = real(name);
+        put(&r.transcript, &(first(ID) + &last(ID)));
+        put(&r.folder.join("tool-results").join("one.txt"), "the only copy of this output");
+        let original = r.st.sessions[0].clone();
+        r.st.delete_after_copy(&original, NEW, "main", None);
+        let copy = r.st.copy_deletes[0].copy_file.clone();
+        put(&copy, &copied);
+        assert!(r.st.check_copy_deletes(Instant::now()));
+        r.st.settle_delete_jobs(Instant::now());
+        assert!(r.transcript.is_file() && r.folder.is_dir(), "{name}: the original stays");
+        assert!(r.info().1.contains(why), "{name}: {:?}", r.info());
+        assert_eq!(r.st.marks.parent(NEW), None, "{name}: nor is it marked as continued");
+    }
+}
+
+#[test]
+fn the_original_of_a_recorded_fork_goes_and_that_of_an_incomplete_one_never_does() {
+    let (original, whole) = crate::testing::recorded_fork(ID, NEW);
+    let copy_of = |r: &mut Real, original: &str, copied: &str| {
+        put(&r.transcript, original);
+        let session = r.st.sessions[0].clone();
+        r.st.delete_after_copy(&session, NEW, "main", None);
+        let copy = r.st.copy_deletes[0].copy_file.clone();
+        put(&copy, copied);
+        put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
+        assert!(r.st.check_copy_deletes(Instant::now()));
+    };
+    let mut r = real("fork-whole");
+    copy_of(&mut r, &original, &whole);
+    r.deleted();
+
+    let without = |uuid: &str| {
+        let own = format!("\"uuid\":\"{uuid}");
+        let left: String = whole.lines().filter(|line| !line.contains(&own)).map(|line| format!("{line}\n")).collect();
+        assert_ne!(left, whole);
+        left
+    };
+    let and = |record: serde_json::Value| format!("{original}{record}\n");
+    let changed = whole.replace("\"content\":\"Reply with just the word: alpha\"", "\"content\":\"Something else\"");
+    assert_ne!(changed, whole);
+    for (name, original, copied) in [
+        ("fork-no-prompt", original.clone(), without("c86a1a99")),
+        ("fork-no-context", original.clone(), without("3f72969b")),
+        ("fork-other-prompt", original.clone(), changed),
+        (
+            "fork-queued",
+            and(serde_json::json!({"type": "queue-operation", "operation": "enqueue", "content": "Never sent."})),
+            whole.clone(),
+        ),
+        ("fork-unsent", and(serde_json::json!({"type": "last-prompt", "lastPrompt": "Never sent."})), whole.clone()),
+        ("fork-named", and(serde_json::json!({"type": "custom-title", "customTitle": "Mine"})), whole.clone()),
+    ] {
+        let mut r = real(name);
+        copy_of(&mut r, &original, &copied);
+        r.kept();
+        assert!(r.info().1.contains("whole conversation"), "{name}: {:?}", r.info());
+    }
+}
+
+#[test]
+fn a_copy_in_the_shape_of_newer_forks_is_whole_only_with_every_record_of_the_original() {
+    use serde_json::json;
+    let (original, whole) = crate::testing::made_up_fork(ID, NEW);
+    let copy_of = |r: &mut Real, original: &[serde_json::Value], copied: &[serde_json::Value]| {
+        put(&r.transcript, &crate::testing::lines(original));
+        let session = r.st.sessions[0].clone();
+        r.st.delete_after_copy(&session, NEW, "main", None);
+        let copy = r.st.copy_deletes[0].copy_file.clone();
+        put(&copy, &crate::testing::lines(copied));
+        put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
+        assert!(r.st.check_copy_deletes(Instant::now()));
+    };
+    let mut r = real("shape-whole");
+    copy_of(&mut r, &original, &whole);
+    r.deleted();
+
+    let but = |at: usize, change: &dyn Fn(&mut serde_json::Value)| {
+        let mut copied = whole.clone();
+        change(&mut copied[at]);
+        assert_ne!(copied, whole);
+        copied
+    };
+    let without = |at: usize| {
+        let mut copied = whole.clone();
+        copied.remove(at);
+        copied
+    };
+    let mut renamed = original.clone();
+    renamed.push(json!({"type":"custom-title","customTitle":"Lexer","sessionId":ID}));
+    for (name, original, copied) in [
+        ("shape-no-name", &original, without(7)),
+        ("shape-other-name", &renamed, whole.clone()),
+        ("shape-no-result", &original, without(4)),
+        ("shape-result-elsewhere", &original, but(4, &|r| r["parentUuid"] = json!("u1"))),
+        ("shape-result-of-another-call", &original, but(4, &|r| r["sourceToolAssistantUUID"] = json!("c1"))),
+        ("shape-answer-elsewhere", &original, but(6, &|r| r["parentUuid"] = json!("r2"))),
+        ("shape-other-snippet", &original, but(5, &|r| r["attachment"]["snippet"] = json!("1 two"))),
+        ("shape-other-file", &original, but(5, &|r| r["attachment"]["filename"] = json!("/w/src/two.txt"))),
+        ("shape-other-folder", &original, but(6, &|r| r["cwd"] = json!("/elsewhere"))),
+    ] {
+        let mut r = real(name);
+        copy_of(&mut r, original, &copied);
+        r.kept();
+        assert!(r.info().1.contains("whole conversation"), "{name}: {:?}", r.info());
+    }
 }
 
 /// Review of the 0.1.15 report (owner, 2026-12-05): Claude Code writes a `cost-state` record to
@@ -453,6 +576,35 @@ fn copy_delete_keeps_marks_and_original_when_original_changed_before_lock() {
     let disk = Marks::load(&r.roots).unwrap();
     assert!(disk.parent(NEW).is_none(), "marks must not move when source identity check fails");
     assert!(disk.handed_over_to(ID).is_none());
+}
+
+#[test]
+fn a_full_bin_keeps_a_copied_original_with_its_marks_and_is_no_reason_to_ask_about_a_permanent_delete() {
+    let mut r = real("full-bin");
+    let turn = |id: &str| {
+        format!(
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"parentUuid\":null,\"sessionId\":\"{id}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+        )
+    };
+    put(&r.transcript, &turn(ID));
+    r.st.recycle = Arc::new(FolderBin::new(r.root.join("bin"), r.root.clone()).with_limit(Ok(1)));
+    let original = r.st.sessions[0].clone();
+    r.st.delete_after_copy(&original, NEW, "main", None);
+    let copy = r.st.copy_deletes[0].copy_file.clone();
+    put(&copy, &turn(NEW));
+    // A whole copy, so that only the full bin is left as a reason to keep the original.
+    put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
+    assert!(r.st.check_copy_deletes(Instant::now()));
+    r.kept();
+    assert!(r.info().1.contains("has no room"), "{:?}", r.info());
+    assert!(Marks::load(&r.roots).unwrap().parent(NEW).is_none(), "the marks stay with the original");
+
+    r.st.info = None;
+    let target = r.st.capture_confirmed_delete(&r.st.sessions[r.st.by_id[ID]]).unwrap();
+    r.st.delete_confirmed(Instant::now(), target, false);
+    r.kept();
+    assert!(r.st.dialog.is_none(), "no question about deleting for good");
+    assert!(r.info().1.contains("has no room"), "{:?}", r.info());
 }
 
 #[test]

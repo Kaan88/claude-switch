@@ -11,7 +11,7 @@ use super::{Digest, Found, digest_open_file, is_reparse};
 use super::{verify_candidate_handle, verify_coverage};
 use crate::{Config, Refusal, Roots, launch};
 
-mod rename;
+pub(crate) mod rename;
 use rename::{Directory, FileIdentity};
 
 const SUFFIX: &str = ".switch-duplicate";
@@ -464,6 +464,8 @@ fn remove_impl(
             "The hidden duplicate was kept: {e}, so it would be deleted for good instead of moved to the Recycle Bin."
         ))
     })?;
+    crate::delete::check_room(bin, &[hidden_shell.as_path()])
+        .map_err(|e| refused(format!("The hidden duplicate was kept: {e}.")))?;
 
     let mut staged_record = record.clone();
     staged_record.removing = Some(staged_dir_name.clone());
@@ -639,6 +641,13 @@ fn hide_impl(
         let mut checked = found.clone();
         checked.key.file = dir.path.join(original);
         checked.holder_key.file = holder_dir.path.join(holder.file_name().unwrap_or_default());
+        // Nobody writes to or replaces it from its check until the copy is hidden.
+        let _holder = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+            fs::File::options().read(true).share_mode(FILE_SHARE_READ).open(&checked.holder_key.file)
+        }
+        .map_err(|_| refused(super::Kept::HolderMissing.text()))?;
         verify_coverage(&checked).map_err(|why| refused(why.text()))?;
         let file = dir.open_file(original).map_err(refused)?;
         verify_candidate_handle(found, &file, now_ms).map_err(|why| refused(why.text()))?;
