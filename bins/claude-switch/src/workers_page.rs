@@ -81,7 +81,7 @@ fn read(roots: &claude_switch_core::Roots, show_usage: bool, dirs: &[PathBuf]) -
     let settings: serde_json::Value = json(roots.primary_cli_dir().join("settings.json")).unwrap_or_default();
     let codex_home = std::env::var_os("CODEX_HOME").map_or_else(|| roots.home.join(".codex"), PathBuf::from);
     let codex = std::fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default();
-    let pieces = crate::workers_tab::pieces(roots);
+    let pieces = crate::worker_details::pieces(roots);
     let workers: Vec<_> = workers::list(&file).into_iter().take(MAX).collect();
     let agy = crate::compact_runner::on_path("agy").is_some();
     let unavailable = workers
@@ -340,6 +340,7 @@ pub(crate) fn rows(st: &AppState) -> Vec<Row> {
     } else if !st.config.helpers.workers_on() {
         rows.push(note(&mut n, "Off: switch on \u{201c}Use claude-workers\u{201d} in Settings › Workers."));
     }
+    rows.extend(st.workers.notes.iter().map(|line| note(&mut n, line.clone())));
     let account = account_words(st);
     for (i, w) in k.workers.iter().enumerate() {
         let name = if w.is_default { format!("{} (default)", w.name) } else { w.name.clone() };
@@ -389,7 +390,7 @@ fn how_rows(mut n: u32) -> Vec<Row> {
         note(&mut n, "Agents are helpers running inside a session (Agents panel)."),
         note(&mut n, "Workers run background jobs a session hands them, through claude-workers."),
         note(&mut n, "A worker is another Claude account, the Codex CLI or an OpenCode agent."),
-        note(&mut n, "Their jobs show in the Workers tab; Settings › Workers lists them."),
+        note(&mut n, "Open Agents in the chat to follow a job. Settings › Workers lists workers."),
     ]);
     rows
 }
@@ -615,6 +616,7 @@ mod tests {
     fn the_demo_page_lists_each_worker_with_engine_bill_effort_and_test() {
         let mut st = AppState::new(Source::Demo, Some(true), Default::default());
         load(&mut st);
+        st.workers.notes = vec!["Install Node.js to run workers".into()];
         let rows = rows(&st);
         let text = |r: &Row| match r {
             Row::Text { label, value, help, .. } => format!("{label} = {value} [{help}]"),
@@ -630,6 +632,7 @@ mod tests {
         assert_eq!(all.iter().filter(|l| l.ends_with(": not tested")).count(), 3);
         let joined = all.join("\n");
         assert!(joined.contains("Claude Code alone is enough"));
+        assert!(joined.contains("Install Node.js to run workers"));
         assert!(joined.contains("releases/latest") && joined.contains("node workers.mjs add"));
         assert!(joined.contains("docs/configuration.md"));
         for word in ["gateway", "Studio", "OpenCode worker"] {

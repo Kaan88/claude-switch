@@ -356,7 +356,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
 
 #[test]
 fn native_mode_button_opens_mains_tab_mode_menu() {
-    use crate::native_chat_tab::{NATIVE_ALL_TOOLS, NATIVE_ASK, NATIVE_AUTO, NATIVE_EDITS, NATIVE_OPEN};
+    use crate::native_chat_tab::{NATIVE_ALL_TOOLS, NATIVE_ASK, NATIVE_AUTO, NATIVE_EDITS, NATIVE_OPEN, NATIVE_PLAN};
 
     let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
     let dir = crate::testing::Scratch::created("cs-native-mode-menu");
@@ -398,9 +398,13 @@ fn native_mode_button_opens_mains_tab_mode_menu() {
         tab_slice.iter().map(|i| (i.id, i.label.as_str(), i.enabled, i.checked)).collect::<Vec<_>>(),
         "Mode button menu must match main's tab menu wording, state, and row IDs exactly"
     );
-    let ids = [NATIVE_ASK, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO, NATIVE_ALL_TOOLS];
+    let ids = [NATIVE_ASK, NATIVE_PLAN, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO, NATIVE_ALL_TOOLS];
     let rows: Vec<u32> = mode_items.iter().map(|i| i.id).filter(|i| ids.contains(i)).collect();
-    assert_eq!(rows, [NATIVE_ASK, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO], "the four modes and no old switch");
+    assert_eq!(
+        rows,
+        [NATIVE_ASK, NATIVE_PLAN, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO],
+        "the five modes and no old switch"
+    );
     #[cfg(windows)]
     {
         let auto_row = mode_items.iter().find(|i| i.id == NATIVE_AUTO).unwrap();
@@ -1125,7 +1129,7 @@ fn native_attach_distinguishes_pictures_from_files_folders_and_spaces() {
     assert!(text.full.contains(&format!("\"{}\"", folder.display())), "spaced folder quoted: {}", text.full);
     assert!(text.full.ends_with("please check these"), "draft text preserved: {}", text.full);
 
-    // Removing a file chip drops only that path.
+    // Removing a file chip drops only that path. The files stand in the order their checks ended.
     crate::opencode_chat_tab::ChatPane::attach_pictures(&mut pane, &[zip.clone(), spaced.clone()]);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while pane.composer.unsaved_pictures() {
@@ -1136,8 +1140,8 @@ fn native_attach_distinguishes_pictures_from_files_folders_and_spaces() {
     draw_at(&mut pane, 1100, 640, true);
     let rm0 = pane.composer.hit_rect(ToolbarHit::RemoveFile(0)).unwrap();
     let _ = click(&mut pane, rm0);
-    assert!(!pane.composer.prompt().full.contains("archive.zip"));
-    assert!(pane.composer.prompt().full.contains("my notes file.txt"));
+    let left = pane.composer.prompt().full;
+    assert!(left.contains("archive.zip") != left.contains("my notes file.txt"), "one of the two stays: {left}");
 }
 
 #[test]
@@ -2449,6 +2453,7 @@ fn opencode_preserves_background_running_slash_catalog_and_ctrl_shift_c() {
             dir: PathBuf::new(),
             state: claude_switch_core::bridge::State::Running,
             session: None,
+            reply: None,
             review: None,
             owner_gone: false,
             started_ms: 0,

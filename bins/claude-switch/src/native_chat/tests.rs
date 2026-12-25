@@ -659,6 +659,15 @@ fn a_background_shell_shows_in_the_shells_panel_until_it_is_ended() {
     let shell = &pane.status.panels.shells[0];
     assert_eq!((shell.title.as_str(), shell.state, shell.ended), ("Wait a minute", ChildState::Running, None));
     assert!(shell.started.is_some());
+    use crate::opencode_chat::panels::PanelRequest;
+    let id = shell.id.clone();
+    let call = pane.status.panels.work.calls[&id].clone();
+    assert_eq!(call, "b1");
+    assert!(pane.port.send(Command::Panel(PanelRequest::Read { id: id.clone(), call: call.clone() })));
+    pane.until("worker read", |p| p.status.panels.work.output.as_ref().is_some_and(|(s, c, _)| s == &id && c == &call));
+    assert!(pane.port.send(Command::Panel(PanelRequest::StopShell { id, call: "stale".into() })));
+    pane.until("stale stop refused", |p| p.status.panels.work.notice.is_some());
+    assert_eq!(pane.status.panels.shells[0].state, ChildState::Running);
     pane.send(2, "msg-2", "End it");
     pane.until("ended", |p| p.status.panels.shells.first().is_some_and(|s| s.state == ChildState::Stopped));
     assert!(pane.status.panels.shells[0].ended.is_some());
@@ -1009,6 +1018,18 @@ fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     let key = ask.key.clone();
     assert!(pane.port.send(Command::Permission { key, decision: Decision::Once, message: None }));
     pane.until("done", |p| p.status.run == RunState::Idle && p.status.asks.is_empty());
+    let patch = pane
+        .kinds()
+        .into_iter()
+        .find_map(|k| match k {
+            ItemKind::Tool { card: Some(card @ ToolCard::Edit { .. }), duration_ms: Some(_), .. } => {
+                card.hunks().first()
+            }
+            _ => None,
+        })
+        .expect("the Edit result supplied a patch and duration");
+    assert_eq!(patch.old_start, 2);
+    assert_eq!(patch.lines, ["-two", "+three"]);
     assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "one\nthree\n");
     assert_eq!(pane.status.answers.processed, 1);
     assert_eq!(pane.status.answers.succeeded.back(), Some(&1));
@@ -1077,6 +1098,7 @@ fn a_reject_with_a_reason_leaves_the_call_unrun_and_gives_the_reason_as_its_resu
     assert!(
         !pane.kinds().iter().any(|k| matches!(k, ItemKind::Prompt { text, .. } if text == "Keep the build folder"))
     );
+    assert!(pane.kinds().iter().any(|k|matches!(k,ItemKind::Tool{denial:Some(d),..} if d.kind==claude_switch_core::transcript::DenialKind::User && d.reason.contains("Keep the build folder"))));
     let second = model.model_requests()[1].json()["messages"].to_string();
     assert!(second.contains(&claude_switch_agent::declined_with("Keep the build folder")), "{second}");
     let bash = pane.kinds().into_iter().find_map(|k| match k {
@@ -1134,6 +1156,7 @@ fn stop_ends_the_turn_and_a_queued_message_is_held() {
     // Stopping until the session says the turn ended, which can be at once.
     assert!(matches!(pane.status.run, RunState::Stopping | RunState::Idle), "{:?}", pane.status.run);
     pane.until("stopped", |p| p.status.run == RunState::Idle);
+    assert!(pane.kinds().iter().any(|k| matches!(k, ItemKind::Notice { kind: NoticeKind::Interrupted, .. })));
     assert_eq!(meter.tokens.load(std::sync::atomic::Ordering::Relaxed), 0);
     assert!(!meter.compact.load(std::sync::atomic::Ordering::Relaxed));
     let held = pane.status.outgoing.iter().find(|o| o.id == "msg-2").map(|o| o.state.clone());
@@ -1294,6 +1317,7 @@ fn a_queued_message_goes_in_after_the_steps_results_or_comes_back() {
         })
         .collect();
     assert_eq!(prompts, vec!["Tidy the file", "use tabs"]);
+    assert!(pane.kinds().iter().any(|k| matches!(k,ItemKind::Prompt{text,queued:true,..} if text=="use tabs")));
     let requests = model.model_requests();
     assert_eq!(requests.len(), 3, "one turn, three calls");
     for request in &requests {
@@ -2577,6 +2601,7 @@ fn a_native_pane_draws_empty_and_with_an_ask() {
 fn a_workers_run_call_shows_its_job_and_a_failed_or_other_call_does_not() {
     use claude_switch_agent::shown::Shown;
     let tool = |message, id: &str, name: &str, result: Option<(&str, bool)>| Shown {
+        trace: Default::default(),
         message,
         block: 0,
         message_id: None,
@@ -3490,6 +3515,7 @@ fn the_call_limit_is_not_shown_as_an_api_error() {
     let row = |text: &str| {
         let kind = ShownKind::Error(text.into());
         let shown = Shown {
+            trace: Default::default(),
             message: 0,
             block: 0,
             message_id: None,
@@ -3500,7 +3526,12 @@ fn the_call_limit_is_not_shown_as_an_api_error() {
             pastes: vec![],
             subagent: None,
         };
-        item(&shown, false).kind
+        decoder::Conversation::decode(&[shown], false, 1, 0, None, &mut Default::default())
+            .items
+            .pop_first()
+            .unwrap()
+            .1
+            .kind
     };
     let recorded =
         "I've reached the maximum number of actions I can do without user input. Would you like me to continue?";

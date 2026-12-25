@@ -9,6 +9,24 @@ use super::*;
 use crate::view::outputs::Destination;
 
 impl Details {
+    pub(in crate::view) fn clear_shell_snapshots(&mut self) {
+        self.frozen.clear();
+        self.confirm_shell = None;
+    }
+
+    pub(in crate::view) fn retain_shell_snapshots(&mut self, shells: &[BackgroundShell]) {
+        self.frozen.retain(|id, _| shells.iter().any(|s| s.tool == *id && s.status == ShellStatus::Running));
+        if self.confirm_shell.as_ref().is_some_and(|(tool, id)| {
+            !shells.iter().any(|s| s.tool == *tool && &s.id == id && s.status == ShellStatus::Running)
+        }) {
+            self.confirm_shell = None;
+        }
+    }
+
+    pub(in crate::view) fn shell_paused(&self, tool: ItemId) -> bool {
+        self.frozen.contains_key(&tool)
+    }
+
     pub(in crate::view) fn select_shell(&mut self, id: ItemId, generation: u64) {
         if self.generation != Some(generation) {
             *self = Self { generation: Some(generation), ..Self::default() };
@@ -39,7 +57,18 @@ impl Details {
         match part {
             Part::Full if model.shell_log(shell).is_some() => Some(Action::ShellFull(shell.tool)),
             Part::Follow if model.shell_running(shell) => Some(Action::ShellFollow(shell.tool)),
+            Part::Stop if model.shell_running(shell) && model.native_children.is_some() => {
+                Some(Action::ConfirmStop(shell.tool, shell.id.clone()))
+            }
             Part::Stop if model.shell_running(shell) => Some(Action::ShellStop(shell.tool)),
+            Part::End
+                if model.shell_running(shell)
+                    && self.confirm_shell.as_ref().is_some_and(|(tool, id)| *tool == shell.tool && *id == shell.id) =>
+            {
+                Some(Action::ShellStop(shell.tool))
+            }
+            Part::Cancel => Some(Action::CancelStop),
+            Part::Call if model.items.contains_key(&shell.tool) => Some(Action::Jump(shell.tool)),
             _ => None,
         }
     }
@@ -49,13 +78,16 @@ impl Details {
         let result = task.result.is_some();
         match part {
             Part::Expand => Some(Action::Expand(key)),
-            // The row opens the result when there is one, else the call that started the task.
+            // Open the same job page whether or not the bridge has already replied.
+            // The disclosure arrow still offers the full result and the launch call.
+            Part::Open if worker_job(task) => Some(Action::WorkerJob(task.job.clone())),
+            // Other server tasks open the result or their original call.
             Part::Open if result => Some(Action::McpResult(task.id.clone())),
             Part::Open => Some(Action::Jump(task.tool)),
             _ if !self.expanded.contains(&key) => None,
             Part::Full if result => Some(Action::McpResult(task.id.clone())),
             Part::Call => Some(Action::Jump(task.tool)),
-            Part::Workers if opencode(task) => Some(Action::WorkerJob(task.job.clone())),
+            Part::Workers if worker_job(task) => Some(Action::WorkerJob(task.job.clone())),
             _ => None,
         }
     }
@@ -119,24 +151,36 @@ impl Details {
             if log {
                 actions.push(("Full output", Part::Full));
             }
-            if running && !shell.is_monitor() {
+            let native = f.model.native_children.is_some();
+            if (running || native) && !shell.is_monitor() {
                 let (follow, snapshot) = self
                     .frozen
                     .get(&shell.tool)
                     .map_or_else(|| (true, f.model.shell_tails.get(&shell.tool)), |frozen| (false, Some(frozen)));
                 let lines = match snapshot {
-                    None => vec!["Reading named output…".into()],
+                    None => vec!["Reading output…".into()],
                     Some(None) => vec!["Output file unavailable.".into()],
                     Some(Some(lines)) if lines.is_empty() => vec!["No output yet.".into()],
                     Some(Some(lines)) => lines.clone(),
                 };
                 // Fixed height keeps the buttons from moving as new lines arrive.
                 out.push(8.0 * 15.0 + 8.0, Line::Tail(shell.tool, lines));
-                actions.push((if follow { "Following" } else { "Follow" }, Part::Follow));
-                actions.push(("Stop…", Part::Stop));
+                if running {
+                    if self.confirm_shell.as_ref().is_some_and(|(tool, id)| *tool == shell.tool && *id == shell.id) {
+                        // Keep the destructive action off the original Stop… target.
+                        out.push(ROW, Line::Button { label: "Cancel".into(), index, part: Part::Cancel });
+                        actions.push(("Stop shell", Part::End));
+                    } else {
+                        actions.push((if follow { "Following" } else { "Follow" }, Part::Follow));
+                        actions.push(("Stop…", Part::Stop));
+                    }
+                }
             }
             if !actions.is_empty() {
                 out.push(ROW, Line::Actions(index, actions));
+            }
+            if native && f.model.items.contains_key(&shell.tool) {
+                out.push(ROW, Line::Button { label: "Show call".into(), index, part: Part::Call });
             }
             self.reveal(out, &key, top);
         }
@@ -165,8 +209,8 @@ pub(super) fn mcp_text(task: &McpTask, running: bool) -> String {
     if let Some(ms) = task.start_ms.zip(task.end_ms).and_then(|(a, b)| b.checked_sub(a)).filter(|&ms| ms >= 0) {
         text.push_str(&format!("\nDuration · {}", mdshared_app::fmt::duration(ms as u64 / 1000)));
     }
-    if running && opencode(task) {
-        text.push_str("\nIts output streams in the Workers tab.");
+    if running && worker_job(task) {
+        text.push_str("\nChoose Output to follow this job.");
     } else if running {
         text.push_str("\nThe last step is not on disk: Claude Code keeps an MCP task's progress in memory.");
     } else if let Some(summary) = &task.summary {
@@ -191,22 +235,23 @@ pub(super) fn mcp_actions(task: &McpTask) -> Vec<(&'static str, Part)> {
     if task.result.is_some() {
         actions.push(("Full result", Part::Full));
     }
-    if opencode(task) {
+    if worker_job(task) {
         actions.push(("Output", Part::Workers));
     }
     actions.push(("Show call", Part::Call));
     actions
 }
 
-/// A job of the worker bridge (its MCP server is registered as `workers`): the Workers tab reads
+/// A job of the worker bridge (its MCP server is registered as `workers`): the Output action reads
 /// its output as it runs.
-fn opencode(task: &McpTask) -> bool {
-    task.name.starts_with("workers/") && !task.job.is_empty()
+pub(in crate::view) fn worker_job(task: &McpTask) -> bool {
+    !task.job.is_empty()
+        && (task.worker_launch || task.name.starts_with("workers/") || task.name.starts_with("cliworkers/"))
 }
 
 /// Shows an MCP task's result, as the transcript holds it, in the viewer.
-pub(super) fn open_result(pane: &mut Pane, id: &str) -> bool {
-    let Some(task) = pane.model.mcp_tasks.iter().find(|t| t.id == id) else { return false };
+pub(super) fn open_result(ui: &mut crate::view::ui::Ui, model: &Model, id: &str) -> bool {
+    let Some(task) = model.mcp_tasks.iter().find(|t| t.id == id) else { return false };
     let Some(result) = task.result.clone() else { return false };
     let status = match task.status {
         McpStatus::Failed => "failed",
@@ -217,15 +262,15 @@ pub(super) fn open_result(pane: &mut Pane, id: &str) -> bool {
     };
     let title = format!("{} · result", task.name);
     let subtitle = format!("MCP task {} · {status} · from the transcript", task.id);
-    pane.ui.open_text(title, subtitle, result);
+    ui.open_text(title, subtitle, result);
     true
 }
 
-pub(super) fn open_full(pane: &mut Pane, id: ItemId) -> bool {
-    let Some(file) = pane.model.shells.iter().find(|s| s.tool == id).and_then(|s| pane.model.shell_log(s)) else {
+pub(super) fn open_full(ui: &mut crate::view::ui::Ui, model: &mut Model, id: ItemId) -> bool {
+    let Some(file) = model.shells.iter().find(|s| s.tool == id).and_then(|s| model.shell_log(s)) else {
         return false;
     };
-    pane.ui.open_output(Destination::File(file), &mut pane.model);
+    ui.open_output(Destination::File(file), model);
     true
 }
 

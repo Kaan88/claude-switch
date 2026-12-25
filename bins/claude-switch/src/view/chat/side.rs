@@ -14,6 +14,7 @@ use super::super::model::Model;
 use super::super::scroll::{Press, Scrollbar, Visibility};
 use super::Side;
 
+pub(in crate::view) use extra::worker_job;
 pub(in crate::view) use paint::Frame;
 pub(in crate::view) use workflows::agent_header;
 
@@ -31,17 +32,21 @@ pub struct Hit {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Part {
+    Context,
+    Servers,
     Expand,
     Open,
     Edit(usize),
     Full,
     Follow,
     Stop,
+    End,
+    Cancel,
     /// The tool call a background item began with, in the conversation.
     Call,
     /// A section's head in Chat's panel: fold or unfold it.
     Fold,
-    /// A worker job's row: its output in the Workers tab.
+    /// A worker job's row: its output in Details.
     Workers,
     /// An agent of a workflow run, by a hash of its id: its transcript.
     WfAgent(u64),
@@ -86,6 +91,8 @@ impl Hit {
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
+    Context,
+    Servers,
     Task(usize, String),
     File(FileKey),
     Shell(ItemId),
@@ -130,8 +137,10 @@ enum Action {
     ShellFollow(ItemId),
     ShellFull(ItemId),
     ShellStop(ItemId),
+    ConfirmStop(ItemId, String),
+    CancelStop,
     McpResult(String),
-    /// The workers bridge's job, by its id, shown in the Workers tab.
+    /// The workers bridge's job, by its id, shown in Details.
     WorkerJob(String),
     /// Fold or unfold a section of Chat's panel.
     Fold(Side),
@@ -141,15 +150,18 @@ enum Action {
 
 #[derive(Default)]
 pub(in crate::view) struct Details {
+    pub(super) claude: bool,
+    pub(super) servers: Option<std::sync::Arc<[(String, String)]>>,
     generation: Option<u64>,
     files_revision: Option<u64>,
+    confirm_shell: Option<(ItemId, String)>,
     files: Vec<ChangedFile>,
     expanded: BTreeSet<Key>,
     /// Claude Code's own panels can be opened from here: Chat over a terminal.
     pub(in crate::view) panels: bool,
     /// The sections of Chat's panel that are folded.
     folded: BTreeSet<Side>,
-    offset: f32,
+    pub(in crate::view) offset: f32,
     max: f32,
     scrollbar: Option<Scrollbar>,
     grab: Option<f32>,
@@ -330,6 +342,8 @@ impl Details {
             return self.workflow_action(model, at, hit.part);
         }
         match (side, hit.part) {
+            (_, Part::Context) => Some(Action::Expand(Key::Context)),
+            (_, Part::Servers) => Some(Action::Expand(Key::Servers)),
             (_, Part::Fold) => Some(Action::Fold(side)),
             (Side::Tasks, Part::Expand) => Some(Action::Expand(task_key(i, &model.tasks.get(i)?.content))),
             (Side::Tasks, Part::Open) => model.tasks.get(i).and(plan_update(model)).map(Action::Jump),
@@ -371,7 +385,7 @@ pub(in crate::view) enum Activated {
     None,
     Focus,
     Stop(ItemId),
-    /// Show this bridge job in the Workers tab.
+    /// Show this bridge job in Details.
     Workers(String),
     /// Run this command of Claude Code.
     Command(&'static str),
@@ -383,55 +397,72 @@ pub(in crate::view) fn activate(pane: &mut Pane, tab: u64, side: Side, hit: Hit)
     if pane.ui.overlay_open() || (chat.enabled && (chat.side_hidden || chat.layout.side.w <= 0.0)) {
         return Activated::None;
     }
-    let Some(action) = chat.details.action(&pane.model, tab, side, hit) else { return Activated::None };
-    chat.details.message = None;
-    match action {
-        Action::Fold(side) => {
-            if !chat.details.folded.remove(&side) {
-                chat.details.folded.insert(side);
-            }
-        }
-        Action::Expand(key) => chat.details.toggle(key),
-        Action::Preview(file) => {
-            // The viewer says so when the file is gone: the disk is not asked here.
-            pane.ui.open_markdown(file, &mut pane.model);
-            return Activated::Focus;
-        }
-        Action::DefaultApp(file) => {
-            pane.model.open_file(&file, false);
-        }
-        Action::Jump(id) => {
-            if !pane.ui.jump_to_tool(&pane.model, id) {
-                chat.details.message = Some("This edit is no longer in the loaded conversation.");
-            }
-        }
-        Action::AgentTranscript(id) => pane.ui.open_agent(&id, &pane.model),
-        Action::Output(output) => {
-            pane.ui.open_output(output, &mut pane.model);
-            return Activated::Focus;
-        }
-        Action::ShellFollow(id) => {
-            if chat.details.frozen.remove(&id).is_none() {
-                chat.details.frozen.insert(id, pane.model.shell_tails.get(&id).cloned().flatten());
-            }
-        }
-        Action::ShellFull(id) => {
-            if extra::open_full(pane, id) {
-                return Activated::Focus;
-            }
-        }
-        Action::ShellStop(id) => return Activated::Stop(id),
-        Action::McpResult(id) => {
-            if extra::open_result(pane, &id) {
-                return Activated::Focus;
-            }
-        }
-        Action::WorkerJob(job) => return Activated::Workers(job),
-        Action::Command(line) => return Activated::Command(line),
-    }
-    Activated::None
+    chat.details.activate(&mut pane.ui, &mut pane.model, tab, side, hit)
 }
 
+impl Details {
+    pub(in crate::view) fn activate(
+        &mut self,
+        ui: &mut crate::view::ui::Ui,
+        model: &mut Model,
+        tab: u64,
+        side: Side,
+        hit: Hit,
+    ) -> Activated {
+        let Some(action) = self.action(model, tab, side, hit) else { return Activated::None };
+        self.message = None;
+        match action {
+            Action::Fold(side) => {
+                if !self.folded.remove(&side) {
+                    self.folded.insert(side);
+                }
+            }
+            Action::Expand(key) => self.toggle(key),
+            Action::Preview(file) => {
+                // The viewer says so when the file is gone: the disk is not asked here.
+                ui.open_markdown(file, model);
+                return Activated::Focus;
+            }
+            Action::DefaultApp(file) => {
+                model.open_file(&file, false);
+            }
+            Action::Jump(id) => {
+                if !ui.jump_to_tool(model, id) {
+                    self.message = Some("This edit is no longer in the loaded conversation.");
+                }
+            }
+            Action::AgentTranscript(id) => ui.open_agent(&id, model),
+            Action::Output(output) => {
+                ui.open_output(output, model);
+                return Activated::Focus;
+            }
+            Action::ShellFollow(id) => {
+                if self.frozen.remove(&id).is_none() {
+                    self.frozen.insert(id, model.shell_tails.get(&id).cloned().flatten());
+                }
+            }
+            Action::ShellFull(id) => {
+                if extra::open_full(ui, model, id) {
+                    return Activated::Focus;
+                }
+            }
+            Action::ConfirmStop(id, shell) => self.confirm_shell = Some((id, shell)),
+            Action::CancelStop => self.confirm_shell = None,
+            Action::ShellStop(id) => {
+                self.confirm_shell = None;
+                return Activated::Stop(id);
+            }
+            Action::McpResult(id) => {
+                if extra::open_result(ui, model, &id) {
+                    return Activated::Focus;
+                }
+            }
+            Action::WorkerJob(job) => return Activated::Workers(job),
+            Action::Command(line) => return Activated::Command(line),
+        }
+        Activated::None
+    }
+}
 /// The newest plan or native task update in the loaded conversation: where the task list was
 /// last set.
 fn plan_update(model: &Model) -> Option<ItemId> {

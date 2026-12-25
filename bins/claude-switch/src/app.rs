@@ -195,7 +195,12 @@ impl AppState {
                 self.request_window_close(cx);
             }
             Target::TabClose(id) => self.ask_close_tab(id),
-            Target::Worker(_)
+            Target::OtherJobs => self.open_other_jobs(),
+            Target::OtherJob(token) => self.choose_other_job(token),
+            Target::OtherJobsPage(next) => self.page_other_jobs(next),
+            Target::WorkerBack
+            | Target::WorkerCall
+            | Target::WorkerResult
             | Target::WorkerCancel
             | Target::WorkerCopy
             | Target::WorkerContinue
@@ -561,7 +566,9 @@ impl AppState {
             return;
         }
         if self.tabs.workers_shown() {
-            if !self.workers_key(&name)
+            if !self.tabs.worker_details && matches!(name, KeyName::PageUp | KeyName::PageDown) {
+                self.page_other_jobs(name == KeyName::PageDown);
+            } else if !self.workers_key(&name)
                 && let Some(id) = self.keymap.lookup(&name, mods)
             {
                 self.command(now, id, None);
@@ -838,6 +845,11 @@ impl AppState {
             return MouseAction::Done;
         }
         if matches!(hover, Some(Target::PaneDivider(_))) && self.press_divider(x, y) {
+            return MouseAction::Done;
+        }
+        if matches!(hover, Some(Target::OtherJobs | Target::OtherJob(_) | Target::OtherJobsPage(_))) {
+            self.capture(Button::Left, PressOwner::Content(self.tabs.active));
+            self.pressed = hover;
             return MouseAction::Done;
         }
         if self.detail_scroll_press(hover, x, y) {

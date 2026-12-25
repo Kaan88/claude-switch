@@ -51,6 +51,9 @@ impl AppState {
     /// sends ([`Self::collect_config`]). A change made meanwhile is saved right after, from what
     /// the first save wrote, with the changes made since it was sent on top.
     pub fn save_config(&mut self) {
+        // A local save merges external changes and supersedes an older consent read.
+        self.reviewer_read = None;
+        self.reviewer_seen = None;
         if self.config_damaged {
             return;
         }
@@ -78,7 +81,7 @@ impl AppState {
     /// result is, so an edit made here meanwhile stays on top. It waits while an edit made here is
     /// still to be saved (that save brings the file's settings in) or the settings page is open.
     pub(crate) fn follow_native_settings(&mut self) {
-        if self.config_damaged || self.config_job.is_some() || self.native_settings_open() {
+        if self.config_damaged || self.config_job.is_some() {
             return;
         }
         let Source::Real(roots) = &self.source else { return };
@@ -86,6 +89,27 @@ impl AppState {
         if stamp.is_none() || stamp == self.config_seen {
             return;
         }
+        if self.native_settings_open() {
+            // Follow only revocation while this page is being edited. Leave config_seen
+            // untouched so closing the page still imports the other settings.
+            if self.config.native_agent.card_reviewer.is_some() && self.reviewer_seen != stamp {
+                self.reviewer_seen = stamp;
+                let source = self.source.clone();
+                self.reviewer_read = Some(crate::save_queue::submit(self.wake_fn(), move || {
+                    let (file, damaged) = source.load_config();
+                    damaged || file.native_agent.card_reviewer.is_none()
+                }));
+                if crate::save_queue::inline() {
+                    self.collect_config();
+                }
+            }
+            return;
+        }
+        // Closing the page must not discard an in-flight revocation.
+        if self.reviewer_read.is_some() {
+            return;
+        }
+        self.reviewer_seen = None;
         // `compact` is written at once and does not go through the baseline.
         let saved = Config { compact: self.config.compact.clone(), ..self.config_baseline.clone() };
         if self.config != saved {
@@ -112,6 +136,21 @@ impl AppState {
 
     /// Applies a save of the settings that has ended. True when something changed.
     pub fn collect_config(&mut self) -> bool {
+        if let Some(ticket) = &self.reviewer_read {
+            let off = match ticket.poll() {
+                crate::save_queue::Poll::Pending => return false,
+                crate::save_queue::Poll::Done(off) => off,
+                crate::save_queue::Poll::Lost => true,
+            };
+            self.reviewer_read = None;
+            if off {
+                self.config.native_agent.card_reviewer = None;
+                self.config_baseline.native_agent.card_reviewer = None;
+                self.sync_card_reviewers();
+                self.show_reviewer_off();
+            }
+            return off;
+        }
         let Some(job) = &self.config_job else { return false };
         let done = match job.ticket.poll() {
             crate::save_queue::Poll::Pending => return false,

@@ -41,7 +41,9 @@ pub use denial::{Denial, DenialKind};
 pub(crate) mod incoming;
 mod local;
 pub use local::escape_len;
+mod memory;
 mod native_tasks;
+pub use memory::{Details, Memory};
 mod notices;
 pub use chat::{
     ChatInfo, Hunk, Patch, Phase as ChatPhase, PriorTurn, Question, QuestionOption, RenameConfirmation, ToolCard,
@@ -1183,6 +1185,10 @@ impl View {
             return;
         }
         let Some((kind, value)) = message_line_with_meta(line) else { return };
+        self.record(offset, kind, value, line.len(), changes);
+    }
+
+    fn record(&mut self, offset: u64, kind: LineKind, value: Value, line_len: usize, changes: &mut Changes) {
         if flag(&value, "isSidechain") && !self.is_agent {
             return;
         }
@@ -1286,7 +1292,7 @@ impl View {
             Some(Picture {
                 inline: None,
                 line_offset: offset,
-                line_len: line.len(),
+                line_len,
                 media_type: media.into(),
                 base64_len: data.len(),
                 generation: self.generation,

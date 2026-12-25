@@ -433,7 +433,8 @@ fn review_rows(st: &AppState) -> Vec<Row> {
         Row::header("No raw arguments, file contents or keys in the prompt."),
         Row::header("Up to 20 paid calls per tab, 10 seconds each."),
         Row::choice(CARD_REVIEWER, "Permission reviewer", &options, selected).help("Logs only. Never approves a tool."),
-        Row::header("2,048 output tokens including thinking."),
+        Row::header("Requests 2,048 tokens including thinking."),
+        Row::header("Gateways may not limit thinking."),
         Row::header("No output cap for ChatGPT sign-ins."),
         Row::header("Timeout costs are estimates when priced."),
     ];
@@ -2745,10 +2746,18 @@ mod tests {
         let mut other = AppState::new(st.source.clone(), None, Default::default());
         apply(&mut other, CARD_REVIEWER, Some(Value::Choice(0)));
         other.drain_config();
+        // The open page shows it too.
+        st.dialog = Some(super::super::settings_page(&mut st, Some(PERMISSIONS)));
+        let shown = |st: &AppState| match &st.dialog {
+            Some(Dialog::Settings(page)) => page.form.value(CARD_REVIEWER),
+            _ => None,
+        };
+        assert_eq!(shown(&st), Some(Value::Choice(1)));
         st.follow_native_settings();
         st.drain_config();
         assert!(st.config.native_agent.card_reviewer.is_none());
         assert!(rules.read().unwrap().card_reviewer.is_none());
+        assert_eq!(shown(&st), Some(Value::Choice(0)));
     }
 
     #[test]

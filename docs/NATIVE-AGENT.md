@@ -257,9 +257,14 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   the permissions of files you own outside the project. Landlock still blocks writes to their
   contents.
 - Git keeps its configured SSH command. Native Bash adds BatchMode to recognized OpenSSH commands inherited through GIT_SSH_COMMAND.
+- **Conversation.** Switch feeds the masked conversation in memory to the same transcript
+  reader used for Claude chats. The current turn adds live steps over the saved rows.
+  Running commands show elapsed time, even when no text arrives.
 - **Panels.** Agents combines subagents and worker jobs, and Shells has the background commands.
   Both put active entries first and sort by recency. New entries above the visible cards
-  keep the reader's place.
+  keep the reader’s place. Choose **Other jobs** to see scanned jobs without a row in the chat,
+  pending jobs first. With no chat open, choose **Agents › Other jobs** from the main menu.
+  Open a job by folder and ID to inspect its output or request cancellation.
 - **Links and running work.** Paths in answers, sent messages and tool rows are links by the rules
   of Claude Code chats (`docs/DESIGN.md`), relative ones from the tab's folder. A thread of the
   conversation's own checks the disk (`view/model/memory_files.rs`). A file outside the folder opens
@@ -267,7 +272,7 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   Code chats, a click never waits for the disk: the file opens once its drive answered, unless you
   clicked another one meanwhile, and Switch says so when no answer comes within 10 seconds. A Task
   row opens its subagent. The working line's count of running subagents and workers opens a list
-  of them: a subagent opens in the tab, a worker's job in the Workers tab. The line stays for a
+  of them. Either opens inside the chat. The line stays for a
   worker that outlives the answer. What ends while the list is open stays in it, dimmed. Escape,
   a click elsewhere or leaving the window closes the list.
 - **CLI sign-in:** Commands run without provider key variables. If a CLI uses one of those variables
@@ -551,6 +556,33 @@ what was measured and what was rejected is in [NATIVE-WORKFLOWS.md](NATIVE-WORKF
   user's Claude folder, runs by name with arguments.
 - A model or effort change and an automatic summary wait for a running workflow. Undoing the turn
   that started one ends it and removes it; Redo brings it back, stopped.
+
+## Plan mode
+
+Choose **Plan** from the mode menu in an idle native tab. Finish background work and
+pause any goal first. Ask the agent to inspect the project and propose a plan. It can
+read files under your normal read permissions, search the folder, look up conversation
+history and edit the plan. Saved grants do not enable commands, file changes, web
+requests, MCP, subagents or workflows in this mode.
+
+The plan appears beside the conversation. Edit the text and choose **Save plan**.
+Both editors use the same revision. If the agent changed the text while you were
+typing, **View latest and keep draft** lets you compare before restoring your draft.
+Save before closing the tab. Switch keeps the saved document with the chat through
+Undo, compaction, model changes and restart. It can hold up to 64 KiB.
+A fork takes the last saved plan before the selected prompt. A native handover
+in Plan keeps the saved plan. Save or discard pending edits before handing over.
+Clear warns you if it would discard a plan draft.
+
+Press **F7** to focus the plan and **Ctrl+S** to save. Use **Tab** or **Shift+Tab**
+to move between controls and **Enter** or **Space** to choose a button. Accepting
+requires a separate choice of how to start. **Esc** returns to the composer.
+
+**Request changes** sends your reason back and keeps the chat in Plan. **Accept plan**
+asks which permissions to use. **Start · Ask** or **Start · Edits** sends the saved
+revision for execution. If a folder already allows all tools, the Start buttons
+say so. Changing mode by hand starts no work. See [Plan mode](NATIVE-PLAN.md)
+for record compatibility.
 
 ## Goals
 
@@ -1000,6 +1032,8 @@ A provider caches a request from its start, so the start stays the same: the sys
 tools are put together once per session and come out the same in every tab of a folder, and the
 conversation is only added to. The date and the git branch change, so they are not in the system
 prompt. They follow your message in a note that only the model reads, again only when they changed.
+Changing the subagent limit, switching Plan on or off and revising the document
+leave the tool definitions unchanged. The model receives plan updates after the prompt.
 A compaction, an undo, another model, changed instruction files, skills, agents or MCP servers start
 a new cache. Whether something is cached, from what size and for how long is the provider's decision.
 
@@ -1089,7 +1123,7 @@ applied. It cannot answer a card, change a rule, or launch a tool. The setting s
 Choose a **Permission reviewer** in Settings › Native tabs › Permissions to opt in on that named
 endpoint. Each new permission card, including a subagent’s, can use one paid call.
 The tab can start at most 20 reviews, with a 10-second request timeout and a 2,048-token
-answer limit including thinking. ChatGPT sign-ins send no output limit. Timeout costs use estimated tokens when prices are available. Stop, a changed endpoint, missing credentials or the model-call limit
+requested answer limit including thinking. Gateways may not limit thinking. ChatGPT sign-ins send no output limit. Timeout costs use estimated tokens when prices are available. Stop, a changed endpoint, missing credentials or the model-call limit
 can prevent a review. A review leaves a call available for the conversation.
 
 The reviewer receives a fixed category and flags describing the tool, including whether

@@ -200,10 +200,15 @@ pub enum Target {
     Dialog(u32),
     /// A tab of the strip, by its id ([`crate::tabs::SESSIONS`] for the list), and its close button.
     Tab(u64),
-    /// A job in the Workers tab's list, by its place, and the selected job's Cancel, Copy output
+    /// Back to the chat and the selected job’s Cancel, Copy output
     /// and the texts for going on after it: in its session, in a fresh one, a full review and a
     /// check of the fixes.
-    Worker(usize),
+    WorkerBack,
+    OtherJobs,
+    OtherJob(u64),
+    OtherJobsPage(bool),
+    WorkerCall,
+    WorkerResult,
     WorkerCancel,
     WorkerCopy,
     WorkerContinue,
@@ -307,6 +312,8 @@ pub struct AppState {
     pub(crate) config_job: Option<recovery::ConfigJob>,
     /// The settings file as `follow_native_settings` last read it.
     config_seen: Option<crate::auto_handover::Stamp>,
+    reviewer_seen: Option<crate::auto_handover::Stamp>,
+    reviewer_read: Option<crate::save_queue::Ticket<bool>>,
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
     pub(crate) desktop_approval: Option<crate::actions::DesktopApproval>,
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App, bool)>,
@@ -417,12 +424,12 @@ pub struct AppState {
     /// (`claude_switch_core::pastes`), shared with every conversation view; `sent-pastes.json`.
     pub sent_pastes: std::sync::Arc<std::sync::Mutex<claude_switch_core::pastes::Records>>,
     sent_pastes_writer: Option<std::sync::mpsc::SyncSender<()>>,
-    /// When the shown details conversation and the Workers tab are read again.
+    /// When the shown details conversation and the worker view are read again.
     pub feed_poll: Option<Instant>,
     /// The tab the last frame showed, for the chats' "Unread since" line (`note_shown_tab`).
     pub(crate) unread_tab: Option<u64>,
-    /// The workers bridge's jobs (the Workers tab).
-    pub workers: crate::workers_tab::WorkersTab,
+    /// The workers bridge's jobs and selected details.
+    pub workers: crate::worker_details::WorkerDetails,
     /// Direct per-job reader (`bridge::Watch`) for verified worker launches of active Claude goals.
     pub(crate) goal_jobs: crate::view::chat::goal::GoalJobWatch,
     /// A test call to OpenCode or claude-workers before Switch relies on it (`helpers_offer`).
@@ -603,6 +610,8 @@ impl AppState {
             config_damaged,
             config_job: None,
             config_seen: None,
+            reviewer_seen: None,
+            reviewer_read: None,
             desktop_job: None,
             desktop_approval: None,
             desktop_folder_open: None,

@@ -223,7 +223,7 @@ fn tab_activity_repaint_matches_the_full_draw_below_the_title_bar() {
 #[test]
 fn tab_activity_mapping() {
     let mut tabs = samples();
-    assert_eq!(Icon::of(WORKERS, None), Icon::Terminal);
+
     assert_eq!(Icon::of(SESSIONS, None), Icon::Sessions);
     let tab = &mut tabs.list[0];
     assert_eq!(Icon::of(tab.id, Some(tab)), Icon::Native);
@@ -707,7 +707,6 @@ fn full_strip_keeps_tabs_and_activity_clear_of_mode_buttons() {
     tabs.list[2].pane = st.tabs.list[0].pane.take();
     st.tabs = tabs;
     let claude = st.tabs.list[2].id;
-    st.tabs.set_workers_tab(true);
     // Mix the tab kinds on one full strip. Leave the rightmost tab busy and marked.
     for i in 0..23 {
         st.tabs.open(
@@ -732,7 +731,6 @@ fn full_strip_keeps_tabs_and_activity_clear_of_mode_buttons() {
         ("shell", st.tabs.list[7].id, 0),
         ("codex", st.tabs.list[6].id, 0),
         ("sessions", SESSIONS, 0),
-        ("workers", WORKERS, 0),
     ] {
         assert!(st.tabs.activate(id));
         st.tabs.get_mut(claude).unwrap().pane.as_mut().unwrap().chat.enabled = kind == "chat";
@@ -755,7 +753,7 @@ fn full_strip_keeps_tabs_and_activity_clear_of_mode_buttons() {
             assert_eq!(controls.len(), buttons, "{kind} at {w}");
             let limit = controls.iter().map(|(r, _)| r.x).fold(w, f32::min);
             let tabs = st.hits.iter().filter(|(_, t)| matches!(t, Target::Tab(_)));
-            assert_eq!(tabs.clone().count(), st.tabs.list.len() + 2);
+            assert_eq!(tabs.clone().count(), st.tabs.list.len() + 1);
             for (r, t) in tabs {
                 if r.w <= 0. || r.right() > limit {
                     overlaps.push(format!("{kind} at {w}: {t:?} ends at {}, controls start at {limit}", r.right()));

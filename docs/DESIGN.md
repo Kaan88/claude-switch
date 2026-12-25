@@ -522,7 +522,13 @@ which account they use; it is written to `%USERPROFILE%\.config\claude-workers\w
 top-level keys `claudeAccounts` (the CLI folders) and `claudeWorkersUse` (`"same"`, `"other"`, or one of
 the folders). The bridge reads them.
 
-### The Workers tab
+### Worker details in a chat
+
+Open Agents in a Claude or native chat and select a worker. The chat stays selected while the
+output and job facts are open. Back or Escape returns to the conversation. On a wide window
+the facts and usage sit beside the output. Narrow windows stack them. A hidden native chat
+continues checking running jobs so a finished job stops blocking restart. While a read is in
+flight, a new status uses the last completed snapshot.
 
 The bridge's server instances share a state folder, `%TEMP%\claude-workers` (Node's `os.tmpdir()`:
 `TEMP`, then `TMP`), unless the MCP entry that starts one sets `WORKERS_STATE_DIR` in its
@@ -542,19 +548,15 @@ folder on a local drive (`bridge::folders::local_dir`: `C:\…`, never `\\host\s
 configs are looked at at most once a second, read again only when a file's size or time changed
 (read and parsed outside the shared lock; JSONC only for OpenCode's), and only read; a config that
 exists but does not parse keeps its last folders. Cancel acts only in a folder that passed these
-rules and is still named. While one of the folders exists a fixed **Workers** tab sits beside Sessions (the
-strip then shows even without a terminal tab); it is checked at start and with the five-second
-running-session poll (the configs and the folders are looked at off the window's thread), and the tab goes
-(Sessions shows) when no folder is left. `crates/core`'s `bridge` module reads them; the window
-never writes, renames or deletes a file there. The jobs of all folders are listed together, each
-known by its folder and id (the same id in two folders is two jobs), and Cancel reads and ends the
-job of the folder it was listed from.
+rules and is still named. Native project servers approved in the active session can supply local state
+folders too. The link to a job never grants access to a folder. Switch checks the folder again
+before Cancel and uses the bridge's process and owner checks. A job is identified by folder
+and id. A link with only an id cannot select between two matching jobs.
 
 - **The jobs.** Each job is `<id>.json` (`job_<base36>_<n>[-label]`, the bridge's own name check),
   which the bridge replaces whole, and `<id>.jsonl`, the worker's raw events, which only grow. A
   state file is read whole up to 1 MiB and parsed again only when its size or modification time
-  changed (`bridge::Scanner`); its fields are listed in the module. The list shows queued and
-  running jobs first, then the 150 most recently ended, each newest first: the label (else the id),
+  changed (`bridge::Scanner`); its fields are listed in the module. The details show the label (else the id),
   worker, model and effort (the state file's `effort` when present — shown as `<effort> (default)`
   when the bridge also writes `effortDefault: true` for a runner default, otherwise as is — else
   the worker's `effort` in `workers.json`, else the runner's known default such as `high (default)`
@@ -616,7 +618,7 @@ job of the folder it was listed from.
   The output follows its end until scrolled back; the details around it scroll when the window is
   too short for both.
 - **Usage** reads the selected job's log from byte zero independently of the output pane. A background
-  reader works in 1 MiB steps, then reads related jobs, including those below the list's 150-job cutoff.
+  reader works in 1 MiB steps, then reads related jobs, including older jobs.
   Jobs are identified by state folder and ID. Switch keeps up to 2,000 recent job records in
   `worker-usage.json` under its own settings folder. This lets it retain counts after the bridge clears old
   logs. A changed stream identity, length or modification time invalidates a finished count. The ledger
@@ -678,8 +680,6 @@ job of the folder it was listed from.
   characters, the others 200). A queued job has no process: only the bridge
   (`cancel`) can take it out of its queue, and the tab says so. With its owner there, the
   bridge sees the worker end and marks the job; with the owner gone the file keeps saying running.
-  The demo (`--demo --demo-jobs`) shows made-up jobs from a temporary folder of its own and ends
-  nothing.
 
 ## Terminal tabs
 
@@ -5193,8 +5193,7 @@ agent. It never talks to OpenCode's server.
 For longer handovers, the preview names the file-based behavior. Open saves the exact preview
 under the app's data folder, including edits, before constructing a first prompt that names the
 absolute path and asks Claude to read it in full. It does not send the oversized text in a
-command-line argument. `--demo --demo-workers` and `--demo --demo-compact-long` show these
-behaviors with synthetic data and start no child programs.
+command-line argument. `--demo --demo-compact-long` shows a long handover with synthetic data and starts no child programs.
 
 ## Chat over the terminal
 

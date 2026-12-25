@@ -324,7 +324,9 @@ fn the_model_reads_a_file_and_answers() {
             "BashOutput",
             "KillShell",
             "SessionHistory",
-            "SendMessage"
+            "SendMessage",
+            "PlanRead",
+            "PlanEdit"
         ]
     );
     let second = reqs[1].json()["messages"].to_string();

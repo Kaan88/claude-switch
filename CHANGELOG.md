@@ -7,6 +7,9 @@
 - Idle native tabs skip the history check when no background news is waiting.
 
 - Native Undo and Redo leave a redirected folder alone even when two names look identical. Writes to a link whose target name cannot be saved now stop safely.
+- Open worker output and usage from **Agents** inside the chat. The separate Workers tab is gone. Finished jobs in hidden native chats stop blocking restart, and workers from approved project bridges can use their own state folders.
+- Running commands show elapsed time in both kinds of chat. Native Details includes session files, outputs and shell controls.
+
 - Native chats now show full message rows, linked file names and approval previews. Use **Rewind** on a prompt or **Branch** on a prompt or saved answer. In either kind of chat, hover over the marks on the right to preview messages.
 
 - Settings opens on General and lets you search across pages. Claude and native tabs have separate groups.
@@ -23,6 +26,10 @@
 - Crowded tabs stay clear of the view buttons. Very narrow tabs show a status dot.
 - Signing out hides ChatGPT models until you sign back in. Settings reports a failed endpoint removal.
 - A native chat can update its automatic title when the subject changes. Choosing a different model reads long conversations in the background.
+- Choose Plan in a native chat to inspect the project without running commands or
+  changing its files. Edit the plan together, request changes or approve the saved
+  version and start it in Ask or Edits.
+
 - Native chats remember their subagent limit. Set the default in Settings, stop or message
   one Task, and send a queued message while a command or Task continues in the background.
   Use `/tell` to message another open tab and `!` to run a command with the usual permissions.

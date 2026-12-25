@@ -114,8 +114,8 @@ mod welcome;
 mod windowlook;
 mod winfile;
 mod worker_calls;
+mod worker_details;
 mod workers_page;
-mod workers_tab;
 
 use claude_switch_core::Roots;
 use mdshared_ui::host::{self, Config};
@@ -176,8 +176,6 @@ fn main() {
         demo_compact_long,
         demo_search,
         demo_offscreen,
-        demo_workers,
-        demo_jobs,
         shell,
         typed,
         demo_stream,
@@ -268,14 +266,8 @@ fn main() {
     state.compact.startup_ack = handoff_ack;
     state.compact.demo = demo_compact.filter(|_| demo);
     state.compact.demo_long = demo && demo_compact_long;
-    if demo && demo_workers {
-        state.dialog = Some(dialogs::settings(&mut state, Some(workers_page::WORKERS)));
-    }
     if !demo {
         compact_runner::cleanup_on_start();
-    }
-    if demo && demo_jobs {
-        state.start_demo_workers();
     }
     state.debug_shell = shell;
     state.debug_stream = demo_stream.filter(|_| demo);

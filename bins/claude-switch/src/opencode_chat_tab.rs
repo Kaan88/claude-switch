@@ -58,14 +58,19 @@ pub enum HostAction {
     Cut(String),
     /// Open an external `http://` or `https://` link.
     OpenLink(String),
-    /// Show a worker job (by id, in this bridge state folder when known) in the Workers tab.
+    /// Show a worker job (by id, in this bridge state folder when known) in the worker view.
     ShowWorkerJob(String, Option<PathBuf>),
+    OtherJobs,
     DiffComment(crate::opencode_chat::panels::DiffComment),
     Fork {
         prompt: String,
         draft: DraftText,
     },
     OpenModeMenu([i32; 4]),
+    AcceptPlan {
+        revision: u64,
+        mode: crate::native_chat_tab::NativeMode,
+    },
     PickMode(crate::view::opencode::NativeMode),
     Handover,
     Clear {
@@ -119,6 +124,13 @@ pub struct Drained {
 /// Method shapes mirror how `view::Pane` receives draw, keys, clipboard, pointer, wheel, focus,
 /// lost press, and timer deadlines so `view::opencode::OpenCodePane` drops in without host rewrites.
 pub trait ChatPane {
+    /// An unsaved edit or feedback draft would be lost on a fresh session.
+    fn has_plan_draft(&self) -> bool {
+        false
+    }
+    #[cfg(test)]
+    fn stage_plan_draft(&mut self) {}
+
     #[cfg(test)]
     fn pick_native_model(&mut self, _model: crate::opencode_chat::types::ModelRef) {
         unreachable!()
@@ -274,7 +286,21 @@ pub trait ChatPane {
     /// Runs time-based work (caret blink, drag edge-scroll, scrollbar paging) when `deadline` fires.
     fn tick(&mut self, now: Instant) -> InputOutcome;
 
+    /// The worker rows currently reachable from Agents.
+    fn agent_workers(&self) -> &[crate::opencode_chat::panels::WorkerRun] {
+        &[]
+    }
+
+    /// Return to the call that launched a job from this chat, if it is still loaded.
+    fn show_worker_call(&mut self, _job: &str) -> bool {
+        false
+    }
+
     /// Next instant the host should wake this pane.
+    fn worker_deadline(&self) -> Option<Instant> {
+        None
+    }
+    fn tick_workers(&mut self, _now: Instant) {}
     fn deadline(&self) -> Option<Instant>;
 
     /// Drains updates from the background worker; called for both shown and hidden tabs.
@@ -695,10 +721,18 @@ impl AppState {
     }
 
     pub fn opencode_chat_deadline(&self) -> Option<Instant> {
-        if !self.terminal_shown() {
-            return None;
-        }
-        self.tabs.shown()?.opencode_chat.as_ref()?.deadline()
+        self.tabs
+            .list
+            .iter()
+            .filter_map(|tab| {
+                let pane = tab.opencode_chat.as_ref()?;
+                if self.terminal_shown() && self.tabs.active == Some(tab.id) {
+                    pane.deadline()
+                } else {
+                    pane.worker_deadline()
+                }
+            })
+            .min()
     }
 
     pub fn opencode_chat_cursor(&self, x: f32, y: f32) -> Option<Cursor> {
@@ -714,6 +748,16 @@ impl AppState {
     }
 
     pub(crate) fn opencode_chat_tick_at(&mut self, now: Instant) -> bool {
+        // Only the worker watch runs while hidden. Interaction timers stay asleep.
+        let visible = self.terminal_shown().then_some(self.tabs.active).flatten();
+        for tab in &mut self.tabs.list {
+            if visible != Some(tab.id)
+                && let Some(pane) = tab.opencode_chat.as_mut()
+                && pane.worker_deadline().is_some_and(|at| at <= now)
+            {
+                pane.tick_workers(now);
+            }
+        }
         if !self.terminal_shown() {
             return false;
         }
@@ -763,7 +807,7 @@ impl AppState {
     }
 
     pub(crate) fn drain_opencode_chat_updates(&mut self, now: Instant) -> (bool, bool) {
-        let active = self.tabs.active;
+        let active = self.tabs.shown().map(|t| t.id);
         let mut shown_changed = false;
         let mut strip_changed = false;
         let mut save = false;
@@ -882,6 +926,7 @@ impl AppState {
                 HostAction::OpenModeMenu([x, y, w, h]) => {
                     self.open_native_mode_menu(tab_id, Rect::new(x as f32, y as f32, w as f32, h as f32));
                 }
+                HostAction::AcceptPlan { revision, mode } => self.accept_native_plan(tab_id, revision, mode),
                 HostAction::PickMode(mode) => self.set_native_mode(tab_id, mode),
                 HostAction::Handover => self.ask_tab_compact(tab_id, None),
                 HostAction::Clear { from_editor } => self.ask_native_clear(tab_id, from_editor),
@@ -923,17 +968,13 @@ impl AppState {
                         self.toast(format!("Could not open link: {e}"), now);
                     }
                 }
-                HostAction::ShowWorkerJob(job, dir) => {
-                    self.workers.select_asked(&job, dir.as_deref());
-                    self.show_tab(crate::tabs::WORKERS);
-                    if !self.tabs.workers_shown() {
-                        let off = if self.config.helpers.workers_on() {
-                            "The Workers tab shows once one of the workers bridge's job folders exists; none was found yet."
-                        } else {
-                            "The Workers tab is off: turn on \"Use claude-workers\" in Settings › Workers to see this job's output there."
-                        };
-                        self.toast(off.into(), now);
+                HostAction::OtherJobs => {
+                    if self.tabs.active == Some(tab_id) {
+                        self.open_other_jobs();
                     }
+                }
+                HostAction::ShowWorkerJob(job, dir) => {
+                    self.open_worker_details(tab_id, &job, dir.as_deref());
                 }
             }
         }

@@ -102,10 +102,9 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
     multi-line command, and "Allow for this session" that did not say what it covers.
 - **The interface audit against Claude tabs** (owner, 2026-12-21: "also do audit items properly"): 78 findings. 17 are merged
   (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
-  - Share the transcript decoder and Details pages. Move worker facts into the chat.
-  - Panels to check include files of the whole session (16); shells one can look into (17); cost and reasoning (29); goal and limit
-    details (39, 40); from a task to its place (58); tasks after an undo (59); the first panel shown (60); a shell sent to the
-    background (62); background MCP calls (63); recovery of a failed MCP server (64); outputs (65).
+  - Remaining panel checks include cost and reasoning (29), goal and limit details (39, 40),
+    tasks after an undo (59), the first panel shown (60), background MCP calls (63) and
+    recovery of a failed MCP server (64).
   - Larger parts, 7 not started: shell commands from the box (52); Send now (57); a message to a running subagent (61); topics and
     suggested names (72); related sessions (73); plan mode (76); a compaction point per tab (77).
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
@@ -119,7 +118,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
     agent picks it only when the user or an agent file asks for it.
   - The subagent's card shows that it ran fast, also after a restart and a resume.
   - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
-- **Plan mode with a plan both sides can edit** (owner, 2026-12-22), not started.
 - Measure one real task in a single chat, with subagents and as a workflow. Low usage is a requirement.
 - **Remote mode: native tabs from the phone. PUT OFF by the owner** (2026-12-24: "it's pretty useless right now ... defer this
   feature"). Start nothing here until he asks. R1, read only, is in main (#201), off by default. #213 with six more fixes stays an
@@ -167,6 +165,11 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 - Native wake probes skip history verification without news. Covered with a real saved session and a verification counter. No Windows window trial.
 
 - Native Undo now distinguishes non-Unicode link destinations and refuses unrecordable names before writing. Tested on Unix. Windows window testing remains open.
+- Native transcript decoding, command clocks, session files and outputs, task navigation and
+  shell controls. Worker output, usage and findings open from Agents in the chat. Hidden jobs
+  refresh and approved native bridges can supply local state folders. Live Windows process
+  cancellation and an interactive Windows window remain unchecked.
+
 - Native chats share full message rows, file and Task links, Rewind and Branch actions and jump
   previews with Claude chats. Approval cards keep native scopes and show changes or arguments.
   Copy waits for the clipboard. An interactive Windows check is still open.
@@ -187,6 +190,10 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
   endpoint removal conflicts, updates automatic titles locally and reads history for model changes
   on a worker. The original report of a returning endpoint was not reproduced exactly. No live
   ChatGPT account, Windows window or release was used.
+
+- Native Plan mode shares a revisioned document. The user can edit it, request changes
+  or start the accepted plan in Ask or Edits. Tested with scripted model calls and
+  session journals. No live model or interactive Windows window check.
 
 - Native subagent limits survive reopen. Full tabs refuse new Tasks while workflows wait.
   Stop or message one Task, move a foreground wait into the background, send a confirmed
@@ -377,7 +384,7 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 
 - **Worker jobs in the OpenCode chat and every bridge state folder in Workers** (owner, 2026-12-18;
   `bridge::folders`, `bridge_folders.rs`, `opencode_chat/session/worker_runs.rs`, `view/opencode/workers.rs`,
-  `effort_label.rs`). The Workers tab reads the default folder and each `WORKERS_STATE_DIR` that OpenCode's config,
+  `effort_label.rs`). Agents › Other jobs reads the default folder and each `WORKERS_STATE_DIR` that OpenCode's config,
   the accounts' `.claude.json` and open folders' `.mcp.json` set, merged by folder and id, Cancel in the job's own
   folder. The OpenCode chat takes job ids from `cliworkers.run` answers (in a script or direct), shows each job in the
   Agents tab with the bridge's state, worker, label and effort, counts running ones in the working line and opens one

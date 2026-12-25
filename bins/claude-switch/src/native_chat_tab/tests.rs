@@ -4416,6 +4416,41 @@ fn settings_search_and_mcp_changes_apply_to_open_native_tab_on_next_request() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn search_key_read_error_retries_on_the_next_tab_but_absence_is_cached() {
+    use claude_switch_core::config::{SearchKind, SearchProvider};
+    let model = FakeModel::start(vec![]);
+    let scratch = crate::testing::Scratch::created("cs-search-retry");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = claude_switch_core::config::search_secret("Brave");
+    let store = roots.config_file().with_file_name("native-agent-keys.json");
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.source = Source::Real(roots.clone());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    st.config.native_agent.search.push(SearchProvider {
+        name: "Brave".into(),
+        kind: SearchKind::Brave,
+        ..Default::default()
+    });
+    assert!(matches!(load_search_keys(&st.source, &st.config.native_agent).get(&name), Some(None)));
+    // A directory in place of the private file makes the read fail even as root.
+    std::fs::create_dir(&store).unwrap();
+    st.open_native_agent_tab(&dir, None, None).unwrap();
+    wait(&mut st, "failed read completes without immediately retrying", |st| st.search_key_job.is_none());
+    assert!(!st.search_key_cache.as_ref().unwrap().contains_key(&name), "a read error is not an absent key");
+    std::fs::remove_dir(store).unwrap();
+    claude_switch_core::secret::save_at(&roots, &name, None, "retried-key").unwrap();
+    let next = st.open_native_agent_tab(&dir, None, None).unwrap();
+    wait(&mut st, "next tab reads the restored store", |st| {
+        st.search_key_job.is_none() && st.native_lives[&next].meter.idle.load(Ordering::Relaxed)
+    });
+    assert!(matches!(st.search_key_cache.as_ref().unwrap().get(&name), Some(Some(_))));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn saved_brave_key_reaches_a_new_direct_tab_after_restart() {
     use claude_switch_core::config::{SearchKind, SearchProvider};
     let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
@@ -6305,3 +6340,173 @@ fn a_native_summary_never_goes_to_an_account_with_only_paid_extra_usage_left() {
 }
 
 mod idle;
+
+#[test]
+fn native_plan_menu_cannot_hide_an_unsaved_edit() {
+    let (mut st, id, _model) = unsaved_plan_tab("plan-unsaved-mode");
+    st.tab_menu_chosen(Instant::now(), id, NATIVE_ASK);
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().mode, NativeMode::Plan);
+    assert!(st.toasts.find(|t| t.contains("unsaved plan")).is_some());
+    assert!(st.has_native_plan_draft(id));
+}
+
+#[test]
+fn native_plan_menu_saves_the_mode_and_only_the_reviewed_plan_can_start_in_ask() {
+    let reply = || fake::anthropic_turn(&["Understood."], &[], Tokens::default());
+    let model = FakeModel::start(vec![reply(), reply(), reply()]);
+    let (mut st, id, _) = tab_with_history("plan-review", &model);
+    let session = live_session(&st, id);
+    let saved_mode = |st: &AppState| {
+        let saved = crate::resume_tabs::saved_text(&st.tabs);
+        let rows = crate::resume_tabs::native_rows(&saved);
+        let native = &rows[0].2;
+        assert_eq!(st.marks.native_mode(&native.session).unwrap()["mode"], native.mode.name());
+        native.mode
+    };
+    let turns =
+        || model.model_requests().iter().map(|r| r.json()).filter(|r| r.get("tools").is_some()).collect::<Vec<_>>();
+    st.tab_menu_chosen(Instant::now(), id, NATIVE_PLAN);
+    assert!(st.native_tab_menu_items(id).iter().any(|item| item.id == NATIVE_PLAN && item.checked));
+    assert_eq!(saved_mode(&st), NativeMode::Plan);
+    let initial = session.current_plan().unwrap();
+    let first = session.edit_plan(initial.revision, "Replace the parser.".into()).unwrap();
+    wait(&mut st, "first plan saved", |_| session.review_plan(first.revision).is_some());
+    let latest = session.edit_plan(first.revision, "Add a parser regression test.".into()).unwrap();
+    wait(&mut st, "edited plan saved", |_| session.review_plan(latest.revision).is_some());
+
+    st.accept_native_plan(id, first.revision, NativeMode::Ask);
+    assert_eq!(saved_mode(&st), NativeMode::Plan);
+    assert!(session.review_plan(latest.revision).is_some());
+    assert!(model.model_requests().is_empty());
+
+    let reason = "Explain how to reproduce the bug.";
+    session.reject_plan(latest.revision, reason).unwrap();
+    wait(&mut st, "feedback answered", |_| turns().len() == 1 && session.review_plan(latest.revision).is_some());
+    assert_eq!(saved_mode(&st), NativeMode::Plan);
+    let feedback = &turns()[0];
+    assert!(feedback["messages"].to_string().contains(reason));
+    assert!(feedback["tools"].to_string().contains("PlanEdit"));
+
+    st.accept_native_plan(id, latest.revision, NativeMode::Ask);
+    wait(&mut st, "accepted plan sent", |_| turns().len() == 2 && !session.is_running());
+    assert_eq!(saved_mode(&st), NativeMode::Ask);
+    assert!(session.current_plan().is_none());
+    let execution = &turns()[1];
+    let messages = execution["messages"].to_string();
+    assert!(messages.contains(&latest.text) && !messages.contains(&first.text));
+    assert_eq!(feedback["tools"], execution["tools"]);
+}
+
+fn unsaved_plan_tab(name: &str) -> (AppState, u64, FakeModel) {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer"], &[], Tokens::default())]);
+    let (mut st, id, _) = tab_with_history(name, &model);
+    seed_turn(&mut st, id, "Plan this");
+    st.set_native_mode(id, NativeMode::Plan);
+    let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
+    pane.stage_plan_draft();
+    assert!(pane.has_plan_draft());
+    (st, id, model)
+}
+
+#[test]
+fn unsaved_plan_refuses_handover_before_writing() {
+    let (mut st, id, model) = unsaved_plan_tab("plan-unsaved-start");
+    st.start_native_handover(id);
+    assert!(st.toasts.find(|t| t.contains("unsaved plan")).is_some());
+    assert!(!st.native_lives[&id].writing());
+    assert_eq!(model.model_requests().len(), 1);
+}
+
+#[test]
+fn unsaved_plan_is_named_when_clearing() {
+    let (mut st, id, _model) = unsaved_plan_tab("plan-unsaved-clear");
+    st.ask_native_clear(id, false);
+    assert!(matches!(&st.dialog,Some(crate::dialogs::Dialog::Confirm{text,..}) if text.contains("unsaved plan draft")));
+}
+
+#[test]
+fn native_plan_handover_reads_the_saved_revision_on_the_first_turn() {
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Answer"], &[], Tokens::default()),
+        fake::anthropic_turn(&[r#"{"goal":"continue planning"}"#], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[fake::Call("read", "PlanRead", serde_json::json!({}))], Tokens::default()),
+        fake::anthropic_turn(&["Read"], &[], Tokens::default()),
+    ]);
+    let (mut st, id, _) = tab_with_history("plan-handover", &model);
+    seed_turn(&mut st, id, "Plan this");
+    st.set_native_mode(id, NativeMode::Plan);
+    let old = live_session(&st, id);
+    let saved = old.edit_plan(0, "keep this exact document".into()).unwrap();
+    wait(&mut st, "plan persisted", |_| old.review_plan(saved.revision).is_some());
+    st.start_native_handover(id);
+    wait(&mut st, "plan read after handover", |_| model.model_requests().len() >= 4);
+    assert!(model.model_requests()[3].json()["messages"].to_string().contains("keep this exact document"));
+    assert_eq!(live_session(&st, id).current_plan().unwrap().text, saved.text);
+}
+
+#[test]
+fn unsaved_plan_typed_while_writing_stays_in_the_original_tab() {
+    let (release, gate) = std::sync::mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["Answer"], &[], Tokens::default()),
+        fake::Reply::Gate(
+            gate,
+            Box::new(fake::anthropic_turn(&[r#"{"goal":"continue planning"}"#], &[], Tokens::default())),
+        ),
+    ]);
+    let (mut st, id, _) = tab_with_history("plan-late", &model);
+    seed_turn(&mut st, id, "Plan this");
+    st.set_native_mode(id, NativeMode::Plan);
+    let source = live_session(&st, id);
+    st.start_native_handover(id);
+    wait(&mut st, "summary started", |_| model.model_requests().len() == 2);
+    st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().stage_plan_draft();
+    release.send(()).unwrap();
+    wait(&mut st, "handover stopped", |s| !s.native_lives[&id].writing());
+    assert!(Arc::ptr_eq(&live_session(&st, id), &source));
+    assert!(st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().has_plan_draft());
+    assert!(st.toasts.find(|t| t.contains("unsaved plan")).is_some());
+    assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn native_plan_handover_preview_carries_open_and_closed_documents() {
+    for closed in [false, true] {
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(&["Answer"], &[], Tokens::default()),
+            fake::anthropic_turn(&["Continue"], &[], Tokens::default()),
+        ]);
+        let (mut st, id, _) =
+            tab_with_history(if closed { "plan-preview-closed" } else { "plan-preview-open" }, &model);
+        seed_turn(&mut st, id, "Plan this");
+        st.set_native_mode(id, NativeMode::Plan);
+        let old = live_session(&st, id);
+        let name = st.tabs.get(id).unwrap().native.as_ref().unwrap().session.clone();
+        let doc = old.edit_plan(0, "carry this plan".into()).unwrap();
+        wait(&mut st, "plan persisted", |_| old.review_plan(doc.revision).is_some());
+        drop(old);
+        if closed {
+            st.close_tab_now(id);
+        }
+        let scan = st.source.scan(&st.config, &mut claude_switch_core::sessions::ScanCache::default());
+        st.apply_scan(scan);
+        let row = st.sessions[st.by_id[&name]].clone();
+        let next = st.continue_in_native_target(&row, "Continue planning", None, None, None).unwrap();
+        wait(&mut st, "new tab sent", |_| model.model_requests().len() >= 2);
+        assert_eq!(live_session(&st, next).current_plan().unwrap().text, doc.text);
+    }
+}
+
+#[test]
+fn unsaved_plan_write_failure_warns_on_clear_even_without_typing() {
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["Answer"], &[], Tokens::default())]);
+    let (mut st, id, _) = tab_with_history("plan-save-failure", &model);
+    seed_turn(&mut st, id, "Plan this");
+    st.set_native_mode(id, NativeMode::Plan);
+    let live = live_session(&st, id);
+    live.fail_history_on(Some("native-plan"));
+    assert!(!live.edit_plan(0, "not on disk".into()).unwrap().saved);
+    st.ask_native_clear(id, false);
+    assert!(matches!(&st.dialog,Some(crate::dialogs::Dialog::Confirm{text,..}) if text.contains("unsaved plan draft")));
+    assert!(st.native_handover_refused(id).is_some());
+}

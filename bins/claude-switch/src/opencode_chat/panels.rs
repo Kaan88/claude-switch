@@ -188,6 +188,7 @@ pub enum DiffLoadState {
 /// Complete side-panel snapshot attached to [`crate::opencode_chat::types::Status`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelSnapshot {
+    pub work: PanelWork,
     pub shells: Vec<Shell>,
     /// Worker jobs this chat's calls started, oldest first.
     pub workers: Vec<WorkerRun>,
@@ -377,4 +378,34 @@ pub struct Shell {
     pub is_call: bool,
     pub title: String,
     pub started: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelRequest {
+    Read { id: String, call: String },
+    StopShell { id: String, call: String },
+    StopChild { id: String, started: i64 },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PanelWork {
+    pub mask_revision: usize,
+    /// Shell ID to its launch call. No output paths are accepted from the transcript.
+    pub calls: std::collections::BTreeMap<String, String>,
+    pub output: Option<(String, String, std::sync::Arc<str>)>,
+    pub notice: Option<&'static str>,
+}
+
+impl PanelSnapshot {
+    pub fn record_shell_calls(&mut self, all: &[claude_switch_agent::tools::shells::ShellInfo]) {
+        self.work.calls = all.iter().map(|s| (s.id.clone(), s.call.clone())).collect();
+        // A running preview is never the final read. Invalidate it once on completion.
+        if self.work.output.as_ref().is_some_and(|(id, call, _)| {
+            self.work.calls.get(id) != Some(call)
+                || (self.shells.iter().any(|s| &s.id == id && s.state.active())
+                    && all.iter().any(|s| &s.id == id && s.ended.is_some()))
+        }) {
+            self.work.output = None;
+        }
+    }
 }

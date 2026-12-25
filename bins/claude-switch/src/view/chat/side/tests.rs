@@ -313,23 +313,28 @@ fn task_rows_expand_and_agent_cards_open_without_stale_targets() {
 
     let cards = draw(&mut side, &model, Side::Agents);
     let transcript = hit(&model, Side::Agents, 0, Part::Open);
-    assert_eq!(cards.len(), 1, "the whole card opens the agent's transcript");
+    assert_eq!(cards.len(), 2, "the whole card opens the agent's transcript, then Other jobs");
+    assert_eq!(cards[1].1, Target::OtherJobs);
     assert_eq!(cards[0].1, Target::Chat(Control::Detail(transcript)));
     assert!(cards[0].0.h > super::paint::ROW, "details are visible without expanding");
     assert_eq!(side.action(&model, TAB, Side::Agents, transcript), Some(Action::AgentTranscript("scout".into())));
     model.revision += 1;
     model.replace_agents(vec![Subagent { id: "replacement".into(), ..Default::default() }]);
     assert_eq!(side.action(&model, TAB, Side::Agents, transcript), None);
-    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 1);
+    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 2);
     model.agent = Some("replacement".into());
-    assert!(draw(&mut side, &model, Side::Agents).is_empty(), "the agent being shown does not open itself");
+    assert_eq!(
+        draw(&mut side, &model, Side::Agents).iter().map(|(_, t)| *t).collect::<Vec<_>>(),
+        [Target::OtherJobs],
+        "the agent being shown does not open itself"
+    );
     // A followed session has a new model; revision numbers can repeat. Repaint between
     // the press and release with a different agent at the same position.
     model.agent = None;
     let old = hit(&model, Side::Agents, 0, Part::Open);
     model.generation += 1;
     model.agents[0].id = "other-session".into();
-    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 1);
+    assert_eq!(draw(&mut side, &model, Side::Agents).len(), 2);
     assert_eq!(side.action(&model, TAB, Side::Agents, old), None);
 }
 
@@ -397,19 +402,29 @@ pub(in crate::view) fn mcp_task(offset: u64, id: &str, status: McpStatus, result
 }
 
 #[test]
-fn an_opencode_jobs_row_offers_its_output_in_the_workers_tab() {
-    let mut opencode = mcp_task(4, "kjob", McpStatus::Running, None);
-    opencode.name = "workers/run".into();
+fn a_worker_row_opens_details_directly_before_and_after_its_result() {
+    let mut job = mcp_task(4, "kjob", McpStatus::Running, None);
+    job.name = "workers/run".into();
     let other = mcp_task(5, "kother", McpStatus::Running, None);
     let mut details = Details::default();
-    for task in [&opencode, &other] {
+    let opens = Some(Action::WorkerJob(job.job.clone()));
+    assert_eq!(details.mcp_action(&job, Part::Open), opens);
+    assert_eq!(details.mcp_action(&job, Part::Workers), None, "the button needs the expanded row");
+    job.status = McpStatus::Completed;
+    job.result = Some("reply".into());
+    job.name = "cliworkers/run".into();
+    assert_eq!(details.mcp_action(&job, Part::Open), opens);
+    assert_eq!(details.mcp_action(&other, Part::Open), Some(Action::Jump(other.tool)));
+    for task in [&job, &other] {
         details.expanded.insert(Key::Mcp(task.id.clone()));
     }
-    assert_eq!(details.mcp_action(&opencode, Part::Workers), Some(Action::WorkerJob("job_4".into())));
-    assert_eq!(details.mcp_action(&other, Part::Workers), None, "only the bridge's jobs are in the Workers tab");
+    assert_eq!(details.mcp_action(&job, Part::Workers), opens);
+    assert_eq!(details.mcp_action(&job, Part::Full), Some(Action::McpResult(job.id.clone())));
+    assert_eq!(details.mcp_action(&job, Part::Call), Some(Action::Jump(job.tool)));
+    assert_eq!(details.mcp_action(&other, Part::Workers), None, "only the bridge's jobs are in Details");
 }
 
-/// A press held on the tab must not act when its button comes up over the Workers tab.
+/// A press held on the tab must not act when its button comes up over a worker job.
 #[test]
 fn a_worker_link_leaves_the_tab_as_a_tab_switch_does() {
     use crate::app::PressOwner;
@@ -432,7 +447,7 @@ fn a_worker_link_leaves_the_tab_as_a_tab_switch_does() {
         );
         let hit = Hit::new(&pane.model, tab, Side::Agents, pane.model.agents.len(), Part::Workers);
         app.tabs.get_mut(tab).unwrap().pane = Some(pane);
-        app.tabs.set_workers_tab(true);
+
         app.mouse_presses.push((mdshared_ui::host::Button::Left, PressOwner::Chat(Some(tab))));
         if native {
             let job = crate::opencode_chat_tab::HostAction::ShowWorkerJob("job_4".into(), None);
@@ -441,6 +456,7 @@ fn a_worker_link_leaves_the_tab_as_a_tab_switch_does() {
             assert_eq!(app.detail_control(hit), None);
         }
         assert!(app.tabs.workers_shown(), "native: {native}");
+        assert_eq!(app.tabs.shown_id(), tab);
         assert!(app.mouse_presses.is_empty(), "native: {native}");
     }
 }
@@ -471,7 +487,8 @@ fn mcp_tasks_are_cards_among_the_agents() {
         details.draw(&mut Painter::new(&mut bmp, &mut gfx, 1.0), &DARK, frame)
     };
     let hits = draw(details, model);
-    assert_eq!(hits.len(), 5, "one agent and two hits per MCP card");
+    assert_eq!(hits.len(), 6, "one agent, two hits per MCP card, and Other jobs");
+    assert_eq!(hits[5].1, Target::OtherJobs);
     assert_eq!(hits[0].0.y, 64.0, "the running MCP card starts immediately, without an MCP heading");
     assert!(details.visible_agent_timer);
     for ((_, target), (i, part)) in
@@ -900,4 +917,49 @@ fn a_scrollbar_drag_does_not_survive_hiding_the_panel_and_a_track_click_closes_p
     assert!(app.detail_scroll_press(Some(target), track.cx(), track.y + 1.0));
     chat(&mut app).details.hide_scrollbar();
     assert_eq!(app.chat_move(track.cx(), track.bottom()), None, "no grab is left to drag");
+}
+
+#[test]
+fn native_shell_stop_needs_confirmation_for_the_current_shell() {
+    use claude_switch_core::transcript::{BackgroundShell, ShellKind, ShellStatus};
+    let mut model = Model::in_memory();
+    model.native_children = Some(Default::default());
+    let tool = ItemId { offset: 1, block: 0 };
+    model.shells.push(BackgroundShell {
+        kind: ShellKind::Command,
+        tool,
+        id: "sh1".into(),
+        command: "check".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    let mut details = Details::default();
+    details.select_shell(tool, model.generation);
+    let press = |details: &Details, model: &Model, part| {
+        details.action(model, TAB, Side::Shells, hit(model, Side::Shells, 0, part))
+    };
+    assert_eq!(press(&details, &model, Part::Stop), Some(Action::ConfirmStop(tool, "sh1".into())));
+    assert_eq!(press(&details, &model, Part::End), None);
+    details.confirm_shell = Some((tool, "sh1".into()));
+    assert_eq!(press(&details, &model, Part::End), Some(Action::ShellStop(tool)));
+    model.shells[0].id = "sh2".into();
+    assert_eq!(press(&details, &model, Part::End), None);
+}
+
+#[test]
+fn show_worker_call_rechecks_the_claude_task_and_loaded_launch() {
+    let app = AppState::new(crate::source::Source::Demo, None, Default::default());
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let mut pane = app.new_session_pane(Source::File(demo.path().into()), demo.cwd().into());
+    let mut task = mcp_task(4, "kjob", McpStatus::Completed, Some("reply"));
+    task.name = "workers/run".into();
+    pane.model.mcp_tasks.push(task);
+    assert!(!pane.show_worker_call("job_4"));
+    put_tool(&mut pane.model, demo.cwd(), 4, "mcp__workers__run", "review", ToolState::Ok);
+    pane.model.groups = crate::view::model::group(&pane.model.items);
+    assert!(pane.show_worker_call("job_4"));
+    pane.model.mcp_tasks.clear();
+    assert!(!pane.show_worker_call("job_4"));
 }

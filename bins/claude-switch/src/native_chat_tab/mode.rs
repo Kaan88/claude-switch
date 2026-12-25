@@ -13,6 +13,8 @@ use crate::state::AppState;
 /// Any `match` on it is meant to be whole: a mode in which a model reviews commands comes later.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeMode {
+    /// Read local files and edit only the shared plan.
+    Plan,
     /// Every change, command and request asks first, unless a saved rule covers it.
     Ask,
     /// Ask, with Write and Edit unasked inside the tab's folder (decision E3).
@@ -31,6 +33,7 @@ impl NativeMode {
     /// The name in the tab's saved row.
     pub fn name(self) -> &'static str {
         match self {
+            NativeMode::Plan => "plan",
             NativeMode::Ask => "ask",
             NativeMode::Edits => "edits",
             NativeMode::Open => "open",
@@ -41,6 +44,7 @@ impl NativeMode {
     /// A name this Switch does not know, as a newer one may write, asks.
     pub fn from_name(name: &str) -> NativeMode {
         match name {
+            "plan" => NativeMode::Plan,
             "edits" => NativeMode::Edits,
             "open" => NativeMode::Open,
             "sandbox" => NativeMode::Sandbox,
@@ -61,7 +65,7 @@ impl NativeMode {
     pub fn in_another_folder(self) -> NativeMode {
         match self {
             NativeMode::Edits | NativeMode::Sandbox => NativeMode::Ask,
-            NativeMode::Ask | NativeMode::Open => self,
+            NativeMode::Plan | NativeMode::Ask | NativeMode::Open => self,
         }
     }
 }
@@ -77,7 +81,7 @@ impl AppState {
     pub(crate) fn set_native_mode(&mut self, id: u64, mode: NativeMode) {
         let Some(now) = self.tabs.get(id).and_then(|t| t.native.as_ref()).map(|n| n.mode) else { return };
         if mode == NativeMode::Sandbox {
-            if now != mode {
+            if now != mode && self.can_leave_native_mode(id, now) {
                 self.check_native_sandbox(id);
             }
             return;
@@ -89,17 +93,58 @@ impl AppState {
         self.put_native_mode(id, mode);
     }
 
+    fn can_leave_native_mode(&mut self, id: u64, current: NativeMode) -> bool {
+        if current == NativeMode::Plan && self.has_native_plan_draft(id) {
+            self.toast(
+                "Save or discard the unsaved plan and send or clear draft feedback before changing mode.".into(),
+                Instant::now(),
+            );
+            return false;
+        }
+        true
+    }
+
     /// Sets the mode as it is, a sandbox's check being done.
     pub(crate) fn put_native_mode(&mut self, id: u64, mode: NativeMode) {
-        let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
-        if native.mode == mode {
+        let Some(current) = self.tabs.get(id).and_then(|t| t.native.as_ref()).map(|n| n.mode) else { return };
+        // A draft can appear while the sandbox check is running.
+        if current == mode || !self.can_leave_native_mode(id, current) {
             return;
         }
+        if (current == NativeMode::Plan || mode == NativeMode::Plan)
+            && (self.native_goal_active(id) || !self.native_session(id).is_some_and(|s| s.can_change_plan_mode()))
+        {
+            self.toast("Finish or stop active work and save the plan before changing mode.".into(), Instant::now());
+            return;
+        }
+        let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
         native.mode = mode;
         native.network = false;
         self.sync_native_rules(RulesFrom::Tab(id));
         self.remember_native_modes();
         self.autosave_soon(Instant::now());
+    }
+
+    /// Only an explicit press on the displayed revision can start execution.
+    pub(crate) fn accept_native_plan(&mut self, id: u64, revision: u64, mode: NativeMode) {
+        if !matches!(mode, NativeMode::Ask | NativeMode::Edits) {
+            return;
+        }
+        let Some(session) = self.native_session(id) else { return };
+        if session.review_plan(revision).is_none() {
+            self.toast("The plan changed or is still saving. Review it again.".into(), Instant::now());
+            return;
+        };
+        self.set_native_mode(id, mode);
+        if self.tabs.get(id).and_then(|t| t.native.as_ref()).is_none_or(|n| n.mode != mode)
+            || session.rules().read().unwrap().plan
+        {
+            return;
+        }
+        if !session.start_reviewed_plan(revision, mode.name()) {
+            self.set_native_mode(id, NativeMode::Plan);
+            self.toast("Could not start the plan. Check the chat and try again.".into(), Instant::now());
+        }
     }
 
     /// Keeps the mode of every open native tab with its session, for when it is opened again
@@ -162,6 +207,12 @@ impl AppState {
         template: Option<&NativeTab>,
         entry: Option<&crate::resume_tabs::Entry>,
     ) -> Opening {
+        if entry.is_some()
+            && let Some(kept) = self.remembered_native_mode(session)
+            && kept.mode == NativeMode::Plan
+        {
+            return Opening { mode: NativeMode::Plan, network: false, known: true, kept: Some(kept) };
+        }
         let row = entry.is_none_or(|e| !e.native_upgraded);
         if let Some(n) = template.or_else(|| entry?.native.as_ref()).filter(|_| row) {
             return Opening { mode: n.mode, network: n.network, known: true, kept: None };
@@ -218,6 +269,7 @@ pub(super) fn rows(mode: Option<NativeMode>) -> Vec<Item<u32>> {
     let row = |id, label: &str, of| Item::new(id, label).enabled(mode.is_some()).checked(mode == Some(of));
     let mut items = vec![
         row(NATIVE_ASK, "Ask: changes and commands ask first", NativeMode::Ask).sep(),
+        row(super::NATIVE_PLAN, "Plan: read files and prepare a plan", NativeMode::Plan),
         row(NATIVE_EDITS, "Edits: file edits in this folder run without asking", NativeMode::Edits),
         row(NATIVE_OPEN, "Open: everything runs without asking", NativeMode::Open),
     ];

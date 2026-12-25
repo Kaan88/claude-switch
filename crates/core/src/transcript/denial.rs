@@ -22,6 +22,7 @@ const MAX_SOURCE: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DenialKind {
+    Stopped,
     /// The user said No (or pressed Esc) at the permission prompt.
     User,
     /// A permission rule denies the call.

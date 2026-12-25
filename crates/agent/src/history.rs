@@ -127,6 +127,8 @@ pub struct History {
     pub(crate) work: Mutex<Vec<Record>>,
     /// Which Task call started which subagent, as the file has it, for the session to take.
     pub(crate) children: Mutex<Vec<ChildRecord>>,
+    /// Shared with the editor and plan tools. Never held during disk access.
+    pub(crate) plan: Arc<Mutex<crate::plan::Plan>>,
     /// None only for a new, empty file.
     pub(crate) opening_limit: Mutex<Option<usize>>,
     /// The newest choice wins, even if an earlier write is still in flight.
@@ -172,6 +174,21 @@ const COST_TYPE: &str = "native-cost";
 /// The type of a record of a subagent (`ChildRecord`); its own for the same reason.
 const CHILD_TYPE: &str = "native-child";
 const LIMIT_TYPE: &str = "native-subagent-limit";
+const PLAN_TYPE: &str = "native-plan";
+
+fn read_plan(record: &Value, plan: &mut crate::plan::Plan) {
+    let document = &record["plan"];
+    if let (Some(revision), Some(text)) = (document["revision"].as_u64(), document["text"].as_str())
+        && revision > plan.revision
+        && text.len() <= crate::plan::MAX_BYTES
+    {
+        *plan = crate::plan::Plan { revision, text: text.into(), saved: true };
+    }
+}
+
+fn plan_record(session: &str, plan: &crate::plan::Plan) -> Value {
+    json!({"type": PLAN_TYPE, "sessionId": session, "plan": {"revision": plan.revision, "text": plan.text}})
+}
 
 /// Extra cost not written yet ([`History::queue_cost`]).
 #[derive(Default)]
@@ -826,6 +843,10 @@ impl History {
                 output.write_all(b"\n")?;
                 parent_uuid = Some(uuid);
             }
+            if loaded.plan.revision != 0 {
+                serde_json::to_writer(&mut output, &plan_record(session_id, &loaded.plan)).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
+            }
             serde_json::to_writer(
                 &mut output,
                 &json!({
@@ -867,6 +888,7 @@ impl History {
         let result = (|| {
             let mut line = Vec::new();
             let mut offset = 0;
+            let mut plan = crate::plan::Plan::empty();
             loop {
                 line.clear();
                 let read = input.read_until(b'\n', &mut line)? as u64;
@@ -881,6 +903,12 @@ impl History {
                 let end_here = selected && include_answer && kind == Some("assistant");
                 if selected && kind == Some("user") {
                     break;
+                }
+                if kind == Some(PLAN_TYPE) {
+                    if claude_switch_core::transcript::native_record_at(&record, at) {
+                        read_plan(&record, &mut plan);
+                    }
+                    continue;
                 }
                 if !matches!(kind, Some("user" | "assistant" | OWN_TYPE)) {
                     continue;
@@ -919,6 +947,10 @@ impl History {
                         return Err(io::Error::other("This message ID occurs more than once."));
                     }
                 }
+            }
+            if plan.revision != 0 {
+                serde_json::to_writer(&mut output, &plan_record(session, &plan)).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
             }
             serde_json::to_writer(&mut output, &json!({"type": OWN_TYPE, "op": FORK_PREFIX, "sessionId": session}))
                 .map_err(io::Error::other)?;
@@ -1093,6 +1125,7 @@ impl History {
             told,
             cost,
             children,
+            plan,
             limit,
         } = loaded;
         let mut state = State {
@@ -1121,6 +1154,7 @@ impl History {
             environment,
             work: Mutex::new(work),
             children: Mutex::new(children),
+            plan: Arc::new(Mutex::new(plan)),
             opening_limit: Mutex::new(limit.or((end.len != 0).then_some(crate::subagents::DEFAULT_LIMIT))),
             pending_limit: Mutex::default(),
             unsaved_children: Mutex::default(),
@@ -1225,6 +1259,7 @@ impl History {
         *self.calls.lock().unwrap() = history.calls.into_inner().unwrap();
         *self.work.lock().unwrap() = history.work.into_inner().unwrap();
         *self.children.lock().unwrap() = history.children.into_inner().unwrap();
+        *self.plan.held() = history.plan.held().clone();
         *self.opening_limit.lock().unwrap() = history.opening_limit.into_inner().unwrap();
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
@@ -1295,6 +1330,9 @@ impl History {
         old.writer.check()?;
         self.write_costs(&mut old);
         self.write_children(&mut old);
+        if !self.write_plan(&mut old) {
+            anyhow::bail!("Could not save the plan. Try the model change again.");
+        }
         if self.pending_limit.lock().unwrap().is_some() {
             anyhow::bail!("Could not save the subagent limit. Try the model change again.");
         }
@@ -1354,6 +1392,7 @@ impl History {
         if self.successor.get().is_none() {
             self.write_costs(&mut state);
             self.write_children(&mut state);
+            self.write_plan(&mut state);
         }
         self.closed(&mut state);
     }
@@ -1654,6 +1693,66 @@ impl History {
         self.write_children(&mut state)
     }
 
+    /// Read a closed source without taking its writer or repairing a torn tail.
+    pub(crate) fn saved_plan(path: &Path, source_id: &str) -> io::Result<crate::plan::Plan> {
+        let mut input = BufReader::new(File::open(path)?);
+        let mut line = Vec::new();
+        let mut offset = 0;
+        let mut plan = crate::plan::Plan::empty();
+        loop {
+            line.clear();
+            let start = offset;
+            offset += input.read_until(b'\n', &mut line)? as u64;
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else { continue };
+            if record["type"] == PLAN_TYPE && claude_switch_core::transcript::native_record_at(&record, start) {
+                if record["sessionId"] != source_id {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "The plan belongs to another session."));
+                }
+                read_plan(&record, &mut plan);
+            }
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn save_inherited_plan(&self, plan: &crate::plan::Plan) -> io::Result<()> {
+        self.write(&mut self.state.held(), plan_record(&self.session_id, plan), false)
+    }
+
+    pub(crate) fn queue_plan(self: &Arc<Self>, wake: Option<crate::session::Wake>) {
+        let file = self.clone();
+        crate::runtime::get().spawn_blocking(move || {
+            file.write_plan(&mut file.state.held());
+            if let Some(wake) = wake {
+                wake();
+            }
+        });
+    }
+
+    // The file lock orders saves with each other, model switches and close.
+    // An edit during a write leaves a newer, still-unsaved revision for its worker.
+    fn write_plan(&self, state: &mut State) -> bool {
+        let plan = {
+            let current = self.plan.held();
+            if current.saved {
+                return true;
+            }
+            current.clone()
+        };
+        let record = plan_record(&self.session_id, &plan);
+        if self.write(state, record, false).is_err() {
+            if state.writer.check().is_ok() {
+                let _ = state.separate_tail();
+            }
+            return false;
+        }
+        let mut current = self.plan.held();
+        current.saved = current.revision == plan.revision;
+        current.saved
+    }
+
     pub(crate) fn queue_limit(self: &Arc<Self>, limit: usize, failed: impl FnOnce() + Send + 'static) {
         *self.pending_limit.lock().unwrap() = Some(limit);
         let file = self.clone();
@@ -1747,6 +1846,13 @@ impl History {
         {
             let redactor = self.redactor.held();
             redactor.json(&mut record);
+            // A key learned while a plan waited for the writer can expand its text.
+            // Never acknowledge a revision that replay would skip.
+            if record["type"] == PLAN_TYPE
+                && record["plan"]["text"].as_str().is_some_and(|text| text.len() > crate::plan::MAX_BYTES)
+            {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "Masked plan exceeds 64 KiB"));
+            }
             if let Some(first) = &mut prefix {
                 redactor.json(first);
                 serde_json::to_writer(&mut line, first).map_err(io::Error::other)?;
@@ -1866,6 +1972,7 @@ impl History {
             cost.estimated = true;
         }
         self.write_children(&mut state);
+        self.write_plan(&mut state);
         Ok(())
     }
 
@@ -1990,6 +2097,11 @@ fn format_record(
             record["nativeEndpointId"] = json!(id);
         }
     }
+    if let Some([block]) = record["message"]["content"].as_array().map(Vec::as_slice)
+        && let Some(patch) = block.get("switchStructuredPatch")
+    {
+        record["toolUseResult"] = json!({"structuredPatch":patch});
+    }
     if crate::news::tells_of_work(message) {
         // As Claude Code marks one: Switch's readers do not take it for the user's words.
         record["origin"] = json!({"kind": "task-notification"});
@@ -2072,7 +2184,9 @@ fn claude_block(content: &MessageContent) -> Option<Value> {
             let result = r.tool_result.as_ref().ok()?;
             // Keep the ordinary tool_result block readable to older versions and to
             // transcript readers. Other metadata still needs the lossless fallback.
+            let patch = result.meta.as_ref().and_then(|meta| meta.0.get("switch/structuredPatch"));
             let exit_code = match &result.meta {
+                Some(meta) if meta.0.len() == 1 && patch.is_some() => None,
                 None => None,
                 Some(meta) if meta.0.len() == 1 => Some(meta.0.get(crate::shown::EXIT_CODE)?.as_i64()?),
                 _ => return None,
@@ -2090,6 +2204,9 @@ fn claude_block(content: &MessageContent) -> Option<Value> {
             }
             let mut block =
                 json!({"type": "tool_result", "tool_use_id": r.id, "content": parts, "is_error": result.is_error});
+            if let Some(patch) = patch {
+                block["switchStructuredPatch"] = patch.clone();
+            }
             if let Some(code) = exit_code {
                 block["switchExitCode"] = code.into();
             }
@@ -2125,6 +2242,9 @@ fn from_claude_block(block: &Value) -> Option<MessageContent> {
                 .collect::<Option<_>>()?;
             let mut result =
                 if block["is_error"] == true { CallToolResult::error(parts) } else { CallToolResult::success(parts) };
+            if let Some(patch) = block.get("switchStructuredPatch") {
+                result.meta.get_or_insert_default().0.insert("switch/structuredPatch".into(), patch.clone());
+            }
             if let Some(code) = block["switchExitCode"].as_i64() {
                 result.meta.get_or_insert_default().0.insert(crate::shown::EXIT_CODE.into(), code.into());
             }
@@ -2214,6 +2334,7 @@ struct LoadedHistory {
     told: Vec<String>,
     cost: RecordedCost,
     children: Vec<ChildRecord>,
+    plan: crate::plan::Plan,
     limit: Option<usize>,
 }
 
@@ -2324,6 +2445,7 @@ fn read<R: Read + Seek>(
     let mut cost = RecordedCost::default();
     let mut children: Vec<ChildRecord> = Vec::new();
     let mut limit = None;
+    let mut plan = crate::plan::Plan::empty();
     loop {
         line.clear();
         let start = offset;
@@ -2381,6 +2503,10 @@ fn read<R: Read + Seek>(
         if record["type"] == OWN_TYPE && record["op"] == "work" {
             // One that cannot be read changes no message, but what became of its work is not known.
             work.push(work_record(&record["item"], path));
+            continue;
+        }
+        if record["type"] == PLAN_TYPE {
+            read_plan(&record, &mut plan);
             continue;
         }
         if record["type"] == LIMIT_TYPE {
@@ -2539,6 +2665,7 @@ fn read<R: Read + Seek>(
         told,
         cost,
         children,
+        plan,
         limit,
     })
 }
@@ -3245,12 +3372,16 @@ mod admission_tests {
         history.message(&undone_u, None).unwrap();
         history.message(&undone_a, None).unwrap();
         history.cut("u_drop").unwrap();
+        let plan = crate::plan::Plan { revision: 3, text: "Check the parser".into(), saved: true };
+        history.save_inherited_plan(&plan).unwrap();
         drop(history);
 
         History::copy_effective(&src, &dst, "ses_copy", "ses_orig", &dir, Some("claude-sonnet-4-6")).unwrap();
         // Refuses overwriting an existing destination.
         assert!(History::copy_effective(&src, &dst, "ses_copy", "ses_orig", &dir, Some("claude-sonnet-4-6")).is_err());
 
+        let copied = History::saved_plan(&dst, "ses_copy").unwrap();
+        assert_eq!((copied.revision, &*copied.text), (3, "Check the parser"), "a copy keeps the plan");
         let raw = std::fs::read_to_string(&dst).unwrap();
         assert!(raw.contains("Keep this prompt"));
         assert!(raw.contains("Keep this reply"));
@@ -3450,4 +3581,61 @@ mod admission_tests {
 
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[test]
+fn native_display_metadata_round_trips_without_hiding_the_edit_result() {
+    let dir = std::env::temp_dir().join(format!("cs-history-decoder-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("s.jsonl");
+    let (writer, _) = History::open(&path, "s", &dir, "model", Default::default()).unwrap();
+    let patch = json!([{"oldStart":2,"newStart":2,"lines":["-  x","+y"]}]);
+    let mut result = CallToolResult::success(vec![ContentBlock::text("Edited a.txt.")]);
+    result.meta.get_or_insert_default().0.insert("switch/structuredPatch".into(), patch.clone());
+    let mut marker = Message::assistant().with_generated_id_if_missing();
+    marker.metadata.agent_visible = false;
+    marker.metadata.set_operation_note("native", "interrupted", true.into());
+    let mut queued = Message::user().with_text("continue");
+    queued.metadata.set_operation_note("native", "queued", true.into());
+    let call = CallToolRequestParams::new("Edit")
+        .with_arguments(json!({"file_path":"a.txt","old_string":"x","new_string":"y"}).as_object().unwrap().clone());
+    for message in [
+        Message::user().with_text("edit"),
+        Message::assistant().with_tool_request("e", Ok(call)),
+        Message::user().with_tool_response("e", Ok(result)),
+        Message::assistant().with_tool_request("p", Ok(CallToolRequestParams::new("Read"))),
+        Message::user()
+            .with_tool_response("p", Ok(CallToolResult::success(vec![ContentBlock::image("YQ==", "image/png")]))),
+        marker,
+        queued,
+    ] {
+        writer.message(&message.with_generated_id_if_missing(), None).unwrap();
+    }
+    drop(writer);
+    let records = std::fs::read_to_string(&path).unwrap();
+    let edit = records
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|record| record["message"]["content"][0]["tool_use_id"] == "e")
+        .unwrap();
+    assert_eq!(edit["toolUseResult"]["structuredPatch"], patch);
+    // Claude reads the same successful Edit and its applied line numbers.
+    use claude_switch_core::transcript::{ItemKind, Reader, ToolState};
+    let transcript = Reader::open(&path, 1024 * 1024).unwrap();
+    assert!(transcript.items().any(|(_, item)| matches!(&item.kind,
+        ItemKind::Tool {id, state:ToolState::Ok, card:Some(card), ..}
+        if id=="e" && card.hunks().first().is_some_and(|h|h.old_start==2))));
+    drop(transcript);
+    let mut legacy = edit["message"]["content"][0].clone();
+    legacy.as_object_mut().unwrap().remove("switchStructuredPatch");
+    assert_eq!(legacy["content"][0]["text"], "Edited a.txt.");
+    assert!(from_claude_block(&legacy).is_some());
+    let (reader, history) = History::open_existing(&path, "s", &dir, "model", Default::default()).unwrap();
+    let rows = crate::shown::shown(&history);
+    assert!(rows.iter().any(|s| s.trace.interrupted));
+    assert!(rows.iter().any(|s| s.trace.queued));
+    assert!(rows.iter().any(|s| s.trace.patch == patch));
+    assert!(rows.iter().any(|s| s.pictures == [("image/png".to_owned(), "YQ==".to_owned())]));
+    drop(reader);
+    let _ = std::fs::remove_dir_all(dir);
 }

@@ -1627,6 +1627,18 @@ mod tests {
     /// window: every label and help line fits beside its control, and the typed key is drawn as
     /// dots. With `CS_SETTINGS_SHOTS` set, each scroll step is saved there.
     #[test]
+    fn gateway_thinking_limit_is_qualified_in_settings_and_docs() {
+        let st = AppState::new(Source::Demo, Some(true), Default::default());
+        let warning = "Gateways may not limit thinking.";
+        assert!(
+            super::super::native_page::permissions(&st)
+                .iter()
+                .any(|row| matches!(row, Row::Header(line) if line == warning))
+        );
+        assert!(include_str!("../../../../../docs/NATIVE-AGENT.md").contains(warning));
+    }
+
+    #[test]
     fn the_native_agent_page_fits_at_every_width() {
         use claude_switch_core::config::{Endpoint, NativeFormat, NativeModel};
         let mut gfx = Gfx::new();

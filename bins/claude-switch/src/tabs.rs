@@ -1,9 +1,4 @@
-//! The tab strip under the top bar: the fixed "Sessions" tab, the fixed "Workers" tab while the
-//! workers bridge's state folder exists, then one tab a terminal. The model ([`Tabs`]: open,
-//! close, switch, which tab holds a session, titles) and the strip's drawing, with the toolkit's
-//! `chrome::draw_tab` moved down under the title row. The strip is hidden while there is neither
-//! a terminal tab nor the Workers tab.
-
+//! Sessions and the open chats and terminals. Worker details belong to the active chat.
 use std::borrow::Cow;
 use std::path::PathBuf;
 
@@ -24,8 +19,7 @@ mod shots;
 pub const STRIP_H: f32 = TITLE_H;
 /// The Sessions tab's id in [`Target::Tab`]; terminal tabs count from 1.
 pub const SESSIONS: u64 = 0;
-/// The Workers tab's id in [`Target::Tab`]: the bridge's jobs (`workers_tab`).
-pub const WORKERS: u64 = u64::MAX;
+
 const LEFT: f32 = 12.0;
 const ENDED_SUFFIX: &str = " (ended)";
 const HANDED_OVER: &str = " · handed over";
@@ -466,12 +460,11 @@ pub struct NewTab {
 pub struct Tabs {
     pub(crate) activity: activity::Activity,
     pub list: Vec<Tab>,
-    /// The terminal tab shown: `None` is the Sessions tab, or the Workers tab with `workers`.
+    /// The active chat or terminal, or None for Sessions.
     pub active: Option<u64>,
-    /// The Workers tab is shown (while `active` is `None`).
-    pub workers: bool,
-    /// The Workers tab is in the strip: the bridge's state folder exists.
-    pub workers_tab: bool,
+    /// Details opened from a chat or from Agents › Other jobs.
+    pub(crate) other_jobs: Option<crate::view::other_jobs::OtherJobs>,
+    pub worker_details: bool,
     next: u64,
     /// Bumped whenever the shown tab changes (switching, opening a focused tab, closing the shown
     /// tab), so a background opening knows not to steal focus even if the user switched away and
@@ -490,38 +483,32 @@ impl Tabs {
         self.selection_gen
     }
 
-    /// The strip shows: there is a terminal tab or the Workers tab.
+    /// The strip shows when a chat or terminal is open.
     pub fn strip_shown(&self) -> bool {
-        !self.list.is_empty() || self.workers_tab
+        !self.list.is_empty()
     }
 
-    /// The Workers tab is the one shown.
     pub fn workers_shown(&self) -> bool {
-        self.active.is_none() && self.workers
+        self.worker_details || self.other_jobs.is_some()
     }
 
-    /// Puts the Workers tab in the strip or takes it out (showing Sessions if it was shown).
-    pub fn set_workers_tab(&mut self, there: bool) {
-        let before = self.shown_id();
-        self.workers_tab = there;
-        if !there {
-            self.workers = false;
-        }
-        if self.shown_id() != before {
-            self.selection_gen += 1;
+    pub(crate) fn back_from_workers(&mut self) {
+        if self.worker_details {
+            self.worker_details = false;
+        } else {
+            self.other_jobs = None;
         }
     }
 
     /// The fixed tabs in strip order.
     fn fixed(&self) -> Vec<u64> {
-        if self.workers_tab { vec![SESSIONS, WORKERS] } else { vec![SESSIONS] }
+        vec![SESSIONS]
     }
 
     /// The id of the tab shown, fixed tabs included.
     pub fn shown_id(&self) -> u64 {
         match self.active {
             Some(id) => id,
-            None if self.workers => WORKERS,
             None => SESSIONS,
         }
     }
@@ -596,7 +583,8 @@ impl Tabs {
         });
         if focus {
             self.active = Some(id);
-            self.workers = false;
+            self.worker_details = false;
+            self.other_jobs = None;
             self.selection_gen += 1;
         }
         id
@@ -616,10 +604,16 @@ impl Tabs {
 
     /// The terminal tab shown, if one is.
     pub fn shown(&self) -> Option<&Tab> {
+        if self.workers_shown() {
+            return None;
+        }
         self.active.and_then(|id| self.get(id))
     }
 
     pub fn shown_mut(&mut self) -> Option<&mut Tab> {
+        if self.workers_shown() {
+            return None;
+        }
         let id = self.active?;
         self.get_mut(id)
     }
@@ -631,21 +625,21 @@ impl Tabs {
         let tab = self.list.remove(i);
         if self.active == Some(id) {
             self.active = if i == 0 { None } else { Some(self.list[i - 1].id) };
-            if i == 0 {
-                self.workers = self.workers_tab;
-            }
+            self.worker_details = false;
+            self.other_jobs = None;
             self.selection_gen += 1;
         }
         Some(tab)
     }
 
-    /// Shows a tab ([`SESSIONS`] or [`WORKERS`] for the fixed ones). False for an id that is
+    /// Shows a tab ([`SESSIONS`] for the fixed ones). False for an id that is
     /// not there.
     pub fn activate(&mut self, id: u64) -> bool {
         let before = self.shown_id();
-        if id == SESSIONS || (id == WORKERS && self.workers_tab) {
+        if id == SESSIONS {
             self.active = None;
-            self.workers = id == WORKERS;
+            self.worker_details = false;
+            self.other_jobs = None;
             if self.shown_id() != before {
                 self.selection_gen += 1;
             }
@@ -654,7 +648,8 @@ impl Tabs {
         let there = self.index(id).is_some();
         if there {
             self.active = Some(id);
-            self.workers = false;
+            self.worker_details = false;
+            self.other_jobs = None;
             if self.shown_id() != before {
                 self.selection_gen += 1;
             }
@@ -721,9 +716,9 @@ pub struct Look {
     pub chat: Option<bool>,
 }
 
-/// The Sessions and Workers tabs: always in their place, never closed.
+/// Sessions stays in place and cannot be closed.
 pub fn fixed(id: u64) -> bool {
-    id == SESSIONS || id == WORKERS
+    id == SESSIONS
 }
 
 /// Elide the launch label, not its ended marker, when the tab's text area is narrow.
@@ -790,9 +785,6 @@ pub fn draw(
     p.fill(strip, pal.title);
     p.fill(Rect::new(0.0, strip.bottom() - p.px(), w, p.px()), pal.line);
     let mut labels: Vec<_> = vec![(SESSIONS, Cow::Borrowed("Sessions"), false)];
-    if tabs.workers_tab {
-        labels.push((WORKERS, Cow::Borrowed("Workers"), false));
-    }
     labels.extend(tabs.list.iter().map(|t| {
         let ended = t.term.ended.is_some();
         let sid = t.session.as_deref().or_else(|| t.native_session_id());

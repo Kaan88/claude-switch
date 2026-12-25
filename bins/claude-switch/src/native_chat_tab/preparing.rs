@@ -91,6 +91,13 @@ impl Preparing {
 }
 
 impl Port for Preparing {
+    fn mask_plan_text(&self, text: &str) -> String {
+        match &*self.state.lock().unwrap() {
+            State::Ready(port) => port.mask_plan_text(text),
+            _ => text.to_owned(),
+        }
+    }
+
     fn remote_parent(&self) -> Option<crate::remote::Parent> {
         match &*self.state.lock().unwrap() {
             State::Ready(port) => port.remote_parent(),

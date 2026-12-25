@@ -65,6 +65,7 @@ impl Rules {
             if shell == Shell::Bash
                 && analysis.dangerous.is_none()
                 && command.words.first().is_some_and(|w| program_name(w) == "rm")
+                && !unresolved_option(script, command)
                 && (index > 0 || command.raw_words.iter().any(|word| word.contains('$')))
             {
                 deletes += 1;
@@ -210,6 +211,70 @@ fn joined_lists(script: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// Whether a script gives a variable a value that begins with `-`, by an assignment or a loop.
+fn gives_option(script: &str) -> bool {
+    let dash = |value: &str| value.trim_start_matches(['$', '"', '\'']).starts_with('-');
+    let split = |c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}');
+    let (mut before, mut last, mut looping) = ("", "", false);
+    for word in script.split(split).filter(|w| !w.is_empty()) {
+        // A default inside an assignment: F="${F:--rf}".
+        if word.contains(":--") || word.contains(":=-") {
+            return true;
+        }
+        if word == "in" && before == "for" {
+            looping = true;
+        } else if word == "do" || word.ends_with('$') || word.contains('`') {
+            // From here on the words are a command's, not the loop's values.
+            looping = false;
+        } else if looping && dash(word) {
+            return true;
+        }
+        if let Some((name, value)) = word.split_once('=')
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '+'))
+            && dash(value)
+        {
+            return true;
+        }
+        (before, last) = (last, word);
+    }
+    false
+}
+
+/// An expansion may supply options until the explicit end of options: an unquoted one always, a
+/// quoted one where it begins the word and is a command's output, a list or the script's own
+/// arguments, or where the script gives a variable a value that begins with `-`.
+/// The analysis has already replaced variables whose values are known.
+fn unresolved_option(script: &str, command: &AnalyzedCommand) -> bool {
+    let gives_option = gives_option(script);
+    command.words.iter().zip(&command.raw_words).skip(1).take_while(|(word, _)| *word != "--").any(|(word, raw)| {
+        if !word.contains(['$', '`']) {
+            return false;
+        }
+        let output = (raw.starts_with("\"$(") && !raw.starts_with("\"$(pwd)")) || raw.starts_with("\"`");
+        let list = ["\"$@", "\"$*", "\"${@", "\"${*"].iter().any(|start| raw.starts_with(start))
+            || (raw.starts_with("\"${") && (raw.contains("[@]") || raw.contains("[*]")));
+        let default = raw.starts_with("\"${") && (raw.contains(":--") || raw.contains(":=-"));
+        if word.starts_with('-') || output || list || default || (gives_option && raw.starts_with("\"$")) {
+            return true;
+        }
+        let mut quote = None;
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            match (quote, c) {
+                (Some(q), c) if q == c => quote = None,
+                (None, '\'' | '"') => quote = Some(c),
+                (None | Some('"'), '\\') => {
+                    chars.next();
+                }
+                (None, '$' | '`') => return true,
+                _ => {}
+            }
+        }
+        false
+    })
 }
 
 fn needs_check(shell: Shell, command: &AnalyzedCommand) -> bool {
@@ -515,6 +580,48 @@ mod tests {
             assert!(!asks(&rules, dir.path(), Shell::Bash, command), "{command}");
         }
         assert!(asks(&rules, dir.path(), Shell::Bash, "cargo build && rm -f ../outside"));
+    }
+
+    #[test]
+    fn unresolved_rm_options_do_not_get_the_plain_cleanup_exemption() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let rules = sandbox_mode();
+        for command in [
+            "[ -d x ] && F=-rf; rm $F dist",
+            "rm ${FLAGS} dist",
+            "cargo build && rm output -$FLAGS",
+            "rm $FLAGS -- dist",
+            "[ -d x ] && F=-rf; rm \"$F\" dist",
+            "[ -d x ] && F='-rf'; rm \"$F\" dist",
+            "true; rm -\"$F\" dist",
+            "true; rm \"${F:--rf}\" dist",
+            "true; rm `echo -rf` dist",
+            "true; rm \"$(echo -rf)\" dist",
+            "args=(-rf dist); rm \"${args[@]}\"",
+            "set -- -rf dist; rm \"$@\"",
+            "for o in -rf; do rm \"$o\" dist; done",
+            "[ -d x ] && F=$'-rf'; rm \"$F\" dist",
+            "F=\"${F:--rf}\"; rm \"$F\" dist",
+            ": \"${F:=-rf}\"; rm \"$F\" dist",
+        ] {
+            assert!(asks(&rules, dir.path(), Shell::Bash, command), "{command}");
+        }
+        for command in [
+            "F=-i; rm $F dist",
+            "file=output; rm $file",
+            "rm -- $file",
+            "rm '$file'",
+            "rm \"$file\"",
+            "git log --format='- %s'; rm \"$file\"",
+            "for f in a b; do rm \"$f\"; done",
+            "for f in $(find . -name '*.tmp'); do rm \"$f\"; done",
+            "for f in `ls -a`; do rm \"$f\"; done",
+            "true; rm \"$(pwd)/output\"",
+            "cargo build && rm output",
+        ] {
+            assert!(!asks(&rules, dir.path(), Shell::Bash, command), "{command}");
+        }
     }
 
     #[test]

@@ -121,7 +121,7 @@ mod tests {
         use mdshared_ui::host::{Button, Event};
         for (from, target, kept) in [
             (crate::tabs::SESSIONS, Target::OpenCopy, false),
-            (crate::tabs::WORKERS, Target::WorkerCancel, false),
+            (crate::tabs::SESSIONS, Target::WorkerCancel, false),
             (crate::tabs::SESSIONS, Target::MenuButton, true),
         ] {
             let mut st = app();

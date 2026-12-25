@@ -120,6 +120,7 @@ fn sample_diff_files() -> Vec<FileDiffItem> {
 
 fn sample_panels() -> PanelSnapshot {
     PanelSnapshot {
+        work: Default::default(),
         shells: vec![],
         workers: vec![],
         children: Default::default(),
@@ -391,7 +392,17 @@ fn worker_pane() -> OpenCodePane {
 }
 
 #[test]
-fn worker_jobs_show_in_agents_count_while_running_and_open_the_workers_tab() {
+fn other_jobs_is_reachable_in_agents_even_when_the_chat_has_no_jobs() {
+    let mut pane = worker_pane();
+    pane.status.panels.workers.clear();
+    pane.panel.side = Some(Side::Agents);
+    render_pane(&mut pane, true);
+    let r = pane.panel.hits.iter().find(|(_, h)| *h == PanelHit::OtherJobs).expect("Other jobs").0;
+    assert_eq!(click_panel(&mut pane, r.cx(), r.cy()), Some(PanelEvent::OtherJobs));
+}
+
+#[test]
+fn worker_jobs_show_in_agents_count_while_running_and_open_details() {
     let mut pane = worker_pane();
     // With nothing else in it, the Agents tab is chosen for them.
     assert_eq!(pane.panel.selected(&pane.status.panels), Side::Agents);
@@ -1474,4 +1485,104 @@ fn native_workflow_shots() {
         }
     }
     eprintln!("Wrote native workflow screenshots to: {}", dir.display());
+}
+
+#[test]
+fn stop_agent_confirms_one_start_and_keeps_workflow_controls_separate() {
+    use crate::opencode_chat::panels::{FlowRunState, PanelRequest};
+    let mut pane = flow_pane(FlowRunState::Running);
+    render_at(&mut pane, true, 1800., 1.);
+    assert!(!pane.panel.hits.iter().any(|(_, hit)| matches!(hit, PanelHit::StopChild(..))));
+    // A workflow owns its agent by ID even when the label changes. A separate
+    // Task must still be stoppable while that workflow is running.
+    let children = Arc::make_mut(&mut pane.status.panels.children);
+    let mut task = children[0].clone();
+    task.id = "task_b".into();
+    task.name = "Task".into();
+    task.workflow_managed = false;
+    task.started = 42;
+    children.push(task);
+    let press = |pane: &mut OpenCodePane, target: PanelHit| {
+        render_at(pane, true, 1800., 1.);
+        let r = pane.panel.hits.iter().find(|(_, hit)| hit == &target).unwrap().0;
+        click_panel(pane, r.cx(), r.cy())
+    };
+    assert_eq!(press(&mut pane, PanelHit::StopChild("task_b".into(), 42)), Some(PanelEvent::Redraw));
+    assert_eq!(
+        press(&mut pane, PanelHit::EndChild("task_b".into(), 42)),
+        Some(PanelEvent::Command(Command::Panel(PanelRequest::StopChild { id: "task_b".into(), started: 42 })))
+    );
+    assert_eq!(press(&mut pane, PanelHit::StopChild("task_b".into(), 42)), Some(PanelEvent::Redraw));
+    render_at(&mut pane, true, 1800., 1.);
+    let r = pane.panel.hits.iter().find(|(_, hit)| matches!(hit, PanelHit::EndChild(_, 42))).unwrap().0;
+    Arc::make_mut(&mut pane.status.panels.children)[1].started = 43;
+    assert_eq!(click_panel(&mut pane, r.cx(), r.cy()), Some(PanelEvent::Redraw));
+}
+
+#[test]
+fn native_details_route_session_files_tasks_and_outputs_beside_turn_diffs() {
+    use claude_switch_core::transcript::{Task, TaskStatus};
+    let mut pane = sample_pane();
+    pane.drain();
+    pane.set_native();
+    pane.set_panel_open(true);
+    let id = |offset| ItemId { offset, block: 0 };
+    let edit = crate::view::opencode::tests::edit_tool_item();
+    let mut todo = edit.clone();
+    if let ItemKind::Tool { name, .. } = &mut todo.kind {
+        *name = "TodoWrite".into();
+    }
+    pane.model.items.insert(id(3), edit);
+    pane.model.items.insert(id(4), todo);
+    pane.model.tasks = vec![Task { content: "Update docs".into(), status: TaskStatus::Completed, rewound: false }];
+    let answer = Item {
+        timestamp: None,
+        kind: ItemKind::Assistant { markdown: "https://example.org/report".into(), thought: false },
+    };
+    pane.model.output_list = crate::view::outputs::collect(id(5), &answer, None, None);
+    pane.model.revision += 1;
+    let rows = |pane: &mut OpenCodePane, side| {
+        pane.panel.open_tab(side);
+        render_at(pane, true, 1800., 1.);
+        pane.panel.hits.iter().filter_map(|(r, h)| matches!(h, PanelHit::Detail(_)).then_some(*r)).collect::<Vec<_>>()
+    };
+    assert!(!rows(&mut pane, Side::Files).is_empty());
+    assert!(pane.panel.hits.iter().any(|(_, h)| matches!(h, PanelHit::File(_))), "latest turn diff still opens");
+    let tasks = rows(&mut pane, Side::Tasks);
+    assert_eq!(tasks.len(), 2, "separate disclosure and plan jump");
+    let event = click_panel(&mut pane, tasks[0].cx(), tasks[0].cy()).unwrap();
+    pane.handle_panel_event(event);
+    assert_eq!(rows(&mut pane, Side::Tasks).len(), 3, "expanded task has a jump button too");
+    assert_eq!(rows(&mut pane, Side::Outputs).len(), 1);
+}
+
+#[test]
+fn show_worker_call_refuses_an_ambiguous_or_unloaded_native_launch() {
+    use crate::opencode_chat_tab::ChatPane;
+    let mut pane = worker_pane();
+    pane.set_native();
+    let run = pane.status.panels.workers[0].clone();
+    let mut tool = crate::view::opencode::tests::edit_tool_item();
+    if let ItemKind::Tool { id, name, card, .. } = &mut tool.kind {
+        *id = run.call.clone();
+        *name = "mcp__workers__run".into();
+        *card = None;
+    }
+    let at = |offset| ItemId { offset, block: 0 };
+    let reply = |job: &str| claude_switch_core::transcript::ResultDetails {
+        text: format!("started {job} on worker sol."),
+        timestamp: None,
+    };
+    assert!(!pane.show_worker_call(&run.job));
+    pane.model.set_items([(at(10), tool.clone())]);
+    assert!(!pane.show_worker_call(&run.job), "a reused id with no reply cannot identify the job");
+    Arc::make_mut(&mut pane.status.details).results.insert(at(10), reply("job_other_1"));
+    assert!(!pane.show_worker_call(&run.job), "another launch has the same call id");
+    Arc::make_mut(&mut pane.status.details).results.insert(at(3), reply(&run.job));
+    assert!(!pane.show_worker_call(&run.job), "the matching row is outside the loaded page");
+    pane.model.set_items([(at(3), tool.clone()), (at(10), tool)]);
+    assert!(pane.show_worker_call(&run.job), "only the first result names this job");
+    assert!(!pane.show_worker_call("unrelated"));
+    Arc::make_mut(&mut pane.status.details).results.insert(at(10), reply(&run.job));
+    assert!(!pane.show_worker_call(&run.job), "two matching launches are ambiguous");
 }

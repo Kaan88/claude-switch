@@ -128,7 +128,7 @@ pub(crate) fn frame_clipped(
             st.draw_terminal_still(&mut p, term_area);
         }
     } else if st.tabs.workers_shown() {
-        crate::workers_tab::draw(st, &mut p, area);
+        crate::worker_details::draw(st, &mut p, area);
     } else {
         let rects = st.splitter.rects(area, Axis::Horizontal);
         crate::list::draw_with(st, anim, &mut p, rects.0, now);

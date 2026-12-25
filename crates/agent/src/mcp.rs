@@ -267,6 +267,21 @@ impl Mcp {
         self.servers.lock().unwrap().is_empty()
     }
 
+    /// Only the bridge specs in the active, approved server set can add job folders.
+    pub(crate) fn worker_state_dirs(&self) -> Vec<PathBuf> {
+        use claude_switch_core::bridge::folders::{STATE_DIR_VAR, local_dir, same_dir};
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for server in self.servers.lock().unwrap().iter().filter(|s| s.spec.jobs) {
+            if let Some((_, value)) = server.spec.env.iter().rev().find(|(name, _)| name == STATE_DIR_VAR) {
+                let dir = PathBuf::from(value);
+                if local_dir(&dir) && !value.chars().any(char::is_control) && !dirs.iter().any(|d| same_dir(d, &dir)) {
+                    dirs.push(dir);
+                }
+            }
+        }
+        dirs
+    }
+
     pub fn list(&self) -> Vec<ServerInfo> {
         self.servers
             .lock()
@@ -1097,4 +1112,27 @@ mod tests {
         let fail_pid: i32 = std::fs::read_to_string(&fail_pid_file).unwrap().trim().parse().unwrap();
         wait_reaped(fail_pid);
     }
+}
+
+#[test]
+fn only_active_worker_specs_supply_local_state_folders() {
+    let dir = std::env::temp_dir().join("private-bridge");
+    let spec = |jobs, value: String| ServerSpec {
+        name: "bridge".into(),
+        command: "unused".into(),
+        args: vec![],
+        quiet: vec![],
+        jobs,
+        patience: None,
+        env: vec![("WORKERS_STATE_DIR".into(), value)],
+    };
+    let path = dir.to_string_lossy().into_owned();
+    let mcp = Mcp::new("s", std::env::temp_dir(), vec![spec(false, path.clone())], vec![]);
+    assert!(mcp.worker_state_dirs().is_empty());
+    mcp.reconfigure(vec![spec(true, path)]);
+    assert_eq!(mcp.worker_state_dirs(), [dir]);
+    mcp.reconfigure(vec![spec(true, "../other".into())]);
+    assert!(mcp.worker_state_dirs().is_empty());
+    mcp.reconfigure(vec![]);
+    assert!(mcp.worker_state_dirs().is_empty());
 }

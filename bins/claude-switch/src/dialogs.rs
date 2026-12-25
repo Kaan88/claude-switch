@@ -163,7 +163,7 @@ pub enum Pending {
     CloseTab(u64),
     /// A pane of a tab: (tab, pane).
     ClosePane(u64, crate::panes::PaneId),
-    /// End a bridge job's worker process tree (the Workers tab).
+    /// End a bridge job's worker process tree (the worker view).
     CancelWorker(claude_switch_core::bridge::CancelTarget),
     /// Change MCP servers through `claude mcp` (Settings › Claude Code › Status).
     Mcp(settings::McpPlan),

@@ -12,6 +12,7 @@
 //! lists its children and opens them, to read.
 
 use std::path::PathBuf;
+mod panel;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -555,6 +556,14 @@ impl Subagents {
         &self.config.subagent_models
     }
 
+    /// A workflow can schedule agents without another model tool call or approval.
+    pub(crate) fn check_workflow_mode(&self) -> Result<(), String> {
+        if self.config.rules.read().unwrap().plan_denies(crate::workflows::NAME) {
+            return Err(crate::rules::PLAN_ONLY.into());
+        }
+        Ok(())
+    }
+
     /// Why no automatic work starts now, where it does not: the user's Stop holds it until their
     /// next message, or the turn's budget is spent.
     pub(crate) fn not_now(&self) -> Option<String> {
@@ -612,6 +621,7 @@ impl Subagents {
 
     /// Starts a workflow's agent. Unlike Task, it waits for a place.
     pub(crate) fn start_lean(self: &Arc<Self>, lean: Lean) -> Result<LeanRun, NoStart> {
+        self.check_workflow_mode().map_err(NoStart::Why)?;
         let mut children = self.children.lock().unwrap();
         if self.is_closing() {
             return Err(NoStart::Closing);
@@ -1164,7 +1174,11 @@ impl Subagents {
     }
 
     pub(crate) fn stop_one(&self, id: &str) -> bool {
-        let Some(child) = self.task(id) else { return false };
+        self.task(id).is_some_and(|child| self.stop_task(&child))
+    }
+
+    /// Ends this start of a Task, and lets the parent hear of it.
+    fn stop_task(&self, child: &Child) -> bool {
         let mut run = child.run.lock().unwrap();
         if run.finishing || child.stop.swap(true, Ordering::SeqCst) {
             return false;
@@ -1173,6 +1187,7 @@ impl Subagents {
         if let Some(session) = child.session.get() {
             session.stop();
         }
+        self.place.notify_waiters();
         true
     }
 
@@ -1411,6 +1426,8 @@ impl Subagents {
             },
         };
         if let Some(lean) = &child.lean {
+            // The mode may have changed while this step waited for a place.
+            self.check_workflow_mode()?;
             (lean.started)();
         }
         self.run_child(child).await

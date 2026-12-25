@@ -36,7 +36,17 @@ use crate::view::{
     segment::{Count, Segment, State, wrapped_rects},
 };
 
+mod details;
 use self::diff_view::DiffOverlay;
+use crate::opencode_chat::panels::PanelRequest;
+use crate::state::Target;
+use crate::view::{
+    chat::{
+        Control,
+        side::{Details, Frame, Hit},
+    },
+    model::Model,
+};
 
 const HEADER_H: f32 = 34.0;
 const SECTION_H: f32 = 30.0;
@@ -54,24 +64,30 @@ pub(super) enum Section {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum PanelEvent {
+    Detail(Hit),
     None,
     Redraw,
     Command(Command),
-    /// Show this worker job (by id, in this state folder when known) in the Workers tab.
+    /// Show this worker job (by id, in this state folder when known) in Details.
     WorkerJob(String, Option<std::path::PathBuf>),
+    OtherJobs,
     DiffComment(crate::opencode_chat::panels::DiffComment),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PanelHit {
+    Detail(Hit),
+    StopChild(String, i64),
+    EndChild(String, i64),
+    CancelChild,
     ToggleChip,
     CloseRail,
     Tab(Side),
     Fold(Section),
     Child(String),
-    StopChild(String, i64),
     /// A worker job's card, by its job id.
     Worker(String),
+    OtherJobs,
     /// A workflow's card, by its id: opens and closes its steps.
     Flow(String),
     /// A button under an open workflow.
@@ -129,6 +145,12 @@ pub(crate) struct PanelState {
 #[derive(Default)]
 pub(super) struct SidePanel {
     pub(super) native: bool,
+    pub(super) shared: Details,
+    confirm_child: Option<(String, i64)>,
+    read_at: Option<Instant>,
+    read_index: usize,
+    has_outputs: bool,
+    mask_revision: usize,
     pub(super) compaction: Option<(String, Option<f32>)>,
     /// `None` = auto (open on wide screens when panel has content); `Some(bool)` = user choice.
     choice: Option<bool>,
@@ -415,7 +437,7 @@ impl SidePanel {
     pub fn width_for(&self, area: Rect, panels: &PanelSnapshot) -> f32 {
         let open = match self.choice {
             Some(v) => v && area.w >= 600.0,
-            None => area.w >= 900.0 && panels.has_content(),
+            None => area.w >= 900.0 && (panels.has_content() || self.has_outputs),
         };
         if !open {
             return 0.0;
@@ -478,6 +500,11 @@ impl SidePanel {
     #[cfg(test)]
     pub fn stop_child_rect(&self) -> Option<Rect> {
         self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::StopChild(..)).then_some(*r))
+    }
+
+    #[cfg(test)]
+    pub fn end_child_rect(&self) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::EndChild(..)).then_some(*r))
     }
 
     #[cfg(test)]
@@ -614,6 +641,24 @@ impl SidePanel {
             return Some(PanelEvent::Redraw);
         }
         match pressed {
+            PanelHit::Detail(hit) => Some(PanelEvent::Detail(hit)),
+            PanelHit::StopChild(id, started) => {
+                self.confirm_child = Some((id, started));
+                Some(PanelEvent::Redraw)
+            }
+            PanelHit::CancelChild => {
+                self.confirm_child = None;
+                Some(PanelEvent::Redraw)
+            }
+            PanelHit::EndChild(id, started) => {
+                if self.confirm_child.take() == Some((id.clone(), started))
+                    && panels.children.iter().any(|c| c.id == id && c.started == started && controllable(c))
+                {
+                    Some(PanelEvent::Command(Command::Panel(PanelRequest::StopChild { id, started })))
+                } else {
+                    Some(PanelEvent::Redraw)
+                }
+            }
             PanelHit::ToggleChip => {
                 self.choice = Some(true);
                 Some(PanelEvent::Redraw)
@@ -639,13 +684,8 @@ impl SidePanel {
             PanelHit::Child(id) if panels.children.iter().any(|c| c.id == id) => {
                 Some(PanelEvent::Command(Command::ViewChild(Some(id))))
             }
-            PanelHit::StopChild(id, started)
-                if self.native
-                    && panels.children.iter().any(|c| c.id == id && c.started == started && controllable(c)) =>
-            {
-                Some(PanelEvent::Command(Command::StopChild(id)))
-            }
-            PanelHit::Child(_) | PanelHit::StopChild(..) => Some(PanelEvent::Redraw),
+            PanelHit::Child(_) => Some(PanelEvent::Redraw),
+            PanelHit::OtherJobs => Some(PanelEvent::OtherJobs),
             PanelHit::Worker(job) => match panels.workers.iter().find(|w| w.job == job) {
                 Some(run) => Some(PanelEvent::WorkerJob(job, run.state.as_ref().map(|s| s.dir.clone()))),
                 None => Some(PanelEvent::Redraw),
@@ -714,6 +754,8 @@ impl SidePanel {
         composer_frame: Rect,
         corner_busy: bool,
         hide_toggle_chip: bool,
+        model: &Model,
+        cwd: &Path,
         panels: &PanelSnapshot,
         diff_colours: look::Diff,
         mouse: (f32, f32),
@@ -721,6 +763,7 @@ impl SidePanel {
         motion: bool,
     ) {
         self.hits.clear();
+        self.shared.visible_shells.clear();
         self.rail_rect = side_area;
         self.chip_rect = Rect::default();
 
@@ -780,7 +823,15 @@ impl SidePanel {
         }
         p.icon(glyph::CLOSE, 11.0, close_r.cx(), close_r.cy(), if close_hot { pal.text } else { pal.muted });
         self.hits.push((close_r, PanelHit::CloseRail));
-        p.text(Face::Semibold, 12.0, head.x + 12.0, head.cy(), "Session details", pal.muted, (head.w - 48.0).max(0.0));
+        let mut title_w = (head.w - 48.).max(0.);
+        if self.selected(panels) == Side::Agents && title_w >= 100. {
+            let link = Rect::new(close_r.x - 112., head.cy() - 12., 106., 24.);
+            let hot = self.hover == Some(PanelHit::OtherJobs) && !self.overlay_open();
+            crate::view::other_jobs::link(p, pal, link, hot);
+            self.hits.push((link, PanelHit::OtherJobs));
+            title_w = (title_w - 112.).max(0.);
+        }
+        p.text(Face::Semibold, 12.0, head.x + 12.0, head.cy(), "Session details", pal.muted, title_w);
         p.fill(Rect::new(head.x, head.bottom(), head.w, p.px()), pal.line);
 
         let count = |running, total| Some(Count { running, total });
@@ -788,6 +839,11 @@ impl SidePanel {
             DiffLoadState::Ready(files) => count(0, files.len()),
             DiffLoadState::Idle => count(0, 0),
         };
+        if self.native {
+            self.shared.refresh_all(model, cwd);
+        }
+        let changed = self.shared.file_count(model).unwrap_or_default();
+        let files = if changed > 0 { count(0, changed) } else { files };
         let tabs = [
             (Side::Tasks, Segment::new(p, "Tasks", count(0, panels.todos.len()))),
             (
@@ -811,16 +867,71 @@ impl SidePanel {
         }
         let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
         let details = self.build_details(p, panels, width);
-        let ordered = self.ordered_cards(panels, now_ms);
+        let side = self.selected(panels);
+        let f = Frame {
+            tab: 0,
+            area: side_area,
+            side,
+            sections: false,
+            model,
+            cwd,
+            hover: match self.hover.as_ref() {
+                Some(PanelHit::Detail(h)) => Some(Target::Chat(Control::Detail(*h))),
+                _ => None,
+            },
+            now,
+            motion,
+            diff: diff_colours,
+        };
+        let shared = (self.native
+            && match side {
+                Side::Agents => false,
+                Side::Tasks => !model.tasks.is_empty(),
+                Side::Shells => !model.shells.is_empty(),
+                Side::Files => changed > 0,
+                Side::Outputs => true,
+            })
+        .then(|| self.shared.rail_lines(p, &f, width));
+        let shared_height = shared.as_ref().map_or(0., |s| s.height.max(28.));
+        let ordered = if shared.is_none() { self.ordered_cards(panels, now_ms) } else { None };
         let other;
         let cards = if let Some(rows) = &ordered {
             rows.as_ref()
         } else {
-            other = self.build_cards(p, panels, width);
+            other = if shared.is_some() && side == Side::Shells {
+                // History can load in pages. Preserve earlier jobs whose call is
+                // not loaded, without disabling the linked rows above them.
+                let mut older = RailRows::default();
+                for (index, shell) in panels.shells.iter().enumerate() {
+                    if !model.shells.iter().any(|s| s.id == shell.id) {
+                        older.push(agent_card::HEAD + agent_card::BOTTOM + 21., RailRow::Shell(index));
+                    }
+                }
+                older
+            } else if shared.is_some() && side != Side::Files {
+                RailRows::default()
+            } else {
+                self.build_cards(p, panels, width)
+            };
             &other
         };
         let body = Rect::new(side_area.x + 8., start, width, bottom - start);
-        let rects = wrapped_rects(Rect::new(body.x, 0., width, body.h), p.px(), &tabs);
+        let strip = Rect::new(body.x, 0., width, body.h);
+        let (tabs, rects) = if self.native {
+            let [tasks, agents, shells, files] = tabs;
+            let tabs = [
+                tasks,
+                agents,
+                shells,
+                files,
+                (Side::Outputs, Segment::new(p, "Outputs", count(0, model.output_list.len()))),
+            ];
+            let rects = wrapped_rects(strip, p.px(), &tabs);
+            (Vec::from(tabs), rects)
+        } else {
+            let rects = wrapped_rects(strip, p.px(), &tabs);
+            (Vec::from(tabs), rects)
+        };
         let strip_h = DIVIDER_H + rects.last().unwrap().bottom() + 6.;
         // Something that started or ended above moves the cards, not the reader.
         if let (Some(old), Some(new)) = (&self.last_cards, &ordered)
@@ -830,7 +941,16 @@ impl SidePanel {
             self.cards.offset += old.placed.shift(&new.placed, local, self.cards.viewport.h);
         }
         self.last_cards = ordered.clone();
-        self.layout_regions(body, details.height, strip_h, cards.height);
+        self.layout_regions(body, details.height, strip_h, cards.height + shared_height);
+        if let Some((start, end)) = shared.as_ref().and_then(|s| s.reveal) {
+            let prefix = self.shared_prefix.unwrap_or(0.);
+            self.cards.offset = self
+                .cards
+                .offset
+                .min(start + prefix)
+                .max(end + prefix - self.cards.viewport.h)
+                .clamp(0., self.cards.max);
+        }
 
         let (details_clip, details_y, divider_y) = if self.shared_prefix.is_some() {
             let y = start - self.cards.offset;
@@ -863,7 +983,20 @@ impl SidePanel {
         }
         p.restore(tabs_clip);
         let cards_y = self.cards.viewport.y + self.shared_prefix.unwrap_or(0.) - self.cards.offset;
-        self.draw_rows(p, pal, panels, diff_colours, cards, self.cards.viewport, cards_y);
+        let vp = self.cards.viewport;
+        let y = vp.y.max(cards_y);
+        let h = vp.bottom().min(cards_y + shared_height) - y;
+        if let Some(rows) = shared
+            && h > 0.
+        {
+            self.shared.offset = y - cards_y;
+            for (r, t) in self.shared.paint_lines(p, pal, &f, &rows, Rect::new(vp.x, y, vp.w, h)) {
+                if let Target::Chat(Control::Detail(hit)) = t {
+                    self.hits.push((r, PanelHit::Detail(hit)));
+                }
+            }
+        }
+        self.draw_rows(p, pal, panels, diff_colours, cards, vp, cards_y + shared_height);
         let allow_hover = !self.overlay_open();
         for (region, hit) in [(&mut self.details, PanelHit::DetailsScroll), (&mut self.cards, PanelHit::CardsScroll)] {
             if let Some(bar) = region.bar {
@@ -990,6 +1123,23 @@ impl SidePanel {
                 }
                 RailRow::Child(i) => {
                     let c = &panels.children[*i];
+                    let r = if self.native && controllable(c) {
+                        let b = Rect::new(r.x + 5., r.bottom() - 26., 81., 23.);
+                        if self.confirm_child.as_ref().is_some_and(|(id, t)| id == &c.id && *t == c.started) {
+                            // A double click on Stop… must never confirm it.
+                            let hot = add_hit(b, PanelHit::CancelChild);
+                            runs::paint_action(p, pal, b, "Cancel", hot);
+                            let b = Rect::new(b.right() + 4., b.y, 85., b.h);
+                            let hot = add_hit(b, PanelHit::EndChild(c.id.clone(), c.started));
+                            runs::paint_action(p, pal, b, "Stop agent", hot);
+                        } else {
+                            let hot = add_hit(b, PanelHit::StopChild(c.id.clone(), c.started));
+                            runs::paint_action(p, pal, b, "Stop…", hot);
+                        }
+                        Rect::new(r.x, r.y, r.w, r.h - 28.)
+                    } else {
+                        r
+                    };
                     let hot = add_hit(r, PanelHit::Child(c.id.clone())) || panels.viewing.as_ref() == Some(&c.id);
                     // Model and effort, as a Claude agent card says them. A long model id is cut first,
                     // so the effort always shows.
@@ -1013,14 +1163,7 @@ impl SidePanel {
                     } else {
                         format!("{} · {}", c.name, first_line(&c.title))
                     };
-                    let can_stop = self.native && controllable(c);
-                    let d = Card::detail_rect(r);
-                    let id = if can_stop {
-                        p.elide(Face::Ui, agent_card::DETAIL_SIZE, &c.id, (d.w - 56.).max(0.))
-                    } else {
-                        c.id.clone()
-                    };
-                    let detail = [first_line(&label), first_line(&model), &id]
+                    let detail = [first_line(&label), first_line(&model), &c.id]
                         .into_iter()
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
@@ -1033,12 +1176,6 @@ impl SidePanel {
                         c.ended,
                     );
                     draw_card(p, pal, r, card, hot, true);
-                    if can_stop {
-                        let stop = Rect::new(d.right() - 48., d.y + 38., 48., 22.);
-                        let hot = add_hit(stop, PanelHit::StopChild(c.id.clone(), c.started));
-                        p.frame(stop, 5., if hot { pal.hover } else { pal.bar }, look::edge(pal));
-                        p.text_center(Face::Semibold, 12., stop, "Stop", pal.danger);
-                    }
                 }
                 RailRow::Worker(i) => {
                     let run = &panels.workers[*i];
@@ -1240,7 +1377,7 @@ impl SidePanel {
         }
     }
 
-    fn selected(&self, panels: &PanelSnapshot) -> Side {
+    pub(super) fn selected(&self, panels: &PanelSnapshot) -> Side {
         self.side.unwrap_or_else(|| {
             if !panels.children.is_empty() || !panels.flows.is_empty() || !panels.workers.is_empty() {
                 Side::Agents
@@ -1250,6 +1387,8 @@ impl SidePanel {
                 Side::Tasks
             } else if !panels.shells.is_empty() {
                 Side::Shells
+            } else if self.has_outputs && matches!(panels.diff, DiffLoadState::Idle) {
+                Side::Outputs
             } else {
                 Side::Files
             }
@@ -1282,7 +1421,13 @@ impl SidePanel {
                 rows.height += agent_card::GAP;
             }
             let y = rows.height;
-            rows.push(height, entry.row());
+            let row = entry.row();
+            let height = if self.native && matches!(&row, RailRow::Child(i) if controllable(&panels.children[*i])) {
+                height + 28.
+            } else {
+                height
+            };
+            rows.push(height, row);
             // An open workflow's steps go with its card.
             if let order::Key::Flow(id) = &entry.key
                 && self.open_flows.contains(id)

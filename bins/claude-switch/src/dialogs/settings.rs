@@ -66,6 +66,16 @@ fn refresh_search(st: &mut AppState) {
     }
 }
 
+impl AppState {
+    pub(crate) fn show_reviewer_off(&mut self) {
+        if let Some(Dialog::Settings(page)) = &mut self.dialog
+            && page.category() == native_page::PERMISSIONS
+        {
+            page.form.set_value(native_page::CARD_REVIEWER, Value::Choice(0));
+        }
+    }
+}
+
 pub(crate) fn refresh_native_page(st: &mut AppState) {
     native_page::refresh_open(st);
 }
@@ -884,7 +894,7 @@ fn workers(st: &AppState) -> Vec<Row> {
     let mut rows = vec![
         Row::header("Worker bridge"),
         Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers)
-            .help("Off: hides the Workers tab. Tested when on."),
+            .help("Off: hides the worker settings. Tested when on."),
         Row::action(TEST_WORKERS, helper_check(st, true), "Test again"),
         Row::choice(SET_WORKERS, "Account for Claude workers", &refs, value)
             .help("GPT, OpenCode and API-key workers ignore this."),

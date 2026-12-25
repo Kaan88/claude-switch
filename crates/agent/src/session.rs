@@ -33,6 +33,7 @@ use crate::tools::{Context, Tools};
 mod autonomy;
 pub(crate) mod command;
 mod foreground;
+mod planning;
 #[cfg(any(test, feature = "fake"))]
 pub use autonomy::AdmittedCall;
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
@@ -483,6 +484,7 @@ struct Inner {
     used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     store: Store,
     tools: Arc<Tools>,
+    plan: Arc<crate::plan::Document>,
     events: Events,
     turn: Mutex<Turn>,
     state: Arc<Mutex<State>>,
@@ -663,12 +665,17 @@ pub(crate) struct Submission {
     /// The work that a notice of the running program tells of ([`Session::send_notice`]).
     tells: Vec<String>,
     /// May steer a running turn, but cannot take this goal's place at idle.
+    queued: bool,
     after_goal: Option<u64>,
 }
 
 /// When a message may be given to the session.
 #[derive(Clone, Copy, PartialEq)]
 enum When {
+    PlanDecision {
+        revision: u64,
+        accepting: bool,
+    },
     Always,
     Idle,
     /// Only at idle, with a wake event for the receiving pane.
@@ -681,6 +688,9 @@ impl Submission {
     pub(crate) fn message(&self, text: String) -> Message {
         let mut message = self.prompt.message(text);
         message.id = Some(self.id.clone());
+        if self.queued {
+            message.metadata.set_operation_note("native", "queued", true.into());
+        }
         if self.own {
             message.metadata.set_operation_note("background", "own", serde_json::json!(true));
         }
@@ -1315,6 +1325,7 @@ impl Session {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         // Exhaustively destructure Inner so any new field forces an explicit carry/wait/drop choice.
         let Inner {
+            plan: _,              // restored from the journal after flushing any pending edit
             caller: _,            // dropped: replacement tab session is always a parent session
             handover: _,          // dropped: bound handover belongs to the old session's destination
             id,                   // carried: same session id
@@ -1687,8 +1698,10 @@ impl Session {
             ))
         });
         config.shared_mcp = Some(mcp.clone());
+        let plan = crate::plan::Document::new(file.as_ref());
+        plan.set_wake(events.wake.clone());
         let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone()).with_history(used.clone());
-        tools = tools.with_mcp(mcp.clone());
+        tools = tools.with_mcp(mcp.clone()).with_plan(plan.clone());
         if let Some(names) = &config.tools_only {
             tools = tools.only(names);
         }
@@ -1834,6 +1847,7 @@ impl Session {
         };
         let call_gate = config.call_gate.clone();
         let inner = Arc::new(Inner {
+            plan,
             opening_context,
             id,
             config,
@@ -2625,6 +2639,41 @@ impl Session {
         }
     }
 
+    /// Seed a new tab from an idle Plan preview, leaving the source open.
+    /// Like handover_to, this saves the destination before its first prompt.
+    pub fn copy_plan_to(&self, next: &Session, revision: u64) -> Result<(), String> {
+        let plan = {
+            let _source = self.inner.at_rest().ok_or("Wait for the turn to finish.")?;
+            self.current_plan().ok_or("The source is no longer in Plan mode.")?
+        };
+        if plan.revision != revision {
+            return Err("The plan changed. Review it before handing over.".into());
+        }
+        if !plan.saved {
+            return Err("Save the plan before handing over.".into());
+        }
+        next.keep_out(&self.inner.redactor());
+        next.receive_plan(plan)
+    }
+
+    /// Seed a new tab from a closed native session's history on the opening worker.
+    pub fn copy_plan_from_history(&self, path: &std::path::Path, source_id: &str) -> Result<(), String> {
+        let plan = History::saved_plan(path, source_id).map_err(|e| format!("Could not read the plan: {e}"))?;
+        self.receive_plan(plan)
+    }
+
+    fn receive_plan(&self, mut plan: crate::plan::Plan) -> Result<(), String> {
+        if plan.revision == 0 {
+            return Ok(());
+        }
+        let _destination = self.inner.at_rest().ok_or("The destination is busy.")?;
+        if !self.inner.store.snapshot().messages().is_empty() {
+            return Err("The destination already has a conversation.".into());
+        }
+        plan.text = self.mask_text(&plan.text);
+        self.inner.plan.inherit(plan)
+    }
+
     /// Apply a completed summary. The new session gets a separate, durable
     /// notice before its first prompt, with its own copy of the output.
     pub fn handover_to(&self, basis: u64, next: &Session) -> Result<(), String> {
@@ -2637,6 +2686,10 @@ impl Session {
         if self.version() != basis || self.inner.undo.staged().is_some() {
             return Err("The conversation changed while the summary was written.".into());
         }
+        let plan = self.inner.plan.snapshot();
+        if !plan.saved {
+            return Err("Save the plan before handing over.".into());
+        }
         let shells = &self.inner.tools.context().shells;
         let mut sealed = shells.sealed.lock().unwrap();
         self.keep_out(&next.inner.redactor());
@@ -2647,6 +2700,9 @@ impl Session {
         // Before anything of this session reaches the destination: every key this session ever
         // used is kept out there too, of its file and of what it shows and tells.
         next.keep_out(&self.inner.redactor());
+        // A transferred report can become the first message when settle saves it.
+        // Seed the plan while the destination is still empty.
+        next.receive_plan(plan)?;
         let running = shells.transfer(&self.inner.store.answered(), next.inner.tools.context());
         next.settle()?;
         if let (Some(old), Some(new)) = (&self.inner.config.shared_mcp, &next.inner.config.shared_mcp) {
@@ -2757,6 +2813,9 @@ impl Session {
     /// without being done runs again with the replies it has. Its result is told to the model
     /// when it ends, as for any run in the background.
     pub fn resume_workflow(&self, id: &str) -> Result<String, String> {
+        if self.rules().read().unwrap().plan {
+            return Err("A workflow cannot resume in Plan mode.".into());
+        }
         let workflows = self.inner.workflows.as_ref().ok_or("This session has no workflows.")?;
         // An action of the user's, as a message is: a window that only read the chat takes it
         // over first, and then has the run as its file has it now ([`Workflows::restore`]).
@@ -2825,6 +2884,8 @@ impl Session {
             id: format!("child-message-{}", uuid::Uuid::new_v4()),
             prompt: text.into(),
             pastes: Vec::new(),
+            // It joins the turn that runs, as any message sent meanwhile.
+            queued: true,
             tells: Vec::new(),
             after_goal: None,
         });
@@ -3147,6 +3208,7 @@ impl Session {
             id: id.clone(),
             prompt: notice.into(),
             pastes: Vec::new(),
+            queued: false,
             after_goal: None,
             tells,
         });
@@ -3158,7 +3220,15 @@ impl Session {
     pub fn send_after_ends(&self, id: String, prompt: impl Into<Prompt>) -> Option<bool> {
         let own = self.inner.caller == Caller::Parent;
         self.sent_when(
-            Submission { own, id, prompt: prompt.into(), pastes: Vec::new(), after_goal: None, tells: Vec::new() },
+            Submission {
+                own,
+                id,
+                prompt: prompt.into(),
+                pastes: Vec::new(),
+                queued: false,
+                after_goal: None,
+                tells: Vec::new(),
+            },
             When::EndsRead,
         )
     }
@@ -3170,6 +3240,7 @@ impl Session {
             id,
             prompt: prompt.into(),
             pastes: Vec::new(),
+            queued: false,
             after_goal: None,
             tells: Vec::new(),
         })
@@ -3182,6 +3253,7 @@ impl Session {
             id,
             prompt: prompt.into(),
             pastes: Vec::new(),
+            queued: false,
             after_goal: None,
             tells: Vec::new(),
         })
@@ -3239,6 +3311,7 @@ impl Session {
                 id,
                 prompt: prompt.into(),
                 pastes,
+                queued: false,
                 after_goal: None,
                 tells: Vec::new(),
             },
@@ -3255,7 +3328,8 @@ impl Session {
         pastes: Vec<std::ops::Range<usize>>,
         goal: u64,
     ) -> Result<Option<bool>, ActionError> {
-        let submission = Submission { own: true, id, prompt, pastes, tells: Vec::new(), after_goal: Some(goal) };
+        let submission =
+            Submission { own: true, id, prompt, pastes, tells: Vec::new(), queued: false, after_goal: Some(goal) };
         self.submit_inner(submission, None, When::Always)
     }
 
@@ -3293,7 +3367,15 @@ impl Session {
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
         self.submit(
-            Submission { own: false, id, prompt: prompt.into(), pastes, after_goal: None, tells: Vec::new() },
+            Submission {
+                own: false,
+                id,
+                prompt: prompt.into(),
+                pastes,
+                queued: false,
+                after_goal: None,
+                tells: Vec::new(),
+            },
             confirmed,
         )
     }
@@ -3314,7 +3396,15 @@ impl Session {
 
     fn automatic_prompt(&self, when: When, id: String, mut prompt: Prompt) -> bool {
         prompt.text = self.mask_text(&prompt.text);
-        let submission = Submission { id, prompt, own: false, pastes: Vec::new(), after_goal: None, tells: Vec::new() };
+        let submission = Submission {
+            id,
+            prompt,
+            own: false,
+            pastes: Vec::new(),
+            queued: false,
+            after_goal: None,
+            tells: Vec::new(),
+        };
         self.submit_inner(submission, None, when).is_ok_and(Option::unwrap_or_default)
     }
 
@@ -3329,6 +3419,10 @@ impl Session {
     /// Called by the opening worker before publishing a saved-key tab.
     pub fn prepare_credentials(&self) -> Result<Config, String> {
         self.inner.prepare()
+    }
+
+    pub fn worker_state_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.inner.config.shared_mcp.as_ref().map(|m| m.worker_state_dirs()).unwrap_or_default()
     }
 
     pub fn mask_revision(&self) -> usize {
@@ -3379,6 +3473,21 @@ impl Session {
         }
         let (mut state, _) = action?;
         // A turn's end is queued with the state held.
+        if let When::PlanDecision { revision, accepting } = when {
+            let plan = self.inner.plan.snapshot();
+            if state.running
+                || state.suspended()
+                || state.handing_over
+                || !state.asking.is_empty()
+                || !state.queue.is_empty()
+                || state.pending_goals > 0
+                || plan.revision != revision
+                || !plan.saved
+                || self.rules().read().unwrap().plan == accepting
+            {
+                return Ok(Some(false));
+            }
+        }
         if when == When::EndsRead
             && self.inner.events.queue.lock().unwrap().events.iter().any(|e| matches!(e, Event::Idle(_)))
         {
@@ -3408,6 +3517,8 @@ impl Session {
             self.inner.bash_approvals().held().clear_turn_refusals();
         }
         if state.running {
+            let mut submission = submission;
+            submission.queued = true;
             state.queue.push_back(submission);
             return Ok(Some(true));
         }
@@ -3416,6 +3527,8 @@ impl Session {
         let submission = if idle_only && state.pending_goals > 0 {
             submission
         } else if let Some(first) = state.queue.pop_front() {
+            let mut submission = submission;
+            submission.queued = true;
             state.queue.push_back(submission);
             first
         } else {
@@ -3599,7 +3712,11 @@ impl Session {
             Answer::Reject | Answer::RejectWith(_) | Answer::Error(_) | Answer::Unanswered => Permission::DenyOnce,
             Answer::Reply(_) => Permission::AllowOnce,
         };
-        let mut saved = self.inner.store.append(confirmation_response_message(id, permission));
+        let mut confirmation = confirmation_response_message(id, permission);
+        if matches!(effective_answer, Answer::Reject | Answer::RejectWith(_)) {
+            confirmation.metadata.set_operation_note("native", "refused", id.into());
+        }
+        let mut saved = self.inner.store.append(confirmation);
         // The reason or reply is the call's result, so the approval step and the tool step have
         // nothing left to do for it.
         let result = match &effective_answer {
@@ -3857,6 +3974,7 @@ impl Session {
             let inner = self.inner.clone();
             crate::runtime::get().spawn(async move {
                 inner.close_asks().await;
+                inner.mark_interrupted();
                 inner.finish(End::Stopped, None);
             });
         }
@@ -4189,14 +4307,26 @@ impl Session {
         self.inner.redactor()
     }
 
-    /// The conversation as the window shows it.
+    /// Conversation messages, without display-only interruption markers.
     pub fn shown(&self) -> Vec<crate::shown::Shown> {
+        self.messages_for_display(true)
+    }
+
+    /// Transcript rows include stop markers. A marker neither answers a prompt
+    /// nor tells the model that a background job finished.
+    pub fn transcript_rows(&self) -> Vec<crate::shown::Shown> {
         self.shown_with_pictures(true)
     }
 
     /// The text of the displayed conversation. Its pictures are named, without copies of their data.
     pub fn shown_text(&self) -> Vec<crate::shown::Shown> {
-        self.shown_with_pictures(false)
+        self.messages_for_display(false)
+    }
+
+    fn messages_for_display(&self, pictures: bool) -> Vec<crate::shown::Shown> {
+        let mut messages = self.shown_with_pictures(pictures);
+        messages.retain(|row| !row.trace.interrupted);
+        messages
     }
 
     fn shown_with_pictures(&self, pictures: bool) -> Vec<crate::shown::Shown> {
@@ -4230,6 +4360,7 @@ impl Session {
                     false
                 }
             };
+            keys.json(&mut item.trace.patch);
             match &mut item.kind {
                 Prompt(t) => {
                     if mask(t) {
@@ -4725,7 +4856,7 @@ impl Inner {
             self.store.submit(notice, submission.message(self.redactor().text(&submission.prompt.text).into_owned()));
         // After the user's words: the file still starts with the prompt, and an undo to it takes
         // its note away with it. The prompt is in, so a note that cannot be saved is left out.
-        let note = crate::prompt::fresh_note(&self.store.snapshot(), &self.config.cwd);
+        let note = crate::prompt::fresh_note(&self.store.snapshot(), &self.config.cwd, self.tools.plan_revision());
         if let (Ok(()), Some(note)) = (&saved, note) {
             let _ = self.store.append(note);
         }
@@ -5039,6 +5170,17 @@ impl Inner {
         }
     }
 
+    fn mark_interrupted(&self) {
+        if self.state.lock().unwrap().closed {
+            return;
+        }
+        // UI-only. Never inject a synthetic prompt into the model's context.
+        let mut marker = Message::assistant().with_generated_id_if_missing();
+        marker.metadata.agent_visible = false;
+        marker.metadata.set_operation_note("native", "interrupted", true.into());
+        let _ = self.store.append(marker);
+    }
+
     async fn turns(self: &Arc<Self>, mut cancel: CancellationToken) {
         loop {
             let Some(end) = self.turn(cancel.clone()).await else {
@@ -5052,6 +5194,9 @@ impl Inner {
                 self.close_asks().await;
             }
 
+            if end == End::Stopped {
+                self.mark_interrupted();
+            }
             if let Some(routing) = &self.config.chatgpt_turn {
                 routing.clear();
             }
@@ -5270,8 +5415,10 @@ impl Inner {
         // The date and the branch may have changed while the turn ran, as long as it ran: told
         // again after the message, where a message that starts a turn has its note.
         let (store, cwd) = (self.store.clone(), self.config.cwd.clone());
-        let note: crate::steer::Note =
-            Arc::new(move || crate::runtime::waiting(|| crate::prompt::fresh_note(&store.snapshot(), &cwd)));
+        let note_tools = self.tools.clone();
+        let note: crate::steer::Note = Arc::new(move || {
+            crate::runtime::waiting(|| crate::prompt::fresh_note(&store.snapshot(), &cwd, note_tools.plan_revision()))
+        });
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),
@@ -5938,6 +6085,7 @@ mod tests {
 }
 
 mod keys;
+mod panel;
 mod reload;
 mod unanswered;
 
