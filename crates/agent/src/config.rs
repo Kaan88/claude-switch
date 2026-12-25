@@ -389,9 +389,18 @@ impl Config {
         listed.map_or_else(|| shown_model(id).into_owned(), |v| v.name)
     }
 
-    /// The models Task offers, by name.
+    /// The faster versions the list names now of the models a subagent may run on. Never kept with
+    /// those models: the list can be read, or change, after the chat was opened.
+    pub(crate) fn versions_offered(&self) -> Vec<ModelVersion> {
+        let ours = |v: &ModelVersion| self.subagent_models.iter().any(|id| id == self.base_of(&v.id));
+        self.versions.list().into_iter().filter(ours).collect()
+    }
+
+    /// The models Task offers, by name, each with its faster versions after it.
     pub(crate) fn model_names(&self) -> Vec<String> {
-        self.subagent_models.iter().map(|id| self.model_name(id)).collect()
+        let versions = self.versions_offered();
+        let of = |id: &str| versions.iter().filter(|v| self.base_of(&v.id) == id).map(|v| v.name.clone()).collect();
+        self.subagent_models.iter().flat_map(|id| [vec![id.clone()], of(id)].concat()).collect()
     }
 
     /// The saved id of the faster version called `name`. A model listed under that name is meant
@@ -400,8 +409,7 @@ impl Config {
         if self.subagent_models.iter().any(|id| id.eq_ignore_ascii_case(name)) {
             return None;
         }
-        let found = self.versions.list().into_iter().find(|v| v.name.eq_ignore_ascii_case(name))?;
-        self.subagent_models.contains(&found.id).then_some(found.id)
+        self.versions_offered().into_iter().find(|v| v.id == name || v.name.eq_ignore_ascii_case(name)).map(|v| v.id)
     }
 
     /// Why `name` cannot be run when it is a faster version the list does not name now: neither
@@ -413,18 +421,12 @@ impl Config {
         let model = split_version(name).map(|(model, _)| model);
         let model = model.or_else(|| ends.iter().find_map(|end| name.strip_suffix(end)));
         let version = self.versions.had(name)
-            || model.is_some_and(|m| self.subagent_models.iter().any(|id| self.base_of(id).eq_ignore_ascii_case(m)));
+            || model.is_some_and(|m| self.subagent_models.iter().any(|id| id.eq_ignore_ascii_case(m)));
         let gone = self.signed.is_some()
             && version
-            && !self.versions.offers(name)
-            && !self.subagent_models.iter().any(|id| id.eq_ignore_ascii_case(name) && self.split_version(id).is_none())
+            && !self.subagent_models.iter().any(|id| id.eq_ignore_ascii_case(name))
             && self.version_named(name).is_none();
-        gone.then(|| {
-            let offered =
-                self.subagent_models.iter().filter(|id| self.split_version(id).is_none() || self.versions.offers(id));
-            let names: Vec<_> = offered.map(|id| self.model_name(id)).collect();
-            format!("{} These are: {}.", not_listed(&shown_model(name)), names.join(", "))
-        })
+        gone.then(|| format!("{} These are: {}.", not_listed(&shown_model(name)), self.model_names().join(", ")))
     }
 
     pub fn supports_pictures(&self) -> bool {

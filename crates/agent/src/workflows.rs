@@ -1670,7 +1670,7 @@ impl Workflows {
         let first = kept.iter().position(|kept| !kept);
         let warm = new.len() > 1 && shared.len() >= WARM_CHARS;
         let estimate = estimate(&system, &new, spec, warm, flow.least);
-        let model = spec.model.clone().unwrap_or_else(|| "this chat's model".to_owned());
+        let model = spec.model.as_deref().unwrap_or(self.subagents.unnamed_model());
         let mut said = format!(
             "Step {}: {} agent{} on {model}, about {} tokens.",
             step.id,
@@ -2091,7 +2091,9 @@ impl Workflows {
         let text = |key: &str| input.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
         let flag = |key: &str| input.get(key).and_then(Value::as_bool) == Some(true);
         if flag("help") {
-            return Ok(plan::help(&self.subagents.model_names(), &self.saved_names()));
+            let agents = &self.subagents;
+            let (models, versions) = (agents.model_names(), agents.versions_note());
+            return Ok(plan::help(&models, &self.saved_names(), agents.unnamed_model(), &versions));
         }
         if let Some(id) = text("id") {
             return self.act(id, text("action").unwrap_or("status"), text("step"), anchor, cancel).await;
@@ -2223,7 +2225,7 @@ impl Workflows {
     ) -> Result<String, String> {
         let flow = self.find(id).ok_or("There is no workflow with that id in this session.")?;
         match action {
-            "status" => Ok(status(&flow.info())),
+            "status" => Ok(status(&flow.info(), self.subagents.unnamed_model())),
             "read" => {
                 let step = step.ok_or("read needs step: the id of a step of the plan.")?;
                 let inner = flow.inner.lock().unwrap();
@@ -2497,7 +2499,7 @@ fn report(flow: &Flow, inner: &Inner) -> String {
 }
 
 /// Where a workflow stands, for the model: its steps, agents and usage.
-pub fn status(info: &FlowInfo) -> String {
+pub(crate) fn status(info: &FlowInfo, unnamed: &str) -> String {
     let usage = info.usage;
     let mut text = format!(
         "Workflow {} ({}): {}. {} agents started ({} of {} against its limit). Tokens counted against its limit: {} of \
@@ -2531,7 +2533,7 @@ pub fn status(info: &FlowInfo) -> String {
                     agent.label,
                     agent.state.word(),
                     if agent.model.is_empty() {
-                        "this chat's model".into()
+                        unnamed.into()
                     } else {
                         claude_switch_core::config::shown_model(&agent.model)
                     },

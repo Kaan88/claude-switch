@@ -468,11 +468,7 @@ pub(crate) fn agent_config_at(
     c.context_window = claude_switch_agent::providers::model_window(None, e, model);
     // A subagent may run on another model of the same endpoint (E10).
     c.model_images = model_images(e);
-    // The faster versions stand after their model, so none is ever the first.
-    let with_versions = |m: &claude_switch_core::config::NativeModel| {
-        std::iter::once(m.id.clone()).chain(e.versions_of(&m.id).into_iter().map(|v| v.id)).collect::<Vec<_>>()
-    };
-    c.subagent_models = e.models.iter().flat_map(with_versions).collect();
+    c.subagent_models = e.models.iter().map(|m| m.id.clone()).collect();
     c.versions = claude_switch_agent::config::Versions::new(e.versions());
     c.subagent_windows = claude_switch_agent::providers::other_model_windows(None, e, model);
     c.subagent_efforts = e.efforts();

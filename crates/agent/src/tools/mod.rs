@@ -940,7 +940,8 @@ impl Tools {
         agents: &[crate::agents::AgentFile],
     ) -> Tools {
         let models = &config.model_names();
-        let default = &config.model_name(&config.model);
+        // An agent has the chat's model, not its speed.
+        let default = config.base_model();
         let efforts = crate::subagents::efforts(config);
         let Value::Object(schema) = crate::subagents::schema(default, models, &efforts, self.cx.wake) else {
             unreachable!()

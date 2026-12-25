@@ -48,6 +48,8 @@ pub(super) struct Responses {
     refused_reasoning: Arc<RefusedReasoning>,
     /// The faster version this client is for, asked for only while the list names it.
     version: Option<(String, Versions)>,
+    /// What to do when it is not.
+    without_version: &'static str,
     /// The session's request guard, asked before every request this transport sends itself.
     guard: Option<Arc<dyn Fn() -> anyhow::Result<()> + Send + Sync>>,
 }
@@ -122,6 +124,11 @@ impl Responses {
             use_instructions: AtomicBool::new(false),
             refused_reasoning: config.refused_reasoning.clone().unwrap_or_default(),
             version: config.split_version(&config.model).map(|_| (config.model.clone(), config.versions.clone())),
+            without_version: if config.child {
+                crate::subagents::NEW_SUBAGENT
+            } else {
+                "Choose another model to go on."
+            },
             guard: super::guard(config),
         })
     }
@@ -333,7 +340,7 @@ impl Provider for Responses {
             && !versions.offers(id)
         {
             let name = claude_switch_core::config::shown_model(id);
-            return Err(ProviderError::InvalidValue(format!("{} Choose another model to go on.", not_listed(&name))));
+            return Err(ProviderError::InvalidValue(format!("{} {}", not_listed(&name), self.without_version)));
         }
         let history = super::responses_history(messages, self.get_name());
         // A sign-in is never the gateway, whose runs alone know a call by its id.

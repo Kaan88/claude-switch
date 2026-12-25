@@ -113,9 +113,9 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
   - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
     `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
-- **Try the fast GPT versions with the real ChatGPT sign-in** (owner's account). Built and tested with fakes only. Look whether the
-  picker offers them, whether the answers come faster and what they take from the plan ("Fast and Ultrafast" in
-  `NATIVE-CHATGPT-SIGNIN.md`).
+- **Try the fast GPT versions with the real ChatGPT sign-in** (owner's account). The real list names them (read once,
+  2026-12-25); the rest is tested with fakes only. Look whether a request with `service_tier` is accepted, whether the
+  answers come faster and what they take from the plan ("Fast and Ultrafast" in `NATIVE-CHATGPT-SIGNIN.md`).
 - Measure one real task in a single chat, with subagents and as a workflow. Low usage is a requirement.
 - **Remote mode: native tabs from the phone. PUT OFF by the owner** (2026-12-24: "it's pretty useless right now ... defer this
   feature"). Start nothing here until he asks. R1, read only, is in main (#201), off by default. #213 with six more fixes stays an
@@ -159,7 +159,8 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 - Fast versions of the GPT models, for chats and subagents with the ChatGPT sign-in (owner, 2026-12-25). Offered where the sign-in's
   list names them, sent as the real model with the list's tier, and shown on the subagent's card, also after a restart. Fakes cover
   the list, the exact request, the picker, Task, saving, restart, fork, handover, a version that is gone and other endpoints.
-  No request with a real account.
+  Subagents and workflow agents of a fast chat run at normal speed unless the Task call, an agent file or a workflow step
+  names a version (owner). The real list was read once and names the tiers; no request at a tier was made with a real account.
 
 - Gateway models in the native picker show their backend. Floating Claude aliases are hidden unless
   already selected. A fake model list covers the three labels, saved aliases and an unrelated

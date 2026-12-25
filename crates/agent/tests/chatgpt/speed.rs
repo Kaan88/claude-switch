@@ -47,11 +47,7 @@ fn config(model: &FakeModel, chosen: &str) -> Config {
     let read = probe::models_named_checked(&config, &[]).unwrap();
     let ids: Vec<&str> = read.models.iter().map(|m| m.id.as_str()).collect();
     let e = endpoint(&ids, read.speed_tiers);
-    config.subagent_models = e
-        .models
-        .iter()
-        .flat_map(|m| [vec![m.id.clone()], e.versions_of(&m.id).into_iter().map(|v| v.id).collect()].concat())
-        .collect();
+    config.subagent_models = e.models.iter().map(|m| m.id.clone()).collect();
     config.subagent_efforts = [("gpt-6.2-sol".to_owned(), vec!["low".to_owned(), "high".to_owned()])].into();
     config.versions = claude_switch_agent::config::Versions::new(e.versions());
     config
@@ -110,13 +106,48 @@ fn only_what_the_list_names_is_read_and_only_with_a_sign_in() {
     assert_eq!(read.models.len(), 3);
 }
 
+/// The shape `GET https://api.openai.com/v1/models` answered a real sign-in with on 2026-12-25,
+/// asked without a client version.
+#[test]
+fn the_list_as_openai_answers_it_names_the_versions() {
+    let fast = |note: &str| json!({"id": "priority", "name": "Fast", "description": note});
+    let entry = |slug: &str, older: serde_json::Value, tiers: serde_json::Value| {
+        json!({"slug": slug, "visibility": "list", "additional_speed_tiers": older, "service_tiers": tiers,
+            "default_service_tier": null})
+    };
+    let ultra = json!({"id": "ultrafast", "name": "Ultrafast",
+        "description": "The fastest available responses for latency-sensitive work."});
+    let model = FakeModel::start(vec![]);
+    let config = config(&model, "gpt-6.2-sol");
+    model.set_models(
+        200,
+        json!({"models": [
+            entry("gpt-6.2-sol", json!(["fast", "ultrafast"]), json!([fast("2x speed, increased usage"), ultra])),
+            entry("gpt-6.3-astra", json!(["fast"]), json!([fast("1.5x speed, increased usage")])),
+            entry("gpt-6-luna", json!(["fast"]), json!([fast("1.5x speed")])),
+        ]}),
+    );
+    let read = probe::models_named_checked(&config, &[]).unwrap();
+    let ids: Vec<&str> = read.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, ["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6-luna"]);
+    let versions = endpoint(&ids, read.speed_tiers).versions();
+    let named: Vec<_> = versions.iter().map(|v| (v.name.as_str(), v.note.as_deref().unwrap())).collect();
+    assert_eq!(
+        named,
+        [
+            ("gpt-6.2-sol-fast", "2x speed, increased usage"),
+            ("gpt-6.2-sol-ultrafast", "The fastest available responses for latency-sensitive work."),
+            ("gpt-6.3-astra-fast", "1.5x speed, increased usage"),
+            ("gpt-6-luna-fast", "1.5x speed"),
+        ]
+    );
+}
+
 #[test]
 fn a_version_sends_the_real_model_and_the_lists_tier_and_nothing_else_changes() {
     let sent = |chosen: &str| {
         let model = FakeModel::start(vec![ok()]);
-        let mut config = config(&model, chosen);
-        config.child = true; // Without Task, whose text names the chat's model.
-        let (session, rx) = open(config);
+        let (session, rx) = open(config(&model, chosen));
         finish(&session, &rx, "Hello");
         let mut body = bodies(&model).remove(0);
         body.as_object_mut().unwrap().remove("prompt_cache_key");
@@ -368,7 +399,6 @@ fn the_name_of_a_version_that_is_gone_is_never_sent() {
     }
     let model = FakeModel::start(replies);
     let mut config = config(&model, "gpt-6.2-sol");
-    config.subagent_models.push(turbo.into());
     config.versions = claude_switch_agent::config::Versions::new(vec![claude_switch_core::config::ModelVersion {
         id: turbo.into(),
         name: "gpt-6-luna-turbo".into(),
@@ -383,6 +413,273 @@ fn the_name_of_a_version_that_is_gone_is_never_sent() {
     assert_eq!(sent.len(), 6, "no child was started");
     assert!(sent.iter().all(|body| body["model"] == "gpt-6.2-sol"));
     assert!(session.children().iter().all(|child| child.state == ChildState::Failed));
+}
+
+/// Whether `body` is a chat's own request: its subagents have no Task, and a title has no tools.
+fn is_chat(body: &serde_json::Value) -> bool {
+    body["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "Task"))
+}
+
+type Chat = Arc<Mutex<std::collections::VecDeque<Reply>>>;
+
+/// The chat answers from the replies in order, to which more can be added; everybody else says ok.
+fn scripted(replies: Vec<Reply>) -> (FakeModel, Chat) {
+    let chat = Chat::new(Mutex::new(replies.into()));
+    let theirs = chat.clone();
+    let model = FakeModel::start_dynamic(move |request| {
+        if is_chat(&request.json()) { theirs.lock().unwrap().pop_front().unwrap_or_else(ok) } else { ok() }
+    });
+    (model, chat)
+}
+
+/// The requests of the subagents and workflow agents.
+fn others(model: &FakeModel) -> Vec<serde_json::Value> {
+    let theirs = |body: &serde_json::Value| {
+        let text = body["input"].to_string();
+        text.contains("You are a subagent") || text.contains("one step of a larger job")
+    };
+    bodies(model).into_iter().filter(theirs).collect()
+}
+
+fn tier(body: &serde_json::Value) -> Option<&str> {
+    assert_eq!(body["model"], "gpt-6.2-sol", "never another model, nor the made-up name");
+    body.get("service_tier").and_then(|tier| tier.as_str())
+}
+
+fn workflow(id: &str, input: serde_json::Value) -> Reply {
+    fake::responses_turn(&[], &[fake::Call(id, "Workflow", input)], Tokens::default())
+}
+
+/// The speed is the chat's alone: a subagent is fast only where its Task call or its agent file
+/// names the version.
+#[test]
+fn a_fast_chats_subagents_run_at_normal_speed_unless_a_version_is_named() {
+    let dir = Scratch::new();
+    let agents = dir.0.join(".claude/agents");
+    std::fs::create_dir_all(&agents).unwrap();
+    for (name, model) in [
+        ("plain", ""),
+        ("same", "model: inherit\n"),
+        ("lost", "model: nobody\n"),
+        ("quick", "model: gpt-6.2-sol-ultrafast\n"),
+    ] {
+        let text = format!("---\nname: {name}\ndescription: Fixture\n{model}---\nWork.\n");
+        std::fs::write(agents.join(format!("{name}.md")), text).unwrap();
+    }
+    let ask = |kind: &str| json!({"description": kind, "prompt": "Find it", "subagent_type": kind});
+    let (model, _) = scripted(vec![
+        task("t0", json!({"description": "none", "prompt": "Find it"})),
+        task("t1", ask("plain")),
+        task("t2", ask("same")),
+        task("t3", ask("lost")),
+        task("t4", ask("quick")),
+        task("t5", json!({"description": "named", "prompt": "Find it", "model": "gpt-6.2-sol-fast"})),
+        ok(),
+    ]);
+    let mut config = config(&model, FAST);
+    config.cwd = dir.0.clone();
+    config.effort = Some(claude_switch_agent::Effort::Low);
+    config.context_window = Some(200_000);
+    config.subagent_windows = [("gpt-6.2-sol".to_owned(), 272_000)].into();
+    let (session, rx) = open(config);
+    finish(&session, &rx, "Go");
+    let sent = others(&model);
+    let tiers: Vec<_> = sent.iter().map(tier).collect();
+    assert_eq!(tiers, [None, None, None, None, Some("ultrafast"), Some("priority")]);
+    assert!(sent.iter().all(|body| body["reasoning"]["effort"] == "low"), "the chat's effort");
+    let own: Vec<_> = bodies(&model).into_iter().filter(is_chat).collect();
+    assert!(own.iter().all(|body| tier(body) == Some("priority")), "the chat keeps its speed");
+    let tool = own[0]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "Task").unwrap();
+    assert_eq!(tool.to_string().matches("model defaults to gpt-6.2-sol unless").count(), 2, "{tool}");
+
+    // They are the chat's model, so they have its window, also when that changes later.
+    let children = session.children();
+    let first = session.child(&children[0].id).unwrap();
+    assert_eq!((children[0].model.as_str(), first.effective_window()), ("gpt-6.2-sol", Some(200_000)));
+    session.set_subagent_windows(Some(90_000), [("gpt-6.2-sol".to_owned(), 272_000)].into());
+    for child in &children {
+        assert_eq!(session.child(&child.id).unwrap().effective_window(), Some(90_000), "{}", child.title);
+    }
+}
+
+#[test]
+fn a_resumed_subagent_keeps_its_version_or_is_refused() {
+    let named = json!({"description": "Look", "prompt": "Find it", "model": "gpt-6.2-sol-ultrafast"});
+    let (model, chat) = scripted(vec![task("t0", named), ok()]);
+    let config = config(&model, FAST);
+    let left: Vec<_> = config.versions.list().into_iter().filter(|v| v.id != ULTRA).collect();
+    let (session, rx) = open(config);
+    finish(&session, &rx, "Go");
+    let id = session.children()[0].id.clone();
+    let go_on = |call: &str, asked: Option<&str>| {
+        let mut input = json!({"description": "Again", "prompt": "More", "resume": id});
+        if let Some(asked) = asked {
+            input["model"] = json!(asked);
+        }
+        chat.lock().unwrap().extend([task(call, input), ok()]);
+        let events = finish(&session, &rx, "Go on");
+        let result = events.iter().find_map(|e| match e {
+            Event::ToolResult { output, is_error, .. } => Some((output.clone(), *is_error)),
+            _ => None,
+        });
+        result.expect("the Task call was answered")
+    };
+    assert!(!go_on("t1", None).1);
+    assert!(!go_on("t2", Some("gpt-6.2-sol-ultrafast")).1);
+    let tiers: Vec<_> = others(&model).iter().map(|body| tier(body).map(str::to_owned)).collect();
+    assert_eq!(tiers, vec![Some("ultrafast".to_owned()); 3]);
+
+    for (call, other) in [("t3", "gpt-6.2-sol"), ("t4", "gpt-6-luna"), ("t7", "gpt-6.2-sol-fast")] {
+        let (why, refused) = go_on(call, Some(other));
+        assert!(refused && why.contains("runs on gpt-6.2-sol-ultrafast"), "{why}");
+    }
+    // The chat's own version stays, so that the chat goes on.
+    session.set_versions(left);
+    for (call, asked) in [("t5", None), ("t6", Some("gpt-6.2-sol-ultrafast"))] {
+        let (why, refused) = go_on(call, asked);
+        assert!(refused && why.contains("does not list gpt-6.2-sol-ultrafast now"), "{why}");
+        assert!(why.contains("Start a new subagent") && !why.contains("Choose another model"), "{why}");
+    }
+    assert_eq!(others(&model).len(), 3, "a refused one sends nothing");
+    assert_eq!(session.children()[0].state, ChildState::Done, "and stays as it ended");
+}
+
+/// The list drops the version between two requests of a subagent: it ends there, and what it says
+/// is meant for the chat's model, which can only start another.
+#[test]
+fn a_version_that_goes_while_a_subagent_works_ends_it() {
+    let versions = Arc::new(std::sync::OnceLock::<claude_switch_agent::config::Versions>::new());
+    let theirs = versions.clone();
+    let model = FakeModel::start_dynamic(move |request| {
+        let body = request.json();
+        let calls = body["input"].to_string().contains("function_call_output");
+        if is_chat(&body) && !calls {
+            task("t0", json!({"description": "Look", "prompt": "Find it", "model": "gpt-6.2-sol-fast"}))
+        } else if body["input"].to_string().contains("You are a subagent") {
+            theirs.get().unwrap().set(Vec::new());
+            fake::responses_turn(
+                &[],
+                &[fake::Call("r", "Read", json!({"file_path": "missing.txt"}))],
+                Tokens::default(),
+            )
+        } else {
+            ok()
+        }
+    });
+    let config = config(&model, "gpt-6.2-sol");
+    versions.set(config.versions.clone()).unwrap();
+    let (session, rx) = open(config);
+    let said = format!("{:?}", finish(&session, &rx, "Go"));
+    assert_eq!(others(&model).len(), 1);
+    assert!(said.contains("Start a new subagent") && !said.contains("Choose another model"), "{said}");
+}
+
+/// A step without a model is not fast in a fast chat, also when its run goes on later; one that
+/// names a version is.
+#[test]
+fn a_fast_chats_workflow_agents_run_at_normal_speed_unless_a_step_names_a_version() {
+    let plan = json!({"steps": [
+        {"id": "named", "agent": {"prompt": "Check named", "model": "gpt-6.2-sol-fast"}},
+        {"id": "plain", "agent": {"prompt": "Check plain"}}
+    ]});
+    let chat = Mutex::new(std::collections::VecDeque::from(vec![
+        workflow("w0", json!({"help": true})),
+        workflow("w1", json!({"plan": plan, "dry_run": true})),
+        workflow("w2", json!({"plan": plan})),
+    ]));
+    let refused = Mutex::new(false);
+    let model = FakeModel::start_dynamic(move |request| {
+        let body = request.json();
+        if is_chat(&body) {
+            return chat.lock().unwrap().pop_front().unwrap_or_else(ok);
+        }
+        if body["input"].to_string().contains("Check plain") && !std::mem::replace(&mut *refused.lock().unwrap(), true)
+        {
+            let error = json!({"error": {"type": "invalid_request_error", "message": "not now"}});
+            return Reply::status_with(400, &[("x-should-retry", "false")], error);
+        }
+        ok()
+    });
+    let (session, rx) = open(config(&model, FAST));
+    let events = finish(&session, &rx, "Go");
+    let results: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ToolResult { output, .. } => Some(output.as_str()),
+            _ => None,
+        })
+        .collect();
+    let help = results[0];
+    assert!(help.contains("Left out: this chat's model at normal speed."), "{help}");
+    assert!(help.contains("Leave model and effort out for this chat's model at normal speed"), "{help}");
+    assert!(help.contains("gpt-6.2-sol-fast (2x speed, increased usage)"), "{help}");
+    assert!(help.contains("only when the user or an agent file asks for that speed"), "{help}");
+    assert!(results[1].contains("Step plain: 1 agent on this chat's model at normal speed, about"), "{}", results[1]);
+    let flow = session.workflows().remove(0);
+    session.resume_workflow(&flow.id).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while others(&model).len() < 3 || session.workflows()[0].state != claude_switch_agent::workflows::FlowState::Done {
+        assert!(Instant::now() < deadline, "{:?}", session.workflows());
+        let _ = rx.recv_timeout(Duration::from_millis(50));
+        session.drain();
+    }
+    let sent = others(&model);
+    let tiers: Vec<_> = sent.iter().map(tier).collect();
+    assert_eq!(tiers, [Some("priority"), None, None], "the last is the one asked again");
+}
+
+/// The chat was opened before the list was first read with its versions: once it is, they can be
+/// asked for by name there too.
+#[test]
+fn a_version_read_after_the_chat_opened_can_be_named() {
+    let ask = json!({"description": "Look", "prompt": "Find it", "model": "gpt-6.2-sol-fast"});
+    let plan = json!({"steps": [{"id": "one", "agent": {"prompt": "Check", "model": "gpt-6.2-sol-ultrafast"}}]});
+    let (model, _) = scripted(vec![task("t0", ask), workflow("w0", json!({"plan": plan})), ok()]);
+    let mut config = config(&model, "gpt-6.2-sol");
+    let versions = config.versions.list();
+    config.versions = Default::default();
+    config.subagent_models = vec!["gpt-6.2-sol".into(), "gpt-6-luna".into()];
+    let (session, rx) = open(config);
+    session.set_versions(versions);
+    let said = format!("{:?}", finish(&session, &rx, "Go"));
+    let sent = others(&model);
+    assert_eq!(sent.iter().map(tier).collect::<Vec<_>>(), [Some("priority"), Some("ultrafast")], "{said}");
+}
+
+/// What a fast answer cost is not known, so the total read back from the file is not complete.
+#[test]
+fn a_reopened_chats_cost_is_incomplete_after_a_fast_answer() {
+    let spent = || fake::responses_turn(&["Done."], &[], Tokens { input: 1_000, output: 100, ..Tokens::default() });
+    let model = FakeModel::start_dynamic(move |_| spent());
+    let dir = Scratch::new();
+    let file = dir.0.join("chat.jsonl");
+    let mut config = config(&model, "gpt-5");
+    config.cwd = dir.0.clone();
+    config.subagent_models = vec!["gpt-5".into()];
+    let fast = "gpt-5?service_tier=priority";
+    config.versions = claude_switch_agent::config::Versions::new(vec![claude_switch_core::config::ModelVersion {
+        id: fast.into(),
+        name: "gpt-5-fast".into(),
+        note: None,
+    }]);
+    let run = |chosen: &str, prompt: Option<&str>| {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let wake: claude_switch_agent::Wake = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let mut config = config.clone();
+        config.model = chosen.into();
+        let session = Session::open_file("s", config, &file, wake).unwrap();
+        if let Some(prompt) = prompt {
+            finish(&session, &rx, prompt);
+        }
+        session.recorded_cost()
+    };
+    let (priced, known) = run("gpt-5", Some("One"));
+    assert!(priced > 0 && known == Some(true), "{priced} {known:?}");
+    assert_eq!(run(fast, Some("Two")), (priced, Some(false)), "while it is open");
+    assert_eq!(run("gpt-5", None), (priced, Some(false)), "after a restart");
 }
 
 #[test]

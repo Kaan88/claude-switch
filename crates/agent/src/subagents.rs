@@ -41,6 +41,10 @@ since it sees only your last message. You cannot ask that agent anything; ask th
 when the task cannot go on without them. Say nothing about long instruction files: the other \
 agent does.";
 
+/// What the chat's model can do when a subagent's faster version left the list: a running or ended
+/// subagent takes no other model.
+pub(crate) const NEW_SUBAGENT: &str = "Start a new subagent on another model.";
+
 fn model_default(default: &str) -> String {
     format!("If left out, model defaults to {default} unless the named agent specifies a model.")
 }
@@ -74,10 +78,8 @@ pub fn description(default: &str, models: &[String], agents: &[AgentFile], wake:
 /// What Task says of the faster versions among its models, with the list's own words for each.
 pub(crate) fn versions_note(config: &Config) -> String {
     let offered: Vec<String> = config
-        .versions
-        .list()
+        .versions_offered()
         .into_iter()
-        .filter(|v| config.subagent_models.contains(&v.id))
         .map(|v| v.note.map_or(v.name.clone(), |note| format!("{} ({})", v.name, note.trim_end_matches('.'))))
         .collect();
     if offered.is_empty() {
@@ -574,14 +576,47 @@ impl Subagents {
         self.config.model_names()
     }
 
+    /// What Task says of the faster versions, for the workflows' help.
+    pub(crate) fn versions_note(&self) -> String {
+        versions_note(&self.config)
+    }
+
+    /// What an agent runs on when nothing names a model for it, in words. The speed is the chat's
+    /// alone: an agent is fast only where a version is named.
+    pub(crate) fn unnamed_model(&self) -> &'static str {
+        if self.config.split_version(&self.config.model).is_some() {
+            "this chat's model at normal speed"
+        } else {
+            "this chat's model"
+        }
+    }
+
+    /// Whether `child` can go on: on its own model and at its own speed, or not at all.
+    fn can_go_on(&self, child: &Child, asked: &str) -> Result<(), String> {
+        let own = self.config.model_name(&child.model);
+        if !asked.is_empty()
+            && !asked.eq_ignore_ascii_case(&own)
+            && self.find_model(Some(asked)).as_ref() != Some(&child.model)
+        {
+            return Err(format!(
+                "That subagent runs on {own}, not on {asked}. Leave model out to go on with it, or start a new subagent."
+            ));
+        }
+        match self.config.split_version(&child.model) {
+            Some(_) if !self.config.versions.offers(&child.model) => {
+                Err(format!("{} {NEW_SUBAGENT}", crate::config::not_listed(&own)))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The listed model or the faster version `asked` for. An alias finds a model only: a version
     /// is run where it is named in full.
     fn find_model(&self, asked: Option<&str>) -> Option<String> {
         if let Some(version) = asked.and_then(|name| self.config.version_named(name.trim())) {
             return Some(version);
         }
-        let ids = self.config.subagent_models.iter().filter(|id| self.config.split_version(id).is_none());
-        crate::agents::resolve_model(asked, &ids.cloned().collect::<Vec<_>>())
+        crate::agents::resolve_model(asked, &self.config.subagent_models)
     }
 
     /// A workflow can schedule agents without another model tool call or approval.
@@ -617,7 +652,7 @@ impl Subagents {
         effort: Option<&str>,
     ) -> Result<(String, Option<Effort>), String> {
         let model = match model {
-            None => self.config.model.clone(),
+            None => self.config.base_model().to_owned(),
             Some(asked) => self.find_model(Some(asked)).ok_or_else(|| {
                 self.config.version_gone(asked).unwrap_or_else(|| {
                     format!("There is no model {asked} on this endpoint. These are: {}.", self.model_names().join(", "))
@@ -1277,6 +1312,7 @@ impl Subagents {
             if children[old].run.lock().unwrap().result.is_none() {
                 return Err("That subagent is still working.".into());
             }
+            self.can_go_on(&children[old], &text("model"))?;
             Some(children.remove(old))
         } else {
             None
@@ -1305,7 +1341,7 @@ impl Subagents {
             .map(|c| c.model.clone())
             .or_else(|| named.map(|name| self.config.version_named(&name).unwrap_or(name)))
             .or_else(|| self.find_model(in_file))
-            .unwrap_or_else(|| self.config.model.clone());
+            .unwrap_or_else(|| self.config.base_model().to_owned());
         let mut effort = agent.as_ref().and_then(|a| a.effort);
         // One that goes on keeps its own, as it keeps its model.
         let asked = text("effort");
@@ -1475,11 +1511,11 @@ impl Subagents {
         let mut changed = Vec::new();
         if parent.is_some() && windows.0 != parent {
             windows.0 = parent;
-            changed.push(self.config.model.clone());
+            changed.push(self.config.base_model().to_owned());
         }
         for (model, size) in subagent_windows {
             if windows.1.get(&model) != Some(&size) {
-                changed.push(model.clone());
+                changed.push(self.config.base_of(&model).to_owned());
                 windows.1.insert(model, size);
             }
         }
@@ -1489,7 +1525,7 @@ impl Subagents {
         }
         let children = self.children.lock().unwrap().clone();
         for child in children {
-            if changed.contains(&child.model)
+            if changed.iter().any(|model| model == self.config.base_of(&child.model))
                 && let Some(session) = child.session.get()
             {
                 session.set_context_window(self.window_for(&child.model));
@@ -1497,9 +1533,11 @@ impl Subagents {
         }
     }
 
+    /// A model's window is the same at every speed, so an agent on the chat's model has the chat's.
     pub(crate) fn window_for(&self, model: &str) -> Option<u64> {
         let (parent, subagent_windows) = &*self.windows.lock().unwrap();
-        if model == self.config.model { *parent } else { subagent_windows.get(model).copied() }
+        let model = self.config.base_of(model);
+        if model == self.config.base_model() { *parent } else { subagent_windows.get(model).copied() }
     }
 
     async fn run_child(&self, child: &Child) -> Result<String, String> {
