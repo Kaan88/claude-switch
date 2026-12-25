@@ -131,7 +131,7 @@ Rules for `--allowedTools`, apart by spaces or commas:
 | `Edit`, `Edit(docs/**)` | Write and Edit in the folder, or of matching files in it |
 | `WebFetch` | Fetching any page |
 | `mcp__server`, `mcp__server__tool` | An MCP server's tools, or one of them |
-| `Read`, `Grep`, `Glob`, `TodoWrite`, `BashOutput`, `KillShell`, `Task`, `Skill`, `SessionHistory` | Nothing new: they always run |
+| `Read`, `Grep`, `Glob`, `TodoWrite`, `BashOutput`, `KillShell`, `Task`, `Workflow`, `Skill`, `SessionHistory` | Nothing new: they always run |
 
 There is **no way to allow every command** (decision E3): `Bash`, `Bash(*)` and programs that run
 whatever they are given (`Bash(python:*)`, `Bash(bash -c:*)`) are errors. Mind that a rule allows
@@ -141,6 +141,10 @@ AskUserQuestion is not offered. WebSearch is not either, since it needs a search
 
 Skills and agent files come from the same folders as in the window (`NATIVE-AGENT.md`, "Skills" and
 "Subagents"). A project's `.mcp.json` is never started.
+
+A workflow (`NATIVE-WORKFLOWS.md`) runs within its call here, since nothing wakes a job: the call
+answers when the run is over, with its result. Its agents' calls are allowed and declined as the
+job's own are. `--disallowedTools Workflow` leaves the tool out.
 
 ## Events
 
@@ -167,7 +171,7 @@ there when the job starts; the events are as they would be without it.
   `time_limit`, `cancelled`, `input`, `start`, `session`, `stdout_closed` or `internal`.
 - `num_turns` (ordinary model calls, failed ones too), `duration_ms` and `usage` of the turn, in Claude Code's fields.
   The two cache counts are left out when the endpoint did not report them, which is not the same as 0. Usage
-  includes summary tokens and any counts the provider reports on rejected calls. Subagents' tokens are not counted.
+  includes summary tokens and any counts the provider reports on rejected calls. Subagents' tokens are not counted, nor those of a workflow's agents.
   Use `--disallowedTools SessionHistory` to disable history access.
 - `total_cost_usd` of the job so far, an estimate from the catalogue's prices; `null` when the model
   has none there.

@@ -592,6 +592,7 @@ fn a_full_bin_keeps_a_copied_original_with_its_marks_and_is_no_reason_to_ask_abo
     r.st.delete_after_copy(&original, NEW, "main", None);
     let copy = r.st.copy_deletes[0].copy_file.clone();
     put(&copy, &turn(NEW));
+    // A whole copy, so that only the full bin is left as a reason to keep the original.
     put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
     assert!(r.st.check_copy_deletes(Instant::now()));
     r.kept();

@@ -2834,6 +2834,9 @@ Continue.",
         Real::transcript_at(&r.root.clone(), NEW);
         r.tab().apply_live_identity(Some(NEW));
         let pane = r.tab().pane.as_mut().unwrap();
+        // Keep the transcript worker from replacing the conversation built by hand here.
+        pane.model = crate::view::model::Model::new(pane.transcript_source.clone(), pane.cwd.clone(), || {});
+        pane.next = Some(now + std::time::Duration::from_secs(60));
         pane.model.items.insert(
             ItemId { offset: 1, block: 0 },
             Item {
@@ -2984,8 +2987,7 @@ Continue.",
             r.tab().term.screen = yes_no_prompt('❯', ' ');
             r.chat().output(settled, true, false);
             r.st.handover_reads_tick_in(settled, false, true);
-            // set_pending_read supplied the transcript. A second reader would race it with the identity-only file.
-            r.st.progress_chat_tabs_with_reader(settled + super::super::QUIET, false, true, true, false);
+            r.st.progress_chat_tabs_with_reader(settled + super::super::QUIET, false, true, false, false);
             let entered = r.chat().writes[moved..].contains(&b"\r".to_vec());
             assert_eq!(entered, automatic, "only an automatic handover goes on with nobody there");
         }

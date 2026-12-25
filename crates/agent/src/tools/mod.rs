@@ -756,6 +756,8 @@ pub struct Tools {
     /// The skills the Skill tool loads; none: no Skill tool.
     skills: Vec<crate::skills::SkillFile>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
+    /// The session's workflows; none: no Workflow tool.
+    workflows: Option<Arc<crate::workflows::Workflows>>,
     /// Every key the session used, shared with it: what SessionHistory returns hides them.
     history_redactor: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     handlers: Vec<Arc<dyn Handler>>,
@@ -806,6 +808,7 @@ impl Tools {
             bound_calls: Mutex::default(),
             definitions,
             subagents: None,
+            workflows: None,
             history_redactor: Default::default(),
             mcp: None,
             only: None,
@@ -884,6 +887,24 @@ impl Tools {
         self
     }
 
+    /// Adds the Workflow tool, after Task ([`Self::workflow_tool`]): its runs are `workflows`'.
+    pub(crate) fn with_workflows(mut self, workflows: Arc<crate::workflows::Workflows>) -> Tools {
+        self.workflows = Some(workflows);
+        self
+    }
+
+    /// The Workflow tool as it is offered now: its description says whether the model may start a
+    /// workflow by itself, which the user turns on and off for the chat while the session runs.
+    fn workflow_tool(&self) -> Option<Tool> {
+        let workflows = self.workflows.as_ref()?;
+        let name = crate::workflows::NAME;
+        if self.without.iter().any(|n| n == name) || self.only.as_ref().is_some_and(|o| !o.iter().any(|n| n == name)) {
+            return None;
+        }
+        let Value::Object(schema) = crate::workflows::schema() else { unreachable!() };
+        Some(Tool::new(name, crate::workflows::description(workflows.free()), Arc::new(schema)))
+    }
+
     /// Adds the Skill tool, after the session's own tools, when there are skills (M5 L6).
     pub(crate) fn with_skills(mut self, skills: Vec<crate::skills::SkillFile>) -> Tools {
         if skills.is_empty() || self.only.as_ref().is_some_and(|o| !o.iter().any(|n| n == crate::skills::NAME)) {
@@ -948,6 +969,10 @@ impl Tools {
                 Tool::new(h.name(), h.description(), Arc::new(schema))
             });
             all.splice(at..at, tools);
+        }
+        if let Some(tool) = self.workflow_tool() {
+            let at = all.iter().position(|t| t.name == crate::subagents::NAME).map_or(all.len(), |i| i + 1);
+            all.insert(at, tool);
         }
         all
     }
@@ -1387,6 +1412,18 @@ impl Tools {
                 },
             );
         }
+        if call.name == crate::workflows::NAME
+            && let Some(workflows) = self.workflows.as_ref().filter(|_| self.workflow_tool().is_some())
+        {
+            use oi_kit_agent::machine::MachineSession as _;
+            let conversation = session.conversation();
+            let input = call.arguments.unwrap_or_default();
+            let anchor = last_prompt(conversation);
+            return Ok(match workflows.call(conversation, request_id, &input, anchor, emit.cancel_token()).await {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(text)]),
+                Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
+            });
+        }
         if writes {
             // The prompt whose turn this is: undo files the change under it.
             use oi_kit_agent::machine::MachineSession as _;
@@ -1479,6 +1516,45 @@ impl Tools {
             Ok(content) => CallToolResult::success(content),
             Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
         })
+    }
+}
+
+/// Read, Grep or Glob for a workflow's step ([`crate::workflows`]), which no model asked for: with
+/// the checks a model's own call meets before it runs. A call that would ask the user is not made;
+/// its reason comes back instead, as nobody is asked on behalf of a plan.
+pub(crate) fn plain(cx: &Context, name: &str, input: &JsonObject, until: &Until) -> Output {
+    if !cx.unattended
+        && let Some(why) = cx.refuses_own_folder(name, Some(input))
+    {
+        return Err(why);
+    }
+    if let Some(rules) = cx.bash_rules.as_ref().map(|rules| rules.read().unwrap().clone())
+        && let Some(why) =
+            rules.ask_reason(&cx.cwd, crate::command_safety::Shell::here(), name, &Value::Object(input.clone()))
+    {
+        return Err(format!(
+            "{why} A workflow step does not ask the user: make the call in the chat first, or give an agent the tool."
+        ));
+    }
+    match name {
+        "Read" => {
+            // The step read it, not the model: its own Edit still has to read the file first.
+            let file =
+                string(input, "file_path").map(|raw| crate::path_policy::resolve_path(&cx.cwd, &cx.resolve(raw)));
+            let before = file.as_ref().and_then(|file| cx.read.lock().unwrap().get(file).copied());
+            let out = read::Read.call(cx, input);
+            if let Some(file) = file {
+                let mut read = cx.read.lock().unwrap();
+                match before {
+                    Some(stamp) => drop(read.insert(file, stamp)),
+                    None => drop(read.remove(&file)),
+                }
+            }
+            out
+        }
+        "Grep" => grep::Grep.search(cx, input, None, until),
+        "Glob" => glob::Glob.find(cx, input, None, until),
+        _ => Err(format!("No step runs {name}.")),
     }
 }
 
