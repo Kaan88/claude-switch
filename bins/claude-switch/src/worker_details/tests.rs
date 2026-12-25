@@ -864,3 +864,42 @@ fn key_recovery_does_not_require_the_job_that_triggered_the_failure() {
     assert!(keys.failed.is_none());
     assert!(jobs[0].in_flight.is_none());
 }
+
+#[test]
+fn a_failed_key_read_explains_why_worker_output_is_hidden_until_recovery() {
+    let scratch = crate::testing::Scratch::created("cs-hidden-output");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
+    w.select_asked("job_k3x_4-tile-cache", Some(&scratch));
+    w.keys.lock().unwrap().failed = Some(Instant::now());
+    w.poll(|| {});
+    settle(&mut w);
+    assert!(w.selected_job().is_some_and(|j| j.reply.is_none() && j.review.is_none()));
+    assert!(w.output.is_none());
+    assert_eq!(w.unavailable_message(), Some("Output hidden because Switch could not read Settings or a saved key."));
+    w.keys.lock().unwrap().failed = Instant::now().checked_sub(KEYS_AGAIN);
+    w.poll(|| {});
+    settle(&mut w);
+    assert!(w.output.is_some());
+    assert_eq!(w.unavailable_message(), None);
+}
+
+#[test]
+fn an_id_in_two_worker_folders_is_ambiguous_not_gone() {
+    let first = crate::testing::Scratch::created("cs-first-folder");
+    let second = crate::testing::Scratch::created("cs-second-folder");
+    let id = "job_k3x_4-tile-cache";
+    for dir in [&first, &second] {
+        demo_jobs(dir, now_ms()).unwrap();
+    }
+    let mut w = WorkerDetails::new(first.to_path_buf());
+    w.dirs.push(second.to_path_buf());
+    w.select_asked(id, None);
+    w.poll(|| {});
+    settle(&mut w);
+    assert!(w.selected_job().is_none() && w.output.is_none());
+    assert_eq!(w.unavailable_message(), Some("Multiple worker folders contain this job ID."));
+    w.select_asked(id, Some(&second));
+    assert_eq!(w.selected_job().unwrap().dir, second.to_path_buf());
+    assert_eq!(w.unavailable_message(), None);
+}
