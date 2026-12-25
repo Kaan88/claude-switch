@@ -1161,14 +1161,20 @@ impl Rows<'_> {
         let mut row = self.row(Id::Group(first), Style::Group);
         row.head = tool_h(self.chat);
         row.open = expanded.contains(&first);
-        let (mut failed, mut denied) = (0, 0);
+        let (mut failed, mut denied, mut stopped) = (0, 0, 0);
         let mut kinds = Vec::new();
         let mut active = None;
         for id in run {
             match m.items.get(id).map(|item| &item.kind) {
                 Some(ItemKind::Tool { name, state, denial, .. }) => {
                     // A denied call did not fail: it never ran.
-                    denied += usize::from(denial.is_some());
+                    if let Some(d) = denial {
+                        if d.kind == claude_switch_core::transcript::DenialKind::Stopped {
+                            stopped += 1;
+                        } else {
+                            denied += 1;
+                        }
+                    }
                     failed += usize::from(*state == ToolState::Failed && denial.is_none());
                     kinds.push(words(name).kind);
                     if *state == ToolState::Running && active.is_none() {
@@ -1188,8 +1194,11 @@ impl Rows<'_> {
             row.title = title;
             row.target = target;
             row.running = true;
+            if !row.open && self.awaiting != Some(id) && matches!(name.as_str(), "Bash" | "PowerShell" | "REPL") {
+                row.command_start = m.items[&id].timestamp.as_deref().and_then(timestamp_ms);
+            }
         }
-        row.stamp = group_status(denied, failed);
+        row.stamp = group_status(denied, failed, stopped);
         row.tone = if failed + denied > 0 { Tone::Warning } else { Tone::Muted };
         // Folded, the run's line stands for the call the CLI offers to run in the background.
         row.offer = !row.open && self.offer.is_some_and(|offer| run.contains(&offer));
@@ -1522,8 +1531,8 @@ struct Line {
     background: bool,
 }
 
-fn group_status(denied: usize, failed: usize) -> String {
-    let parts = [(denied, "denied"), (failed, "failed")];
+fn group_status(denied: usize, failed: usize, stopped: usize) -> String {
+    let parts = [(denied, "denied"), (failed, "failed"), (stopped, "stopped")];
     let parts: Vec<String> = parts.iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect();
     parts.join(" · ")
 }
