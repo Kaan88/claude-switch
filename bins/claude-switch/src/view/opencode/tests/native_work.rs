@@ -37,6 +37,8 @@ fn open_unsaved(model: &FakeModel, dir: &Path, size: (f32, f32), unsaved: Option
     config.system_prompt = "Test.".into();
     config.claude_home = None;
     let session = Session::open_file("s", config, &dir.join("s.jsonl"), wake.clone()).unwrap();
+    // An automatic title request could consume the scripted response for the next Task.
+    session.history_file().unwrap().set_title("Native work").unwrap();
     let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
     session.fail_history_on(unsaved);
     let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake.clone());
