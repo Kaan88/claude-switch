@@ -70,7 +70,11 @@ fn same_fetch_host(a: &url::Url, b: &url::Url) -> bool {
 
 fn fetch(url: url::Url) -> Output {
     crate::runtime::install_crypto();
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    // Keep the loopback harness local even on machines with a system proxy.
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    let client = builder
         .timeout(LIMIT)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("claude-switch/", env!("CARGO_PKG_VERSION")))
@@ -163,6 +167,51 @@ fn fetch(url: url::Url) -> Output {
 #[cfg(test)]
 mod tests {
     use super::same_fetch_server;
+
+    #[test]
+    #[ignore = "memory_harness: count local HTTP connections for repeated WebFetch calls"]
+    fn memory_harness_webfetch_keep_alive() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        const REQUESTS: usize = 8;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut served = 0;
+            let mut sockets = 0;
+            while served < REQUESTS {
+                let (stream, _) = listener.accept().unwrap();
+                sockets += 1;
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream);
+                while served < REQUESTS {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap() == 0 {
+                        break;
+                    }
+                    assert_eq!(line, format!("GET /page/{served} HTTP/1.1\r\n"));
+                    loop {
+                        line.clear();
+                        assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                    }
+                    reader.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").unwrap();
+                    served += 1;
+                }
+            }
+            sockets
+        });
+        for n in 0..REQUESTS {
+            let url = format!("http://{address}/page/{n}");
+            assert_eq!(super::fetch(url.parse().unwrap()).unwrap(), format!("{url}\n\nok"));
+        }
+        let sockets = server.join().unwrap();
+        println!("WebFetch: {REQUESTS} pages, {sockets} TCP connections");
+        assert_eq!(sockets, 1);
+    }
 
     #[test]
     fn a_redirect_stays_with_the_server_or_goes_to_its_https() {
