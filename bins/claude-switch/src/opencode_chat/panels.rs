@@ -10,7 +10,7 @@ pub(crate) const MAX_PATCH_BYTES: usize = 512 * 1024;
 pub struct TokenBreakdown {
     pub input: u64,
     pub output: u64,
-    pub reasoning: u64,
+    pub reasoning: Option<u64>,
     pub cache_read: u64,
     pub cache_write: u64,
 }

@@ -898,7 +898,9 @@ fails, cannot be started, or twice gives a part without a usable field, is not t
 again. One that was ended or found the saved parts in use tries again in the next turn. A summary waits for the
 saved parts for up to three minutes, and Stop, closing and a cancel end that wait.
 Stop also clears any compaction waiting for the end of this turn.
-The context panel includes reported outside writer tokens and costs in the totals. It shows
+The Context panel splits out thinking tokens when the provider reports them. They are already
+part of the output used for pricing and context size. The panel includes reported outside writer
+tokens and costs in the totals. It shows
 **not counted** when a writer gives no counts. Summary requests do not fill the tab's window.
 
 When the context passes the handover point in Settings › Handovers, the tab is compacted (hand over

@@ -1017,6 +1017,7 @@ pub fn get_usage(usage: &Value) -> Usage {
 
     Usage::new(input_tokens, output_tokens, total_tokens)
         .with_cache_tokens(cache_read_input_tokens, cache_write_input_tokens)
+        .with_reasoning_tokens(usage["completion_tokens_details"]["reasoning_tokens"].as_i64())
 }
 
 pub fn get_cost(usage: &Value) -> Option<f64> {

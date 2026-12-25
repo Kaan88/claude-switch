@@ -135,7 +135,7 @@ fn sample_panels() -> PanelSnapshot {
             step_breakdown: Some(TokenBreakdown {
                 input: 12_400,
                 output: 3_100,
-                reasoning: 800,
+                reasoning: Some(800),
                 cache_read: 24_000,
                 cache_write: 2_000,
             }),

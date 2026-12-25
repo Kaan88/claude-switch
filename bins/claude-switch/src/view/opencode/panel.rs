@@ -1636,8 +1636,8 @@ impl SidePanel {
                     format!("In {}", format_compact_tokens(b.input)),
                     format!("Out {}", format_compact_tokens(b.output)),
                 ];
-                if b.reasoning > 0 {
-                    parts.push(format!("Reason {}", format_compact_tokens(b.reasoning)));
+                if let Some(thinking) = b.reasoning {
+                    parts.push(format!("Thinking {}", format_compact_tokens(thinking)));
                 }
                 if cache > 0 {
                     parts.push(format!("Cache {}", format_compact_tokens(cache)));

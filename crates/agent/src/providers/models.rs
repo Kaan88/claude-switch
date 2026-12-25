@@ -60,6 +60,7 @@ pub(crate) fn price(id: &str, model: &str, usage: &crate::Usage) -> Option<f64> 
         // A cache count the endpoint did not give is left out, not priced as none.
         cache_read_input_tokens: usage.cache_read.and_then(n),
         cache_write_input_tokens: usage.cache_write.and_then(n),
+        reasoning_tokens: None,
     };
     known(id, model)
         .and_then(|m| m.cost.estimate_cost(&counted))

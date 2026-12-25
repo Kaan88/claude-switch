@@ -3007,8 +3007,8 @@ impl Inner {
                     let one = u.per_call();
                     context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
                         input: one.uncached(),
-                        output: one.output,
-                        reasoning: 0,
+                        output: one.output.saturating_sub(one.reasoning.unwrap_or(0)),
+                        reasoning: one.reasoning,
                         cache_read: one.cache_read.unwrap_or(0),
                         cache_write: one.cache_write.unwrap_or(0),
                     });

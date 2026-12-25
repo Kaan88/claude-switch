@@ -416,7 +416,7 @@ fn the_context_counts_cached_tokens_once_and_one_call_at_a_time() {
     let mut pane = open(&model, &dir);
     let meter = pane.port.inner.lock().unwrap().meter.clone();
     let total = |b: crate::opencode_chat::panels::TokenBreakdown| {
-        b.input + b.output + b.reasoning + b.cache_read + b.cache_write
+        b.input + b.output + b.reasoning.unwrap_or(0) + b.cache_read + b.cache_write
     };
     let tokens =
         |pane: &Pane| (pane.status.panels.context.tokens, meter.tokens.load(std::sync::atomic::Ordering::Relaxed));

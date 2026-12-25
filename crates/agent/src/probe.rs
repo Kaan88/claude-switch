@@ -342,6 +342,7 @@ pub fn estimate_cost(catalogue: &str, model: &str, usage: &crate::Usage) -> Opti
     let one = crate::Usage {
         input: usage.input / shares,
         output: usage.output / shares,
+        reasoning: None,
         cache_read: shared(usage.cache_read),
         cache_write: shared(usage.cache_write),
         calls: 1,

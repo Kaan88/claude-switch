@@ -2149,6 +2149,9 @@ fn claude_usage(u: &ProviderUsage) -> Value {
         "input_tokens": (n(u.usage.input_tokens) - read - write).max(0),
         "output_tokens": n(u.usage.output_tokens),
     });
+    if let Some(reasoning) = u.usage.reasoning_tokens {
+        out["reasoning_tokens"] = json!(reasoning);
+    }
     if u.usage.cache_read_input_tokens.is_some() {
         out["cache_read_input_tokens"] = json!(read);
     }
@@ -2680,7 +2683,14 @@ fn parse_claude_usage(usage: &Value) -> Option<crate::Usage> {
     let cache_read = u("cache_read_input_tokens");
     let cache_write = u("cache_creation_input_tokens");
     let input = uncached.saturating_add(cache_read.unwrap_or(0)).saturating_add(cache_write.unwrap_or(0));
-    (input > 0 || output > 0).then_some(crate::Usage { input, output, cache_read, cache_write, calls: 1 })
+    (input > 0 || output > 0).then_some(crate::Usage {
+        input,
+        output,
+        reasoning: u("reasoning_tokens"),
+        cache_read,
+        cache_write,
+        calls: 1,
+    })
 }
 /// Of the current turn's model calls, how many came without a count since the last one that had a
 /// count; `counted` says of each message whether its answer kept one. The gateway gives zeros for

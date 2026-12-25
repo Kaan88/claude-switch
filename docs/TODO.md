@@ -98,8 +98,8 @@ Updated 2026-12-25. Read `DESIGN.md` first.
   [VM suite](NATIVE-WINDOWS-SANDBOX.md) passes and he approves rollout. He approved a disposable VM copy (2026-12-25); it is made, and the
   test account inside it is still to be set up by him.
 - **Interface audit against Claude tabs**, using the original finding numbers:
-  - **29, Context:** cost is estimated or marked unknown. The native tally still sends zero for reasoning, and the
-    Context rail does not show the parent and child costs separately (`native_chat.rs:3008`, `view/opencode/panel.rs:1566`).
+  - **29, Context cost:** ordinary Task usage is not included in the total, and the Context rail does not
+    show the subagents' share separately.
   - **Wording:** the old examples now use native wording, refer to a real OpenCode helper, or are comments/internal
     names. No further user-facing instance is confirmed; do a final sweep before release.
 - **Gateway models in the picker** (left over from #186, closed 2026-12-25), not started. Show each model's provider (Claude, Codex
@@ -155,7 +155,8 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
 
 ## Completed follow-ups
 
-- **Native interface audit:** hover shows goal rounds or what it waits for, usage-limit reset or continuation,
+- **Native interface audit:** Context shows reported thinking tokens separately from the rest of the output (29).
+  Hover shows goal rounds or what it waits for, usage-limit reset or continuation,
   and when a compaction or handover summary is being written (39, 40). Undo and Redo rebuild Tasks from the effective transcript
   (59; `native_chat.rs:3982,4438`). Details opens on Tasks first when there are tasks and keeps the
   page the user chose (60); background MCP calls are named MCP tasks in Shells. Loaded rows jump to the call and

@@ -3402,7 +3402,7 @@ fn side_panel_toggles_opens_diff_and_respects_lost_press() {
             step_breakdown: Some(TokenBreakdown {
                 input: 40_000,
                 output: 3_000,
-                reasoning: 1_000,
+                reasoning: Some(1_000),
                 cache_read: 4_000,
                 cache_write: 0,
             }),
