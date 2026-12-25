@@ -493,7 +493,7 @@ fn draw_ui(ui: &mut Ui, model: &mut Model, pal: &Palette, width: f32, height: f3
     bmp
 }
 
-/// Renders `left_model` (OpenCode) beside `right_model` (Claude) on one bitmap with a header strip
+/// Renders `left_model` (native) beside `right_model` (Claude) on one bitmap with a header strip
 /// and 1px divider so differences can be inspected side-by-side.
 #[allow(clippy::too_many_arguments)]
 fn draw_side_by_side(
@@ -551,7 +551,7 @@ fn expand_all_cards(ui: &mut Ui, model: &Model) {
     }
     for group in &model.groups {
         if let crate::view::model::Group::Tools(ids) = group {
-            for part in super::super::rows::parts(&model.items, ids) {
+            for part in super::super::rows::parts(model, ids) {
                 if let super::super::rows::Part::Run(run) = part
                     && run.len() > 1
                 {
@@ -571,7 +571,7 @@ fn click(ui: &mut Ui, model: &mut Model, r: Rect) -> Release {
 #[test]
 fn opencode_tags_never_steal_copy() {
     let mut model = Model::in_memory();
-    model.compact = Some(Default::default());
+    model.native_children = Some(Default::default());
     let answer = |s: &str| Item { timestamp: None, kind: ItemKind::Assistant { markdown: s.into(), thought: false } };
     model.set_items([
         (ID_ANSWER, answer("§1§ Use [dropped §2§] `§3§` here.\n\n```txt\n§4§\n```")),
@@ -742,7 +742,7 @@ fn opencode_tags_split_across_deltas_and_literal_at_end() {
 fn in_memory_opencode_conversation_matches_claude_layout_and_has_no_claude_identity() {
     let scratch = crate::testing::Scratch::created("cs-oc-compare");
     let mut oc = opencode_model();
-    oc.compact = Some(Default::default());
+    oc.native_children = Some(Default::default());
     let mut cl = claude_model(&scratch);
 
     assert!(oc.is_memory());
@@ -1247,10 +1247,10 @@ fn added_lines_have_continuous_backgrounds_in_both_chats() {
 }
 
 #[test]
-fn review_compact_reopened_turn_footers() {
+fn review_native_reopened_turn_footers() {
     let sample = opencode_model();
     let mut model = Model::in_memory();
-    model.compact = Some(Default::default());
+    model.native_children = Some(Default::default());
     let mut items = vec![];
     for (i, key) in [ID_PROMPT, ID_ANSWER, ID_SHELL, ID_ANSWER, ID_PROMPT, ID_ANSWER].into_iter().enumerate() {
         items.push((ItemId { offset: i as u64, block: 0 }, sample.items[&key].clone()));
@@ -1272,7 +1272,7 @@ fn review_compact_reopened_turn_footers() {
 }
 
 #[test]
-fn compact_shows_delivered_task_notifications() {
+fn native_shows_delivered_task_notifications() {
     let id = ItemId { offset: 1, block: 0 };
     let item = Item {
         timestamp: None,
@@ -1282,19 +1282,8 @@ fn compact_shows_delivered_task_notifications() {
         },
     };
 
-    // OpenCode compact (`compact_task_notifications == false`) draws nothing for it: the finished
-    // subagent has a row of its own.
-    let mut oc_model = Model::in_memory();
-    oc_model.compact = Some(Default::default());
-    oc_model.set_items([(id, item.clone())]);
-    let mut oc_ui = new_chat_ui(&DARK);
-    draw_ui(&mut oc_ui, &mut oc_model, &DARK, 860., 600., 1.);
-    assert!(oc_ui.rows.is_empty(), "{:?}", oc_ui.rows.iter().map(|r| &r.title).collect::<Vec<_>>());
-
-    // Native compact (`compact_task_notifications == true`) renders delivered task notifications visibly.
     let mut model = Model::in_memory();
-    model.compact = Some(Default::default());
-    model.compact_task_notifications = true;
+    model.native_children = Some(Default::default());
     model.set_items([(id, item)]);
     let mut ui = new_chat_ui(&DARK);
     draw_ui(&mut ui, &mut model, &DARK, 860., 600., 1.);
@@ -1302,7 +1291,7 @@ fn compact_shows_delivered_task_notifications() {
         .rows
         .iter()
         .find(|r| r.title == "Task notification")
-        .expect("delivered task notification must render in native compact transcript");
+        .expect("delivered task notification must render in native transcript");
     assert!(row.target.contains("job_n3o_1"), "preview should name the job: {:?}", row.target);
     let hit = ui.hits.iter().find_map(|(r, a)| (*a == Action::Tool(id)).then_some(*r)).unwrap();
     click(&mut ui, &mut model, hit);
@@ -1312,9 +1301,9 @@ fn compact_shows_delivered_task_notifications() {
 }
 
 #[test]
-fn review_compact_failed_launch_discloses_error() {
+fn review_native_failed_launch_discloses_error() {
     let mut model = opencode_model();
-    model.compact = Some(Default::default());
+    model.native_children = Some(Default::default());
     let mut launch = model.items[&ID_SHELL].clone();
     let ItemKind::Tool { name, state, card, .. } = &mut launch.kind else { unreachable!() };
     *name = "Agent".into();
@@ -1331,26 +1320,26 @@ fn review_compact_failed_launch_discloses_error() {
 }
 
 #[test]
-fn review_compact_restore_inside_older_tool() {
+fn review_native_restore_inside_older_tool() {
     let mut model = opencode_model();
-    model.compact = Some(Default::default());
+    model.native_children = Some(Default::default());
     let mut ui = new_chat_ui(&DARK);
     draw_ui(&mut ui, &mut model, &DARK, 860., 1800., 1.);
-    for action in [Action::Group(ID_SHELL), Action::Tool(ID_EDIT)] {
+    for action in [Action::Group(ID_SHELL), Action::Tool(ID_READ)] {
         let hit = ui.hits.iter().find_map(|(r, a)| (*a == action).then_some(*r)).unwrap();
         click(&mut ui, &mut model, hit);
         draw_ui(&mut ui, &mut model, &DARK, 860., 1800., 1.);
     }
     draw_ui(&mut ui, &mut model, &DARK, 860., 180., 1.);
     ui.follow.pause();
-    ui.offset = ui.rows.iter().find(|r| r.id == Id::Tool(ID_EDIT)).unwrap().top + 35.;
+    ui.offset = ui.rows.iter().find(|r| r.id == Id::Tool(ID_READ)).unwrap().top + 35.;
     let anchor = ui.anchor("s").unwrap();
-    assert!(anchor.row == Id::Tool(ID_EDIT));
+    assert!(anchor.row == Id::Tool(ID_READ));
     let mut reopened = new_chat_ui(&DARK);
     reopened.restore_anchor(anchor);
     draw_ui(&mut reopened, &mut model, &DARK, 860., 180., 1.);
     assert_eq!(reopened.reading_offset(), Some(ui.offset));
-    assert!(reopened.rows.iter().any(|r| r.id == Id::Tool(ID_EDIT) && r.open));
+    assert!(reopened.rows.iter().any(|r| r.id == Id::Tool(ID_READ) && r.open));
 }
 
 #[test]
@@ -1376,7 +1365,7 @@ fn review_wheel_yields_to_thumb_and_tool_jump() {
 fn native_running_agent_stands_alone_between_other_tools() {
     use crate::opencode_chat::panels::{Child, ChildState};
     let mut model = opencode_model();
-    model.compact = Some(
+    model.native_children = Some(
         vec![Child {
             name: "Scout".into(),
             id: "s".into(),
@@ -1422,7 +1411,7 @@ fn tool_path_links_only_cover_checked_names_and_leave_disclosure_working() {
         model.set_items([(ID_READ, tool)]);
         let mut ui = new_chat_ui(&DARK);
         draw_ui(&mut ui, &mut model, &DARK, 500., 700., 1.);
-        assert!(!ui.hits.iter().any(|(_, a)| matches!(a, Action::File(_))));
+        assert!(!ui.hits.iter().any(|(_, a)| matches!(a, Action::ToolFile(_))));
         model.files.insert(ID_READ, [(path.into(), file.clone())].into());
         model.revision += 1;
         draw_ui(&mut ui, &mut model, &DARK, 500., 700., 1.);
@@ -1431,7 +1420,7 @@ fn tool_path_links_only_cover_checked_names_and_leave_disclosure_working() {
             .hits
             .iter()
             .find_map(|(r, a)| {
-                (matches!(a, Action::File(f) if f == &file) && head.contains(r.cx(), r.cy())).then_some(*r)
+                (matches!(a, Action::ToolFile(f) if f == &file) && head.contains(r.cx(), r.cy())).then_some(*r)
             })
             .expect("link inside tool header");
         assert!(link.w > 0. && link.x > head.x && link.right() < head.right());
@@ -1449,6 +1438,35 @@ fn native_copy_does_not_report_success_before_clipboard_acknowledgement() {
     let mut ui = new_chat_ui(&DARK);
     draw_ui(&mut ui, &mut model, &DARK, 860., 1800., 1.);
     let hit = ui.hits.iter().find_map(|(r, a)| matches!(a, Action::CopyMessage(_)).then_some(*r)).unwrap();
-    assert!(matches!(click(&mut ui, &mut model, hit), Release::Copy(_)));
+    let Release::Copy(text) = click(&mut ui, &mut model, hit) else { panic!() };
     assert!(ui.copied.is_none());
+    ui.copied_to_clipboard(&text);
+    assert_eq!(ui.copied.as_deref(), Some(text.as_str()));
+}
+
+#[test]
+fn native_prompt_actions_skip_transient_answers_and_child_chats() {
+    let mut model = opencode_model();
+    model.native_children = Some(Default::default());
+    let mut prompt = model.items[&ID_PROMPT].clone();
+    let ItemKind::Prompt { uuid, .. } = &mut prompt.kind else { unreachable!() };
+    *uuid = Some("prompt".into());
+    model.set_items([(ID_PROMPT, prompt), (ID_ANSWER, model.items[&ID_ANSWER].clone())]);
+    let mut ui = new_chat_ui(&DARK);
+    ui.set_memory_rewind(true);
+    let draw = |ui: &mut Ui, model: &mut Model| {
+        draw_ui(ui, model, &DARK, 500., 700., 1.);
+        ui.rows.iter().map(|r| r.actions.map(|a| (a.rewind, a.branch))).collect::<Vec<_>>()
+    };
+    model.native_message_ids =
+        [(ID_ANSWER.offset, "native-2".into())].into_iter().collect::<std::collections::BTreeMap<_, _>>().into();
+    assert_eq!(draw(&mut ui, &mut model), [Some((true, true)), Some((false, false))]);
+    Arc::make_mut(&mut model.native_message_ids).insert(ID_ANSWER.offset, "answer".into());
+    model.set_streaming(&[ID_ANSWER]);
+    assert_eq!(draw(&mut ui, &mut model), [Some((true, true)), Some((false, false))]);
+    model.set_streaming(&[]);
+    assert_eq!(draw(&mut ui, &mut model), [Some((true, true)), Some((false, true))]);
+    model.agent = Some("child".into());
+    model.revision += 1;
+    assert_eq!(draw(&mut ui, &mut model), [None, None]);
 }
