@@ -372,11 +372,14 @@ fn a_click_on_a_task_row_opens_its_own_subagent_also_after_a_reopen() {
             answer("Child done."),
             answer("Child done."),
             answer("All done."),
+            answer("Task row navigation"),
         ]);
         let mut tab = open(&model, &dir, size);
         tab.send("m1", "Go");
         let done = |p: &OpenCodePane| p.status.run == RunState::Idle && says(p, "All done.");
         tab.until("done", done);
+        // The title uses the same model queue. Finish it before scripting the next turn.
+        tab.until("title saved", |p| p.status.title.as_deref() == Some("Task row navigation"));
         let check = |tab: &mut Tab| {
             let rows = tab.pane.ui.test_agent_rects();
             assert_eq!(rows.len(), 2, "the one that never started opens nothing");
