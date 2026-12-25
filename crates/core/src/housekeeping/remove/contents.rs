@@ -88,7 +88,7 @@ pub(super) fn unchanged(path: &Path, before: &Inventory) -> Result<(), String> {
 
 /// Compare the actual bytes even if an editor restored the old length and timestamp.
 /// A checkout that needs a transformation to match the blob stays in place.
-fn matches_blob(path: &Path, object: &str, executable: bool) -> io::Result<bool> {
+fn matches_blob(path: &Path, object: &str, executable: bool, _cancelled: &dyn Fn() -> bool) -> io::Result<bool> {
     use ring::digest::{Context, SHA1_FOR_LEGACY_USE_ONLY, SHA256};
     let mut input = open_regular_file(path)?;
     let meta = input.metadata()?;
@@ -152,7 +152,7 @@ pub(super) fn inspect(path: &Path) -> Result<Vec<PathBuf>, String> {
         // H excludes skip-worktree, lowercase tags (assume-unchanged) and conflicts.
         if info != format!("H {mode} {id} 0")
             || !files.remove(Path::new(name))
-            || !matches_blob(&path.join(name), id, mode == "100755").map_err(|_| UNKNOWN)?
+            || !matches_blob(&path.join(name), id, mode == "100755", &|| false).map_err(|_| UNKNOWN)?
         {
             return Err(DIRTY.into());
         }
@@ -222,6 +222,38 @@ mod tests {
             }
         }
         options.open(path).unwrap().set_modified(std::time::SystemTime::now() - super::super::REST * 2).unwrap();
+    }
+
+    #[test]
+    fn autocrlf_checkout_is_kept_with_a_conversion_explanation() {
+        let Some((_tmp, tree)) = fixture() else { return };
+        run(&tree, &["config", "core.autocrlf", "true"]);
+        let file = tree.join(".gitignore");
+        fs::remove_file(&file).unwrap();
+        run(&tree, &["-c", "core.autocrlf=true", "checkout", "--", ".gitignore"]);
+        assert_eq!(fs::read(&file).unwrap(), b"target/\r\n");
+        age(&tree);
+        let why = inspect(&tree).unwrap_err();
+        assert!(why.contains("line endings") && why.contains("checkout"), "{why}");
+        assert_eq!(fs::read(&file).unwrap(), b"target/\r\n");
+        put(&file, "edited/\r\n");
+        age(&tree);
+        assert_eq!(inspect(&tree).unwrap_err(), DIRTY);
+    }
+
+    #[test]
+    fn cancellation_stops_a_blob_read_between_chunks() {
+        let tmp = TempDir::new("hk-cancel-blob");
+        let file = tmp.0.join("large");
+        fs::write(&file, vec![b'x'; 4 * 65536]).unwrap();
+        let polls = std::cell::Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 2
+        };
+        let error = matches_blob(&file, &"0".repeat(40), false, &stop).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(polls.get(), 2);
     }
 
     #[test]
