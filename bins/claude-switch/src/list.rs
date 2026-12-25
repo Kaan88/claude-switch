@@ -30,11 +30,8 @@ fn controls_h(st: &AppState) -> f32 {
 }
 
 fn control_rects(r: Rect) -> (Rect, Rect, Rect) {
-    // Share the grouping line so the viewport and Page Up/Down distance
-    // stay exactly as they were before adding the history switch.
     let archive = if r.w < 320.0 { 90.0 } else { 99.0 };
-    let switch = if r.w >= 428.0 { 188.0 } else { 106.0 };
-    let group = (r.w - 24.0 - archive - switch - 12.0).clamp(62.0, 148.0);
+    let group = (r.w - 24.0 - archive - 12.0).clamp(62.0, 148.0);
     (
         Rect::new(r.x + 12.0, r.y + 8.0, r.w - 24.0, 28.0),
         Rect::new(r.x + 12.0, r.y + 40.0, group, 28.0),

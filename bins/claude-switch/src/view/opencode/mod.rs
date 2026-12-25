@@ -74,11 +74,9 @@ const OUTGOING_BTN_H: f32 = 22.0;
 const WELCOME_H: f32 = 112.0;
 /// Minimum conversation height before shrinking the outgoing band.
 const MIN_CONV_FOR_OUTGOING: f32 = 80.0;
-/// A queued message's "Stop and send now". OpenCode cannot hand a message to a running step as
-/// Claude Code's Send now does, so the button says what it does: it stops the step (owner).
 const SEND_NOW_LABEL: &str = "Stop and send now";
-const SEND_NOW_TIP: &str = "Cuts off OpenCode's current step, as Stop does, and starts the next turn with the waiting \
-                            messages. Only while OpenCode is working.";
+const SEND_NOW_TIP: &str = "Cuts off the current step, as Stop does, and starts the next turn with the waiting \
+                            messages. Only while the agent is working.";
 const SEND_NOW_NOTE: &str = "Stopping the step to send it now…";
 /// A message left waiting by Stop: OpenCode does not send it by itself, and nor does Switch.
 const HELD_LABEL: &str = "Send now";

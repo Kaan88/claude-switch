@@ -120,8 +120,12 @@ pub(crate) const REVERT_CHANGED: &str = "The staged undo changed. Review it and 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RevertBusy {
     /// Interrupting a running turn and waiting for idle before staging the revert.
-    Interrupting { message_id: String },
-    Staging { message_id: String },
+    Interrupting {
+        message_id: String,
+    },
+    Staging {
+        message_id: String,
+    },
     Clearing,
 }
 

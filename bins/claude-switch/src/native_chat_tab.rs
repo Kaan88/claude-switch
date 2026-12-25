@@ -4605,6 +4605,9 @@ impl AppState {
                 .sep(),
             Item::new(crate::tabcontrols::FIND, "Find…").hint("Ctrl+Shift+F"),
         ];
+        if tab.is_some_and(crate::tabs::Tab::can_review_work) {
+            items.insert(0, Item::new(crate::tabcontrols::REVIEW_OPENCODE, "Review unfinished work…"));
+        }
         let mut goal = self.goal_tab_items(id, crate::tabcontrols::GOAL);
         if let Some(first) = goal.first_mut() {
             first.separator_before = true;

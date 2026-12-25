@@ -475,7 +475,12 @@ fn tab_working_inner(
         }
         let work = tab.opencode_work();
         if work.any() {
-            return Some(format!("Tab \"{}\" has {}. {WHEN_DONE}", tab.title(), work.native_restart_summary()));
+            let hint = if work.answers {
+                "Choose Review unfinished work in the tab menu to copy or discard answers before restarting."
+            } else {
+                WHEN_DONE
+            };
+            return Some(format!("Tab \"{}\" has {}. {hint}", tab.title(), work.native_restart_summary()));
         }
         return tab.any_running().then(|| {
             format!(
