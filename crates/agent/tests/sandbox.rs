@@ -78,6 +78,7 @@ fn without_the_network_only_the_site_list_is_reached() {
     let script = format!(
         r#"p=${{HTTPS_PROXY##*:}}
         (exec 3<>/dev/tcp/127.0.0.1/$p) && echo proxy-open
+        (echo probe >/dev/udp/127.0.0.1/$p) && echo past-udp
         (exec 3<>/dev/tcp/127.0.0.1/{port}) && echo past-other-port
         (exec 3<>/dev/tcp/1.1.1.1/443) && echo past-address
         curl -q -sS --max-time 20 --noproxy '*' -o /dev/null https://example.com/ && echo past-direct

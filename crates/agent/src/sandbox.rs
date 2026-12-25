@@ -1045,7 +1045,7 @@ mod imp {
                 "(deny network-outbound (remote ip \"*:*\"))\n(deny network-inbound (local ip \"*:*\"))\n(deny network-bind (local ip \"*:*\"))\n",
             );
             if let Some(proxy) = proxy {
-                p.push_str(&format!("(allow network-outbound (remote ip \"localhost:{}\"))\n", proxy.port()));
+                p.push_str(&format!("(allow network-outbound (remote tcp \"localhost:{}\"))\n", proxy.port()));
             }
         }
         p

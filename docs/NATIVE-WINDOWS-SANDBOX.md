@@ -87,7 +87,7 @@ tab's folder. Turning auto mode off resets network permission for that tab.
 ## The site list
 
 Without full network access a command in Sandbox mode reaches package registries, Git hosts, toolchains
-and distribution mirrors, and the sites added under **Settings › Native agent**. The list, with the
+and distribution mirrors, and up to 64 exact hosts added under **Settings › Native agent**. A user entry grants no subdomains. The list, with the
 source of each entry and what was left out, is in `crates/agent/src/sandbox/allowlist.rs`; the proxy is
 `sandbox/proxy.rs`. macOS works the same way (Seatbelt then allows only the proxy's port on this
 computer). **Linux has no site list**: its filters cannot let a command reach one address and no other,
