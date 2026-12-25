@@ -193,15 +193,29 @@ of a file unless the step says otherwise.
   their replies count, since they are paid for either way. The run then ends as **limit reached**
   with what it has. The most a run can overshoot is the calls in flight at that moment, and one
   more by an agent whose next call was admitted before its last counts were read.
-- A model call that gives no token counts is taken for the size of the request it sent (the
-  agent's instructions and tools and its whole conversation so far, which grows with every tool
-  result, at three characters a token) and 700 tokens for a reply, before the agent's next call
-  is admitted and when the agent ends. Counts that come later as one sum for several calls take
-  the place of those estimates. So the limit also acts on an endpoint that counts nothing, or
-  counts only with the last answer; the result says how much of the limit was counted this way.
-  There the overshoot above holds for these sizes and not for what the provider counts: a size
-  takes all of a request as not read from a cache, and knows nothing of a reply longer than its
-  700 tokens.
+- A model call that gives no token counts is taken for what its request holds that the same
+  agent's request before it did not (at three characters a token), and 700 tokens for a reply.
+  That is every tool result and every answer once, as they join the conversation. The part the
+  two requests share from their start on is taken to be read from the provider's cache, as it is
+  where the endpoint counts, and the limit counts no cache reads. An agent's first call counts
+  whole, instructions and tools included, and so does the first after a summary or after anything
+  else that changes the start of its request; a message replaced further on counts from there.
+  The call is counted before the agent's next call is admitted and when the agent ends, also one
+  that was stopped, failed or was cut off by the run's end. Counts that come later as one sum for
+  several calls take the place of those estimates. So the limit also acts on an endpoint that
+  counts nothing, or counts only with the last answer, and a long agent there costs about what it
+  would with counts; the result says how much of the limit was counted this way.
+- What this assumes: that the endpoint caches what it was sent and still has it at the agent's
+  next call. Where it caches nothing, or an agent waits longer between two calls than the cache
+  lives (a long command, an approval), the provider counts the conversation again and the run
+  does not: the limit is then lenient by that much. A size also knows nothing of a reply longer
+  than its 700 tokens. There the overshoot above holds for these sizes and not for what the
+  provider counts.
+- An agent's own summary (its conversation reached the compaction point) is a model call like any
+  other of its calls: the run is asked before each request of the summary writer, and a run at its
+  limit makes none. Its counts are the run's; a summary request that gives none is taken for its
+  whole size and a reply, whether or not it reuses the cached conversation. It does not count
+  against `max_calls`.
 - The model's own `resume` goes on within what the limits have left, and is refused once the run
   ended at one. **Resume** on the card is the user's word and gives the run its limits again, so a
   run that was stopped or cut off with all its agents started goes on at the first click.
@@ -230,7 +244,7 @@ again.
 | The user stops the tab's subagents (where a model change or a handover waits for them) | Every run stops with them, each as by Stop on its card: the turn is not stopped, and only **Resume** on the card goes on. |
 | The tab or the app closes, or crashes | The run is **interrupted**. Its state file has every finished reply, and in the reopened chat nothing runs by itself. **Resume** on the card goes on and tells the chat the result when it ends; otherwise the model hears with the next message that the run was cut off, and that it can go on if the user asks for that. Usage of agents cut off by a crash is not counted. |
 | **Undo** of the turn that started it | The run ends and is taken out with its agents; Redo brings it back, stopped. When the undo becomes final its state file is deleted. |
-| **Undo** of a later turn in which the run went on | That run ends as stopped and nobody is told. The run itself stays: its call is of the earlier turn. Its agents of the undone turn end with what they started in the background, also one that had finished and where the run itself was over. |
+| **Undo** of a later turn in which the run went on | That run ends as stopped and nobody is told. The run itself stays: its call is of the earlier turn. Its agents of the undone turn end with what they started in the background, also one that had finished and where the run itself was over. A background command carries the turn it was started in, so it is found after a model or effort change too, and one that an agent lists just after the undo is ended as it is listed. |
 | Another window had the chat and went on with the run | The window that takes the chat over reads the run from its file again, so it does not go on from an older copy and repeat finished agents. |
 | A summary (`/compact`) while it runs | The run goes on, and its result is told after the summary. An automatic summary waits for it. |
 | A model or effort change, a handover | Waits for the run, as for subagents; where the run is paused the notice says so, since a paused run does not finish by itself. The new session reads the run from its file. |
@@ -240,8 +254,10 @@ again.
 ## Files
 
 - `<session>.agents/flow_<id>.json`: the plan, the state, what the limits counted, whether the
-  user stopped or paused it, and every finished agent's reply. Written at the start, when an
-  agent starts or answers, and at the end.
+  user stopped or paused it, every finished agent's reply, and every agent that started (`seen`:
+  its step, session, label and how it ended), so that the card has them all after a restart. A
+  file from before `seen` was kept is read as before. Written at the start, when an agent starts
+  or answers, and at the end.
 - `<session>.agents/workflows-mode.json`: whether the user turned workflows on for the chat.
 - The session file gets no new kind of record. The call and its result are an ordinary tool
   exchange, each agent a `native-child` record, and a background run an entry of the work ledger
@@ -275,7 +291,10 @@ are undone with the turn.
   agents against the limit, and under them what the run is expected to take while it runs, else
   its id; opened, it shows the same expectation as two rows, every step with where it stands,
   each agent (a click opens its conversation), why the run ended, and **Pause**, **Resume** and
-  **Stop**.
+  **Stop**. A workflow's agents are listed only there, and the tab's count takes the run as one.
+  That holds for every agent the run started: those of an earlier round of a loop, and those of a
+  run that ended before it went on (one that failed, or whose reply was not kept), stay under
+  their step, marked "earlier", each once.
 
 ## Choices that were rejected
 
