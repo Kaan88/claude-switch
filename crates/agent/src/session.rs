@@ -1135,7 +1135,7 @@ impl OpeningContext {
 }
 
 impl Observer for Events {
-    fn usage(&self, usage: &ProviderUsage) -> Option<u64> {
+    fn usage(&self, usage: &ProviderUsage) -> Option<(u64, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
         self.parts.answered();
         // An endpoint that sends no usage still gets an empty record from oi-kit: not a count.
@@ -1154,7 +1154,7 @@ impl Observer for Events {
         // these calls (their average when the gateway summed them).
         self.usage.measure(&mut usage);
         self.push([Event::Usage(usage)]);
-        Some(self.usage.used())
+        Some((self.usage.used(), usage.calls))
     }
 
     fn steered(&self, message: &Message) {
@@ -1174,7 +1174,7 @@ impl Session {
     /// A session kept in memory only, with the given history.
     pub fn open(id: impl Into<String>, config: Config, history: Conversation, wake: Wake) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        Self::with_store(id.into(), config, history, None, wake, false, None, &std::collections::HashSet::new())
+        Self::with_store(id.into(), config, history, None, wake, false, None, &std::collections::HashSet::new(), None)
     }
 
     /// A session kept in a JSONL file: read back if it exists, every change appended to it.
@@ -1270,6 +1270,7 @@ impl Session {
                 true,
                 key_loader,
                 &std::collections::HashSet::new(),
+                None,
             ),
         }
     }
@@ -1299,6 +1300,7 @@ impl Session {
             defer_client,
             key_loader,
             &std::collections::HashSet::new(),
+            None,
         )
     }
 
@@ -1343,7 +1345,7 @@ impl Session {
             turn_done: _,         // dropped: switch_model requires !state.running
             file,                 // carried via file.replace_writer
             undo: _,              // carried: staged undo reloaded from history file
-            subagents: _,         // waited for: window waits for active children before switching
+            subagents,            // waited for before switching; what they cost is carried below
             workflows: _,         // waited for with them; the next session reads their state files
             temp_undo: _,         // dropped: file-backed sessions always have temp_undo == false
             titling: _,           // dropped: derived from file.title().is_some() in with_store
@@ -1397,6 +1399,7 @@ impl Session {
                             key_loader.is_some(),
                             key_loader,
                             skip_live,
+                            subagents.as_ref().map(|s| s.costs.clone()),
                         )?;
                         file.replaced_by(next);
                         session.inner.store.count_on(store);
@@ -1505,6 +1508,15 @@ impl Session {
         if let Some(s) = &self.inner.subagents {
             s.set_limit(file.opening_limit.lock().unwrap().unwrap_or(crate::subagents::DEFAULT_LIMIT));
             let records = std::mem::take(&mut *file.children.lock().unwrap());
+            // Off this thread, which is the window's: it shows what it had until the worker is done.
+            s.costs.lock().unwrap().rereading();
+            let read = file.child_costs_until_now(records.clone(), self.catalogue().to_owned());
+            let (costs, events) = (s.costs.clone(), self.inner.events.clone());
+            crate::runtime::get().spawn_blocking(move || {
+                let read = read();
+                costs.lock().unwrap().reread(read);
+                events.push([Event::Children]);
+            });
             s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref());
             if let Some(w) = &self.inner.workflows {
                 w.restore(&conversation, self.inner.undo.staged_message_id().as_deref());
@@ -1550,6 +1562,8 @@ impl Session {
         }
     }
 
+    /// `child_costs`: what the subagents cost so far, from the session this one replaces. Without
+    /// it their journals are read here.
     #[allow(clippy::too_many_arguments)]
     fn with_store(
         id: String,
@@ -1560,6 +1574,7 @@ impl Session {
         defer_client: bool,
         key_loader: Option<KeyLoader>,
         skip_live: &std::collections::HashSet<String>,
+        child_costs: Option<crate::history::child_cost::Shared>,
     ) -> anyhow::Result<Session> {
         // What the session loads by itself (instructions, skills) is checked against the tools'
         // rules, so the context comes first.
@@ -1708,11 +1723,11 @@ impl Session {
         let subagents = (!config.child).then(|| {
             // Older callers supply only alternatives. A model can also disappear
             // from discovery while its tab remains usable. Keep endpoint order.
-            config.subagent_models.push(config.model.clone());
+            config.subagent_models.push(config.base_model().to_owned());
             let mut seen = std::collections::HashSet::new();
             config.subagent_models.retain(|id| seen.insert(id.clone()));
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
-            Arc::new(crate::subagents::Subagents::new(
+            let mut subagents = crate::subagents::Subagents::new(
                 &id,
                 config.clone(),
                 dir,
@@ -1720,7 +1735,11 @@ impl Session {
                 used.clone(),
                 undo.clone(),
                 tools.context(),
-            ))
+            );
+            if let Some(costs) = &child_costs {
+                subagents.costs = costs.clone();
+            }
+            Arc::new(subagents)
         });
         if let Some(s) = &subagents {
             let saved = file.as_ref().and_then(|f| *f.opening_limit.lock().unwrap());
@@ -1769,6 +1788,9 @@ impl Session {
             s.set_relay(Arc::new(move |e| relayed.push([e])));
             if let Some(file) = &file {
                 let records = std::mem::take(&mut *file.children.lock().unwrap());
+                if child_costs.is_none() {
+                    *s.costs.lock().unwrap() = file.read_child_costs(&records, config.catalogue());
+                }
                 if !records.is_empty() {
                     s.restore(records, &store.snapshot(), undo.staged_message_id().as_deref());
                 }
@@ -2729,6 +2751,11 @@ impl Session {
         self.inner.config.shared_mcp.as_ref().map(|m| m.list()).unwrap_or_default()
     }
 
+    /// Retry a configured server that failed to start or to reconnect, without waiting for its process.
+    pub fn retry_mcp(&self, name: &str, generation: Option<u64>) -> bool {
+        self.inner.config.shared_mcp.as_ref().is_some_and(|m| m.retry(name, generation))
+    }
+
     /// Updates the session's WebSearch provider from the next request. Returns `false` when the
     /// setting is unchanged so the tool list stays identical (prompt cache).
     pub fn update_search(&self, provider: Option<crate::tools::SearchProvider>) -> bool {
@@ -2982,17 +3009,35 @@ impl Session {
         self.inner.file.as_ref().map_or((0, None), |f| f.opening_cost(self.catalogue()))
     }
 
-    /// Adds extra estimated cost (writer, goal reviewer, subagent, side question, suggestions) to
+    /// Already-spent subagent charges, from their own models and histories, never context tokens.
+    pub fn child_cost(&self) -> crate::history::ChildCost {
+        self.inner.subagents.as_ref().map_or_else(Default::default, |s| s.costs.lock().unwrap().total())
+    }
+
+    pub(crate) fn record_child_extra(&self, nanos: Option<u64>) -> bool {
+        self.inner.file.as_ref().is_none_or(|f| f.record_child_extra(nanos).is_ok())
+    }
+
+    /// Adds extra estimated cost (writer, goal reviewer, side question, suggestions) to
     /// the session's journal so it survives model changes and reopens. Written on a worker; when
     /// that fails the session wakes its window, and [`Self::take_lost_cost`] says so.
     pub fn queue_cost_nanos(&self, nanos: u64) {
+        self.queue_model_cost(Some(nanos));
+    }
+
+    pub fn queue_model_cost(&self, price: Option<u64>) {
         if let Some(file) = &self.inner.file {
             let inner = Arc::downgrade(&self.inner);
-            file.queue_cost(nanos, move || {
+            let failed = move || {
                 if let Some(inner) = inner.upgrade() {
                     inner.events.wake();
                 }
-            });
+            };
+            if let Some(nanos) = price {
+                file.queue_cost(nanos, failed);
+            } else {
+                file.queue_model_cost(None, failed);
+            }
         }
     }
 
@@ -3080,7 +3125,7 @@ impl Session {
                 return;
             }
             panics::point(&inner.id, "title");
-            let Ok(client) = provider::build(&config) else { return };
+            let Ok(client) = provider::build(&config.standard_speed()) else { return };
             let asks = [Message::user().with_text(inner.redactor().text(&prompt).into_owned())];
             drop(inner);
             let reply = tokio::select! {
@@ -3146,7 +3191,7 @@ impl Session {
         let weak = Arc::downgrade(&inner);
         crate::runtime::get().spawn(async move {
             let Ok(config) = inner.own_config() else { return };
-            let Ok(client) = provider::build(&config) else { return };
+            let Ok(client) = provider::build(&config.standard_speed()) else { return };
             let redactor = inner.redactor();
             let ask = Message::user().with_text(format!(
                 "User: {}\n\nAssistant: {}",
@@ -4012,11 +4057,17 @@ impl Session {
     /// Refresh this endpoint's exact route reports for subsequent requests, including children.
     pub fn set_model_images(&self, images: std::collections::HashMap<String, bool>) {
         let config = &self.inner.config;
-        let supported = images.get(&config.model).copied().unwrap_or_else(|| config.catalogue_pictures());
+        let supported = images.get(config.base_model()).copied().unwrap_or_else(|| config.catalogue_pictures());
         self.inner.tools.context().read_images.store(supported, Ordering::Release);
         if let Some(children) = &self.inner.subagents {
             children.set_model_images(images);
         }
+    }
+
+    /// The faster versions the sign-in's list names now, for this session's next request and its
+    /// subagents'.
+    pub fn set_versions(&self, versions: Vec<claude_switch_core::config::ModelVersion>) {
+        self.inner.config.versions.set(versions);
     }
 
     /// The folder its tools run in.
@@ -4402,6 +4453,9 @@ impl Session {
         let cx = self.inner.tools.context();
         cx.resume_on(anchor);
         if let Some((call, launch)) = child_call {
+            if let Some(file) = &self.inner.file {
+                file.set_cost_run(launch.clone(), call.clone());
+            }
             cx.set_child_call(call, launch);
         }
     }
@@ -6084,6 +6138,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod child_costs;
 mod keys;
 mod panel;
 mod reload;

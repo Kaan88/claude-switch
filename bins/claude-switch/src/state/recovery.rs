@@ -228,7 +228,8 @@ impl AppState {
             ))),
         };
         match done {
-            Ok(saved) => {
+            Ok(mut saved) => {
+                saved.native_agent.keep_speed_tiers(&sent.native_agent);
                 // Changed here meanwhile: what was saved is the new baseline, and the edits made
                 // since this save was sent go on top of it and are saved in turn. Saved again from
                 // the old baseline, the merge would read this save as another window's change: a
@@ -260,7 +261,8 @@ impl AppState {
                 }
             }
             Err(failed) => {
-                let (error, (file, damaged)) = *failed;
+                let (error, (mut file, damaged)) = *failed;
+                file.native_agent.keep_speed_tiers(&self.config_baseline.native_agent);
                 self.config_damaged = damaged;
                 // A change made while the save ran is kept, on top of the file's settings, and
                 // saved with the next change; the failed save's own change shows as not saved.

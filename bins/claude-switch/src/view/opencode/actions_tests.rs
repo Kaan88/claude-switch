@@ -68,6 +68,8 @@ fn ready_status_with_commands() -> Status {
             id: "stub-alpha".into(),
             name: "Stub Alpha".into(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         }],
         commands: vec![

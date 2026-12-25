@@ -118,8 +118,8 @@ impl MachineSession for Loaded {
 
 /// Told about every change, after it is stored: the session front turns them into events.
 pub trait Observer: Send + Sync {
-    /// Returns the measured context of this call, after splitting gateway totals.
-    fn usage(&self, usage: &ProviderUsage) -> Option<u64>;
+    /// Returns the measured context and call count, after splitting gateway totals.
+    fn usage(&self, usage: &ProviderUsage) -> Option<(u64, u32)>;
     /// A message sent while the turn ran is in the conversation.
     fn steered(&self, message: &Message);
 }
@@ -525,9 +525,12 @@ impl EffectHandler<Loaded, Effect> for Store {
                         _ => {
                             let u = if m.role == rmcp::model::Role::Assistant { usage.take() } else { None };
                             if u.is_some()
-                                && let Some(tokens) = measured.take()
+                                && let Some((tokens, calls)) = measured.take()
                             {
                                 m.metadata.set_operation_note("native", "context", serde_json::json!(tokens));
+                                if calls > 1 {
+                                    m.metadata.set_operation_note("native", "usage-calls", serde_json::json!(calls));
+                                }
                             }
                             batch.push((m.clone(), u));
                         }

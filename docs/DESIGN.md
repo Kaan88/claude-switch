@@ -1344,6 +1344,12 @@ cut. Checked by `recorder compat` (script `branch`): cut copies resumed in print
 terminal show the turns before the cut only. The toolkit's
 `richtext` manages no selection, so this is the app's (`view/ui/select.rs`) over the renderer's
 selection rectangles and block boxes.
+A compaction's summary is one closed line with its first sentence, past the headings and the opening
+words that every summary has, and the time. Find searches the text it shows when open, read from its
+Markdown without a layout, opens it while the current match is in it and closes it when that moves on;
+one the reader opened stays open, as does one where the bar is closed. Copy message copies all of it.
+A click that opens or closes a line leaves it in place, also while the chat follows the end; following
+returns when the reader is at the end again.
 Notices are rows like a tool row (their kind and the first line) that expand to the whole text,
 at most 8 KiB, or 64 KiB for a finished agent's report. Claude Code's docs call the transcript
 format internal; the shapes below were confirmed read-only against real transcripts (tests use

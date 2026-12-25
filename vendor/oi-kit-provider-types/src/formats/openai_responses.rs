@@ -192,6 +192,13 @@ pub struct ResponseUsage {
     pub total_tokens: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_tokens_details: Option<InputTokensDetails>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens_details: Option<OutputTokensDetails>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct OutputTokensDetails {
+    pub reasoning_tokens: Option<i64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -214,6 +221,7 @@ impl ResponseUsage {
             Some(self.total_tokens),
         )
         .with_cache_tokens(cached_tokens, cache_write_tokens)
+        .with_reasoning_tokens(self.output_tokens_details.as_ref().and_then(|d| d.reasoning_tokens))
     }
 }
 

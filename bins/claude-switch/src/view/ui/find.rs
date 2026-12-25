@@ -9,6 +9,9 @@
 //! the whole conversation on each frame. A match is a [`Hit`] whose `line` is the row and whose
 //! columns are the bytes of the row's text, so the bar's count, previous and next are the
 //! terminal's own.
+//!
+//! A closed compaction summary is searched too, in the text it shows when open. It is opened while
+//! the current match is in it, and stays open when the bar is closed there.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -19,7 +22,7 @@ use mdshared_ui::gfx::Rect;
 use mdshared_ui::theme::Palette;
 
 use super::rows::Id;
-use super::{Page, Surface, Ui, intersection};
+use super::{ItemId, Model, Page, Surface, Ui, intersection};
 use crate::termfind::{Find, Hit, Options};
 
 pub(super) const TYPING: Duration = Duration::from_millis(150);
@@ -52,6 +55,11 @@ pub(crate) struct ConvFind {
     /// For each row with matches: their places in the bar's list and the length of the text they
     /// were found in (a row that grew since is not marked until it is searched again).
     by_row: BTreeMap<Id, (Range<usize>, usize)>,
+    /// The closed summary that was opened for the current match, and is closed when that moves on.
+    opened: Option<ItemId>,
+    /// A summary was opened or closed for the current match: it is scrolled to once the rows are
+    /// laid out again.
+    reveal: bool,
 }
 
 impl ConvFind {
@@ -66,6 +74,8 @@ impl ConvFind {
             last: None,
             due: None,
             by_row: BTreeMap::new(),
+            opened: None,
+            reveal: false,
         }
     }
 }
@@ -100,7 +110,45 @@ impl Ui {
         conv.texts.clear();
         conv.by_row.clear();
         conv.edited = Some(Instant::now());
+        conv.opened = None;
+        conv.reveal = false;
         self.find = Some(conv);
+    }
+
+    /// The row `id` is the reader's now: find does not close it.
+    pub(super) fn find_leaves_open(&mut self, id: ItemId) {
+        if let Some(c) = &mut self.find {
+            c.opened.take_if(|opened| *opened == id);
+        }
+    }
+
+    /// Another transcript is shown: its rows may have the same ids.
+    pub(super) fn find_opened_none(&mut self) {
+        if let Some(c) = &mut self.find {
+            c.opened = None;
+        }
+    }
+
+    /// Find's part of a frame, after the rows are laid out: brings the matches up to date and, when
+    /// the current one is in a closed summary or left the one it had opened, lays them out again.
+    pub(super) fn find_frame(&mut self, m: &Model, pal: &Palette, scale: f32, now: Instant) {
+        let reveals = |ui: &Self| ui.find.as_ref().is_some_and(|c| c.reveal);
+        self.find_refresh(now, reveals(self));
+        // A second time when the match is in a summary that was left and entered again since the
+        // last frame: only the rows without it show that it has to be opened.
+        for _ in 0..2 {
+            if !reveals(self) || self.page != Page::Conversation || self.find_off() {
+                return;
+            }
+            if self.cache.is_none() {
+                self.layout(m, pal, scale);
+                self.find_refresh(now, true);
+            }
+            if let Some(c) = &mut self.find {
+                c.reveal = false;
+            }
+            self.find_reveal();
+        }
     }
 
     /// The query or a toggle changed: search again, at the time the size of the conversation
@@ -223,6 +271,26 @@ impl Ui {
         }
     }
 
+    /// The current match is in the row `at`: opens it if it is a closed summary (`closed`), and
+    /// closes the one opened for a match before. True when it did, and the match has to wait for
+    /// the rows to be laid out.
+    fn find_unfold(&mut self, at: &Id, closed: bool) -> bool {
+        let Some(c) = &mut self.find else { return false };
+        let left = c.opened.take_if(|opened| Id::Tool(*opened) != *at);
+        let entered = if let (Id::Tool(id), true) = (at, closed) { Some(*id) } else { None };
+        if left.or(entered).is_none() {
+            return false;
+        }
+        c.opened = entered;
+        c.reveal = true;
+        if let Some(id) = left {
+            self.tool_expanded.remove(&id);
+        }
+        self.tool_expanded.extend(entered);
+        self.folded(at.clone());
+        true
+    }
+
     /// Scrolls the conversation so that the current match shows, a third of the way down, unless
     /// it already shows.
     fn find_reveal(&mut self) {
@@ -231,6 +299,11 @@ impl Ui {
             return;
         }
         let Some(hit) = self.find.as_ref().and_then(|c| c.find.current()) else { return };
+        let Some(row) = self.rows.get(hit.start.line as usize) else { return };
+        let (id, closed) = (row.id.clone(), row.closed_summary());
+        if self.find_unfold(&id, closed) {
+            return;
+        }
         let Some(row) = self.rows.get(hit.start.line as usize) else { return };
         let shown = row.body.as_ref().map_or(0, |b| b.text().len());
         let first = if hit.end.col <= shown {

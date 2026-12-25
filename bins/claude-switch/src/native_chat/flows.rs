@@ -14,7 +14,7 @@ fn agent(a: &AgentInfo, over: bool, mask: &dyn Fn(&str) -> String) -> WorkflowAg
     WorkflowAgent {
         id: a.child.clone().unwrap_or_default(),
         label: mask(&a.label),
-        model: (!a.model.is_empty()).then(|| a.model.clone()),
+        model: (!a.model.is_empty()).then(|| claude_switch_core::config::shown_model(&a.model).into_owned()),
         effort: None,
         state: match a.state {
             StepState::Waiting | StepState::Running if over => AgentRun::Stopped,

@@ -33,6 +33,15 @@ fn when_there(id: Value, file: PathBuf, answer: impl FnOnce(String) -> String + 
 }
 
 fn main() {
+    // With `FAKE_MCP_BROKEN`, a file: it does not start while that is there.
+    if std::env::var_os("FAKE_MCP_BROKEN").is_some_and(|path| std::path::Path::new(&path).exists()) {
+        std::process::exit(1);
+    }
+    // With `FAKE_MCP_STARTS`, a file: a line in it for each time the server was started.
+    if let Some(path) = std::env::var_os("FAKE_MCP_STARTS") {
+        let mut starts = std::fs::OpenOptions::new().append(true).create(true).open(path).unwrap();
+        writeln!(starts, "started").unwrap();
+    }
     // For the tests of the tool list's order: a server that is slow to start, or lists backwards.
     if let Some(ms) = std::env::var("FAKE_MCP_DELAY_MS").ok().and_then(|v| v.parse().ok()) {
         std::thread::sleep(std::time::Duration::from_millis(ms));

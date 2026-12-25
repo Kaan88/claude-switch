@@ -40,10 +40,11 @@ impl Unknown {
         if self.repositories.is_empty() {
             return not_whole.unwrap_or_default();
         }
-        let cwd = crate::path_policy::resolve_path(Path::new(""), cwd);
+        let real = crate::path_policy::resolve_path(Path::new(""), cwd);
         let name = |r: &Repository| {
             let path = crate::path_policy::strip_verbatim(r.path.clone());
-            match path.strip_prefix(&cwd) {
+            // The folder may be reached through a link, and the path found through it or not.
+            match path.strip_prefix(&real).or_else(|_| path.strip_prefix(cwd)) {
                 Ok(rel) if rel.as_os_str().is_empty() => "this folder".to_owned(),
                 Ok(rel) => format!("{rel:?}"),
                 Err(_) => format!("{path:?}"),
@@ -322,6 +323,20 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn a_folder_reached_through_a_link_is_still_this_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+        std::fs::create_dir(&real).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let repository = |path: PathBuf| Repository { path, mark: String::new() };
+        let repositories = vec![repository(link.clone()), repository(link.join("sub/.git"))];
+        let why = Unknown { repositories, not_whole: None }.reason(&link);
+        assert!(why.contains("this folder") && why.contains("\"sub/.git\""), "{why}");
+    }
+
+    // A Mac's disk refuses names that are not UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn ambiguous_names_do_not_hide_repository_approvals() {
         use std::os::unix::ffi::OsStrExt as _;

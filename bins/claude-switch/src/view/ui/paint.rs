@@ -514,7 +514,8 @@ fn draw_line(p: &mut Painter, pal: &Palette, r: Rect, row: &Row, look: ToolLook)
     }
     x += 8.0;
     if !stamp.is_empty() {
-        x += p.text(Face::Ui, size - 0.5, x, cy, &stamp, warn, stamp_w) + 8.0;
+        let ink = if matches!(row.tone, Tone::Warning) { warn } else { quiet };
+        x += p.text(Face::Ui, size - 0.5, x, cy, &stamp, ink, stamp_w) + 8.0;
     }
     let chevron = if row.open { mdshared_ui::glyph::DOWN } else { mdshared_ui::glyph::RIGHT };
     p.icon(chevron, 11.0, x + 3.0, cy + 0.5, faint);
@@ -689,6 +690,9 @@ mod sent_tests;
 
 #[cfg(test)]
 mod find_tests;
+
+#[cfg(test)]
+mod summary_tests;
 
 #[cfg(test)]
 mod opencode_trial_tests;

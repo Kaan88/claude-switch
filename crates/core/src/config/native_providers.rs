@@ -102,6 +102,7 @@ impl NativeAgent {
                 env_origin_unverified,
                 chatgpt: false,
                 models: read_models(&e["models"]),
+                speed_tiers: Default::default(),
                 cold_minutes: read_cold_minutes(&e["coldMinutes"]),
                 provider: Some(Provider {
                     id,
@@ -160,6 +161,7 @@ mod tests {
                 window: crate::config::ModelWindow { typed: Some(8_000), ..Default::default() },
                 efforts: vec!["low".into()],
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             }],
             provider: Some(Provider {

@@ -72,8 +72,69 @@ that uses the plan; on Pro it does not apply. The user sees and manages each app
   rest of the open session.
 - **Models:** `GET https://api.openai.com/v1/models` answers `{"models": [{"slug", "display_name",
   "visibility"}]}` with this token, not the usual `data`; only `visibility: "list"` is to be shown.
+  For `service_tiers` see "Fast and Ultrafast".
 - **Storage:** access, refresh and ID tokens stay in the system's credential store (plan decision
   D4), never in `config.json`, logs, URLs or tab rows.
+
+## Fast and Ultrafast
+
+Built against a scripted server and a made-up sign-in. The model list was read once with a real
+sign-in (2026-12-25), and it names the tiers. **Not tried with a real account:** whether a request
+with `service_tier` is accepted and served at that speed, and what it takes from the plan.
+
+**What Codex does** (its source at `f8cc658d`):
+
+- The model list has `service_tiers` for each model, with an `id`, a `name` and a `description`.
+  `additional_speed_tiers` is the older field and marked deprecated
+  ([openai_models.rs](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/openai_models.rs)).
+- A request has the tier's id in the top-level field `service_tier`
+  (`ResponsesApiRequest` in [common.rs](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/codex-api/src/common.rs),
+  filled in by [client.rs](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/core/src/client.rs)).
+  `service_tier_for_request` in openai_models.rs drops a tier the model's list entry does not name, except `flex`.
+- Fast is the id `priority`
+  ([config_types.rs](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/protocol/src/config_types.rs)).
+- Codex reads its list from its own backend and adds `client_version`
+  ([models.rs](https://github.com/openai/codex/blob/f8cc658d4616a071489aa0d2d67a04b57cb20412/codex-rs/codex-api/src/endpoint/models.rs)).
+
+**What the list says.** Switch reads `https://api.openai.com/v1/models` and sends no client version.
+Asked that way, each entry of `models` has `service_tiers` (an array of `id`, `name` and `description`),
+`additional_speed_tiers` and `default_service_tier` (null for all). Every model to be shown has `priority`
+(Fast), described as "2x speed, increased usage", "1.5x speed, increased usage" or only "1.5x speed".
+gpt-6.2-sol also has `ultrafast` (Ultrafast). A model without the field gets no version.
+
+**What is not known.** Whether a request may name a tier with this sign-in: OpenAI's
+[sign-in model guide](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
+does not mention the field. The
+[Codex pricing table](https://learn.chatgpt.com/docs/pricing#speed-multipliers) lists Fast at 2× to
+2.5× the usual plan usage, depending on the model. Switch shows only the list's own words.
+
+**What Switch does:**
+
+- It offers a version only where the list's `service_tiers` names it, never by a model's name or by
+  `additional_speed_tiers`. `auto`, `default`, `flex` and `standard` are not faster and are left out.
+- A version is named `gpt-6.2-sol-fast` (`priority`) or by the tier's id, `gpt-6.2-sol-ultrafast`. If the
+  list has a model of that very name, the version is written `gpt-6.2-sol (fast)`.
+- The request names the real model and adds `service_tier` with the list's id. Nothing else in it changes.
+- Window, efforts and pictures are the model's own. A version has no cost estimate, and a chat with a fast
+  answer shows its total as incomplete, also after a restart.
+- The tiers are saved beside the endpoint's models as `speedTiers`; an empty object means that the list was
+  read and names none. An older Switch offers the models alone and leaves `speedTiers` out when it saves its
+  native settings. A file without them says nothing of them: a window that already has the tiers keeps them.
+  A window started from such a file has none until it reads the list again.
+- A chat, a subagent or a history keeps the version as `gpt-6.2-sol?service_tier=priority`, an id no listed model
+  has. An older Switch would send that id as a model name, so choose a model there first.
+- Before each request Switch checks that the list still names the version. If not, nothing is sent, the
+  chat says so, and the picker marks it "not listed". The same goes for Task.
+- Switch never picks a version itself. Defaults and the choices for summaries and reviews are models only.
+  Titles, summaries, reviews and suggested prompts of a fast chat run on its model at the usual speed. A side
+  question (`/btw`) runs at the chat's speed.
+- Subagents and workflow agents of a fast chat run on its model at normal speed. They are fast only where the
+  Task call, an agent file or a workflow step names a version. A resumed subagent keeps its own version and
+  is refused if the list no longer names it, or if the call names another model.
+- Endpoints with a key and the gateway send the id as it stands.
+
+To try it: choose a version in the model picker of a signed-in chat, and
+compare the time and the plan usage with the same prompt on the model itself.
 
 ## Built (A8, A9)
 

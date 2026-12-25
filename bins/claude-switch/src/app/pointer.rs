@@ -188,53 +188,8 @@ impl AppState {
                             .or_else(|| {
                                 let Target::Tab(id) = key else { return None };
                                 let tab = self.tabs.get(id)?;
-                                if let Some(chat) = &tab.opencode_chat {
-                                    if let Some(native) = &tab.native {
-                                        let who = if native.model.is_empty() {
-                                            "Native agent"
-                                        } else {
-                                            native.model.as_str()
-                                        };
-                                        let base = if chat.running() {
-                                            format!("{who} is working · closing this tab ends its turn")
-                                        } else if chat.background_running() {
-                                            format!("Background work runs ({who}) · closing this tab ends it")
-                                        } else if chat.unsent_count() > 0 {
-                                            "Unsent message waiting · closing asks first".to_owned()
-                                        } else {
-                                            format!("{who} · native agent")
-                                        };
-                                        let status = chat.attention_status();
-                                        let limit = status.and_then(|s| s.native_limit.as_ref()).map(|line| {
-                                            match (&line.time, line.armed) {
-                                                (Some(time), true) => format!("Usage limit · Will continue at {time}"),
-                                                (Some(time), false) => format!("Usage limit · Available at {time}"),
-                                                _ => "Usage limit".to_owned(),
-                                            }
-                                        });
-                                        let goal = status
-                                            .and_then(|s| s.native_goal.as_ref())
-                                            .map(|line| format!("{} · {}", line.title, line.detail))
-                                            .or_else(|| {
-                                                self.native_goal(id).filter(|g| !g.is_empty()).map(|g| {
-                                                    if self.native_goal_active(id) {
-                                                        format!("Goal: {g}")
-                                                    } else {
-                                                        format!("Goal (paused): {g}")
-                                                    }
-                                                })
-                                            });
-                                        let handover = tab.auto.point.map(|p| {
-                                            format!(
-                                                "Hand over at {} (tab override)",
-                                                crate::auto_handover::point_short_label(p)
-                                            )
-                                        });
-                                        let parts: Vec<String> =
-                                            [Some(base), limit, goal, handover].into_iter().flatten().collect();
-                                        return Some(parts.join(" · "));
-                                    }
-                                    return None;
+                                if tab.opencode_chat.is_some() {
+                                    return self.native_tab_tip(id);
                                 }
                                 let working = tab.busy(self.tabs.active == Some(id)).map(|busy| match busy {
                                     crate::tabs::Busy::Turn => "Claude is working",
@@ -303,6 +258,55 @@ impl AppState {
         changed |= self.tip.hover_at(cx.now(), over, self.mouse);
         cx.set_cursor(self.pointer_cursor(layer, hover, cx.size()));
         changed
+    }
+
+    pub(crate) fn native_tab_tip(&self, id: u64) -> Option<String> {
+        let tab = self.tabs.get(id)?;
+        let chat = tab.opencode_chat.as_ref()?;
+        let native = tab.native.as_ref()?;
+        let who = if native.model.is_empty() {
+            "Native agent".into()
+        } else {
+            claude_switch_core::config::shown_model(&native.model)
+        };
+        let base = if chat.running() {
+            format!("{who} is working · closing this tab ends its turn")
+        } else if chat.background_running() {
+            format!("Background work runs ({who}) · closing this tab ends it")
+        } else if chat.unsent_count() > 0 {
+            "Unsent message waiting · closing asks first".to_owned()
+        } else {
+            format!("{who} · native agent")
+        };
+        let status = chat.attention_status();
+        let writing = status.and_then(|s| {
+            if s.native_handover_writing {
+                Some("Writing the handover".to_owned())
+            } else if s.native_writing {
+                Some("Writing a summary to compact this conversation".to_owned())
+            } else {
+                None
+            }
+        });
+        let limit = status.and_then(|s| s.native_limit.as_ref()).map(|line| match (&line.time, line.armed) {
+            (Some(time), true) => format!("Usage limit · Will continue at {time}"),
+            (Some(time), false) => format!("Usage limit · Available at {time}"),
+            _ => "Usage limit".to_owned(),
+        });
+        let goal = status
+            .and_then(|s| s.native_goal.as_ref())
+            .map(|line| format!("{} · {}", line.title, line.detail))
+            .or_else(|| {
+                self.native_goal(id).filter(|g| !g.is_empty()).map(|g| {
+                    if self.native_goal_active(id) { format!("Goal: {g}") } else { format!("Goal (paused): {g}") }
+                })
+            });
+        let handover = tab
+            .auto
+            .point
+            .map(|p| format!("Hand over at {} (tab override)", crate::auto_handover::point_short_label(p)));
+        let parts: Vec<String> = [Some(base), writing, limit, goal, handover].into_iter().flatten().collect();
+        Some(parts.join(" · "))
     }
 
     /// The tooltip over a row of the open popup menu that has one (`menu_tips`). Disabled rows

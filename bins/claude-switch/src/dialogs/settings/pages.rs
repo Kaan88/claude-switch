@@ -1649,6 +1649,7 @@ mod tests {
                 window: claude_switch_core::config::ModelWindow { reported: w, ..Default::default() },
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             };
             st.config.native_agent.endpoints = vec![
@@ -1661,6 +1662,7 @@ mod tests {
                     chatgpt: false,
                     models: vec![model("sonnet[1m]", Some(1_000_000)), model("opus", None)],
                     cold_minutes: None,
+                    speed_tiers: Default::default(),
                     provider: None,
                 },
                 Endpoint {
@@ -1672,6 +1674,7 @@ mod tests {
                     chatgpt: false,
                     models: vec![model("gpt-6.2-sol", None)],
                     cold_minutes: Some(55),
+                    speed_tiers: Default::default(),
                     provider: None,
                 },
             ];
@@ -1787,6 +1790,7 @@ mod tests {
                         window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
                         efforts: Vec::new(),
                         image_input: None,
+                        gateway_provider: None,
                         default_effort: None,
                     }],
                     provider: Some(Provider { id: id.into(), ..Provider::default() }),

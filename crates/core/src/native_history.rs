@@ -39,6 +39,7 @@ pub struct EndpointRecord {
 pub struct Usage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
     pub cache_read_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
 }
@@ -49,6 +50,7 @@ impl Usage {
         Self {
             input_tokens: u.get("input_tokens").and_then(Value::as_u64),
             output_tokens: u.get("output_tokens").and_then(Value::as_u64),
+            reasoning_tokens: u.get("reasoning_tokens").and_then(Value::as_u64),
             cache_read_input_tokens: u.get("cache_read_input_tokens").and_then(Value::as_u64),
             cache_creation_input_tokens: u.get("cache_creation_input_tokens").and_then(Value::as_u64),
         }
@@ -59,6 +61,7 @@ impl Usage {
         Self {
             input_tokens: u.get("inputTokens").and_then(Value::as_u64),
             output_tokens: u.get("outputTokens").and_then(Value::as_u64),
+            reasoning_tokens: u.get("reasoningTokens").and_then(Value::as_u64),
             cache_read_input_tokens: u.get("cacheReadTokens").and_then(Value::as_u64),
             cache_creation_input_tokens: u.get("cacheWriteTokens").and_then(Value::as_u64),
         }
@@ -67,6 +70,7 @@ impl Usage {
     fn is_empty(&self) -> bool {
         self.input_tokens.is_none()
             && self.output_tokens.is_none()
+            && self.reasoning_tokens.is_none()
             && self.cache_read_input_tokens.is_none()
             && self.cache_creation_input_tokens.is_none()
     }
@@ -81,6 +85,9 @@ impl Usage {
         }
         if let Some(v) = self.output_tokens {
             map.insert("output_tokens".into(), json!(v));
+        }
+        if let Some(v) = self.reasoning_tokens {
+            map.insert("reasoning_tokens".into(), json!(v));
         }
         if let Some(v) = self.cache_read_input_tokens {
             map.insert("cache_read_input_tokens".into(), json!(v));
