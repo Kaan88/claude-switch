@@ -513,6 +513,11 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 - After signing out of ChatGPT, the picker says **Sign in to ChatGPT**. Switch keeps
   the endpoint in Settings and stops refreshing its models until sign-in. A temporary
   error reading the account does not count as signing out.
+  Opening the picker checks every ChatGPT account again on a worker, including those
+  previously signed out. Saved reviewers and search models stay visible as unavailable.
+  Sign-out clears the active record before revocation. A rotation can only replace the
+  grant it started with, checked under the credential writer lock. When sign-in succeeds,
+  open chats with an ended grant switch once idle, keeping the conversation and draft.
 - An automatic chat title can change without an extra model request. Every eight user
   prompts Switch looks for a new phrase shared by the last three. A name you chose wins.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.

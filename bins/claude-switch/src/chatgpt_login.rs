@@ -228,7 +228,7 @@ pub(crate) fn signed(source: &crate::source::Source, e: &Endpoint) -> Result<Arc
         return Ok(signed);
     }
     read(roots, &e.name)?;
-    cached(&e.name)?.ok_or_else(|| format!("Sign in to ChatGPT for {} in Settings › Native agent first.", e.name))
+    cached(&e.name)?.ok_or_else(|| format!("Sign in to ChatGPT for {} in Settings first.", e.name))
 }
 
 fn make_signed(roots: &Roots, name: &str, stored: &Stored) -> Arc<Signed> {
