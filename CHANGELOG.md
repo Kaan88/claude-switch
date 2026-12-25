@@ -4,7 +4,7 @@
 
 - Ctrl+Shift+T opens New terminal. Pick a shell and folder for a plain tab; changing the default is a separate action.
 - Review handover puts the editable name and summary first. Pick where to continue below them, or copy, save or share the summary without starting a session.
-- New session puts folders and search together, with Claude, Native and Codex options beside them. Claude CLI can start in a new worktree of the folder, made from its last commit. The tab has Chat and JSON mode and reopens after a restart like any other.
+- New session puts folders and search together, with Claude, Native and Codex options beside them. Claude CLI can start in a new worktree of the folder, made from its last commit, in the same subfolder. The tab has Chat and JSON mode and reopens after a restart like any other.
 
 - An “always allow” rule removed in another Switch window now stops applying in open native tabs. If native Settings is open, this happens when you close it or save a change.
 - If a renewed ChatGPT sign-in cannot be saved, Switch tries again while idle. A signed-out tab keeps its place and asks you to sign in again.

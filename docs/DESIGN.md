@@ -479,9 +479,10 @@ session's folder (or home when none is selected) and the current account. Start 
 worker that the folder exists; for a missing one typed as a full path under an existing folder it
 offers to create it, and the next Start does. A relative path resolves against the folder the picker
 shows. Cancel or Escape closes the dialog without starting anything. New Codex and native
-agent tabs use the same dialog with the folder only. While Settings ›
-Chat talks to Claude Code through the terminal, the footer's left holds **Open in JSON mode** (for
-this opening only), a tick box off each time the dialog opens; see "Open in JSON mode, once".
+agent tabs use the same dialog with that kind selected: Codex needs only the folder, Native also a
+model. While Settings › Chat talks to Claude Code through the terminal, the Claude options hold
+**Open in JSON mode** (for this opening only), a tick box under CLI and Desktop, off each time the
+dialog opens; see "Open in JSON mode, once".
 
 **Recent folders.** A scrolling list under the folder field (8 rows, fewer in a low window) whose rows
 fill the field: the folder's last component, the path above it muted, and its last activity; the
@@ -513,7 +514,8 @@ tooltip is the full path.
 - *Keys:* ↑, ↓, Page Up and Page Down in the field move into the list, where Home and End work too
   (in the field they move the caret). Enter picks the highlighted folder; the next Enter starts. Text
   with no `\`, `/` or `:` highlights its first match as it is typed; a typed path highlights nothing,
-  so Enter starts there. Tab keeps its three stops: folder, account, app.
+  so Enter starts there. Tab goes through what is shown: folder, Browse, session kind, account (or
+  Native's model), CLI or Desktop, the two tick boxes, Cancel, Start.
 
 ## Workers
 
@@ -1705,7 +1707,7 @@ defined only by `--agents` JSON) is dropped the same way, with the notice. The r
 for backwards from the transcript's end (at most 64 MiB), so a later change wins over an older one.
 An automatic handover into a new tab picks the agent the same way. A stop because a JSON tab was
 not at rest counts against the automatic handover's retries, after which it asks. JSON tabs pass
-`--agent` as the terminal does. The review's **Open in JSON mode** box (Alt+J, right of the delete
+`--agent` as the terminal does. The review's **Open in JSON mode** box (Alt+J, just before the delete
 box) is New session's: shown only while Settings › Claude tabs › Chat talks to Claude Code through the terminal,
 off each time the dialog opens, never saved; with it ticked a handover that opens a new tab opens it
 as a one-off JSON tab through the same path (same checks, and the terminal with its reason when it
@@ -1864,11 +1866,17 @@ handovers, even when another window saves twenty later revisions. The handover i
 **Handovers…** at once, and the model's work survives a crash. Open keeps that same
 file when the text was not edited (an edited text is kept as a new file and the arrival copy is
 deleted) and removes the mark. Back returns to setup without throwing away the summary or its
-edits; **Return to review** brings them back. Closing the review leaves it in the strip, also with
-Cancel or Esc while its text is being saved or Claude Desktop is opening. The save then still ends
-but starts nothing. An opening of Claude Desktop goes on: when it succeeds the review in the strip is
-settled, and when it fails the review says why. ✕ in the strip discards its copy. A handover written again replaces the unopened copy of
-the one before only after the replacement is saved. Only a file of the handover folder that
+edits; **Return to review** brings them back. There Tab goes from the focus box to Return to review
+and Hand over, and Ctrl+Enter alone writes nothing, since a new summary replaces the edited one.
+**Review** in the strip shows the written review even when it was left from the setup step. Closing
+the review leaves it in the strip, also with Cancel or Esc while its text is being saved or Claude
+Desktop is opening. The save then still ends but starts nothing. An opening of Claude Desktop goes on.
+When it succeeds, the review closes for good only if its text and name are still the ones handed over
+and nothing else of it runs; otherwise it stays, says that Desktop opened with the earlier text, and
+its edits are saved as a new unopened handover. When it fails the review says why. ✕ in the strip
+discards its copy. A handover written again replaces the unopened copy of
+the one before only after the replacement is saved. Canceling that writing, or dismissing its
+failure, in the strip puts the earlier review back there with its edits. Only a file of the handover folder that
 still has its mark is deleted.
 
 A handover that continues in the same tab is not delivered when Open is clicked: the tab still has
@@ -2486,7 +2494,7 @@ before paying the rewrite.
 ### Continuing in place
 
 A handover continues in the tab and CLI process that run the session, by default: from the
-dialog (whose **Open in CLI** then reads **Continue here**), automatically, and from
+dialog (whose **Continue** then reads **Continue here**), automatically, and from
 `compact --open` or `/switch-compact` through the pipe. It needs a tab of the running window
 whose identity is verified as that session, with a live process and the Chat view's pane (and,
 for the dialog and automatic handovers, as the chosen account). Otherwise, when **Where it
@@ -4651,12 +4659,15 @@ starts with it off. The checks and fallback are the same as above.
 worktree with `add_worktree`, as for native tabs, before anything starts: a new branch
 `worktree-claude-<six characters>` from the folder's checked-out commit, without its uncommitted
 work, in the project's worktree folder (normally `.claude/worktrees`). Claude Code then starts in
-it as in any other folder, never with its own `--worktree`, so the tab has Chat, JSON mode,
+the chosen folder's own place in it (`folder_in_worktree`), or at its top, with a notice, when the
+commit does not have that subfolder. Native tabs still start at the top. It starts as in any other folder, never with its own `--worktree`, so the tab has Chat, JSON mode,
 handovers and reopening after a restart, and reopening makes no second worktree. The folder
 default is remembered for the project, not the worktree. When Git cannot make one (no repository,
 no commit yet), or the start is refused before that, the window stays open with its choices and
-the reason. A worktree made for a start given up meanwhile is taken back, unforced. If its
-submodules are missing, a notice gives the command to fetch them.
+the reason, until the folder or a choice about it changes. A worktree made for a start given up
+meanwhile is taken back, unforced, while Switch runs. When Switch quits while Git works, the
+worktree stays and Housekeeping lists it. If its submodules are missing, a notice gives the command
+to fetch them.
 
 In New session, Review handover and New terminal, what is chosen or ticked has a quiet fill with an
 accent outline and accent text (`Draw::mark_chosen`); solid accent is for the main button only.

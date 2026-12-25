@@ -164,7 +164,8 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
   terminal **B** separates a one-off shell choice from changing the default. See
   `docs/mockups/README.md` at d38c8178 (#239). Checked by focused behaviour and offscreen light
   and dark tests. A new worktree is made by Switch and opens an ordinary Claude tab; Enter needs a
-  focused button in a review; Cancel leaves a review that is opening. The worktree tests use
+  focused button in a review; Cancel leaves a review that is opening; edits made while Claude Desktop
+  opens are kept. The worktree tests use
   temporary repositories and a stand-in for Claude Code. No real windows, shell launches or live
   model calls were tried.
 
