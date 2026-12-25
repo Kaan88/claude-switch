@@ -1667,3 +1667,46 @@ fn an_agent_whose_step_names_no_effort_shows_the_chats() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn plan_mode_blocks_a_workflow_agent_already_waiting_for_a_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut plan = checks(&["one", "two"]);
+    plan["budget"]["parallel"] = json!(2);
+    let (release, gate) = gate();
+    let model =
+        model(vec![workflow("w", json!({"plan":plan})), say("Started.")], move |body| held(&gate, checked(body)));
+    let (s, wake) = open(&model, dir.path(), no_wait);
+    s.set_subagent_limit(1);
+    s.send("run the workflow");
+    until(&s, &wake, "one running and one waiting", |_, s| requests(&model).1.len() == 1 && s.children().len() == 2);
+    let waiting = s.children().into_iter().find(|c| c.state == ChildState::Waiting).unwrap();
+    // Simulate a live policy change after admission, before the waiting child gets its slot.
+    s.rules().write().unwrap().plan = true;
+    release.send(()).unwrap();
+    until(&s, &wake, "workflow settled", |_, s| !s.has_active_children());
+    assert_eq!(requests(&model).1.len(), 1, "a queued agent made a request in Plan mode");
+    assert!(s.child(&waiting.id).is_none(), "the waiting child opened a session");
+}
+
+#[test]
+fn plan_mode_blocks_a_workflows_next_agent_step_before_registration() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = json!({"steps":[
+        {"id":"first", "agent":{"prompt":"Check first"}},
+        {"id":"later", "agent":{"prompt":"Check later"}}
+    ]});
+    let (release, gate) = gate();
+    let model =
+        model(vec![workflow("w", json!({"plan":plan})), say("Started.")], move |body| held(&gate, checked(body)));
+    let (s, wake) = open(&model, dir.path(), no_wait);
+    s.send("run the workflow");
+    until(&s, &wake, "first step running", |_, _| asked_about(&model, "Check first") == 1);
+    assert_eq!(s.children().len(), 1);
+    s.rules().write().unwrap().plan = true;
+    release.send(()).unwrap();
+    until(&s, &wake, "workflow settled", |_, s| !s.has_active_children());
+    assert_eq!(asked_about(&model, "Check later"), 0, "the next step ran in Plan mode");
+    assert_eq!(s.children().len(), 1, "the denied step registered a child");
+    assert_ne!(s.workflows()[0].state, FlowState::Done);
+}
