@@ -26,12 +26,12 @@ use mdshared_app::job::Job;
 
 pub(super) mod key_jobs;
 mod layout;
+#[cfg(test)]
+pub(super) use layout::{BACK, NEW_PROVIDER, SEARCH, SERVER, show_add, show_provider};
 pub(super) use layout::{
     INSTRUCTIONS, PERMISSIONS, TOOLS, index_rows, instructions, is_native, is_note, mark, permissions, reset_panel,
     rows, title, tools,
 };
-#[cfg(test)]
-pub(super) use layout::{show_add, show_provider};
 use mdshared_ui::settings::Value;
 use std::time::{Duration, Instant};
 
@@ -2235,8 +2235,8 @@ mod tests {
                 ..NativeModel::default()
             },
         ];
-        show_provider(&mut st, 0);
         crate::dialogs::open_native_settings(&mut st);
+        apply(&mut st, id(0, layout::OPEN_PROVIDER), None);
         let slot = st.native_page.endpoint_slots["Gateway"];
         let id0 = id(slot, MODEL);
         let id1 = id(slot, MODEL + 1);
@@ -2441,8 +2441,8 @@ mod tests {
         original.native_agent.endpoints.push(second);
         claude_switch_core::config::save(&roots, &original).unwrap();
         st = AppState::new(crate::source::Source::Real(roots.clone()), None, Default::default());
-        show_provider(&mut st, 1);
         st.dialog = Some(super::super::settings_page(&mut st, Some(NATIVE_AGENT)));
+        apply(&mut st, id(1, layout::OPEN_PROVIDER), None);
         let first = id(0, COLD);
         let second = id(1, COLD);
 
