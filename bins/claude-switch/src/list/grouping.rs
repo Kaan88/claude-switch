@@ -333,6 +333,9 @@ impl AppState {
             self.error("Not opened", "Could not record the copy’s source session.".into());
             return false;
         }
+        if let Some(name) = self.given_name(from) {
+            self.marks.set_given_name(id, &name);
+        }
         if !self.save_marks() {
             self.marks = previous;
             return false;

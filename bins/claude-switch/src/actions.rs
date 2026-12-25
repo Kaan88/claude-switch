@@ -1206,7 +1206,7 @@ impl AppState {
                         self.delete_after_copy(&session, &copy_id, &account, tab);
                     }
                 } else if !self.source.is_demo() {
-                    self.marks.clear_parent(&copy_id);
+                    self.marks.forget(&copy_id);
                     self.save_marks();
                 }
             }
@@ -1310,7 +1310,7 @@ impl AppState {
         {
             self.remember_folder_open(&session.cwd, &account, App::Cli);
         } else if !self.source.is_demo() {
-            self.marks.clear_parent(&new_id);
+            self.marks.forget(&new_id);
             self.save_marks();
             remove();
         }

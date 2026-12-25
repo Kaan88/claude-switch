@@ -38,6 +38,11 @@ pub struct UndoHide {
     pub until: Instant,
 }
 
+/// The list shows white space runs as one space.
+fn same_name(a: &str, b: &str) -> bool {
+    a.split_whitespace().eq(b.split_whitespace())
+}
+
 impl AppState {
     pub fn title_of<'a>(&'a self, session: &'a Session) -> &'a str {
         self.marks.name(&session.id).unwrap_or(&session.title)
@@ -49,7 +54,8 @@ impl AppState {
     pub(crate) fn given_name(&self, id: &str) -> Option<String> {
         let listed = self.by_id.get(id).and_then(|&i| self.sessions.get(i));
         // A name only Claude Code was told holds until Claude Code has another.
-        let holds = |name: &&str| self.marks.name(id).is_some() || listed.is_none_or(|s| !s.named || s.title == **name);
+        let holds =
+            |name: &&str| self.marks.name(id).is_some() || listed.is_none_or(|s| !s.named || same_name(&s.title, name));
         let open = || self.native_session(self.native_tab_of(id)?.id)?.user_title();
         let native = || listed.filter(|s| s.is_native() && s.named).map(|s| s.title.clone());
         self.marks.given_name(id).filter(holds).map(str::to_owned).or_else(open).or_else(native)
@@ -59,7 +65,12 @@ impl AppState {
     /// the one suggested, or the one he gave `from`.
     pub(crate) fn hands_on_given_name(&self, from: &str, title: &str, name: &str) -> bool {
         use crate::compact_open::names::suggest;
-        name != suggest(title) || self.given_name(from).is_some_and(|given| suggest(&given) == name)
+        name != suggest(title) || self.given_name(from).is_some_and(|given| same_name(&suggest(&given), name))
+    }
+
+    /// Whether the user gave session `id` the name `title`, which a copy of it takes over.
+    pub(crate) fn is_given_name(&self, id: &str, title: &str) -> bool {
+        self.given_name(id).is_some_and(|given| same_name(&given, title))
     }
 
     pub fn hidden_session(&self, s: &Session) -> bool {

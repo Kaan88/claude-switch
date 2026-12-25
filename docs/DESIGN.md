@@ -4207,9 +4207,9 @@ selected transcript are checked for changes in the background; Refresh and retur
 also rescan the index.
 
 Local names, pins, per-session and per-folder hiding, and last-seen transcript timestamps live
-in `marks.json` beside `config.json`. A session made by a handover or copy also has `givenName`: the
-name if the user gave it, empty if Switch suggested it. A linked session without the field has a name
-of unknown origin from an earlier version, which counts as suggested until the user renames it. The
+in `marks.json` beside `config.json`. A session made by a handover, copy or branch also has
+`givenName`: the name if the user gave it, empty or missing if he did not. A linked session's name
+from an earlier version has no such record, so it counts as suggested until the user renames it. The
 field decides only what notifications show. The file is replaced atomically, with unknown keys kept;
 the app leaves a damaged marks file alone. Two windows may both write it: under the file's lock, a
 save that finds the file changed since this window read it applies only this window's own changes,

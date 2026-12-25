@@ -459,7 +459,7 @@ impl AppState {
             return;
         }
         let title = self.title_of(original).to_owned();
-        let given = self.given_name(&original.id).is_some_and(|name| name == title);
+        let given = self.is_given_name(&original.id, &title);
         self.marks.carry_name(&copy.id, &copy.file, &title, given);
         self.marks.set_parent(&copy.id, &original.id);
         self.move_pin(&original.id, &copy.id, &copy.file);
@@ -476,7 +476,7 @@ impl AppState {
     /// The copy `copy` (at `file`) is the session `original` under another account: it takes
     /// the original's name and pin, and the original is marked as continued there. Saved.
     pub(crate) fn carry_to_copy(&mut self, original: &str, title: &str, copy: &str, file: &Path) {
-        let given = self.given_name(original).is_some_and(|name| name == title);
+        let given = self.is_given_name(original, title);
         self.marks.carry_name(copy, file, title, given);
         self.marks.set_parent(copy, original);
         self.marks.set_handed_over_to(original, copy);

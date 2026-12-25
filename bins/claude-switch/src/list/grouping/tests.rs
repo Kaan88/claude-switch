@@ -8,6 +8,21 @@ fn demo() -> AppState {
 }
 
 #[test]
+fn a_copy_inherits_only_a_name_the_user_gave() {
+    let copy = "dddddddd-0000-4000-8000-000000000004";
+    for given in [None, Some("My garden")] {
+        let mut st = demo();
+        let source = st.sessions.iter().find(|s| !s.is_native() && st.marks.name(&s.id).is_none()).unwrap().clone();
+        if let Some(name) = given {
+            assert!(st.rename_session(&source.id, name));
+        }
+        assert!(st.record_copy(copy, &source.id));
+        assert_eq!((st.marks.parent(copy), st.marks.name(copy)), (Some(source.id.as_str()), None));
+        assert_eq!(st.given_name(copy).as_deref(), given);
+    }
+}
+
+#[test]
 fn project_rows_include_the_worktree_and_pins_but_the_folder_option_splits_them() {
     let mut st = demo();
     st.config.sessions_mode = Mode::Projects;

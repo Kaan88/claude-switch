@@ -4296,7 +4296,7 @@ impl AppState {
         }
         let title = self.title_of(&source).to_owned();
         let copy_title = format!("{title} · copy");
-        let given = self.given_name(id).is_some_and(|name| name == title);
+        let given = self.is_given_name(id, &title);
         let new_id = crate::opencode_chat::new_session_id();
         if self.source.is_demo() {
             let mut copy = source.clone();
@@ -4381,7 +4381,7 @@ impl AppState {
                 if let Some(mode) = self.marks.native_mode(&done.source.id).cloned() {
                     self.marks.set_native_mode(&done.new_id, mode);
                 }
-                let given = self.given_name(&done.source.id).is_some_and(|name| name == done.title);
+                let given = self.is_given_name(&done.source.id, &done.title);
                 self.marks.carry_name(&done.new_id, &done.target, &done.copy_title, given);
                 self.save_marks();
                 self.sessions.insert(0, copy_session);

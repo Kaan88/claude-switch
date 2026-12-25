@@ -323,6 +323,33 @@ fn a_copy_deletes_its_original_only_once_the_copy_is_written() {
 }
 
 #[test]
+fn a_copy_that_replaces_its_original_has_a_given_name_only_if_the_user_gave_it() {
+    let turn = |id: &str| {
+        let line = serde_json::json!({"type": "user", "uuid": "turn-last", "parentUuid": null, "sessionId": id,
+            "message": {"role": "user", "content": "hi"}});
+        format!("{line}\n")
+    };
+    for given in [None, Some("My garden")] {
+        let mut r = real("after-copy-name");
+        put(&r.transcript, &turn(ID));
+        if let Some(name) = given {
+            assert!(r.st.rename_session(ID, name));
+        }
+        let original = r.st.sessions[0].clone();
+        let title = r.st.title_of(&original).to_owned();
+        assert!(r.st.record_copy(NEW, ID), "linked as the copy starts");
+        r.st.delete_after_copy(&original, NEW, "main", None);
+        let copy = r.st.copy_deletes[0].copy_file.clone();
+        put(&copy, &turn(NEW));
+        put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
+        assert!(r.st.check_copy_deletes(Instant::now()));
+        r.deleted();
+        assert_eq!(r.st.marks.name(NEW), Some(title.as_str()), "the list goes on with the name");
+        assert_eq!(r.st.given_name(NEW).as_deref(), given);
+    }
+}
+
+#[test]
 fn a_copy_without_the_whole_history_or_the_folder_keeps_its_original() {
     let turn = |id: &str, uuid: &str, parent: Option<&str>| {
         let line = serde_json::json!({"type": "user", "uuid": uuid, "parentUuid": parent, "sessionId": id,
