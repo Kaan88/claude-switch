@@ -790,7 +790,7 @@ fn opencode_compact_shots() {
                 })
                 .collect::<Vec<_>>()
                 .into();
-        pane.model.compact = Some(pane.status.panels.children.clone());
+        pane.model.native_children = Some(pane.status.panels.children.clone());
         pane.model.set_items(items);
         use crate::opencode_chat::panels::Shell;
         use crate::view::chat::Side;
@@ -831,7 +831,7 @@ fn opencode_compact_shots() {
                     network shares, long paths, junctions and files that vanish mid-operation\nSecond line"
                     .into();
                 pane.status.panels.children = rows.into();
-                pane.model.compact = Some(pane.status.panels.children.clone());
+                pane.model.native_children = Some(pane.status.panels.children.clone());
             }
             if kind.starts_with("agent") && kind != "agents-tall" {
                 pane.model.agent = Some("ses_review".into());

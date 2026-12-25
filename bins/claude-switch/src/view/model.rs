@@ -481,11 +481,9 @@ pub struct Model {
     opening: Option<Opening>,
     /// How an answer from another thread gets here; `None` where no file is ever named.
     answers: Option<(mpsc::Sender<Event>, super::Wake)>,
-    /// True when items are pushed in memory instead of read from a Claude transcript file.
-    pub(super) compact: Option<std::sync::Arc<Vec<crate::opencode_chat::panels::Child>>>,
-    /// Only native tabs promote delivered `TaskNotification` notices into top-level compact rows;
-    /// OpenCode, whose finished subagents have a row of their own, shows nothing for them.
-    pub(super) compact_task_notifications: bool,
+    /// Some for a native pane, whose host opens child transcripts.
+    pub(super) native_children: Option<Arc<Vec<crate::opencode_chat::panels::Child>>>,
+    pub(super) native_message_ids: Arc<BTreeMap<u64, String>>,
     in_memory: bool,
     /// The links of a conversation in memory; `None` where there are none (an OpenCode chat).
     links: Option<memory_files::Links>,
@@ -644,8 +642,8 @@ impl Model {
             reading: None,
             opening: None,
             answers: Some((answers, wake)),
-            compact: None,
-            compact_task_notifications: false,
+            native_children: None,
+            native_message_ids: Default::default(),
             in_memory: false,
             links: None,
             streaming: Default::default(),
@@ -1068,6 +1066,25 @@ impl Model {
         true
     }
 
+    /// Only stored messages from the root can be branched. Live blocks and
+    /// fallback offsets have no durable identity in the session.
+    pub(super) fn native_branch(&self, id: ItemId) -> Option<&str> {
+        if self.agent.is_some() || self.native_children.is_none() || self.streaming.contains(&id) {
+            return None;
+        }
+        match &self.items.get(&id)?.kind {
+            ItemKind::Prompt { uuid: Some(uuid), synthetic: false, queued: false, .. } if !uuid.is_empty() => {
+                Some(uuid)
+            }
+            ItemKind::Assistant { thought: false, .. } => {
+                let message = self.native_message_ids.get(&id.offset)?;
+                let fallback = message.strip_prefix("native-").is_some_and(|n| n.parse::<u64>().is_ok());
+                (!message.is_empty() && !fallback).then_some(message.as_str())
+            }
+            _ => None,
+        }
+    }
+
     pub fn session_id(&self) -> Option<&str> {
         self.session.as_deref()
     }
@@ -1135,8 +1152,8 @@ impl Model {
             reading: None,
             opening: None,
             answers: None,
-            compact: None,
-            compact_task_notifications: false,
+            native_children: None,
+            native_message_ids: Default::default(),
             in_memory: true,
             links: None,
             streaming: Default::default(),

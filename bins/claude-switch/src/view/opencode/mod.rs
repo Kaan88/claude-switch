@@ -492,7 +492,7 @@ impl OpenCodePane {
         self.panel.enable_diff_comments();
         self.ui.set_memory_rewind(false);
         self.ui.allow_shift_copy = true;
-        self.model.compact_task_notifications = true;
+        self.model.native_children = Some(Default::default());
     }
 
     pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {
@@ -552,6 +552,7 @@ impl OpenCodePane {
         for update in updates {
             match update {
                 Update::Items { reset, upsert, remove, message_ids } => {
+                    self.model.native_message_ids = message_ids.clone();
                     self.message_ids = message_ids;
                     if reset {
                         self.ui.motion = Default::default();
@@ -591,7 +592,8 @@ impl OpenCodePane {
                     if st.session.is_some() {
                         self.planned_session = None;
                     }
-                    if self.model.compact.as_ref() != Some(&st.panels.children) || self.model.agent != st.panels.viewing
+                    if self.model.native_children.as_ref() != Some(&st.panels.children)
+                        || self.model.agent != st.panels.viewing
                     {
                         if self.model.agent != st.panels.viewing {
                             self.lost_press();
@@ -610,7 +612,7 @@ impl OpenCodePane {
                             self.conv_menu = None;
                             self.outgoing_focus = None;
                         }
-                        self.model.compact = Some(st.panels.children.clone());
+                        self.model.native_children = Some(st.panels.children.clone());
                         self.model.agent.clone_from(&st.panels.viewing);
                         self.model.revision += 1;
                     }

@@ -341,11 +341,7 @@ impl Ui {
                     crate::shell_open::global().report("Could not open the link", e.to_string());
                 }
             } else if let Some(file) = row.body.as_ref().and_then(|text| text.files.get(&target)).cloned() {
-                if mods.ctrl || mods.shift || !file.markdown() {
-                    m.open_file(&file, mods.ctrl || mods.shift);
-                } else {
-                    self.open_markdown(file, m);
-                }
+                self.follow_file(file, mods, m);
             }
             return Release::Handled;
         }
@@ -398,8 +394,8 @@ impl Ui {
                 }
                 self.cache = None;
             }
-            Action::Agent(id) if m.compact.is_some() => return Release::ViewChild(Some(id)),
-            Action::Back if m.compact.is_some() => return Release::ViewChild(None),
+            Action::Agent(id) if m.native_children.is_some() => return Release::ViewChild(Some(id)),
+            Action::Back if m.native_children.is_some() => return Release::ViewChild(None),
             Action::Agent(id) => self.open_agent(&id, m),
             Action::Back => {
                 m.select_agent(None);
@@ -414,6 +410,7 @@ impl Ui {
                 }
             }
             Action::File(file) => self.open_markdown(file, m),
+            Action::ToolFile(file) => self.follow_file(file, mods, m),
             Action::Editor => {
                 if let Some(pane) = &mut self.markdown {
                     pane.editor(m);
@@ -434,9 +431,8 @@ impl Ui {
             }
             Action::CopyCode(code) => {
                 if m.is_memory() {
-                    let text = code.to_string();
-                    self.copied = Some(code);
-                    return Release::Copy(text);
+                    self.copied = None;
+                    return Release::Copy(code.to_string());
                 }
                 if platform::set_clipboard_text(&code) {
                     self.copied = Some(code);
@@ -444,9 +440,8 @@ impl Ui {
             }
             Action::CopyPaste(text) => {
                 if m.is_memory() {
-                    let copied = text.to_string();
-                    self.copied = Some(text);
-                    return Release::Copy(copied);
+                    self.copied = None;
+                    return Release::Copy(text.to_string());
                 }
                 match super::super::chat::copy_text(&text) {
                     Ok(()) => self.copied = Some(text),
@@ -457,9 +452,8 @@ impl Ui {
                 if let Some(source) = self.message_source(&Id::Message(id)) {
                     let source: Arc<str> = Arc::from(source);
                     if m.is_memory() {
-                        let copied = source.to_string();
-                        self.copied = Some(source);
-                        return Release::Copy(copied);
+                        self.copied = None;
+                        return Release::Copy(source.to_string());
                     }
                     match super::super::chat::copy_text(&source) {
                         Ok(()) => self.copied = Some(source),
@@ -475,6 +469,19 @@ impl Ui {
             Action::JumpEarlier => self.jump_earlier(m),
         }
         Release::Handled
+    }
+
+    fn follow_file(&mut self, file: NamedFile, mods: Mods, m: &mut Model) {
+        if mods.ctrl || mods.shift || !file.markdown() {
+            m.open_file(&file, mods.ctrl || mods.shift);
+        } else {
+            self.open_markdown(file, m);
+        }
+    }
+
+    /// The native host only acknowledges a copy once the clipboard accepted it.
+    pub(in crate::view) fn copied_to_clipboard(&mut self, text: &str) {
+        self.copied = Some(Arc::from(text));
     }
 
     pub(in crate::view) fn open_markdown(&mut self, file: NamedFile, m: &mut Model) {

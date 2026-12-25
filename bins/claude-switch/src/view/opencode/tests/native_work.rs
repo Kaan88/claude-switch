@@ -158,10 +158,10 @@ fn paths_in_a_native_tab_are_links_under_the_same_rules_as_a_claude_chat() {
         tab.pane.wheel(200.0, 200.0, 0.0, 9000.0, Instant::now());
         tab.draw();
         assert!(tab.pane.ui.test_link_point(&made).is_none());
-        let group = tab.pane.ui.test_activity_rect().unwrap();
-        tab.click(group);
+        assert!(tab.pane.ui.test_activity_rect().is_none(), "a single Read stands alone");
         let row = tab.pane.ui.test_edit_card_rect().unwrap();
-        tab.click(row);
+        // The file name opens the file. Click the verb to expand the output.
+        tab.click(at((row.x + 8., row.cy())));
         let link = tab.pane.ui.test_link_point(&made).unwrap();
         assert_eq!(tab.pane.cursor(link.0, link.1), mdshared_ui::cursor::Cursor::Hand);
 

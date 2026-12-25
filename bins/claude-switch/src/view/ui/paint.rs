@@ -112,26 +112,16 @@ impl Ui {
                         _ => unreachable!("tool rows have tool identities"),
                     };
                     let head = Rect::new(frame.x, frame.y, frame.w, row.head);
-                    let compact_agent = m.compact.is_some()
-                        && row.kind == super::rows::Kind::Agent
-                        && !row.open
-                        && row.style == Style::Tool;
-                    let action = if compact_agent { row.agent.clone().map_or(action, Action::Agent) } else { action };
+                    let action = if m.native_children.is_some() {
+                        row.agent.clone().map_or(action, Action::Agent)
+                    } else {
+                        action
+                    };
                     let hot = frame_hit(head, action);
                     let jumped = self.tool_jump.is_some_and(|(id, _)| row.id == Id::Tool(id));
-                    if compact_agent || !row.compact.is_empty() {
-                        draw_compact(
-                            p,
-                            pal,
-                            head,
-                            row,
-                            hot,
-                            compact_agent,
-                            self.diff.unwrap_or_else(|| crate::view::look::Diff::fallback(pal)).on(pal.page).add,
-                        );
-                    } else if row.style == Style::Edit {
+                    let target = if row.style == Style::Edit {
                         let colours = self.diff.unwrap_or_else(|| crate::view::look::Diff::fallback(pal));
-                        draw_edit(p, pal, colours, frame, row, hot, jumped);
+                        draw_edit(p, pal, colours, frame, row, hot, jumped)
                     } else {
                         // The CLI's own "ctrl+b" offer, on the running command's line.
                         let offered = match (&row.id, self.offer) {
@@ -162,10 +152,16 @@ impl Ui {
                         }
                         let look = ToolLook { chat: self.chat, hot, jumped, reserve };
                         if row.step.is_some() {
-                            draw_step(p, pal, frame, row, look);
+                            draw_step(p, pal, frame, row, look)
                         } else {
-                            draw_line(p, pal, head, row, look);
+                            draw_line(p, pal, head, row, look)
                         }
+                    };
+                    if let Some(file) = &row.target_file
+                        && target.w > 0.0
+                        && frame_hit(target, Action::ToolFile(file.clone()))
+                    {
+                        p.fill(Rect::new(target.x, target.cy() + 8.0, target.w, p.px()), pal.accent);
                     }
                 }
                 Style::Files => {
@@ -470,58 +466,10 @@ struct ToolLook {
     reserve: f32,
 }
 
-fn draw_compact(
-    p: &mut Painter,
-    pal: &Palette,
-    r: Rect,
-    row: &Row,
-    hot: bool,
-    agent: bool,
-    success: mdshared_ui::gfx::Rgb,
-) {
-    if hot {
-        p.rbox(r, 5., pal.hover);
-    }
-    let mut x = r.x + 4.;
-    let cy = r.cy();
-    if agent {
-        let ink = if row.title == "Completed" {
-            success
-        } else if matches!(row.tone, Tone::Warning) {
-            pal.danger
-        } else {
-            pal.accent
-        };
-        p.rbox(Rect::new(x, cy - 8., 3., 16.), 1.5, ink);
-        x += 10.;
-        x += p.text(Face::Semibold, 13., x, cy, &row.title, ink, r.w * 0.35) + 10.;
-        p.text(Face::Ui, 13., x, cy, &row.target, pal.text, (r.right() - x).max(0.));
-        return;
-    }
-    let badge =
-        if row.stamp.is_empty() { 0. } else { (p.measure(Face::Semibold, 11.5, &row.stamp) + 16.).min(r.w * 0.4) };
-    let end = r.right() - badge - 8.;
-    for (i, (verb, object)) in row.compact.iter().enumerate() {
-        if i > 0 {
-            x += p.text(Face::Ui, 13., x, cy, " · ", pal.muted, (end - x).max(0.));
-        }
-        x += p.text(Face::Ui, 13., x, cy, verb, pal.muted, (end - x).max(0.));
-        if !object.is_empty() {
-            x += 4.;
-            x += p.text(Face::Ui, 13., x, cy, object, pal.text, (end - x).max(0.));
-        }
-    }
-    if badge > 0. {
-        let pill = Rect::new((x + 8.).min(end + 6.), cy - 9., badge, 18.);
-        p.rbox(pill, 9., mix(pal.page, pal.danger, 0.14));
-        p.text_center(Face::Semibold, 11.5, pill, &row.stamp, pal.danger);
-    }
-}
-
 /// A run of calls, or one call or notice by itself: one quiet line in words at the column's
 /// edge, with what failed in the warning colour and a chevron after it. It is in the text colour
 /// while a call runs, and under the pointer.
-fn draw_line(p: &mut Painter, pal: &Palette, r: Rect, row: &Row, look: ToolLook) {
+fn draw_line(p: &mut Painter, pal: &Palette, r: Rect, row: &Row, look: ToolLook) -> Rect {
     let size = if look.chat { 13.5 } else { 12.0 };
     let ground = if look.jumped { pal.on } else { pal.page };
     if look.jumped {
@@ -545,11 +493,16 @@ fn draw_line(p: &mut Painter, pal: &Palette, r: Rect, row: &Row, look: ToolLook)
     let duration_w = if duration.is_empty() { 0.0 } else { p.measure(Face::Ui, size - 2.0, duration) + 10.0 };
     let room = (end - r.x - stamp_w - 18.0 - duration_w).max(0.0);
     let mut x = r.x;
+    let mut target = Rect::default();
     let title_max = if row.target.is_empty() { room } else { room * 0.6 };
     x += p.text(Face::Ui, size, x, cy, &row.title, title, title_max);
     if !row.target.is_empty() {
         let gap = p.measure(Face::Ui, size, " ");
-        x += gap + p.text(Face::Ui, size, x + gap, cy, &row.target, ink, (r.x + room - x - gap).max(0.0));
+        x += gap;
+        let ink = if row.target_file.is_some() { legible(pal.accent, ground, 4.5) } else { ink };
+        let width = p.text(Face::Ui, size, x, cy, &row.target, ink, (r.x + room - x).max(0.0));
+        target = Rect::new(x, r.y, width, r.h);
+        x += width;
     }
     x += 8.0;
     if !stamp.is_empty() {
@@ -560,12 +513,13 @@ fn draw_line(p: &mut Painter, pal: &Palette, r: Rect, row: &Row, look: ToolLook)
     if !duration.is_empty() {
         p.text_right(Face::Ui, size - 2.0, end, cy, duration, faint);
     }
+    target
 }
 
 /// A step of an open run, on its timeline: an icon for what it was on a thin line, the verb, the
 /// target in the mono face, what went wrong in the warning colour, and how long it took at the
 /// right.
-fn draw_step(p: &mut Painter, pal: &Palette, frame: Rect, row: &Row, look: ToolLook) {
+fn draw_step(p: &mut Painter, pal: &Palette, frame: Rect, row: &Row, look: ToolLook) -> Rect {
     use crate::view::ui::rows::STEP_INDENT;
     let (size, mono) = if look.chat { (13.0, 12.0) } else { (11.5, 11.0) };
     let head = Rect::new(frame.x, frame.y, frame.w, row.head);
@@ -609,11 +563,15 @@ fn draw_step(p: &mut Painter, pal: &Palette, frame: Rect, row: &Row, look: ToolL
         _ if row.running => pal.text,
         _ => quiet,
     };
+    let mut target = Rect::default();
     let mut x = tx;
     x += p.text(Face::Ui, size, x, cy, &row.title, verb, if row.target.is_empty() { room } else { room * 0.6 }) + 6.0;
     if !row.target.is_empty() {
         let (face, at) = if row.mono { (Face::Mono, mono) } else { (Face::Ui, size) };
-        x += p.text(face, at, x, cy + 0.5, &row.target, soft, (tx + room - x).max(0.0)) + 8.0;
+        let ink = if row.target_file.is_some() { legible(pal.accent, ground, 4.5) } else { soft };
+        let width = p.text(face, at, x, cy + 0.5, &row.target, ink, (tx + room - x).max(0.0));
+        target = Rect::new(x, head.y, width, head.h);
+        x += width + 8.0;
     }
     if !row.stamp.is_empty() {
         p.text(Face::Ui, size - 1.0, x, cy, &row.stamp, warn, stamp_w);
@@ -621,6 +579,7 @@ fn draw_step(p: &mut Painter, pal: &Palette, frame: Rect, row: &Row, look: ToolL
     if !row.duration.is_empty() {
         p.text_right(Face::Ui, size - 1.5, end - 4.0, cy, &row.duration, faint);
     }
+    target
 }
 
 /// A file edit: a row with a thin border (a pencil, the path, the lines added in green and
@@ -634,7 +593,7 @@ fn draw_edit(
     row: &Row,
     hot: bool,
     jumped: bool,
-) {
+) -> Rect {
     use mdshared_ui::glyph;
     let ground = match (row.open, hot) {
         (true, _) => pal.field,
@@ -653,7 +612,10 @@ fn draw_edit(
     let mut x = frame.x + 32.0;
     let room = (frame.right() - 30.0 - counts_w - stamp_w - 12.0 - x).max(0.0);
     let path = row.target.replace('\\', "/");
-    x += p.text(Face::Mono, 12.5, x, cy + 0.5, &path, pal.text, room) + 12.0;
+    let colour = if row.target_file.is_some() { legible(pal.accent, ground, 4.5) } else { pal.text };
+    let width = p.text(Face::Mono, 12.5, x, cy + 0.5, &path, colour, room);
+    let target = Rect::new(x, head.y, width, head.h);
+    x += width + 12.0;
     if frame.right() - 30.0 - x >= counts_w {
         x += p.text(Face::Semibold, 12.0, x, cy, &plus, ink.add, 80.0) + 6.0;
         x += p.text(Face::Semibold, 12.0, x, cy, &minus, ink.del, 80.0) + 10.0;
@@ -662,7 +624,7 @@ fn draw_edit(
         }
     }
     p.icon(if row.open { glyph::DOWN } else { glyph::RIGHT }, 11.0, frame.right() - 16.0, cy + 0.5, pal.faint);
-    let Some(text) = row.body.as_ref().filter(|_| row.open && !row.diff.lines.is_empty()) else { return };
+    let Some(text) = row.body.as_ref().filter(|_| row.open && !row.diff.lines.is_empty()) else { return target };
     p.fill(Rect::new(frame.x + 1.0, head.bottom(), frame.w - 2.0, p.px()), pal.line);
     let clip = p.clip(Rect::new(frame.x + 1.0, head.bottom() + 1.0, frame.w - 2.0, frame.h - row.head - 2.0));
     let top = frame.y + row.geo.ty;
@@ -707,6 +669,7 @@ fn draw_edit(
         p.text(Face::Ui, 11.5, frame.x + 16.0, y, &more, faint, frame.w - 32.0);
     }
     p.restore(clip);
+    target
 }
 
 #[cfg(test)]
