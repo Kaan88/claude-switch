@@ -3935,14 +3935,26 @@ impl Session {
         self.inner.redactor()
     }
 
-    /// The conversation as the window shows it.
+    /// Conversation messages, without display-only interruption markers.
     pub fn shown(&self) -> Vec<crate::shown::Shown> {
+        self.messages_for_display(true)
+    }
+
+    /// Transcript rows include stop markers. A marker neither answers a prompt
+    /// nor tells the model that a background job finished.
+    pub fn transcript_rows(&self) -> Vec<crate::shown::Shown> {
         self.shown_with_pictures(true)
     }
 
     /// The text of the displayed conversation. Its pictures are named, without copies of their data.
     pub fn shown_text(&self) -> Vec<crate::shown::Shown> {
-        self.shown_with_pictures(false)
+        self.messages_for_display(false)
+    }
+
+    fn messages_for_display(&self, pictures: bool) -> Vec<crate::shown::Shown> {
+        let mut messages = self.shown_with_pictures(pictures);
+        messages.retain(|row| !row.trace.interrupted);
+        messages
     }
 
     fn shown_with_pictures(&self, pictures: bool) -> Vec<crate::shown::Shown> {

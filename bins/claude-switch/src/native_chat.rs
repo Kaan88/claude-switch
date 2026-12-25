@@ -3989,7 +3989,7 @@ impl Inner {
         }
         let mut message_ids = BTreeMap::new();
         let (shown, running) = match &child {
-            Some(child) => (Ok(child.shown()), child.is_running() || child.is_asking()),
+            Some(child) => (Ok(child.transcript_rows()), child.is_running() || child.is_asking()),
             None if waiting => (Ok(Vec::new()), false),
             None if first => {
                 let (session, child, wake) = (self.session.clone(), id.clone(), self.wake.clone());
@@ -4120,7 +4120,7 @@ impl Inner {
         }
         self.built = Some(version);
         self.built_running = running;
-        let shown = self.session.shown();
+        let shown = self.session.transcript_rows();
         // Only the last pages of a long conversation are drawn; Earlier adds a page.
         let cutoff = shown
             .iter()
