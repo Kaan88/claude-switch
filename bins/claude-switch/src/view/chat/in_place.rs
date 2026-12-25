@@ -2987,8 +2987,7 @@ Continue.",
             r.tab().term.screen = yes_no_prompt('❯', ' ');
             r.chat().output(settled, true, false);
             r.st.handover_reads_tick_in(settled, false, true);
-            // set_pending_read supplied the transcript. A second reader would race it with the identity-only file.
-            r.st.progress_chat_tabs_with_reader(settled + super::super::QUIET, false, true, true, false);
+            r.st.progress_chat_tabs_with_reader(settled + super::super::QUIET, false, true, false, false);
             let entered = r.chat().writes[moved..].contains(&b"\r".to_vec());
             assert_eq!(entered, automatic, "only an automatic handover goes on with nobody there");
         }
