@@ -996,7 +996,7 @@ impl NativeAgent {
             .collect();
         let mut auto_writable: Vec<String> = Vec::new();
         for f in v["autoWritable"].as_array().into_iter().flatten().take(64) {
-            let Some(raw) = f.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PATTERN) else {
+            let Some(raw) = f.as_str().filter(|s| !s.is_empty() && s.len() <= MAX_PATTERN) else {
                 continue;
             };
             if !std::path::Path::new(raw).is_absolute() {
@@ -1677,6 +1677,13 @@ mod tests {
                 NativeAgent::read(&json!({"coldMinutes": odd, "endpoints": [{"name": "A", "baseUrl": "http://a"}]}));
             assert_eq!(read.endpoints[0].cold_minutes, None, "{odd}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_cache_path_keeps_trailing_space_on_reload() {
+        let saved = NativeAgent { auto_writable: vec!["/cache/build ".into()], ..NativeAgent::default() };
+        assert_eq!(NativeAgent::read(&saved.json()).auto_writable, saved.auto_writable);
     }
 
     #[test]
