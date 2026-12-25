@@ -696,8 +696,10 @@ pub(crate) mod tests {
             if let Some(error) = unavailable {
                 assert!(error.reads() > 0 && !signed.is_ended());
                 assert!(retained != initial);
+                let guard = change(&roots, &name).unwrap();
                 drop(error);
                 assert!(Accounts::load(&roots, &name).unwrap().active.is_some_and(|s| s.grant == initial));
+                drop(guard);
                 assert!(
                     claude_switch_agent::runtime::get()
                         .block_on(signed.access())
@@ -863,6 +865,68 @@ pub(crate) mod tests {
         assert!(read(&roots, &e.name).is_err());
         assert!(!grant.is_ended());
         assert!(cached(&e.name).unwrap().is_some_and(|g| Arc::ptr_eq(&g, &grant)));
+    }
+
+    #[test]
+    fn idle_renewal_retries_without_access() {
+        check_idle_renewal("idle");
+    }
+
+    #[test]
+    fn idle_renewal_does_not_restore_a_missing_registration() {
+        check_idle_renewal("removed");
+    }
+
+    #[test]
+    fn idle_renewal_does_not_overwrite_another_client() {
+        check_idle_renewal("replaced");
+    }
+
+    fn check_idle_renewal(case: &str) {
+        use std::time::{Duration, Instant};
+        let scratch = crate::testing::Scratch::created("cs-login-idle");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let name = keys.endpoint(case);
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (signed, _) = windows(&roots, &name, &server);
+        let initial = signed.inspect(Clone::clone);
+        let mut unavailable = None;
+        rotate(&server, &signed, &initial, || unavailable = Some(keys.unavailable_sign_in(case))).unwrap();
+        let retained = signed.inspect(Clone::clone);
+        assert!(initial != retained);
+        let guard = change(&roots, &name).unwrap();
+        drop(unavailable);
+        let expected = match case {
+            "removed" => None,
+            "replaced" => Some(stored("app_next")),
+            _ => Some(Stored { grant: retained, ..Accounts::load(&roots, &name).unwrap().active.unwrap() }),
+        };
+        if case == "removed" {
+            guard.remove().unwrap();
+        } else if case == "replaced" {
+            Accounts { active: expected.clone(), ..Default::default() }.publish(&guard).unwrap();
+        }
+        drop(guard);
+        let until = Instant::now() + Duration::from_secs(10);
+        loop {
+            let active = Accounts::load(&roots, &name).unwrap().active;
+            let matches = active.as_ref().map(|s| &s.grant) == expected.as_ref().map(|s| &s.grant);
+            if case == "idle" {
+                assert!(!signed.is_ended());
+                if matches {
+                    break;
+                }
+            } else {
+                assert!(matches, "idle renewal overwrote a changed registration");
+                if signed.is_ended() {
+                    break;
+                }
+            }
+            assert!(Instant::now() < until, "idle renewal never reconciled with the store");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
