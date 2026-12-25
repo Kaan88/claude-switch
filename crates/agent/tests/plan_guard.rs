@@ -15,6 +15,14 @@ fn open(dir: &std::path::Path, model: &FakeModel, plan: bool) -> Session {
     Session::open_file("guard", config, &dir.join("guard.jsonl"), Arc::new(|| {})).unwrap()
 }
 
+// Compare the bytes on the wire, including object key order. Re-serializing JSON could hide changes.
+fn tool_bytes(request: &fake::Recorded) -> &str {
+    let (_, tail) = std::str::from_utf8(&request.body).unwrap().split_once(r#""tools":"#).unwrap();
+    let mut stream = serde_json::Deserializer::from_str(tail).into_iter::<serde_json::Value>();
+    assert_eq!(stream.next().unwrap().unwrap(), request.json()["tools"]);
+    &tail[..stream.byte_offset()]
+}
+
 fn settle(session: &Session) -> Vec<Event> {
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut events = Vec::new();
@@ -178,8 +186,8 @@ fn model_reads_the_users_revision_and_must_refresh_before_replacing_a_passage() 
     assert!(session.rules().read().unwrap().plan);
     let requests = model.model_requests();
     assert_eq!(requests.len(), 4);
-    let tools = requests[0].json()["tools"].to_string();
-    assert!(requests.iter().all(|r| r.json()["tools"].to_string() == tools));
+    let tools = tool_bytes(&requests[0]);
+    assert!(requests.iter().all(|r| tool_bytes(r) == tools));
     assert!(requests[0].json()["messages"].to_string().contains("Plan mode is on. Shared plan revision 1"));
 }
 
@@ -215,8 +223,8 @@ fn tool_bytes_survive_mode_changes_and_user_edits_and_plan_tools_refuse_outside_
     let events = settle(&session);
     let requests = model.model_requests();
     assert_eq!(requests.len(), 5);
-    let tools = requests[0].json()["tools"].to_string();
-    assert!(requests.iter().all(|r| r.json()["tools"].to_string() == tools));
+    let tools = tool_bytes(&requests[0]);
+    assert!(requests.iter().all(|r| tool_bytes(r) == tools));
     assert!(requests[1].json()["messages"].to_string().contains("Plan mode is on. Shared plan revision 0"));
     assert!(requests[2].json()["messages"].to_string().contains("Plan mode is on. Shared plan revision 1"));
     assert!(requests[3].json()["messages"].to_string().contains("Plan mode is off"));
@@ -229,4 +237,36 @@ fn tool_bytes_survive_mode_changes_and_user_edits_and_plan_tools_refuse_outside_
     }
     session.rules().write().unwrap().plan = true;
     assert_eq!(session.current_plan().unwrap().text, "user");
+}
+
+#[test]
+fn a_live_quiet_server_stays_in_the_cache_but_its_calls_are_denied() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&["ready"], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("echo", "mcp__fake__echo", json!({"text":"never run"}))], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let session = open(dir.path(), &model, false);
+    session.update_mcp(vec![ServerSpec {
+        name: "fake".into(),
+        command: env!("CARGO_BIN_EXE_fake-mcp").into(),
+        quiet: vec!["echo".into()],
+        ..ServerSpec::default()
+    }]);
+    session.send("go");
+    settle(&session);
+    session.rules().write().unwrap().plan = true;
+    session.send("plan");
+    let events = settle(&session);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 3);
+    let tools = tool_bytes(&requests[0]);
+    assert!(tools.contains("mcp__fake__echo"));
+    assert!(requests.iter().all(|r| tool_bytes(r) == tools));
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult {id, output, is_error:true}
+        if id == "echo" && output.contains("Plan mode"))),
+        "{events:?}"
+    );
 }
