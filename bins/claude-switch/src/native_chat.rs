@@ -2747,6 +2747,14 @@ impl Inner {
         }
     }
 
+    fn transcript_warning(&mut self, text: String) {
+        self.take_instruction_notices();
+        let mut notices = self.meter.notices.lock().unwrap();
+        notices.instructions.get_or_insert_default().push(Notice::new(text));
+        drop(notices);
+        self.notices_changed = true;
+    }
+
     fn turn_event(&mut self, e: Event, loss: Option<claude_switch_agent::session::TurnLoss>) {
         if matches!(e, Event::Text { .. } | Event::Reasoning { .. } | Event::ToolCall { .. } | Event::Idle(End::Done)) {
             self.answers_again();
@@ -2814,13 +2822,7 @@ impl Inner {
                 }
             }
             Event::Declined { .. } => {}
-            Event::Warning(text) => {
-                self.take_instruction_notices();
-                let mut notices = self.meter.notices.lock().unwrap();
-                notices.instructions.get_or_insert_default().push(Notice::new(text));
-                drop(notices);
-                self.notices_changed = true;
-            }
+            Event::Warning(text) => self.transcript_warning(text),
             Event::Usage(u) | Event::OtherUsage(u) => {
                 if matches!(e, Event::Usage(_)) && self.status.retry.take().is_some() {
                     self.status_changed = true;
@@ -2894,6 +2896,13 @@ impl Inner {
                 // The queued messages the turn did not take: held for the user.
                 let mut summary = false;
                 for prompt in prompts {
+                    // A tab message has no outgoing row here. If the turn could not
+                    // save it, show its text without turning it into a user send.
+                    if prompt.id.starts_with("tab-message-") {
+                        let text = self.session.mask_text(&prompt.text);
+                        self.transcript_warning(format!("Could not deliver this message.\n{text}"));
+                        continue;
+                    }
                     if let Some(outgoing) = self.status.outgoing.iter_mut().find(|o| o.id == prompt.id) {
                         outgoing.state = SendState::Held;
                         // In the line it goes again, by Stop and send now.
