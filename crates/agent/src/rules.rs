@@ -125,6 +125,8 @@ pub struct Rules {
     pub sandbox_mode: bool,
     /// Where the Git repositories the user has approved are kept ([`crate::sandbox::trust`]).
     pub approved_repositories: Option<PathBuf>,
+    /// Explicit endpoint identity and model for non-binding permission comparisons.
+    pub card_reviewer: Option<(String, String)>,
     /// Open mode: every tool runs unasked, anywhere and never in the sandbox. Only the file tools
     /// still ask, for `.env` files and private locations ([`Rules::open_reason`]). The window sets
     /// it for a tab; never together with `auto`, and off by default (the headless binary).

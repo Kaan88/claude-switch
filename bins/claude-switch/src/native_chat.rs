@@ -38,6 +38,8 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 mod notices;
+pub(crate) mod review_log;
+mod reviewed;
 
 use notices::Notice;
 pub(crate) mod goal;
@@ -141,6 +143,7 @@ pub type PendingRule = (NativeRuleKind, Vec<(String, NativeCommandMatch)>, Optio
 
 #[derive(Default)]
 pub struct Meter {
+    card_reviews: std::sync::atomic::AtomicUsize,
     pub(crate) limit: Mutex<limit::Limit>,
     pub(crate) goal: Mutex<Option<goal::Goal>>,
     /// Carry a finished turn's deferred title through a model switch.
@@ -260,6 +263,7 @@ impl Meter {
     pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
         use std::sync::atomic::Ordering;
         let Self {
+            card_reviews,
             limit,                 // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
             goal, // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
             title_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
@@ -305,6 +309,7 @@ impl Meter {
             compaction_outcome: _, // waited for on switches/handovers; dropped on Clear
             notices: _, // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
         } = self;
+        next.card_reviews.store(card_reviews.load(Ordering::Relaxed), Ordering::Relaxed);
 
         // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
         let (pending_switch, pending_key, old_destinations, invalid) = if matches!(kind, ReplaceKind::Clear) {
@@ -767,6 +772,7 @@ struct Inner {
     /// Last `LiveRules::version()` reflected in waiting cards' cached ask reasons.
     rules_version: u64,
     ask_revision: u64,
+    comparisons: std::collections::HashMap<AskKey, reviewed::Comparison>,
     /// The custom commands of `~/.claude/commands` and the folder's `.claude/commands`, read when
     /// the tab opens and after each turn.
     custom: Vec<CustomCommand>,
@@ -1074,6 +1080,7 @@ impl NativePort {
             rules_before: Mutex::default(),
             rules_version,
             ask_revision: 0,
+            comparisons: Default::default(),
             pictures: BTreeMap::new(),
             early: Vec::new(),
             context_window,
@@ -1923,10 +1930,10 @@ impl Inner {
             })
         });
         self.status.asks.push(Ask::Permission(PermissionAsk {
-            key,
+            key: key.clone(),
             subagent,
             native_scope: offer.card.native_scope,
-            action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name } else { name.to_lowercase() },
+            action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name.clone() } else { name.to_lowercase() },
             resources,
             save: offer.card.save,
             for_session: offer.card.for_session,
@@ -1935,6 +1942,12 @@ impl Inner {
             incomplete: false,
         }));
         self.status_changed = true;
+        if let Some(asking) = asking
+            && let Some(comparison) =
+                reviewed::observe(&self.meter, asking, &key.id, &name, &input, session != self.session.id())
+        {
+            self.comparisons.insert(key, comparison);
+        }
     }
 
     /// The MCP server and tool the card of `key` asks about, as the session that asked bound it.
@@ -2186,6 +2199,7 @@ impl Inner {
         self.ask_policy.retain(|(s, i), _| i != id || s != session);
         self.ask_reason.retain(|(s, i), _| i != id || s != session);
         self.ask_calls.retain(|(s, i), _| i != id || s != session);
+        self.comparisons.retain(|key, _| key.id != id || key.session != session);
         self.outside_asks.retain(|(s, i)| i != id || s != session);
         if session == self.session.id() && !self.session.is_asking() {
             self.start_turn();
@@ -2334,6 +2348,9 @@ impl Inner {
                     self.session.answer_child_card(&key.session, &key.id, policy, answer, grant)
                 };
                 if accepted {
+                    if let Some(comparison) = self.comparisons.remove(&key) {
+                        comparison.answer(decision != Decision::Reject && cache.is_none());
+                    }
                     if bash_for_session {
                         // Cards of the chat and its subagents that this covers go too.
                         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
@@ -3234,6 +3251,7 @@ impl Inner {
             self.ask_revision += 1;
             let revision = self.ask_revision;
             let Ask::Permission(ask) = &mut self.status.asks[i] else { continue };
+            self.comparisons.remove(&ask.key);
             ask.key.revision = revision;
             if stale {
                 ask.message = expected;
