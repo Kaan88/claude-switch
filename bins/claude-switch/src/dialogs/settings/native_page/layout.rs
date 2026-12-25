@@ -30,6 +30,7 @@ pub(super) enum Panel {
     AddSearch,
     Search(String),
     AddServer,
+    Command(String),
 }
 
 pub(in super::super) fn is_native(name: &str) -> bool {
@@ -54,7 +55,7 @@ pub(in super::super) fn title(st: &AppState, name: &str) -> String {
         (NATIVE_AGENT, _) => "Models of native tabs".into(),
         (PERMISSIONS, _) => "Permissions of native tabs".into(),
         (TOOLS, Panel::AddSearch) => "Tools  ›  Add search".into(),
-        (TOOLS, Panel::Search(name)) => format!("Tools  ›  {name}"),
+        (TOOLS, Panel::Search(name) | Panel::Command(name)) => format!("Tools  ›  {name}"),
         (TOOLS, Panel::AddServer) => "Tools  ›  Add server".into(),
         (TOOLS, _) => "Tools of native tabs".into(),
         (INSTRUCTIONS, _) => "Instructions of native tabs".into(),
@@ -62,30 +63,8 @@ pub(in super::super) fn title(st: &AppState, name: &str) -> String {
     }
 }
 
-/// Only static descriptions enter search. Building live detail forms here would both index
-/// private rule labels and change which model an unfinished context-window edit belongs to.
-pub(in super::super) fn index_rows(_st: &AppState, name: &str) -> Vec<Row> {
-    let labels: &[&str] = match name {
-        NATIVE_AGENT => &[
-            "Models and context windows",
-            "Add provider, ChatGPT plan or gateway",
-            "Format, address and API key",
-            "Test connection and read models",
-            "Cold wait after idle time",
-            "Goal reviewer",
-        ],
-        PERMISSIONS => &[
-            "Always allowed rules",
-            "Sandbox and network access",
-            "Extra writable folders",
-            "Always run outside the sandbox",
-        ],
-        TOOLS => &["Browser, Chrome and Firefox", "Web search providers", "MCP servers and project permissions"],
-        INSTRUCTIONS => &["Global instructions file", "Skills"],
-        _ => &[],
-    };
-    labels.iter().map(|s| Row::header(*s)).collect()
-}
+mod search;
+pub(in super::super) use search::{SearchPanel, index_rows, reveal};
 
 pub(in super::super) fn rows(st: &AppState) -> Vec<Row> {
     match st.native_page.panel {
@@ -97,6 +76,10 @@ pub(in super::super) fn rows(st: &AppState) -> Vec<Row> {
         Panel::AddProvider => return native_providers::add_rows(st),
         _ => {}
     }
+    model_list(st)
+}
+
+fn model_list(st: &AppState) -> Vec<Row> {
     let mut rows = vec![
         Row::toggle(MODELS_NOTE, "Where native tabs get their models.", false),
         Row::action(NEW_PROVIDER, "A service, your ChatGPT plan or your own gateway", "Add provider…"),
@@ -129,13 +112,18 @@ pub(in super::super) fn tools(st: &AppState) -> Vec<Row> {
         Panel::Search(name) => return search_rows(st, Some(name)),
         Panel::AddSearch => return search_rows(st, None),
         Panel::AddServer => return add_mcp_rows(st),
+        Panel::Command(name) => return command_rows(st, name),
         _ => {}
     }
+    tool_list(st, browser_row(st))
+}
+
+fn tool_list(st: &AppState, browser: Row) -> Vec<Row> {
     let agent = &st.config.native_agent;
     let mut rows = vec![
         Row::toggle(TOOLS_NOTE, "Extra tools for native tabs.", false),
         Row::header("Browser"),
-        browser_row(st),
+        browser,
         Row::header(format!("Web search ({})", agent.search.len())),
     ];
     rows.extend(
@@ -173,7 +161,14 @@ fn provider_description(st: &AppState, e: &Endpoint) -> String {
             None => "Not signed in".into(),
         }
     } else {
-        let format = FORMATS[format_index(e.format)];
+        let format = if e.format == NativeFormat::Provider {
+            e.provider
+                .as_ref()
+                .and_then(|p| claude_switch_agent::providers::find(&p.id))
+                .map_or("Unknown provider", |p| p.family.label())
+        } else {
+            FORMATS[format_index(e.format)]
+        };
         reqwest::Url::parse(&e.base_url)
             .ok()
             .and_then(|u| u.host_str().map(|s| format!("{format} · {s}")))
@@ -187,6 +182,7 @@ fn provider_description(st: &AppState, e: &Endpoint) -> String {
 }
 
 pub(in super::super) fn mark(st: &AppState, name: &str, form: &mut Form) {
+    removal::remember(st, name);
     form.set_footer_action(None);
     match (name, &st.native_page.panel) {
         (NATIVE_AGENT, Panel::Provider(_) | Panel::AddProvider) => {
@@ -207,7 +203,12 @@ pub(in super::super) fn mark(st: &AppState, name: &str, form: &mut Form) {
                 form.show_with_controls(row, if e.chatgpt { controls.pill("ChatGPT plan") } else { controls });
             }
         }
-        (TOOLS, Panel::AddSearch | Panel::Search(_) | Panel::AddServer) => {
+        (TOOLS, Panel::AddSearch | Panel::Search(_) | Panel::AddServer | Panel::Command(_)) => {
+            if matches!(st.native_page.panel, Panel::Command(_)) {
+                for i in 0..form.rows().len() {
+                    form.show_as_note(COMMAND_LINE + i as u32);
+                }
+            }
             form.set_footer_action(Some((BACK, "‹ All tools".into())));
         }
         (TOOLS, _) => mark_tools(st, form),
@@ -226,6 +227,60 @@ pub(in super::super) fn mark(st: &AppState, name: &str, form: &mut Form) {
         }
         _ => {}
     }
+}
+
+const COMMAND_LINE: u32 = 0x2000_0000;
+
+fn command_rows(st: &AppState, name: &str) -> Vec<Row> {
+    let Some(server) = st.config.native_agent.mcp.iter().find(|s| s.name == name) else { return Vec::new() };
+    let command = masked_command(st, server);
+    command
+        .chars()
+        .collect::<Vec<_>>()
+        .chunks(25)
+        .enumerate()
+        .map(|(i, chunk)| Row::toggle(COMMAND_LINE + i as u32, chunk.iter().collect::<String>(), false))
+        .collect()
+}
+
+fn masked_command(st: &AppState, server: &NativeMcpServer) -> String {
+    let mut hide_next = false;
+    let mut words = Vec::new();
+    for arg in std::iter::once(&server.command).chain(&server.args) {
+        if hide_next {
+            words.push("[hidden]".to_owned());
+            hide_next = arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic");
+            continue;
+        }
+        let flag = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
+        let key = flag.to_ascii_lowercase().replace(['-', '_'], "");
+        if flag.starts_with('-')
+            && ["token", "password", "passwd", "secret", "key", "credential", "auth", "authorization"]
+                .iter()
+                .any(|suffix| key.ends_with(suffix))
+        {
+            hide_next = flag == arg;
+            words.push(if hide_next { flag.to_owned() } else { format!("{flag}=[hidden]") });
+            continue;
+        }
+        if server
+            .env
+            .iter()
+            .map(|(_, v)| v)
+            .chain(st.native_page.typed_keys.values())
+            .any(|v| !v.is_empty() && arg.contains(v))
+        {
+            words.push("[hidden]".into());
+            continue;
+        }
+        let word = arg.to_owned();
+        words.push(if word.is_empty() || word.contains(char::is_whitespace) || word.contains('"') {
+            format!("{word:?}")
+        } else {
+            word
+        });
+    }
+    claude_switch_core::compact::mask_command(&words.join(" "))
 }
 
 // Show only recognized launcher names. A custom executable or even a path segment
@@ -265,7 +320,7 @@ fn mark_tools(st: &AppState, form: &mut Form) {
         let row = mcp_id(i, MCP_ON);
         let (state, action) = if server.enabled { ("On", "Turn off") } else { ("Off", "Turn on") };
         form.describe_action(row, executable_label(&server.command));
-        form.show_with_controls(row, RowControls::new().pill(state).button(action).more(&["Remove"]));
+        form.show_with_controls(row, RowControls::new().pill(state).button(action).more(&["Remove", "View command…"]));
     }
     for (i, a) in agent.mcp_allowed.iter().take(SHOWN_ALLOWED).enumerate() {
         form.describe_action(ALLOWED + i as u32, format!("In {}", a.folder));
@@ -287,6 +342,7 @@ fn navigate(st: &mut AppState, panel: Panel, focus: Option<u32>) {
         form.focus_row(row);
     }
     if let Some(Dialog::Settings(settings)) = &mut st.dialog {
+        settings.mark_navigation();
         settings.form = form;
     }
 }
@@ -294,6 +350,7 @@ fn navigate(st: &mut AppState, panel: Panel, focus: Option<u32>) {
 pub(super) fn return_if_removed(st: &mut AppState, name: &str) -> bool {
     let gone = match (name, &st.native_page.panel) {
         (NATIVE_AGENT, Panel::Provider(i)) => !endpoints(st).any(|(slot, _)| slot == *i),
+        (TOOLS, Panel::Command(name)) => !st.config.native_agent.mcp.iter().any(|s| s.name == *name),
         (TOOLS, Panel::Search(name)) => !st.config.native_agent.search.iter().any(|s| s.name == *name),
         _ => false,
     };
@@ -305,12 +362,13 @@ pub(super) fn return_if_removed(st: &mut AppState, name: &str) -> bool {
 
 pub(super) fn route(st: &mut AppState, row: u32, value: Option<Value>) -> Option<(u32, Option<Value>)> {
     if value.is_some() {
-        return Some((row, value));
+        return Some((removal::resolve(st, row)?, value));
     }
     let item = match &mut st.dialog {
         Some(Dialog::Settings(s)) => s.form.take_control_press().filter(|p| p.id == row).and_then(|p| p.item),
         _ => None,
     };
+    let row = removal::resolve(st, row)?;
     match row {
         BACK => navigate(st, Panel::List, None),
         NEW_PROVIDER => navigate(st, Panel::AddProvider, None),
@@ -330,6 +388,10 @@ pub(super) fn route(st: &mut AppState, row: u32, value: Option<Value>) -> Option
                 return Some((mcp_id(i, MCP_REMOVE), None));
             }
             let server = st.config.native_agent.mcp.get(i)?;
+            if item == Some(1) {
+                navigate(st, Panel::Command(server.name.clone()), None);
+                return None;
+            }
             return Some((row, Some(Value::Bool(!server.enabled))));
         }
         _ => match part(row) {
@@ -375,7 +437,9 @@ pub(in super::super) fn show_add(st: &mut AppState) {
 }
 
 pub(in super::super) fn is_note(row: u32) -> bool {
-    matches!(row, MODELS_NOTE | TOOLS_NOTE | PERMISSIONS_NOTE) || matches!(part(row), Some((_, SAVE_KEY)))
+    (COMMAND_LINE..FIRST).contains(&row)
+        || matches!(row, MODELS_NOTE | TOOLS_NOTE | PERMISSIONS_NOTE)
+        || matches!(part(row), Some((_, SAVE_KEY)))
 }
 
 pub(in super::super) fn reset_panel(st: &mut AppState) {
