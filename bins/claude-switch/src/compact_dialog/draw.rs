@@ -38,6 +38,21 @@ pub fn draw_history_row(st: &mut AppState, p: &mut Painter, id: &str, x: f32, y:
     }
 }
 
+const RETURN: &str = "Return to review";
+
+/// Whether the footer's buttons fit in it, each at least as wide as its label.
+fn fits(p: &mut Painter, footer: Rect, buttons: &[(&str, bool, u32)]) -> bool {
+    let start = footer.x + mdshared_ui::overlay::DIALOG_PAD;
+    crate::dialogs::footer_layout(p, footer, buttons, &[]).right.last().is_none_or(|b| b.0 >= start)
+}
+
+/// In a narrow window with a wide font the way back to the review has a shorter name.
+fn shorten_return(p: &mut Painter, footer: Rect, buttons: &mut [(&str, bool, u32)]) {
+    if !fits(p, footer, buttons) {
+        buttons.iter_mut().filter(|b| b.2 == RESUME_REVIEW).for_each(|b| b.0 = "Review");
+    }
+}
+
 impl Compact {
     pub fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
         let (width, height) = if self.phase == Phase::Preview { (840.0_f32, 608.0_f32) } else { (660.0, 410.0) };
@@ -126,7 +141,8 @@ impl Compact {
             );
             let mut buttons = vec![("Compact here", true, OK), ("Cancel", false, CANCEL)];
             if self.has_review {
-                buttons.push(("Return to review", false, RESUME_REVIEW));
+                buttons.push((RETURN, false, RESUME_REVIEW));
+                shorten_return(p, footer, &mut buttons);
             }
             d.footer(p, footer, &buttons);
             self.setup_ring(d, p);
@@ -172,13 +188,13 @@ impl Compact {
             const REFRESH_LABEL: &str = "Refresh models";
             buttons.push((REFRESH_LABEL, false, REFRESH));
             if self.has_review {
-                buttons.push(("Return to review", false, RESUME_REVIEW));
-                let first = crate::dialogs::footer_layout(p, footer, &buttons, &[]).right.last().map_or(0.0, |b| b.0);
-                if first < body.x {
+                buttons.push((RETURN, false, RESUME_REVIEW));
+                if !fits(p, footer, &buttons) {
                     // No room for four: this one goes over the box, on its label's line.
                     buttons.retain(|b| b.2 != REFRESH);
                     let w = (p.measure(Face::Semibold, 13.0, REFRESH_LABEL) + 20.0).ceil();
                     d.button(p, Rect::new(body.right() - w, body.y + 104.0, w, 23.0), REFRESH_LABEL, false, REFRESH);
+                    shorten_return(p, footer, &mut buttons);
                 }
             }
         }
