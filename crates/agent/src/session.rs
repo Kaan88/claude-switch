@@ -31,6 +31,7 @@ use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
 mod autonomy;
+pub(crate) mod command;
 mod foreground;
 #[cfg(any(test, feature = "fake"))]
 pub use autonomy::AdmittedCall;
@@ -280,7 +281,11 @@ fn within<T: Send + 'static>(wait: std::time::Duration, work: impl FnOnce() -> T
 /// The first prompt's text, cut to a few thousand characters: all a title needs.
 fn first_prompt(conversation: &Conversation) -> Option<String> {
     let first = conversation.messages().iter().find(|m| {
-        m.role == rmcp::model::Role::User && m.is_user_visible() && !m.is_tool_response() && !crate::news::is_news(m)
+        m.role == rmcp::model::Role::User
+            && m.is_user_visible()
+            && !m.is_tool_response()
+            && !crate::news::is_news(m)
+            && !command::command_prompt(m)
     })?;
     let text: String = first
         .content
@@ -5019,6 +5024,7 @@ impl Inner {
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
+            Step::Operation(Arc::new(command::Finish)),
             // The tab's sessions share the one limit.
             Step::Operation(Arc::new(crate::budget::Budget { calls: self.calls.clone() })),
             Step::Operation(Arc::new(crate::steer::Steer {

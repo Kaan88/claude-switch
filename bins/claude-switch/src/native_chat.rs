@@ -41,6 +41,7 @@ mod notices;
 mod peers;
 
 use notices::Notice;
+mod command;
 mod flows;
 pub(crate) mod goal;
 mod kept;
@@ -2203,6 +2204,10 @@ impl Inner {
                 }
                 let mut text = text;
                 text.handover |= handover;
+                if !text.handover && text.full.starts_with('!') {
+                    self.box_command(id, text);
+                    return;
+                }
                 // The pane found it bound to this session's model: a pick on the same endpoint
                 // waits until it is through.
                 if handover && !self.hold_after_save.contains(&id) && !self.changing_endpoint() {
@@ -2448,6 +2453,12 @@ impl Inner {
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
+                if !text.handover && text.full.starts_with('!') {
+                    self.sent_behind(&id);
+                    self.notice("Finish Undo or Redo before running a command.");
+                    self.early.push(Update::PutBack { id, text });
+                    return;
+                }
                 if let Some(o) = self.status.outgoing.iter().find(|o| o.id == id)
                     && (!matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_))
                         || o.text != text)
@@ -2610,6 +2621,10 @@ impl Inner {
         }
         let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return false };
         if matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_)) {
+            if !o.text.handover && o.text.full.starts_with('!') {
+                self.notice("Take the command back and send it from the message box.");
+                return false;
+            }
             self.send_text(o.id, o.text, None)
         } else {
             false
