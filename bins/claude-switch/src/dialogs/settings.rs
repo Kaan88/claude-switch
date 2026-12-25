@@ -1684,6 +1684,58 @@ mod tests {
         assert!(text.starts_with("No code here."));
     }
 
+    fn open_before_sign_out(page: &str) -> AppState {
+        let scratch = crate::testing::Scratch::created("choices-before-sign-out");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+        let mut st = AppState::new(Source::Demo, None, WindowFile::default());
+        st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+        let name = keys.endpoint("pending");
+        st.config.native_agent.endpoints[0].name = name.clone();
+        st.dialog = Some(settings_page(&mut st, Some(page)));
+        assert!(crate::chatgpt_login::read(&roots, &name).unwrap().is_none());
+        st
+    }
+
+    #[test]
+    fn signed_out_plan_cannot_redirect_a_reviewer_click() {
+        let mut st = open_before_sign_out(NATIVE_AGENT);
+        let pick = || Outcome::Changed { id: native_page::GOAL_REVIEWER, value: Value::Choice(1) };
+        settings_outcome(&mut st, pick());
+        assert!(st.config.native_agent.goal_reviewer.is_none());
+        settings_outcome(&mut st, pick());
+        assert_eq!(st.config.native_agent.goal_reviewer, Some(("gateway".into(), "local".into())));
+    }
+
+    #[test]
+    fn signed_out_plan_cannot_redirect_a_meaning_click() {
+        use claude_switch_core::meaning::Engine;
+        let mut st = open_before_sign_out(SESSIONS);
+        let pick = || Outcome::Changed { id: meaning::SET_MEANING_MODEL, value: Value::Choice(1) };
+        settings_outcome(&mut st, pick());
+        assert_eq!(st.config.meaning.engine, Engine::Claude);
+        settings_outcome(&mut st, pick());
+        assert_eq!(st.config.meaning.engine, Engine::Native { endpoint: "gateway".into(), model: "local".into() });
+    }
+
+    #[test]
+    fn signed_out_plan_saved_as_writer_is_marked_without_replacing_it() {
+        let mut st = AppState::new(Source::Demo, None, WindowFile::default());
+        st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+        let name = st.config.native_agent.endpoints[0].name.clone();
+        let saved = format!("native:{name}\tplan-model");
+        st.config.compact.model = saved.clone();
+        st.config.helpers.handover = true;
+        st.dialog = Some(settings_page(&mut st, Some(HANDOVERS)));
+        let Some(Row::Choice { options, value, .. }) =
+            current(&st).form.rows().iter().find(|r| r.id() == Some(SET_HANDOVER_MODEL))
+        else {
+            panic!("missing writer")
+        };
+        assert!(options[*value].contains("plan-model") && options[*value].contains("unavailable"));
+        assert_eq!(st.config.compact.model, saved);
+    }
+
     #[test]
     fn summary_model_row_names_the_saved_model_and_offers_listed_ones() {
         let mut st = AppState::new(Source::Demo, None, WindowFile::default());
