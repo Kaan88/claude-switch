@@ -615,6 +615,7 @@ mod tests {
     fn the_demo_page_lists_each_worker_with_engine_bill_effort_and_test() {
         let mut st = AppState::new(Source::Demo, Some(true), Default::default());
         load(&mut st);
+        st.workers.notes = vec!["Install Node.js to run workers".into()];
         let rows = rows(&st);
         let text = |r: &Row| match r {
             Row::Text { label, value, help, .. } => format!("{label} = {value} [{help}]"),
@@ -630,6 +631,7 @@ mod tests {
         assert_eq!(all.iter().filter(|l| l.ends_with(": not tested")).count(), 3);
         let joined = all.join("\n");
         assert!(joined.contains("Claude Code alone is enough"));
+        assert!(joined.contains("Install Node.js to run workers"));
         assert!(joined.contains("releases/latest") && joined.contains("node workers.mjs add"));
         assert!(joined.contains("docs/configuration.md"));
         for word in ["gateway", "Studio", "OpenCode worker"] {
