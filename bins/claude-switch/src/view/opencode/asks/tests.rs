@@ -2827,8 +2827,7 @@ fn review_long_call(action: &str, keyboard: bool) {
         card.resources.clear();
         card.preview = Arc::new(vec![format!(r#""command": "{command}""#)]);
     }
-    let mut asks = Asks::default();
-    asks.native = true;
+    let mut asks = Asks { native: true, ..Default::default() };
     asks.set(&[Ask::Permission(card)]);
     paint_asks(&mut asks, area, now);
     let lines = asks.well_cache.borrow().as_ref().unwrap().metrics.lines.clone();
