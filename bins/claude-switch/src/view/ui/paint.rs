@@ -58,12 +58,14 @@ impl Ui {
         let start = self.rows.partition_point(|r| r.bottom() < self.offset);
         let mouse = self.mouse;
         let mut today = None;
+        let mut command_visible = false;
         let ends = self.selection.as_ref().and_then(|s| self.selection_paint.resolve(s, self.rows_gen, &self.rows));
         for (index, row) in self.rows.iter().enumerate().skip(start) {
             let y = body.y + row.top - self.offset;
             if y >= body.bottom() {
                 break;
             }
+            command_visible |= row.command_start.is_some();
             let geo = row.geo;
             let frame = Rect::new(body.x + geo.x, y, geo.w, row.h);
             let tone = match row.tone {
@@ -369,6 +371,11 @@ impl Ui {
                 p.text_center(Face::Semibold, 11.5, r, "Open agent transcript  ›", pal.text);
             }
             layers.finish(p);
+        }
+        // A silent command does not redraw the terminal. Refresh a visible command
+        // clock once a second, independently of motion and scrollbar animation.
+        if self.chat && command_visible && !self.overlay_open() {
+            self.hold_scroll_until(std::time::Instant::now() + std::time::Duration::from_secs(1));
         }
         p.restore(clip);
     }

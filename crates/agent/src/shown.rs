@@ -102,9 +102,9 @@ pub(crate) fn shown_with_pictures(conversation: &Conversation, include_pictures:
                 let pictures = response
                     .into_iter()
                     .flat_map(|r| &r.content)
-                    .filter_map(|c| c.as_image())
+                    .filter_map(crate::compaction::picture)
                     .filter(|_| include_pictures)
-                    .map(|i| (i.mime_type.clone(), i.data.clone()))
+                    .map(|(data, media)| (media.to_owned(), data.to_owned()))
                     .collect::<Vec<_>>();
                 let patch = response
                     .and_then(|r| r.meta.as_ref()?.0.get("switch/structuredPatch"))
