@@ -2246,6 +2246,10 @@ fn endpoint_picture_reports_override_the_catalogue_only_for_that_endpoint() {
     assert_eq!(st.native_models()[0].2.images, None);
     crate::native_chat::apply_models_to_status(&mut status, &st.native_models(), None);
     assert_eq!(status.models[0].images, None, "discard the previous gateway report");
+    let m = &status.models[0];
+    status.catalogue_images.insert((m.provider.clone(), m.id.clone()), true);
+    crate::native_chat::apply_models_to_status(&mut status, &st.native_models(), None);
+    assert_eq!(status.models[0].images, Some(true), "reuse the catalogue result");
 }
 
 #[test]
@@ -4421,6 +4425,9 @@ fn a_secondary_brave_key_adds_and_removes_research_on_the_open_tab() {
     let name = claude_switch_core::config::search_secret("Brave");
     for (i, key) in [Some("live-brave-test"), None].into_iter().enumerate() {
         st.search_key_changed(&name, key);
+        // A late credential read must not overwrite either a replacement or a removal.
+        let stale = key.is_none().then(|| claude_switch_agent::Secret::new("stale".to_owned()));
+        st.merge_search_keys([(name.clone(), stale)].into_iter().collect());
         st.sync_native_search();
         seed_turn(&mut st, id, if i == 0 { "one" } else { "two" });
         let request = model.model_requests()[i].json();

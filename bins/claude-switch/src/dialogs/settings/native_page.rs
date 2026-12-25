@@ -539,6 +539,7 @@ fn search_rows(st: &AppState) -> Vec<Row> {
     if agent.search.is_empty() {
         rows.push(Row::header("None yet: native tabs have no WebSearch until you add one"));
     }
+    rows.push(Row::header("SearXNG and Brave can retry failed or empty searches through each other."));
     let default = agent.search_provider().map(|p| p.name.clone());
     for (i, p) in agent.search.iter().enumerate().take(SHOWN_SEARCH) {
         let sid = |part| SEARCH_FIRST + i as u32 * SEARCH_STRIDE + part;
@@ -584,7 +585,7 @@ fn search_rows(st: &AppState) -> Vec<Row> {
         }
         rows.push(
             Row::toggle(sid(S_DEFAULT), "Used for WebSearch", default.as_deref() == Some(p.name.as_str()))
-                .help("One at a time; else the first."),
+                .help("First choice for each query."),
         );
         rows.push(Row::action(sid(S_REMOVE), format!("The provider {}", p.name), "Remove"));
     }

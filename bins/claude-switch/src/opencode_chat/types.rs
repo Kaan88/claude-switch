@@ -772,6 +772,8 @@ pub struct Status {
     pub(crate) native_handover_writing: bool,
     /// A summary is being written, a handover's or a compaction's.
     pub(crate) native_writing: bool,
+    /// Picture support returned by catalogue lookups only, never by gateway reports.
+    pub(crate) catalogue_images: std::collections::HashMap<(String, String), bool>,
     /// The tab's current model is no longer listed on its endpoint.
     pub(crate) native_model_unlisted: bool,
     /// Small note shown in the model picker when a background refresh failed.

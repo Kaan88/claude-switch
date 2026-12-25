@@ -487,6 +487,7 @@ pub struct AppState {
     /// Per-endpoint background model refresh timestamps and in-flight jobs.
     pub(crate) native_model_refresh: crate::native_chat_tab::model_refresh::State,
     /// Search credentials read on the opener or changed by Settings.
+    pub(crate) search_key_job: Option<Job<crate::native_chat_tab::SearchKeys>>,
     pub(crate) search_key_cache: Option<crate::native_chat_tab::SearchKeys>,
     /// Pane UI state (composer undo history, scroll, find, panel choice) kept across closing and
     /// reopening a native session in the same Switch run.
@@ -729,6 +730,7 @@ impl AppState {
             native_lives: Default::default(),
             remote: Default::default(),
             native_model_refresh: Default::default(),
+            search_key_job: None,
             search_key_cache: None,
             native_ui_memory: Default::default(),
             #[cfg(test)]
