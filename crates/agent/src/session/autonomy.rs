@@ -1,6 +1,7 @@
 //! One admission check for automatic sends, wake-ups and tool-free reviews.
 //! The dispatch counter is shared with child sessions, including resumed ones.
 use super::{Arc, AtomicBool, History, Inner, Mutex, Ordering, Session, State};
+use crate::history::NameCheck;
 use std::sync::Weak;
 
 const LIMIT: &str = "Model call limit reached";
@@ -77,7 +78,7 @@ impl Calls {
         let mut counts = self.used.lock().unwrap();
         *counts = [0; 4];
         if let Some(history) = self.history.as_ref().and_then(Weak::upgrade) {
-            let _ = history.save_calls(*counts, None);
+            let _ = history.save_calls(*counts, None, None);
         }
     }
 
@@ -121,10 +122,15 @@ impl Calls {
     // Same dispatch boundary as #174's Budget::calling. All clients share this
     // reservation, even when several children reach the provider together.
     pub(crate) fn calling(&self, who: Caller) -> Result<(), &'static str> {
-        self.reserve(who, 0)
+        self.reserve(who, 0, None)
     }
 
-    fn reserve(&self, who: Caller, leave: u32) -> Result<(), &'static str> {
+    /// The call of a request for the chat's name, which the file keeps with it.
+    pub(super) fn naming(&self, check: &NameCheck) -> Result<(), &'static str> {
+        self.reserve(Caller::Title, 0, Some(check))
+    }
+
+    fn reserve(&self, who: Caller, leave: u32, name: Option<&NameCheck>) -> Result<(), &'static str> {
         // A turn that was admitted before Stop goes on with what is left: Stop holds automatic
         // work (`allowed`), not the calls of a turn that runs or of one the user's message started.
         // Children are stopped with the parent (`stop_all`), so no child call is admitted after Stop.
@@ -145,7 +151,7 @@ impl Calls {
             history
                 .upgrade()
                 .ok_or(STALE)?
-                .save_calls(*used, request_ms)
+                .save_calls(*used, request_ms, name)
                 .map_err(|_| "Could not save the call count")?;
         }
         if let Some(ms) = request_ms {
@@ -376,7 +382,7 @@ impl Session {
             prepared();
             // Building the provider and persisting the reservation may each take time.
             // Do not hold any card, credential or policy lock while doing either.
-            current() && inner.calls.reserve(Caller::Review, 1).is_ok() && current()
+            current() && inner.calls.reserve(Caller::Review, 1, None).is_ok() && current()
         })?;
         inner.charge_review(&config, &usage);
         match text.trim() {

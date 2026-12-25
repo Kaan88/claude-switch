@@ -160,6 +160,10 @@ pub struct History {
     endpoint_id: Option<String>,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
+    /// The title is a rename's, as far as this instance has read the file.
+    user_title: std::sync::atomic::AtomicBool,
+    /// When the model's title was last compared with the work.
+    named: Mutex<Option<NameCheck>>,
     /// The notices about instruction files already shown in this session, by their keys.
     told: Mutex<Vec<String>>,
     /// Takes the endpoint's keys out of whatever is written (an error text may repeat one).
@@ -169,6 +173,15 @@ pub struct History {
     /// Writing a record that holds this fails, for tests.
     #[cfg(any(test, feature = "fake"))]
     pub(crate) broken: Mutex<Option<String>>,
+}
+
+/// What the chat held when its name was last compared with its work: how many prompts of the
+/// user's own there were, and the newest compaction summary's id. In the `native-budget` record of
+/// that request, where older versions read past it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct NameCheck {
+    pub(crate) prompts: u64,
+    pub(crate) summary: Option<String>,
 }
 
 /// The type of a record of extra cost. Not [`OWN_TYPE`]: older versions take an operation of that
@@ -1185,6 +1198,8 @@ impl History {
             parent,
             submissions,
             title,
+            user_title,
+            named,
             complete,
             uncounted,
             request_ms,
@@ -1241,6 +1256,8 @@ impl History {
             endpoint_id: None,
             state: Mutex::new(state),
             title: Mutex::new(title),
+            user_title: user_title.into(),
+            named: Mutex::new(named),
             told: Mutex::new(told),
             redactor: Arc::new(std::sync::Mutex::new(redactor)),
             #[cfg(any(test, feature = "fake"))]
@@ -1330,6 +1347,8 @@ impl History {
         *self.opening_limit.lock().unwrap() = history.opening_limit.into_inner().unwrap();
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
+        self.user_title.store(history.user_title.into_inner(), std::sync::atomic::Ordering::Release);
+        *self.named.lock().unwrap() = history.named.into_inner().unwrap();
         *self.told.lock().unwrap() = history.told.into_inner().unwrap();
         {
             let mut cost = self.cost.lock().unwrap();
@@ -1772,14 +1791,36 @@ impl History {
     }
 
     /// The call budget (`session::Calls`), as a record of its own: the count goes on after a
-    /// restart.
-    pub(crate) fn save_calls(&self, counts: [u32; 4], request_ms: Option<u64>) -> io::Result<()> {
+    /// restart. `name` is for the call that compares the chat's name with its work.
+    pub(crate) fn save_calls(
+        &self,
+        counts: [u32; 4],
+        request_ms: Option<u64>,
+        name: Option<&NameCheck>,
+    ) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
         let mut record = json!({"type": "native-budget", "calls": counts.into_iter().map(u64::from).sum::<u64>(), "counts": counts, "parentUuid": state.parent});
         if let Some(ms) = request_ms {
             record["request_ms"] = json!(ms);
         }
-        self.write(&mut state, record, false)
+        if let Some(check) = name {
+            record["named"] = json!(check);
+        }
+        self.write(&mut state, record, false)?;
+        if let Some(check) = name {
+            self.set_name_check(Some(check.clone()));
+        }
+        Ok(())
+    }
+
+    /// When the chat's name was last compared with its work, if this version did that.
+    pub(crate) fn name_check(&self) -> Option<NameCheck> {
+        self.named.lock().unwrap().clone()
+    }
+
+    /// For this instance alone: the file keeps what the last request said.
+    pub(crate) fn set_name_check(&self, check: Option<NameCheck>) {
+        *self.named.lock().unwrap() = check;
     }
 
     pub(crate) fn opening_request_ms(&self) -> u64 {
@@ -2007,15 +2048,66 @@ impl History {
         Ok(())
     }
 
-    pub(crate) fn update_title(&self, old: &str, title: &str) -> io::Result<()> {
+    /// Whether the user named the chat, as far as this instance has read the file.
+    pub(crate) fn user_title(&self) -> bool {
+        self.user_title.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// The same, with what another window or program has added to the file since. A file that
+    /// cannot be read counts as named: its name stays.
+    pub(crate) fn find_user_title(&self) -> bool {
+        let found = self.user_title() || self.titles(0).map_or(true, |(custom, ..)| custom.is_some());
+        self.user_title.fetch_or(found, std::sync::atomic::Ordering::AcqRel);
+        found
+    }
+
+    /// The last rename and the last title of the model's in the file from byte `from` on, and where
+    /// its last whole line ends.
+    fn titles(&self, from: u64) -> io::Result<(Option<String>, Option<String>, u64)> {
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(from))?;
+        let mut reader = BufReader::new(file);
+        let (mut custom, mut ai, mut end) = (None, None, from);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            reader.read_until(b'\n', &mut line)?;
+            if !line.ends_with(b"\n") {
+                return Ok((custom, ai, end));
+            }
+            end += line.len() as u64;
+            // Only a short line can be a title: the rest is not parsed.
+            if line.len() > 64 * 1024 || !line.windows(7).any(|w| w == b"-title\"") {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else { continue };
+            let title = |key: &str| record[key].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned);
+            match record["type"].as_str() {
+                Some("custom-title") => custom = title("customTitle").or(custom),
+                Some("ai-title") => ai = title("aiTitle").or(ai),
+                _ => {}
+            }
+        }
+    }
+
+    /// Puts the model's `title` in place of its `old` one, unless the user named the chat, the file
+    /// is not as this instance left it, or `wanted` no longer holds just before the write.
+    pub(crate) fn update_title(&self, old: &str, title: &str, wanted: impl FnOnce() -> bool) -> io::Result<()> {
         // A custom title can have arrived through a different window since open.
-        let saved = claude_switch_core::native_history::read_file(self.path())?;
-        if saved.custom_title.is_some() || saved.ai_title.as_deref() != Some(old) {
+        let (custom, ai, read) = self.titles(0)?;
+        let mut state = self.state.lock().unwrap();
+        // The turn that runs can have written since, and so can another window.
+        let (custom_since, ai_since, _) = self.titles(read)?;
+        if custom.or(custom_since).is_some() {
+            self.user_title.store(true, std::sync::atomic::Ordering::Release);
             return Err(moved());
         }
-        let mut state = self.state.lock().unwrap();
         let end = FileEnd::read(&mut state.file)?;
-        if self.title().as_deref() != Some(old) || state.end.as_ref() != Some(&end) {
+        if ai_since.or(ai).as_deref() != Some(old)
+            || self.title().as_deref() != Some(old)
+            || state.end.as_ref() != Some(&end)
+            || !wanted()
+        {
             return Err(moved());
         }
         self.write(&mut state, json!({"type":"ai-title","aiTitle":title,"sessionId":self.session_id}), false)?;
@@ -2459,6 +2551,8 @@ struct LoadedHistory {
     parent: Option<String>,
     submissions: HashSet<String>,
     title: Option<String>,
+    user_title: bool,
+    named: Option<NameCheck>,
     complete: bool,
     uncounted: u32,
     request_ms: u64,
@@ -2566,7 +2660,8 @@ fn read<R: Read + Seek>(
     // A notice of background work written before the message that releases it, to pair on a
     // short write.
     let mut prefix: Option<(String, Message)> = None;
-    let (mut custom, mut ai) = (None, None);
+    let (mut custom, mut ai) = (None::<String>, None);
+    let mut named = None;
     // Whether each message's answer kept a count, as the conversation grows.
     let mut counted: Vec<bool> = Vec::new();
     let mut request_ms = None;
@@ -2629,6 +2724,7 @@ fn read<R: Read + Seek>(
             if let Some(ms) = record["request_ms"].as_u64() {
                 request_ms = Some(ms);
             }
+            named = <NameCheck as serde::Deserialize>::deserialize(&record["named"]).ok().or(named);
             *calls =
                 serde_json::from_value(record["counts"].clone()).unwrap_or([n.min(u32::MAX as u64) as u32, 0, 0, 0]);
         }
@@ -2790,6 +2886,9 @@ fn read<R: Read + Seek>(
         environment,
         parent,
         submissions,
+        user_title: custom.as_ref().is_some_and(|t| !t.trim().is_empty()),
+        // A chat without a name is asked for one again.
+        named: named.filter(|_| custom.is_some() || ai.is_some()),
         title: custom.or(ai),
         complete: understood,
         uncounted,
@@ -3019,7 +3118,7 @@ mod fork_tests {
             let mut message = Message::user().with_text(id);
             message.id = Some(id.into());
             source.message(&message, None).unwrap();
-            source.save_calls([1, 2, 3, 4], None).unwrap();
+            source.save_calls([1, 2, 3, 4], None, None).unwrap();
         }
         drop(source);
         History::fork_before(&original, &fork, "fork", "two").unwrap();
@@ -3130,7 +3229,7 @@ mod writer_tests {
         // `clock`: what the build saves with the call; none in an older one.
         let turn = |clock: Option<u64>, answered: i64| {
             let file = open();
-            file.save_calls([1, 0, 0, 0], clock).unwrap();
+            file.save_calls([1, 0, 0, 0], clock, None).unwrap();
             let mut answer = Message::assistant().with_text("Done.");
             answer.created = answered;
             file.message(&answer, None).unwrap();
@@ -3475,7 +3574,7 @@ mod admission_tests {
         assert_eq!(history.current(), Current::Checking, "the time is not ours yet: the file is compared once");
         assert!(history.verified(), "our record follows the title: the file is ours, title included");
         let before = std::fs::read(&path).unwrap();
-        assert!(history.update_title("Original", "New subject").is_err());
+        assert!(history.update_title("Original", "New subject", || true).is_err());
         assert_eq!(before, std::fs::read(&path).unwrap());
         history.message(&Message::user().with_text("third words"), None).unwrap();
         assert_eq!(history.current(), Current::Same, "the confirmed time is ours: nothing is compared again");

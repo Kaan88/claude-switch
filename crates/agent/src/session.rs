@@ -33,6 +33,7 @@ use crate::tools::{Context, Tools};
 mod autonomy;
 pub(crate) mod command;
 mod foreground;
+mod naming;
 mod planning;
 #[cfg(any(test, feature = "fake"))]
 pub use autonomy::AdmittedCall;
@@ -114,10 +115,6 @@ impl Inner {
         }
     }
 }
-
-const TITLER: &str = "You name chat sessions. Reply with a title for the conversation that starts with the \
-user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
-nothing else.";
 
 const NEXT_PROMPT: &str = "You suggest one short follow-up prompt the user might send next after this \
 conversation turn. Reply with a single plain-text prompt under 100 characters, in the user's \
@@ -301,54 +298,6 @@ fn first_prompt(conversation: &Conversation) -> Option<String> {
     (!text.is_empty()).then(|| text.chars().take(4000).collect())
 }
 
-/// Only use a phrase the user repeated across three prompts, absent from the old
-/// title and at least one preceding prompt. Ignore links, paths, numbers and short words.
-fn changed_subject(messages: &[Message], old: &str) -> Option<String> {
-    const COMMON: &[&str] = &[
-        "please", "could", "should", "would", "this", "that", "with", "from", "about", "again", "more", "what", "have",
-        "make", "your", "these", "those",
-    ];
-    let words = |text: &str| {
-        text.split_whitespace()
-            .take(32)
-            .map(|w| w.trim_matches(['.', ',', ':', '!', '?']).to_owned())
-            .collect::<Vec<_>>()
-    };
-    let recent: Vec<_> = messages
-        .iter()
-        .rev()
-        .filter(|m| crate::news::own(m))
-        .take(11)
-        .map(|m| {
-            m.content
-                .iter()
-                .find_map(|c| match c {
-                    MessageContent::Text(t) => Some(words(&t.text.chars().take(512).collect::<String>())),
-                    _ => None,
-                })
-                .unwrap_or_default()
-        })
-        .collect();
-    let [last, second, third, earlier @ ..] = recent.as_slice() else { return None };
-    let title = words(old);
-    for size in [4, 3, 2] {
-        for phrase in last.windows(size) {
-            if phrase.iter().all(|w| {
-                (4..=18).contains(&w.chars().count())
-                    && w.chars().all(char::is_alphabetic)
-                    && !title.iter().any(|v| v.eq_ignore_ascii_case(w))
-                    && !COMMON.iter().any(|v| v.eq_ignore_ascii_case(w))
-            }) && earlier.iter().any(|prompt| !prompt.windows(size).any(|p| p == phrase))
-                && second.windows(size).any(|p| p == phrase)
-                && third.windows(size).any(|p| p == phrase)
-            {
-                return Some(phrase.join(" "));
-            }
-        }
-    }
-    None
-}
-
 /// The model's answer as one short line: no quotes, no "Title:", at most 80 characters.
 pub(crate) fn clean_title(answer: &str) -> Option<String> {
     let line = answer.lines().map(str::trim).find(|l| !l.is_empty())?;
@@ -501,8 +450,10 @@ struct Inner {
     workflows: Option<Arc<crate::workflows::Workflows>>,
     /// The undo folder is a temporary one (a session kept in memory): removed with the session.
     temp_undo: bool,
-    /// A title request is out or done: asked once per session.
+    /// A title request is out: one at a time.
     titling: Arc<AtomicBool>,
+    /// The user named the chat in the window ([`Session::set_user_named`]).
+    user_named: AtomicBool,
     /// Conversation version for which a next-prompt suggestion was already requested.
     suggested_version: Mutex<Option<u64>>,
     /// What the tab should say about the instruction files, until it takes them.
@@ -1348,7 +1299,8 @@ impl Session {
             subagents,            // waited for before switching; what they cost is carried below
             workflows: _,         // waited for with them; the next session reads their state files
             temp_undo: _,         // dropped: file-backed sessions always have temp_undo == false
-            titling: _,           // dropped: derived from file.title().is_some() in with_store
+            titling: _,           // dropped: the old session's request ends with close_cancel
+            user_named,           // carried: the chat keeps its name
             notes: _,             // carried by Meter::inherit_notices -> inherit_instruction_notes
             streamed_saved: _,    // dropped: switch_model requires !state.running
             unsaved,              // carried: copied to replacement session below
@@ -1410,6 +1362,7 @@ impl Session {
             })
             .map_err(anyhow::Error::msg)?;
         *session.inner.unsaved.lock().unwrap() = unsaved.lock().unwrap().clone();
+        session.set_user_named(user_named.load(Ordering::SeqCst));
         // Section 5: persist explicit endpoint/model selection on switch so reopening after an
         // API error or undo stays on the selected service.
         let endpoint_changed = session.inner.config.model != old_config.model
@@ -1529,7 +1482,6 @@ impl Session {
             file.users.load(Ordering::Acquire),
             old_title != title || old_undo != self.staged(),
         );
-        self.inner.titling.store(title.is_some(), Ordering::SeqCst);
         for ask in asks.iter().filter(|ask| ask.name.starts_with(crate::mcp::PREFIX)) {
             self.inner.tools.bind_restored_mcp(&ask.id, ask.mcp.as_ref());
         }
@@ -1856,7 +1808,6 @@ impl Session {
             events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
         }
         let state = Arc::new(Mutex::new(state));
-        let titling = Arc::new(AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some())));
         let cwd_id = claude_switch_core::config::permission_folder_key(&config.cwd);
         let opening_context = if file.is_some() && !config.child {
             store.with_before(undo.staged_message_id().as_deref(), |active| {
@@ -1897,7 +1848,8 @@ impl Session {
             file,
             undo,
             temp_undo,
-            titling,
+            titling: Arc::default(),
+            user_named: AtomicBool::new(false),
             suggested_version: Mutex::new(None),
             streamed_saved: AtomicBool::new(true),
             unsaved: Mutex::default(),
@@ -3049,111 +3001,6 @@ impl Session {
 
     pub fn take_lost_cost(&self) -> bool {
         self.inner.file.as_ref().is_some_and(|f| f.take_lost_cost())
-    }
-
-    /// Asks the model, once, for a short title from the first prompt, with no tools, and saves
-    /// it in the history (`Event::Title` when it comes). Nothing for a session kept in memory,
-    /// or one with no prompt yet. A failed request leaves it untitled. Later changes
-    /// use only repeated words from the user's prompts, with no further request.
-    pub fn name_itself(&self) {
-        let Some(file) = self.inner.file.clone() else { return };
-        if file.writer_status().is_err() {
-            return;
-        }
-        if let Some(old) = file.title() {
-            self.inner.titling.store(true, Ordering::SeqCst);
-            let users = self.inner.store.users();
-            if users >= 8
-                && users.is_multiple_of(8)
-                && let Some(subject) = self.inner.store.with_before(None, |messages| changed_subject(messages, &old))
-            {
-                let title = self.mask_text(&subject);
-                let weak = Arc::downgrade(&self.inner);
-                let version = self.inner.store.version();
-                crate::runtime::get().spawn_blocking(move || {
-                    let Some(inner) = weak.upgrade() else { return };
-                    if inner.store.version() == version
-                        && !inner.close_cancel.is_cancelled()
-                        && file.is_current().unwrap_or(false)
-                        && file.update_title(&old, &title).is_ok()
-                    {
-                        inner.events.push([Event::Title(title)]);
-                    }
-                });
-            }
-            return;
-        }
-        let Some(prompt) = self.inner.store.read(first_prompt) else { return };
-        let state = self.inner.state.lock().unwrap();
-        if self.inner.admission(&state).is_err() || self.inner.titling.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        // The title takes a model call of the tab's budget too.
-        if self.inner.calls.calling(Caller::Title).is_err() {
-            self.inner.titling.store(false, Ordering::Release);
-            return;
-        }
-        let stop_cancel = state.idle_summary.clone();
-        drop(state);
-        let inner = self.inner.clone();
-        let titling = self.inner.titling.clone();
-        let close_cancel = self.inner.close_cancel.clone();
-        let weak = Arc::downgrade(&inner);
-        crate::runtime::get().spawn(async move {
-            if close_cancel.is_cancelled() {
-                return;
-            }
-            if stop_cancel.is_cancelled() {
-                titling.store(false, Ordering::SeqCst);
-                return;
-            }
-            // Its own client, outside the conversation's: under the session's name, this one-off
-            // history would end the gateway's kept process and its cache. With the key in use,
-            // as the turn's own request has it; a key not there yet is tried again later.
-            let config = match inner.own_config() {
-                Ok(config) => config,
-                Err(_) => {
-                    titling.store(false, Ordering::SeqCst);
-                    return;
-                }
-            };
-            if close_cancel.is_cancelled() {
-                return;
-            }
-            if stop_cancel.is_cancelled() {
-                titling.store(false, Ordering::SeqCst);
-                return;
-            }
-            panics::point(&inner.id, "title");
-            let Ok(client) = provider::build(&config) else { return };
-            let asks = [Message::user().with_text(inner.redactor().text(&prompt).into_owned())];
-            drop(inner);
-            let reply = tokio::select! {
-                biased;
-                _ = close_cancel.cancelled() => return,
-                _ = stop_cancel.cancelled() => {
-                    titling.store(false, Ordering::SeqCst);
-                    return;
-                }
-                res = client.provider.complete(&client.model, TITLER, &asks, &[]) => match res {
-                    Ok((reply, _)) => reply,
-                    Err(_) => return,
-                },
-            };
-            // Only the session that asked still holds its file: one that was replaced on a model
-            // change, or that another program wrote to, stays as it is.
-            let Some(inner) = weak.upgrade() else { return };
-            let Some(title) = clean_title(&inner.redactor().text(&reply.as_concat_text())) else { return };
-            let state = inner.state.lock().unwrap();
-            let file = inner.file.as_ref();
-            if !state.closed
-                && !stop_cancel.is_cancelled()
-                && file.is_some_and(|file| file.is_current().unwrap_or(false) && file.set_title(&title).is_ok())
-            {
-                drop(state);
-                inner.events.push([Event::Title(title)]);
-            }
-        });
     }
 
     /// Asks the model, once per idle conversation version, for a short next-prompt suggestion with
