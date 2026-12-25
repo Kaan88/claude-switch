@@ -297,13 +297,13 @@ fn format_of(index: usize) -> NativeFormat {
     }
 }
 
-pub(super) fn store_name() -> &'static str {
+pub(super) fn key_storage_help() -> &'static str {
     if cfg!(windows) {
-        "Credential Manager"
+        "Kept in Credential Manager."
     } else if cfg!(target_os = "macos") {
-        "the Keychain"
+        "Kept in the Keychain, not in settings."
     } else {
-        "a private file"
+        "Kept in a private file, not in settings."
     }
 }
 
@@ -411,7 +411,7 @@ pub(super) fn key_rows(st: &AppState, i: usize, e: &Endpoint) -> Vec<Row> {
         Row::text(id(i, KEY), "API key", typed)
             .secret()
             .placeholder(if saved { "Saved" } else { "Not set" })
-            .help(format!("Kept in {}, not in settings.", store_name())),
+            .help(key_storage_help()),
     );
     let key_state = match (&e.key_env, saved) {
         (Some(var), _) => format!("Key: from {var}"),
@@ -565,7 +565,7 @@ fn search_rows(st: &AppState, selected: Option<&str>) -> Vec<Row> {
                 Row::text(sid(S_KEY), "API key", typed)
                     .secret()
                     .placeholder(if saved { "Saved" } else { "Not set" })
-                    .help(format!("Kept in {}, not in settings.", store_name())),
+                    .help(key_storage_help()),
             );
             let key_state = match (&p.key_env, saved) {
                 (Some(var), _) => format!("Key: from {var}"),

@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use super::native_page::{
-    ADD, ADD_CHATGPT, FORMATS, NEW_FORMAT, NEW_NAME, NEW_URL, end_rows, id, key_rows, model_rows, name_problem,
-    open_page, save, start, store_name,
+    ADD, ADD_CHATGPT, FORMATS, NEW_FORMAT, NEW_NAME, NEW_URL, end_rows, id, key_rows, key_storage_help, model_rows,
+    name_problem, open_page, save, start,
 };
 use super::{AppState, Row};
 use crate::native_chat_tab::address_of;
@@ -176,11 +176,7 @@ pub(super) fn add_rows(st: &AppState) -> Vec<Row> {
                 );
             }
             if preset.key == Key::Needed {
-                rows.push(
-                    Row::text(NEW_KEY, "API key", new.key.clone())
-                        .secret()
-                        .help(format!("Kept in {}, not in settings.", store_name())),
-                );
+                rows.push(Row::text(NEW_KEY, "API key", new.key.clone()).secret().help(key_storage_help()));
             }
             rows.extend(page_row(preset, NEW_PAGE));
             rows.push(Row::action(ADD, "The provider above", "Add"));
