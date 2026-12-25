@@ -179,6 +179,7 @@ pub(crate) struct Read {
     panel: layout::Panel,
     targets: std::cell::RefCell<removal::Targets>,
     pending_search_keys: Vec<(String, bool)>,
+    pending_endpoint_keys: Vec<(String, bool)>,
     pub(super) endpoint_slots: HashMap<String, usize>,
     pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
@@ -1773,15 +1774,12 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             if chatgpt && !sign_out(st, &name) {
                 return false;
             }
-            if !remove_own_key(st, &secret, !chatgpt) {
-                return false;
-            }
+            st.native_page.pending_endpoint_keys.push((secret, !chatgpt));
             st.config.native_agent.endpoints.remove(i);
             st.config.native_agent.prune_learned_windows();
             st.bump_native_endpoint_generation(&name);
             st.native_page.notes.remove(&name);
             st.native_page.model_notes.remove(&name);
-            st.native_page.typed_keys.remove(&secret);
             st.native_page.typed_models.remove(&name);
             save(st);
         }
@@ -1983,10 +1981,6 @@ fn key_users(agent: &claude_switch_core::config::NativeAgent, name: &str) -> usi
         .chain(search.map(|p| claude_switch_core::config::search_secret(&p.name)))
         .filter(|other| claude_switch_core::secret::same_entry(other, name))
         .count()
-}
-
-fn remove_own_key(st: &mut AppState, name: &str, keyed: bool) -> bool {
-    !keyed || key_users(&st.config.native_agent, name) > 1 || remove_key(st, name)
 }
 
 /// Reads the models (`models`) or tests the endpoint on a worker thread.
@@ -2366,7 +2360,7 @@ pub(super) fn sync_endpoint_rows(st: &mut AppState) {
 }
 
 pub(super) fn refresh_after_save(st: &mut AppState, before: &[Endpoint]) {
-    removal::finish_search_keys(st);
+    removal::finish_key_removals(st);
     if st.config.native_agent.endpoints == before {
         return;
     }
@@ -2731,6 +2725,100 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!path.exists());
+    }
+
+    fn merge_from_other_window(st: &mut AppState, other: &mut AppState) {
+        other.save_config();
+        other.drain_config();
+        // Saving an unrelated edit picks up the other window's changes while Settings is open.
+        st.config.show_hidden = !st.config.show_hidden;
+        st.save_config();
+        st.drain_config();
+    }
+
+    #[test]
+    fn merged_rule_removal_revokes_an_open_tabs_permission() {
+        use claude_switch_agent::command_safety::Shell;
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("merge-rule", &model);
+        st.config.native_agent.rules.push(claude_switch_core::config::NativeRule {
+            folder: None,
+            folder_id: None,
+            kind: NativeRuleKind::Command,
+            pattern: "cargo build".into(),
+            match_kind: Default::default(),
+            fingerprint: None,
+            disabled: false,
+        });
+        st.save_config();
+        st.drain_config();
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[tab]);
+        st.set_native_mode(tab, NativeMode::Ask);
+        st.drain_config();
+        let rules = st.native_live_rules(tab).unwrap();
+        let allowed =
+            || rules.read().unwrap().allows(&dir, Shell::here(), "Bash", &serde_json::json!({"command":"cargo build"}));
+        assert!(allowed());
+        st.dialog = Some(super::super::settings_page(&mut st, Some(PERMISSIONS)));
+        let mut other = AppState::new(st.source.clone(), None, Default::default());
+        other.config.native_agent.rules.clear();
+        merge_from_other_window(&mut st, &mut other);
+        assert!(st.config.native_agent.rules.is_empty());
+        assert!(!allowed(), "the tab still allows a removed rule");
+    }
+
+    #[test]
+    fn merged_native_lists_redraw_the_open_settings_page() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        for (case, page) in [("server", TOOLS), ("search", TOOLS), ("site", PERMISSIONS), ("reviewer", PERMISSIONS)] {
+            let (mut st, _) = real_state(case, &model);
+            st.dialog = Some(super::super::settings_page(&mut st, Some(page)));
+            let mut other = AppState::new(st.source.clone(), None, Default::default());
+            let agent = &mut other.config.native_agent;
+            match case {
+                "server" => agent.mcp.push(NativeMcpServer {
+                    name: "fixture".into(),
+                    command: "never-launched".into(),
+                    enabled: false,
+                    ..Default::default()
+                }),
+                "search" => agent.search.push(SearchProvider {
+                    name: "fixture".into(),
+                    kind: SearchKind::SearXng,
+                    base_url: "https://fixture.invalid".into(),
+                    key_env: None,
+                }),
+                "site" => {
+                    agent.auto_extra_sites.push("registry.example.com".into());
+                    // No site controls on Linux. An empty form also lets us observe the redraw there.
+                    if !claude_switch_agent::sandbox::SITE_LIST
+                        && let Some(Dialog::Settings(s)) = &mut st.dialog
+                    {
+                        s.form.set_rows(Vec::new());
+                    }
+                }
+                "reviewer" => {
+                    agent.card_reviewer =
+                        Some(("Claude".into(), agent.endpoints[0].identity_fingerprint(), "sonnet".into()))
+                }
+                _ => unreachable!(),
+            }
+            merge_from_other_window(&mut st, &mut other);
+            let Some(Dialog::Settings(s)) = &st.dialog else { panic!() };
+            let rows = s.form.rows();
+            let changed = match case {
+                "server" => rows.iter().any(|r| r.id() == Some(mcp_id(0, MCP_ON))),
+                "search" => rows.iter().any(|r| matches!(r,Row::Action {label,..} if label=="fixture")),
+                "site" if claude_switch_agent::sandbox::SITE_LIST => {
+                    rows.iter().any(|r| r.id() == Some(AUTO_EXTRA_SITE_REMOVE))
+                }
+                "site" => !rows.is_empty(),
+                "reviewer" => rows.iter().any(|r| matches!(r, Row::Choice { id: CARD_REVIEWER, value: 1, .. })),
+                _ => unreachable!(),
+            };
+            assert!(changed, "the {case} change was not drawn");
+        }
     }
 
     #[test]

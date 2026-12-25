@@ -203,13 +203,13 @@ impl AppState {
 
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
         let remote = self.config.remote.clone();
-        let endpoints = self.config.native_agent.endpoints.clone();
+        let before = self.config.native_agent.clone();
         let removed: Vec<_> = self
             .config_baseline
             .native_agent
             .endpoints
             .iter()
-            .filter(|old| !endpoints.iter().any(|e| e.name == old.name))
+            .filter(|old| !before.endpoints.iter().any(|e| e.name == old.name))
             .map(|old| old.name.clone())
             .collect();
         let report = |st: &mut Self, message| {
@@ -312,8 +312,8 @@ impl AppState {
         }
         self.sync_card_reviewers();
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
-        crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
-        self.native_endpoints_changed(&endpoints);
+        crate::dialogs::refresh_native_rows_after_save(self, &before);
+        self.native_endpoints_changed(&before.endpoints);
         if self.config_damaged {
             self.configure_remote();
         } else if self.config.remote != remote {
@@ -440,4 +440,47 @@ fn a_settings_save_runs_on_the_writer_thread_and_a_change_made_meanwhile_follows
     assert_eq!((disk.show_archived, disk.embedded_terminal), (!archived, !embedded));
     assert_eq!((app.config.show_archived, app.config.embedded_terminal), (!archived, !embedded));
     crate::save_queue::set_threaded(false);
+}
+
+#[test]
+fn failed_save_of_disabled_broad_rule_does_not_schedule_another_save() {
+    use claude_switch_core::{Refusal, config};
+    let dir = crate::testing::Scratch::created("cs-broad-command-save");
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![config::Endpoint {
+        name: "Claude".into(),
+        base_url: "https://example.invalid".into(),
+        format: config::NativeFormat::Anthropic,
+        models: vec![config::NativeModel { id: "sonnet".into(), ..Default::default() }],
+        ..Default::default()
+    }];
+    st.config.native_agent.rules = vec![config::NativeRule {
+        folder: None,
+        folder_id: None,
+        kind: config::NativeRuleKind::Command,
+        pattern: "python".into(),
+        match_kind: config::NativeCommandMatch::Prefix,
+        fingerprint: None,
+        disabled: false,
+    }];
+    let disk = st.config.clone();
+    st.config_baseline = disk.clone();
+    let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+    st.set_native_mode(tab, crate::native_chat_tab::NativeMode::Ask);
+    assert!(st.config.native_agent.rules[0].disabled);
+    let sent = st.config.clone();
+
+    // Apply exactly one failed completion. A second save should be observable, not run inline.
+    crate::save_queue::set_threaded(true);
+    st.config_applied(&sent, Some(Err(Box::new((Refusal::Io("disk full".into()), (disk, false))))));
+    crate::save_queue::set_threaded(false);
+    assert!(st.config_job.is_none(), "a failed write must not enqueue another save");
+    assert!(st.info.as_ref().is_some_and(|i| i.message().contains("disk full")));
+    let rules = st.native_live_rules(tab).unwrap();
+    assert!(!rules.read().unwrap().allows(
+        &dir,
+        claude_switch_agent::command_safety::Shell::here(),
+        "Bash",
+        &serde_json::json!({"command": "python script.py"}),
+    ));
 }

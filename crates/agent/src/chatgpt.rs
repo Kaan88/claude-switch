@@ -509,6 +509,7 @@ struct Rotation {
     // Kept until the write succeeds. A later retry compares against the
     // persisted generation, never against a token only this process knows.
     unsaved_from: Option<Grant>,
+    retrying: bool,
 }
 
 fn identity(grant: &Grant) -> Option<String> {
@@ -581,7 +582,7 @@ impl Signed {
         Arc::new(Signed {
             account,
             registration,
-            grant: tokio::sync::Mutex::new(Rotation { current: grant, unsaved_from: None }),
+            grant: tokio::sync::Mutex::new(Rotation { current: grant, unsaved_from: None, retrying: false }),
             token_url,
             store: Box::new(store),
             ended: std::sync::atomic::AtomicBool::new(false),
@@ -667,6 +668,29 @@ impl Signed {
         Ok(changed)
     }
 
+    // A tab can sit idle until quit after renewing. Retry only its unpublished rotation,
+    // under the same mutex and generation check as a request. Sleeping holds no grant alive.
+    fn retry_save(self: &Arc<Self>, state: &mut Rotation) {
+        if state.retrying || self.is_ended() {
+            return;
+        }
+        state.retrying = true;
+        let weak = Arc::downgrade(self);
+        tokio::spawn(async move {
+            let mut seconds = 1;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+                let Some(signed) = weak.upgrade() else { return };
+                let mut state = signed.grant.lock().await;
+                if signed.is_ended() || state.unsaved_from.is_none() || signed.sync_store(&mut state).await.is_ok() {
+                    state.retrying = false;
+                    return;
+                }
+                seconds = (seconds * 2).min(60);
+            }
+        });
+    }
+
     /// The access token, refreshed first when it ends within two minutes.
     pub async fn access(self: &Arc<Self>) -> Result<String, String> {
         let state = self.grant.lock().await;
@@ -731,8 +755,9 @@ impl Signed {
                 let old = std::mem::replace(&mut state.current, new);
                 state.unsaved_from.get_or_insert(old);
                 // A transient save failure leaves the new refresh token in memory.
-                // Retry on the next access or credential read.
-                let _ = signed.sync_store(&mut state).await;
+                if signed.sync_store(&mut state).await.is_err() {
+                    signed.retry_save(&mut state);
+                }
             }
             if signed.is_ended() {
                 return Err(SIGNED_OUT.into());

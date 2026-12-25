@@ -271,6 +271,8 @@ impl Live {
 /// What changed the rules a sync hands out.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RulesFrom {
+    /// Apply the writer's result without starting another save if it restored a broad rule.
+    AfterSave,
     /// A tab opened: nothing the user changed.
     Opening,
     /// The user changed the mode, the network or a rule in this tab.
@@ -823,7 +825,7 @@ impl AppState {
             let Some(tab) = self.tabs.get(*id) else { continue };
             let (Some(native), Some(folder)) = (&tab.native, &tab.folder) else { continue };
             let (mut rules, uncertain) = self.native_rules_checked(folder, native);
-            if !uncertain.is_empty() {
+            if from != RulesFrom::AfterSave && !uncertain.is_empty() {
                 disabled_per_folder.push((folder.clone(), uncertain));
             }
             Self::apply_session_only_rules(&mut rules, live.session_all_tools, &live.session_only_rules);
@@ -1766,6 +1768,20 @@ impl AppState {
         for (id, names) in due {
             let Some(tab) = self.tabs.get(id) else { continue };
             let (Some(native), Some(folder)) = (tab.native.clone(), tab.folder.clone()) else { continue };
+            if self.native_session(id).is_some_and(|session| session.chatgpt_sign_in_ended())
+                && !matches!(crate::chatgpt_login::cached(&native.endpoint), Ok(Some(_)))
+            {
+                self.error(
+                    "The MCP server was not started",
+                    "Signed out of ChatGPT. Sign in again in Settings › Native tabs › Models, then retry /mcp allow."
+                        .into(),
+                );
+                continue;
+            }
+            if let Err(why) = self.bound_endpoint(&self.native_lives[&id]) {
+                self.error("The MCP server was not started", why);
+                continue;
+            }
             if !self.apply_mcp_approvals(&folder, &names) {
                 continue;
             }
@@ -1774,8 +1790,7 @@ impl AppState {
                 id: native.model.clone(),
                 variant: native.effort.clone(),
             };
-            let bound = self.bound_endpoint(&self.native_lives[&id]).map(|_| ());
-            if let Err(why) = bound.and_then(|()| self.switch_native_model_kind(id, m, true)) {
+            if let Err(why) = self.switch_native_model_kind(id, m, true) {
                 self.error("The MCP server was not started", why);
                 continue;
             }
@@ -4475,7 +4490,8 @@ impl AppState {
         if endpoint.chatgpt
             && let Some(session) = live.meter.session()
             && session.chatgpt_sign_in_ended()
-            && !crate::chatgpt_login::cached(&endpoint.name)?.is_some_and(|next| session.same_chatgpt_account(&next))
+            && let Ok(Some(next)) = crate::chatgpt_login::cached(&endpoint.name)
+            && !session.same_chatgpt_account(&next)
         {
             return Err("Choose a model in this tab to use the new ChatGPT sign-in.".into());
         }
@@ -6031,7 +6047,15 @@ impl AppState {
         let mut idle_windows: Vec<(u64, Option<u64>)> = Vec::new();
         for (id, live) in &self.native_lives {
             let endpoint = self.bound_endpoint(live).ok();
-            if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none() {
+            let signed_out = endpoint.is_some_and(|e| {
+                e.chatgpt
+                    && live.meter.session().is_some_and(|s| s.chatgpt_sign_in_ended())
+                    && matches!(crate::chatgpt_login::cached(&e.name), Ok(None))
+            });
+            let sign_in_changed = live.meter.signed_out.swap(signed_out, Ordering::AcqRel) != signed_out;
+            if live.meter.endpoint_changed.swap(endpoint.is_none(), Ordering::AcqRel) != endpoint.is_none()
+                || sign_in_changed
+            {
                 self.opencode_chat_wake()();
             }
             let Some(tab) = self.tabs.get(*id) else { continue };
