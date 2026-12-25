@@ -177,6 +177,39 @@ mod tests {
     use super::*;
     use crate::history::History;
 
+    /// What the session itself paid beside its answers (summaries, reviews) and before the branch
+    /// point stays with the branch, once.
+    #[test]
+    fn a_fork_keeps_the_parents_extra_charges_from_the_copied_part() {
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let prompt = |id| {
+            json!({"type":"user","timestamp":"2026-12-01T10:00:00.000Z","native":{"id":id},
+            "message":{"role":"user","content":[{"type":"text","text":"go"}]}})
+        };
+        let rows = [
+            prompt("first"),
+            json!({"type":COST_TYPE,"nanos":5,"incomplete":false,"timestamp":"2026-12-01T10:00:01.000Z"}),
+            json!({"type":OWN_TYPE,"op":"cost","nanos":7}),
+            prompt("second"),
+            json!({"type":COST_TYPE,"nanos":11,"incomplete":true,"timestamp":"2026-12-01T10:00:02.000Z"}),
+            prompt("next"),
+            json!({"type":COST_TYPE,"nanos":100,"incomplete":false,"timestamp":"2026-12-01T10:00:03.000Z"}),
+        ];
+        let root = dir.join("root.jsonl");
+        std::fs::write(&root, rows.map(|row| format!("{row}\n")).concat()).unwrap();
+        let cost = |path: &Path| {
+            let (file, _) = History::open(path, "test", dir, "claude-sonnet-4-5", Default::default()).unwrap();
+            file.recorded_cost("anthropic")
+        };
+        assert_eq!(cost(&root), (123, Some(false)));
+        let (fork, again) = (dir.join("fork.jsonl"), dir.join("again.jsonl"));
+        History::fork_before(&root, &fork, "fork", "next").unwrap();
+        assert_eq!(cost(&fork), (23, Some(false)));
+        History::fork_before(&fork, &again, "again", "second").unwrap();
+        assert_eq!(cost(&again), (12, Some(true)));
+    }
+
     #[test]
     fn saved_subagent_charges_count_once_through_a_fork_and_undo() {
         fn journal(path: &Path, rows: &[Value]) {

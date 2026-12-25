@@ -945,12 +945,21 @@ impl History {
                     }
                     continue;
                 }
+                // What the session paid beside its answers up to here stays with the copy, as the
+                // answers' own cost does.
+                if kind == Some(COST_TYPE) || (kind == Some(OWN_TYPE) && record["op"] == "cost") {
+                    record["type"] = json!(COST_TYPE);
+                    record["sessionId"] = json!(session);
+                    serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
+                    output.write_all(b"\n")?;
+                    continue;
+                }
                 if !matches!(kind, Some("user" | "assistant" | OWN_TYPE)) {
                     continue;
                 }
                 // The live ledger is not the conversation's: the fork starts none of the source's
                 // work and is told of none, as it goes on in the source.
-                if record["op"] == "work" || record["op"] == "cost" {
+                if record["op"] == "work" {
                     continue;
                 }
                 // A replacement counts only at the byte it was written for. Read as it was here,
