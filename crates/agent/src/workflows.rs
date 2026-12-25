@@ -1123,6 +1123,7 @@ impl Workflows {
         anchor: Option<String>,
         user: bool,
     ) -> Result<Option<Arc<Flow>>, String> {
+        self.subagents.check_workflow_mode()?;
         let flow = self.find(id).ok_or("There is no workflow with that id in this session.")?;
         let fresh = {
             let mut inner = flow.inner.lock().unwrap();
@@ -1182,6 +1183,7 @@ impl Workflows {
         waits: bool,
         anchor: Option<String>,
     ) -> Result<(), String> {
+        self.subagents.check_workflow_mode()?;
         if let Some(why) = self.subagents.not_now() {
             return Err(why);
         }
