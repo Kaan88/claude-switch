@@ -492,7 +492,10 @@ pub(crate) enum SettingsEvent {
 
 pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
     match event {
-        SettingsEvent::Form(outcome) => settings_outcome(st, outcome),
+        SettingsEvent::Form(outcome) => {
+            settings_outcome(st, outcome);
+            st.drop_replaced_session();
+        }
         SettingsEvent::Page(index) => {
             if let Some((name, _)) = pages().get(index)
                 && let Some(Dialog::Settings(mut settings)) = st.dialog.take_if(|d| matches!(d, Dialog::Settings(_)))
@@ -1359,6 +1362,32 @@ mod tests {
         assert!(matches!(shown, Some(Value::Text(t)) if t == r"D:\cargo-build; E:\cargo-target; /data/out"));
         settings_outcome(&mut st, Outcome::Action(OPEN_HOUSEKEEPING));
         assert!(matches!(st.dialog, Some(Dialog::Housekeeping(_))));
+    }
+
+    /// Finding: "Set up endpoint…" keeps New session for when Settings closes, not past another
+    /// window opened from Settings. A question that leads back to Settings keeps it.
+    #[test]
+    fn a_new_session_waiting_behind_settings_is_dropped_when_another_window_replaces_settings() {
+        use crate::dialogs::newsession::{Kind, NewSession};
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.config.native_agent.endpoints.clear();
+        let now = std::time::Instant::now();
+        let set_up = |st: &mut AppState| {
+            st.dialog = Some(Dialog::NewSession(Box::new(NewSession::for_kind(st, Kind::Native))));
+            crate::dialogs::click(st, now, crate::dialogs::OK, 0.0);
+            assert!(matches!(st.dialog, Some(Dialog::Settings(_))));
+        };
+        set_up(&mut st);
+        settings_event(&mut st, SettingsEvent::Form(Outcome::Closed));
+        assert!(matches!(st.dialog, Some(Dialog::NewSession(_))), "the same draft is back");
+
+        set_up(&mut st);
+        settings_event(&mut st, SettingsEvent::Form(Outcome::Action(OPEN_HOUSEKEEPING)));
+        crate::dialogs::click(&mut st, now, crate::dialogs::CANCEL, 0.0);
+        assert!(st.dialog.is_none());
+        st.dialog = Some(settings_page(&mut st, Some(GENERAL)));
+        settings_event(&mut st, SettingsEvent::Form(Outcome::Closed));
+        assert!(st.dialog.is_none(), "an old New session window came back");
     }
 
     #[test]

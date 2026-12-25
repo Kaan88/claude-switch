@@ -1003,8 +1003,23 @@ fn draw_accounts(
 
 // ---- events ----------------------------------------------------------------------------------
 
+impl AppState {
+    /// "Set up endpoint…" keeps New session for when Settings closes. It is dropped once Settings
+    /// gave way to another window. A question or a name asked from Settings can lead back there.
+    pub(crate) fn drop_replaced_session(&mut self) {
+        if !matches!(&self.dialog, Some(Dialog::Settings(_) | Dialog::Confirm { .. } | Dialog::Name { .. })) {
+            self.session_after_settings = None;
+        }
+    }
+}
+
 /// A press on a dialog control.
 pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
+    clicked(st, now, id, x);
+    st.drop_replaced_session();
+}
+
+fn clicked(st: &mut AppState, now: Instant, id: u32, x: f32) {
     let Some(dialog) = st.dialog.take() else { return };
     match dialog {
         Dialog::Confirm { then, title, text, ok } => match (id, then) {
