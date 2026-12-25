@@ -2162,3 +2162,69 @@ fn a_child_message_that_needs_permission_keeps_the_slot() {
     until(&s, &wake, "idle", idle);
     assert!(model.model_requests()[4].json()["messages"].to_string().contains("second reply"));
 }
+
+#[test]
+fn parent_kill_shell_stops_a_promoted_task_by_subagent_id() {
+    let (_release, gate) = mpsc::channel();
+    let say = |text| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("task", "Task", json!({"description":"Review","prompt":"work"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(say("too late"))),
+    ]);
+    let (s, wake) = open(&model, "parent-kill");
+    s.send("review");
+    until(&s, &wake, "child started", |_, s| s.can_move_foreground() && model.model_requests().len() == 2);
+    let id = s.children()[0].id.clone();
+    model.push(fake::anthropic_turn(&[], &[Call("kill", "KillShell", json!({"shell_id":id}))], Tokens::default()));
+    model.push(say("stopped"));
+    // A stop report may arrive during the turn or wake the parent after it.
+    model.push(say("acknowledged"));
+    let queued = s.send("stop that review");
+    assert!(s.move_foreground(&queued));
+    let events = until(&s, &wake, "parent stopped the child", |events, s| idle(events, s) && !s.has_active_children());
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult {id, output, is_error:false}
+        if id == "kill" && output.contains("Stop requested"))));
+    assert_eq!(s.children()[0].state, ChildState::Stopped);
+    assert!(!s.stop_child(&id));
+}
+
+#[test]
+fn task_cannot_resume_a_finished_workflow_agent() {
+    let say = |text| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let plan = json!({"steps":[{"id":"review","agent":{"prompt":"Review this."}}]});
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("flow", "Workflow", json!({"plan":plan}))], Tokens::default()),
+        say("reviewed"),
+        say("done"),
+    ]);
+    let (s, wake) = open_with(&model, "workflow-resume", |config| config.workflows = true);
+    s.send("run the workflow");
+    until(&s, &wake, "workflow done", idle);
+    let agents = s.children();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].kind, "workflow");
+    assert!(!s.has_active_children());
+    assert!(!s.message_child(&agents[0].id, "more"));
+    model.push(fake::anthropic_turn(
+        &[],
+        &[Call(
+            "resume",
+            "Task",
+            json!({
+                "description":"Resume", "prompt":"more", "resume":agents[0].id
+            }),
+        )],
+        Tokens::default(),
+    ));
+    model.push(say("done"));
+    s.send("continue");
+    let events = until(&s, &wake, "resume refused", idle);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult {id, output, is_error:true}
+        if id == "resume" && output.contains("Unknown subagent ID"))));
+    assert_eq!(s.children(), agents);
+    assert_eq!(model.model_requests().len(), 5);
+}
