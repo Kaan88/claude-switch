@@ -40,6 +40,10 @@ impl AppState {
         }
     }
 
+    pub(crate) fn wheel_other_jobs(&mut self, dy: f32) {
+        self.page_other_jobs(dy < 0.);
+    }
+
     pub(crate) fn page_other_jobs(&mut self, next: bool) {
         if let Some(list) = &mut self.tabs.other_jobs {
             if !next {
@@ -171,6 +175,29 @@ mod tests {
     use claude_switch_core::transcript::McpStatus;
     use mdshared_text::bitmap::Bitmap;
     use mdshared_ui::gfx::Gfx;
+
+    #[test]
+    fn other_jobs_turns_one_page_per_accumulated_wheel_notch() {
+        use mdshared_ui::host::WHEEL_LINE;
+        let mut app = AppState::new(crate::source::Source::Demo, None, Default::default());
+        app.tabs.other_jobs = Some(OtherJobs { per_page: 3, total: 17, ..Default::default() });
+        let first = |app: &AppState| app.tabs.other_jobs.as_ref().unwrap().first;
+        for _ in 0..3 {
+            app.wheel_other_jobs(-WHEEL_LINE / 4.);
+            assert_eq!(first(&app), 0);
+        }
+        app.wheel_other_jobs(-WHEEL_LINE / 2.);
+        assert_eq!(first(&app), 3);
+        app.wheel_other_jobs(-WHEEL_LINE * 0.75);
+        assert_eq!(first(&app), 6);
+        app.wheel_other_jobs(WHEEL_LINE / 2.);
+        app.wheel_other_jobs(-WHEEL_LINE / 2.);
+        assert_eq!(first(&app), 6);
+        app.wheel_other_jobs(WHEEL_LINE);
+        assert_eq!(first(&app), 3);
+        app.wheel_other_jobs(-WHEEL_LINE * 2.);
+        assert_eq!(first(&app), 9);
+    }
 
     #[test]
     fn other_jobs_excludes_only_jobs_that_a_chat_can_open() {

@@ -267,7 +267,7 @@ impl AppState {
                     self.usage.popup.scroll = (self.usage.popup.scroll - dy).max(0.0);
                 } else if self.tabs.workers_shown() {
                     if !self.tabs.worker_details {
-                        self.page_other_jobs(dy < 0.);
+                        self.wheel_other_jobs(dy);
                     } else if self.workers.wheel(x, y, dy) {
                         self.moved(cx, x, y);
                     }
