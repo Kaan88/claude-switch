@@ -155,8 +155,8 @@ build. What that needs, to be checked before the move:
 ### What is left (2026-12-25)
 
 - **Permissions:** stages 1–4 are merged, including sandbox network sites. The owner used Open mode and
-  wants to judge the stage 3 prompt fixes in Windows Sandbox. First he must approve a disposable VM copy;
-  then the [VM suite](NATIVE-WINDOWS-SANDBOX.md), outside review and rollout approval.
+  wants to judge the stage 3 prompt fixes in Windows Sandbox. He approved a disposable VM copy (2026-12-25).
+  Next: the [VM suite](NATIVE-WINDOWS-SANDBOX.md), outside review and rollout approval.
 - **Reviewed mode:** stage 5 compares a named model's advice with the user's choice in a local log.
   It does not make permission decisions. That phase is not started.
 - **Interface audit and models:** see [TODO.md](TODO.md) for the remaining details and work order.

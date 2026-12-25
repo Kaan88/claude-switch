@@ -95,7 +95,8 @@ Updated 2026-12-25. Read `DESIGN.md` first.
 - **Permissions** ("too many prompts", owner). Stages 1 to 3 are merged (#187, #188). The owner used Open mode and cannot
   yet judge whether stage 3 fixed repeated prompts for long multi-line commands and unclear "Allow for this session"
   scope. He wants to judge in Sandbox (auto mode). On Windows it stays locked until the
-  [VM suite](NATIVE-WINDOWS-SANDBOX.md) passes and he approves rollout. He has not approved a disposable VM copy yet.
+  [VM suite](NATIVE-WINDOWS-SANDBOX.md) passes and he approves rollout. He approved a disposable VM copy (2026-12-25); it is made, and the
+  test account inside it is still to be set up by him.
 - **Interface audit against Claude tabs**, using the original finding numbers:
   - **29, Context:** cost is estimated or marked unknown. The native tally still sends zero for reasoning, and the
     Context rail does not show the parent and child costs separately (`native_chat.rs:3008`, `view/opencode/panel.rs:1566`).
