@@ -303,6 +303,8 @@ impl AppState {
                     dialogs::text_input(self, &t);
                 } else if self.find_focused() {
                     self.find_text(&t);
+                } else if self.worker_message_focused() && self.nothing_over() {
+                    self.workers.message.field.insert(&t);
                 } else if self.terminal_shown() && self.nothing_over() && !self.picture_overlay() {
                     if self.opencode_chat_active() {
                         self.opencode_chat_text(cx.now(), &t);

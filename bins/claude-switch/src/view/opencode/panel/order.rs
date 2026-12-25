@@ -11,8 +11,8 @@ use crate::opencode_chat::panels::{Child, PanelSnapshot};
 use super::RailRow;
 
 /// What a card is, so it is known again in the next frame.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Key {
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(in crate::view::opencode) enum Key {
     Child(String),
     /// A native chat's workflow, by its id.
     Flow(String),
@@ -64,11 +64,16 @@ impl Order {
         let mut hash = DefaultHasher::new();
         panels.children.len().hash(&mut hash);
         for c in panels.children.iter() {
-            (&c.id, c.state.active(), c.started, c.ended).hash(&mut hash);
+            (&c.id, &c.title, c.state as u8, c.started, c.ended).hash(&mut hash);
+            // What its open box says.
+            (&c.work.last_tool, &c.work.text, c.work.result.is_some(), c.workflow_managed).hash(&mut hash);
         }
         panels.workers.len().hash(&mut hash);
         for w in &panels.workers {
             (&w.job, w.live(), w.started, w.started_ms(), w.ended_ms()).hash(&mut hash);
+            if let Some(j) = w.state.as_deref() {
+                (j.state_word(), &j.model, &j.effort, j.owner, j.child_pid, j.takes_messages).hash(&mut hash);
+            }
         }
         // An open workflow's rows hold what its steps and agents say, so all of it counts.
         if !panels.flows.is_empty() {
@@ -145,6 +150,11 @@ pub(super) struct Placed(Vec<(Key, bool, f32, f32)>);
 impl Placed {
     pub fn new(cards: impl Iterator<Item = (Entry, f32, f32)>) -> Placed {
         Placed(cards.map(|(e, y, h)| (e.key, e.active, y, h)).collect())
+    }
+
+    /// The top and the bottom of a card with what its box holds.
+    pub fn of(&self, key: &Key) -> Option<(f32, f32)> {
+        self.0.iter().find(|(k, ..)| k == key).map(|(_, _, y, h)| (*y, y + h))
     }
 
     /// How far the first card on screen moved from here to `next`, with the list scrolled to

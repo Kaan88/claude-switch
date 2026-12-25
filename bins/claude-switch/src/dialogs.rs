@@ -165,6 +165,12 @@ pub enum Pending {
     ClosePane(u64, crate::panes::PaneId),
     /// End a bridge job's worker process tree (the worker view).
     CancelWorker(claude_switch_core::bridge::CancelTarget),
+    /// This start of a native chat's subagent.
+    StopAgent {
+        tab: u64,
+        id: String,
+        started: i64,
+    },
     /// Change MCP servers through `claude mcp` (Settings › Claude Code › Status).
     Mcp(settings::McpPlan),
     CloseOtherTabs(u64),
@@ -1050,6 +1056,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),
             (OK, Pending::ClosePane(tab, pane)) => st.close_pane_now(tab, pane),
             (OK, Pending::CancelWorker(target)) => st.cancel_worker(target),
+            (OK, Pending::StopAgent { tab, id, started }) => st.stop_agent(tab, &id, started),
             (OK, Pending::Mcp(plan)) => settings::mcp_run(st, plan),
             (OK, Pending::CloseOtherTabs(tab)) => st.close_other_tabs(tab),
             (OK | CANCEL, Pending::RestoreTab) => st.confirm_restore_tab(now, id == OK),

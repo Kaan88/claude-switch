@@ -607,6 +607,8 @@ mod tests {
             state: ChildState::Running,
             started: 0,
             ended: None,
+            call: String::new(),
+            work: Default::default(),
         });
         let bar = state_infobar(&status, true).expect("infobar with active child");
         assert!(

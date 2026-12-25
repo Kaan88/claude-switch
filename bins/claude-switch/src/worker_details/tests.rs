@@ -903,3 +903,82 @@ fn an_id_in_two_worker_folders_is_ambiguous_not_gone() {
     assert_eq!(w.selected_job().unwrap().dir, second.to_path_buf());
     assert_eq!(w.unavailable_message(), None);
 }
+
+/// The demo's jobs with a bridge that takes messages for the running one, which is selected.
+fn message_window(scratch: &Path, dark: bool) -> AppState {
+    const JOB: &str = "job_k3x_4-tile-cache";
+    demo_jobs(scratch, now_ms()).unwrap();
+    let file = scratch.join(format!("{JOB}.json"));
+    let mut state: serde_json::Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    state["instance"] = "demo".into();
+    state["messageRelay"] = true.into();
+    std::fs::write(&file, state.to_string()).unwrap();
+    let mut st = crate::view::chat::readme_shots::window(dark);
+    st.start_demo_workers();
+    st.workers.dirs = vec![scratch.to_path_buf()];
+    st.workers.select(JOB);
+    st.workers.poll(|| {});
+    settle(&mut st.workers);
+    st
+}
+
+#[test]
+fn a_message_keeps_its_draft_until_the_bridge_took_it() {
+    use crate::view::chat::readme_shots::{Size, settled_at};
+    use claude_switch_core::bridge::message::Outcome;
+    let size = || Size { w: 900.0, h: 700.0, scale: 1.0 };
+    let scratch = crate::testing::Scratch::created("cs-workers-message");
+    let mut st = message_window(&scratch, true);
+    settled_at(&mut st, Instant::now(), size());
+    let has = |st: &AppState, t| st.hits.iter().any(|(_, x)| *x == t);
+    assert!(has(&st, Target::WorkerMessage));
+    assert!(!has(&st, Target::WorkerSend), "nothing to send yet");
+    let id = key(st.workers.selected_job().unwrap());
+    st.workers.message.field.insert("use the other file");
+    settled_at(&mut st, Instant::now(), size());
+    assert!(has(&st, Target::WorkerSend));
+    for (outcome, said, kept) in [
+        (Outcome::Refused("The turn is over.".into()), "Not sent. The turn is over.", true),
+        (Outcome::Unconfirmed, "Not confirmed in time.", true),
+        (Outcome::Ended, "Not confirmed: the job has ended.", true),
+        (Outcome::Sent("Accepted.".into()), "Sent. Accepted.", false),
+    ] {
+        st.workers.message.answer_for_test(id.clone(), outcome);
+        assert!(st.workers.message.take());
+        assert!(st.workers.message.said_for_test().unwrap().starts_with(said));
+        assert_eq!(!st.workers.message.field.is_empty(), kept, "{said}");
+    }
+    // Another job has a draft of its own, and one that is not running has no box.
+    st.workers.message.field.insert("for the first");
+    st.workers.select("job_k3x_1-crlf");
+    settled_at(&mut st, Instant::now(), size());
+    assert!(!has(&st, Target::WorkerMessage));
+    st.workers.select(&id.1);
+    settled_at(&mut st, Instant::now(), size());
+    assert_eq!(st.workers.message.field.text(), "for the first");
+}
+
+/// The message box under a running job's page: into `CS_CHAT_SHOTS`.
+#[test]
+#[ignore = "writes pictures of the worker view; run by hand"]
+fn worker_message_shots() {
+    use crate::view::chat::readme_shots::{Size, settled_at};
+    use claude_switch_core::bridge::message::Outcome;
+    let dir = PathBuf::from(std::env::var_os("CS_CHAT_SHOTS").expect("CS_CHAT_SHOTS"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let scratch = crate::testing::Scratch::created("cs-message-shots");
+    for (dark, theme) in [(true, "dark"), (false, "light")] {
+        let mut st = message_window(&scratch, dark);
+        for (name, w) in [("empty", 1280.0), ("refused", 1280.0), ("refused-narrow", 760.0)] {
+            if name == "refused" {
+                let id = key(st.workers.selected_job().unwrap());
+                settled_at(&mut st, Instant::now(), Size { w, h: 760.0, scale: 1.0 });
+                st.workers.message.field.insert("Leave the cache format as it is.");
+                st.workers.message.answer_for_test(id, Outcome::Refused("The worker's turn is over.".into()));
+                st.workers.message.take();
+            }
+            let bmp = settled_at(&mut st, Instant::now(), Size { w, h: 760.0, scale: 1.5 });
+            bmp.write_png(&dir.join(format!("worker-message-{name}-{theme}.png"))).unwrap();
+        }
+    }
+}

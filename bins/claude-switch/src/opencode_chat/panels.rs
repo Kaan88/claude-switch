@@ -245,6 +245,51 @@ pub struct Child {
     pub state: ChildState,
     pub started: i64,
     pub ended: Option<i64>,
+    /// The call in the conversation that started it.
+    pub call: String,
+    /// What it did and used since its latest start in this window; empty for one of before.
+    pub work: ChildWork,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChildWork {
+    pub last_tool: Option<String>,
+    /// The start of what it writes, or wrote last.
+    pub text: Option<std::sync::Arc<str>>,
+    /// Its last message, or why there is none, once it ended.
+    pub result: Option<std::sync::Arc<str>>,
+    pub usage: Option<claude_switch_agent::Usage>,
+    /// What its calls cost by the catalogue's prices, when each has one.
+    pub cost_nanos: Option<u64>,
+}
+
+/// What a box of the Agents page asks of the window around the chat.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkAction {
+    /// A worker job's page with its whole result.
+    Result(String, Option<std::path::PathBuf>),
+    /// A worker job's page with the message box ready to type in.
+    Message(String, Option<std::path::PathBuf>),
+    /// End a worker job whose process the user confirmed.
+    Stop { job: String, dir: std::path::PathBuf, owner: u32, pid: u32 },
+    /// A subagent's page. `full`: with its whole result.
+    Agent { id: String, full: bool },
+}
+
+/// A subagent as its page shows it.
+#[derive(Clone, Debug)]
+pub struct AgentView {
+    pub child: Child,
+    pub facts: Vec<(&'static str, String)>,
+    /// Its call is in the loaded conversation.
+    pub call: bool,
+}
+
+impl AgentView {
+    /// It can be messaged and stopped by itself: a workflow's agent is its workflow's.
+    pub fn controllable(&self) -> bool {
+        self.child.state.active() && !self.child.workflow_managed
+    }
 }
 
 impl Child {

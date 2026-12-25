@@ -9,6 +9,7 @@ mod documents;
 mod draft_pictures;
 mod links;
 pub(crate) mod look;
+pub(crate) mod message_box;
 pub(crate) mod model;
 pub mod opencode;
 pub(crate) mod other_jobs;

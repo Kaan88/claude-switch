@@ -274,6 +274,49 @@ fn remarks(facts: &Facts) -> Vec<String> {
 
 const ROW: f32 = 20.0;
 
+/// The section with its title and nothing under the numbers; returns its height.
+pub(super) fn table<const N: usize>(
+    p: &mut Painter,
+    pal: &Palette,
+    x: f32,
+    y: f32,
+    w: f32,
+    heads: [&str; N],
+    rows: Vec<(&'static str, [String; N])>,
+) -> f32 {
+    p.text(Face::Semibold, 13.0, x, y + 10.0, "Usage", pal.text, w);
+    26.0 + columns(p, pal, x, y + 26.0, w, heads, rows)
+}
+
+fn columns<const N: usize>(
+    p: &mut Painter,
+    pal: &Palette,
+    x: f32,
+    from: f32,
+    w: f32,
+    heads: [&str; N],
+    rows: Vec<(&'static str, [String; N])>,
+) -> f32 {
+    let mut y = from;
+    let label_w = super::LABEL_W.min(w * 0.31);
+    let column = ((w - label_w) / N as f32).min(130.0);
+    let right = |i: usize| x + label_w + column * (i + 1) as f32;
+    for (i, head) in heads.into_iter().enumerate() {
+        p.text_right(Face::Ui, 12.0, right(i), y + 9.0, head, pal.muted);
+    }
+    y += ROW + 1.0;
+    p.fill(Rect::new(x, y - 2.0, label_w + column * N as f32, p.px()), pal.line);
+    for (label, cells) in rows {
+        let face = if label == "Total" { Face::Semibold } else { Face::Ui };
+        p.text(Face::Ui, 12.0, x, y + 10.0, label, pal.muted, label_w - 6.0);
+        for (i, cell) in cells.iter().enumerate() {
+            p.text_right(face, 12.5, right(i), y + 10.0, cell, if i == 0 { pal.text } else { pal.muted });
+        }
+        y += ROW;
+    }
+    y - from
+}
+
 /// Draws the section at `y`; returns its height.
 pub(super) fn draw(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, facts: Option<&Facts>) -> f32 {
     let from = y;
@@ -284,23 +327,7 @@ pub(super) fn draw(p: &mut Painter, pal: &Palette, x: f32, y: f32, w: f32, facts
         p.text(Face::Ui, 12.0, x, y + 9.0, "Counting\u{2026}", pal.muted, w);
         return y + ROW - from;
     };
-    let label_w = super::LABEL_W.min(w * 0.31);
-    let column = ((w - label_w) / 3.0).min(130.0);
-    let right = |i: usize| x + label_w + column * (i + 1) as f32;
-    for (i, head) in ["This job", "Session", "Branch"].into_iter().enumerate() {
-        p.text_right(Face::Ui, 12.0, right(i), y + 9.0, head, pal.muted);
-    }
-    y += ROW + 1.0;
-    p.fill(Rect::new(x, y - 2.0, label_w + column * 3.0, p.px()), pal.line);
-    for (label, cells) in rows(facts) {
-        let face = if label == "Total" { Face::Semibold } else { Face::Ui };
-        p.text(Face::Ui, 12.0, x, y + 10.0, label, pal.muted, label_w - 6.0);
-        for (i, cell) in cells.iter().enumerate() {
-            p.text_right(face, 12.5, right(i), y + 10.0, cell, if i == 0 { pal.text } else { pal.muted });
-        }
-        y += ROW;
-    }
-    y += 6.0;
+    y += columns(p, pal, x, y, w, ["This job", "Session", "Branch"], rows(facts)) + 6.0;
     let gaps = gaps(facts).join(" ");
     if !gaps.is_empty() {
         let text = format!("Not complete. {gaps}");

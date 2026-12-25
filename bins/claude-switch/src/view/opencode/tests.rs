@@ -697,6 +697,7 @@ fn tab_activity_keeps_the_ball_lit_for_subagent_worker_and_mcp_call() {
             reply: None,
             review: None,
             owner_gone: false,
+            takes_messages: false,
             started_ms: 1_000,
             running_ms: Some(1_000),
             finished_ms: None,
@@ -3858,7 +3859,11 @@ fn an_evicted_agent_card_cannot_open_its_replacement() {
         pane.pointer_release(r.cx(), r.cy(), Button::Left, Mods::default(), now);
         assert!(port.take_commands().is_empty());
         draw(&mut pane);
+        assert!(pane.panel.open_child_rect().is_none(), "the press opened no box");
         click(&mut pane, r, now);
+        draw(&mut pane);
+        let open = pane.panel.open_child_rect().unwrap();
+        click(&mut pane, open, now);
         assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_new".into()))]);
     }
 }
@@ -3896,6 +3901,10 @@ fn agents_panel_transfers_navigation_to_child_and_back_to_root() {
         let conv = pane.layout.conv;
         click(&mut pane, conv, now);
         let child = pane.panel.child_rect().unwrap();
+        click(&mut pane, child, now);
+        assert!(port.take_commands().is_empty(), "the box opens in place");
+        draw(&mut pane);
+        let child = pane.panel.open_child_rect().unwrap();
         pane.revert.open("m1".into(), "Turn".into(), false, now);
         assert!(pane.revert.is_open());
         click(&mut pane, child, now);
@@ -3975,6 +3984,9 @@ fn agents_tab_opens_read_only_and_preserves_root_draft() {
     click(&mut pane, editor, now);
     assert!(!pane.ui.focused);
     let r = pane.panel.child_rect().unwrap();
+    click(&mut pane, r, now);
+    draw(&mut pane);
+    let r = pane.panel.open_child_rect().unwrap();
     click(&mut pane, r, now);
     assert_eq!(port.take_commands(), vec![Command::ViewChild(Some("ses_child".into()))]);
     st.panels.viewing = Some("ses_child".into());
@@ -4424,6 +4436,10 @@ fn native_child_stop_is_bound_to_the_painted_run() {
     draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
     let agents = pane.panel.tab_rect(Side::Agents).unwrap();
     click(&mut pane, agents, now);
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    assert!(pane.panel.stop_child_rect().is_none(), "a closed box has no buttons");
+    let head = pane.panel.child_rect().unwrap();
+    click(&mut pane, head, now);
     draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
     let stop = pane.panel.stop_child_rect().expect("a running subagent has a Stop button");
     // It asks first: the second press ends the agent.

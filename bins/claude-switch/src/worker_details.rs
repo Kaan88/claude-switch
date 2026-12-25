@@ -1,7 +1,8 @@
 //! Worker details opened from the current chat's Agents list. Scans, usage and
 //! output reads run off the window thread.
 //! Nothing here writes the bridge's files; Cancel ends the worker's process tree after a confirm,
-//! only while the pid its file names is still the job's.
+//! only while the pid its file names is still the job's, and a message goes through its bridge.
+//! A native chat's subagent has its page here too (`agent_view`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -23,7 +24,9 @@ use crate::dialogs::{Dialog, Pending};
 use crate::list::now_ms;
 use crate::state::{AppState, Target};
 
+pub(crate) mod agent_view;
 mod go_on;
+pub(crate) mod message;
 mod review_view;
 mod usage_view;
 
@@ -186,6 +189,9 @@ pub struct WorkerDetails {
     /// from another bridge folder) the tab says so instead of showing the newest job (review of
     /// 2026-12-01, F49).
     asked: Option<String>,
+    pub(crate) message: message::Message,
+    /// The subagent shown instead of a job.
+    pub(crate) agent: Option<agent_view::AgentPage>,
 }
 
 impl WorkerDetails {
@@ -589,7 +595,7 @@ impl WorkerDetails {
             });
             changed = true;
         }
-        changed
+        changed | self.message.take()
     }
 
     /// The usage shown is the selected job's.
@@ -684,6 +690,9 @@ impl WorkerDetails {
 
     /// The wheel: the output scrolls first, and at its end the details around it.
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
+        if let Some(page) = &mut self.agent {
+            return page.wheel(x, y, dy);
+        }
         if let Some(output) = self.output.as_mut().filter(|o| o.area.contains(x, y))
             && output.wheel(dy)
         {
@@ -858,6 +867,8 @@ impl AppState {
     }
 
     pub(crate) fn open_other_job(&mut self, job: &str, dir: &Path) {
+        self.workers.agent = None;
+        self.workers.message.focused = false;
         self.workers.select_asked(job, Some(dir));
         self.tabs.worker_details = true;
         self.poll_workers();
@@ -877,11 +888,36 @@ impl AppState {
             return;
         }
         self.tab_pointer_lost(Some(tab));
+        self.workers.agent = None;
+        self.workers.message.focused = false;
         self.workers.select_asked(job, dir);
         self.tabs.worker_details = true;
         self.poll_workers();
     }
 
+    /// [`Self::open_worker_details`] with the whole result.
+    pub(crate) fn open_worker_result(&mut self, tab: u64, job: &str, dir: Option<&Path>) {
+        self.open_worker_details(tab, job, dir);
+        self.workers.full_result = true;
+    }
+
+    /// [`Self::open_worker_details`] with the message box ready to type in.
+    pub(crate) fn open_worker_message(&mut self, tab: u64, job: &str, dir: Option<&Path>) {
+        self.open_worker_details(tab, job, dir);
+        self.workers.message.focused = self.tabs.worker_details;
+    }
+
+    /// Whether a job's folder may still be acted in: one the configs name now, or one the chats
+    /// shown approved. For a worker thread, since it reads the configs again.
+    fn worker_folder_check(&self) -> impl Fn(&Path) -> bool + Send + use<> {
+        let configured = self.workers.configured;
+        let sessions = self.worker_sessions();
+        move |dir: &Path| {
+            !configured
+                || crate::bridge_folders::dirs_now().iter().any(|d| bridge::folders::same_dir(d, dir))
+                || sessions.iter().any(|s| s.worker_state_dirs().iter().any(|d| bridge::folders::same_dir(d, dir)))
+        }
+    }
     #[cfg(test)]
     pub fn start_demo_workers(&mut self) {
         self.workers = WorkerDetails::demo();
@@ -930,6 +966,9 @@ impl AppState {
         } else {
             self.goal_jobs.clear();
         }
+        if self.agent_page_tab().is_some() {
+            return polled | self.agent_page_ticks();
+        }
         if self.tabs.workers_shown() {
             let wake = Arc::new(self.wake_fn());
             let mut masks = Redactor::default();
@@ -954,7 +993,17 @@ impl AppState {
     }
 
     pub fn take_workers(&mut self) -> bool {
-        self.goal_jobs.take() | self.workers.take()
+        let ending = self.workers.cancel.is_some();
+        let changed = self.goal_jobs.take() | self.workers.take();
+        // Asked from a box in the chat: its page, which says how it went, is not shown.
+        if ending
+            && self.workers.cancel.is_none()
+            && !self.tabs.worker_details
+            && let Some((_, _, title, text)) = &self.workers.notice
+        {
+            self.toast(format!("{title}. {text}"), Instant::now());
+        }
+        changed
     }
 
     /// The config files the bridge's folders are read from: OpenCode's, each account's
@@ -993,7 +1042,11 @@ impl AppState {
 
     /// A click on a row or on Cancel.
     pub fn workers_activate(&mut self, t: Target) {
+        if self.workers.agent.is_some() && self.tabs.worker_details {
+            return self.agent_activate(t);
+        }
         match t {
+            Target::WorkerSend => self.send_worker_message(),
             Target::WorkerBack => self.tabs.back_from_workers(),
             Target::WorkerResult => self.workers.full_result = !self.workers.full_result,
             Target::WorkerCall => {
@@ -1115,19 +1168,38 @@ impl AppState {
             self.workers.notice = Some((job, Severity::Info, "Not cancelled", "The demo ends nothing.".into()));
             return;
         }
-        let wake = self.wake_fn();
-        let configured = self.workers.configured;
-        let sessions = self.worker_sessions();
-        if let Ok(j) = Job::start(wake, move |_, _| {
-            if configured
-                && !crate::bridge_folders::dirs_now().iter().any(|d| bridge::folders::same_dir(d, &target.dir))
-                && !sessions
-                    .iter()
-                    .any(|s| s.worker_state_dirs().iter().any(|d| bridge::folders::same_dir(d, &target.dir)))
-            {
+        self.end_worker(job, move || Ok(target));
+    }
+
+    /// Stop, confirmed in the job's box: the process with the number it had when the user was asked.
+    pub(crate) fn stop_worker_job(&mut self, id: String, dir: PathBuf, owner_pid: u32, worker_pid: u32, now: Instant) {
+        if self.workers.cancel.is_some() {
+            self.toast("Another job is being ended. Try again in a moment.".into(), now);
+            return;
+        }
+        self.end_worker((dir.clone(), id.clone()), move || {
+            use bridge::process::Lookup;
+            let worker_started_ms = match bridge::process::lookup(worker_pid) {
+                Lookup::Created(ms) => ms,
+                Lookup::Gone => return Err(Refused::Ended(worker_pid)),
+                Lookup::Unknown => return Err(Refused::Unknown(worker_pid)),
+            };
+            Ok(bridge::CancelTarget { dir, id, owner_pid, worker_pid, worker_started_ms })
+        });
+    }
+
+    fn end_worker(
+        &mut self,
+        job: JobKey,
+        target: impl FnOnce() -> Result<bridge::CancelTarget, Refused> + Send + 'static,
+    ) {
+        let approved = self.worker_folder_check();
+        let dir = job.0.clone();
+        if let Ok(j) = Job::start(self.wake_fn(), move |_, _| {
+            if !approved(&dir) {
                 return Err(Refused::Unreadable("the folder is no longer approved".into()));
             }
-            bridge::cancel(&target, bridge::process::owner_alive)
+            bridge::cancel(&target()?, bridge::process::owner_alive)
         }) {
             self.workers.cancel = Some((job, j));
         }
@@ -1144,6 +1216,10 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     let area = Rect::new(area.x, area.y + 42., area.w, (area.h - 42.).max(0.));
     let wide = area.w >= 850.;
     let facts = if wide { (area.w * 0.4).clamp(380., 540.) } else { area.w };
+    if st.workers.agent.is_some() {
+        return agent_view::draw(st, p, &pal, area, wide, facts);
+    }
+    let area = message::draw(st, p, &pal, area);
     let side = Rect::new(area.right() - facts, area.y, facts, area.h);
     if wide {
         let main = Rect::new(area.x, area.y, area.w - facts, area.h);
@@ -1174,6 +1250,48 @@ fn row_who(job: &BridgeJob) -> String {
         .flatten()
         .collect::<Vec<_>>()
         .join(" · ")
+}
+
+/// One fact of a page: its label and its value; returns the height.
+#[allow(clippy::too_many_arguments)]
+fn fact_line(
+    p: &mut Painter,
+    pal: &Palette,
+    x: f32,
+    y: f32,
+    w: f32,
+    label: &str,
+    value: &str,
+    ink: mdshared_ui::gfx::Rgb,
+) -> f32 {
+    p.text(Face::Ui, 12., x, y + 9., label, pal.muted, LABEL_W - 8.);
+    p.text(Face::Ui, 13., x + LABEL_W, y + 9., value, ink, w - LABEL_W);
+    22.
+}
+
+/// A page's buttons from `y`, on as many lines as they need; returns where they end.
+fn buttons(
+    st: &mut AppState,
+    p: &mut Painter,
+    pal: &Palette,
+    x: f32,
+    mut y: f32,
+    w: f32,
+    row: &[(Target, &str)],
+) -> f32 {
+    let mut bx = x;
+    for &(target, label) in row {
+        let width = (p.measure(Face::Semibold, 13., label) + 28.).min(w);
+        if bx + width > x + w {
+            bx = x;
+            y += 36.;
+        }
+        let r = Rect::new(bx, y, width, 30.);
+        draw_dialog_button(p, pal, r, label, false, st.hover == Some(target), st.pressed == Some(target));
+        st.hits.push((r, target));
+        bx += width + 6.;
+    }
+    y + 30.
 }
 
 fn detail_facts(job: &BridgeJob, now: u64) -> [(&'static str, String); 8] {
@@ -1232,9 +1350,7 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect, i
     let now = now_ms();
     for (label, time) in [("Started", Some(job.started_ms)), ("Finished", job.finished_ms)] {
         if let Some(time) = time.filter(|t| *t != 0) {
-            p.text(Face::Ui, 12., x, y + 9., label, pal.muted, LABEL_W - 8.);
-            p.text(Face::Ui, 13., x + LABEL_W, y + 9., &crate::details::local_date_time(time), pal.text, w - LABEL_W);
-            y += 22.;
+            y += fact_line(p, pal, x, y, w, label, &crate::details::local_date_time(time), pal.text);
         }
     }
     let facts = detail_facts(&job, now);
@@ -1242,34 +1358,18 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect, i
         if matches!(value.as_str(), "" | "none" | "none yet" | "unknown") {
             continue;
         }
-        p.text(Face::Ui, 12.0, x, y + 9.0, label, pal.muted, LABEL_W - 8.0);
         let color = if label == "State" { state_color(pal, &job) } else { pal.text };
-        p.text(Face::Ui, 13.0, x + LABEL_W, y + 9.0, &value, color, w - LABEL_W);
-        y += 22.0;
+        y += fact_line(p, pal, x, y, w, label, &value, color);
     }
     y += 12.0;
-    let mut bx = x;
-    for (target, label) in [
-        (Target::WorkerCall, "Show call"),
-        (Target::WorkerResult, if st.workers.full_result { "Less" } else { "Full result" }),
-    ] {
-        if target == Target::WorkerCall && st.tabs.other_jobs.is_some() {
-            continue;
-        }
-        if target == Target::WorkerResult && job.reply.is_none() {
-            continue;
-        }
-        let width = (p.measure(Face::Semibold, 13., label) + 28.).min(w);
-        if bx + width > x + w {
-            bx = x;
-            y += 36.;
-        }
-        let r = Rect::new(bx, y, width, 30.);
-        draw_dialog_button(p, pal, r, label, false, st.hover == Some(target), st.pressed == Some(target));
-        st.hits.push((r, target));
-        bx += width + 6.;
+    let mut row = Vec::new();
+    if st.tabs.other_jobs.is_none() {
+        row.push((Target::WorkerCall, "Show call"));
     }
-    y += 42.;
+    if job.reply.is_some() {
+        row.push((Target::WorkerResult, if st.workers.full_result { "Less" } else { "Full result" }));
+    }
+    y = buttons(st, p, pal, x, y, w, &row) + 12.;
     if let Some(reply) = &job.reply {
         let preview;
         let text = if st.workers.full_result {

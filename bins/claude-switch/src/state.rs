@@ -204,7 +204,6 @@ pub enum Target {
     /// and the texts for going on after it: in its session, in a fresh one, a full review and a
     /// check of the fixes.
     WorkerBack,
-    OtherJobs,
     OtherJob(u64),
     OtherJobsPage(bool),
     WorkerCall,
@@ -215,6 +214,12 @@ pub enum Target {
     WorkerFresh,
     WorkerReview,
     WorkerCheck,
+    /// The message box of the running job shown, and its button.
+    WorkerMessage,
+    WorkerSend,
+    /// From a subagent's page to its conversation, and there to its message box.
+    AgentTranscript,
+    AgentMessage,
     TabClose(u64),
     /// The terminal of the tab shown.
     Terminal,

@@ -2252,6 +2252,14 @@ impl Inner {
                 },
                 started: c.started_ms,
                 ended: c.ended_ms,
+                call: c.call.clone(),
+                work: crate::opencode_chat::panels::ChildWork {
+                    last_tool: c.work.last_tool.clone(),
+                    text: c.work.text.clone(),
+                    result: c.work.result.clone(),
+                    usage: c.work.usage,
+                    cost_nanos: c.work.cost_nanos,
+                },
             })
             .collect();
         if self.viewing.as_ref().is_some_and(|id| !rows.iter().any(|c| &c.id == id)) {

@@ -2436,6 +2436,8 @@ fn opencode_preserves_background_running_slash_catalog_and_ctrl_shift_c() {
         state: ChildState::Running,
         started: 0,
         ended: None,
+        call: String::new(),
+        work: Default::default(),
     }]);
     st_bg.panels.workers = vec![WorkerRun {
         job: "w1".into(),
@@ -2456,6 +2458,7 @@ fn opencode_preserves_background_running_slash_catalog_and_ctrl_shift_c() {
             reply: None,
             review: None,
             owner_gone: false,
+            takes_messages: false,
             started_ms: 0,
             running_ms: Some(0),
             finished_ms: None,
