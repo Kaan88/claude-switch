@@ -100,6 +100,7 @@ impl Rules {
         let runs = |c: &AnalyzedCommand, program: &str| c.words.first().is_some_and(|w| program_name(w) == program);
         if all.iter().any(|c| {
             runs(c, "xargs")
+                || runs(c, "env") // May specify a different working directory.
                 || (runs(c, "find") && c.words.iter().any(|w| matches!(w.as_str(), "-execdir" | "-okdir" | "-follow")))
         }) {
             return false;
@@ -190,7 +191,10 @@ fn joined_lists(script: &str) -> String {
 }
 
 fn needs_check(shell: Shell, command: &AnalyzedCommand) -> bool {
-    command_safety::script::is_dangerous(shell, command) || super::is_deletion(&command.words)
+    command_safety::script::is_dangerous(shell, command)
+        || super::is_deletion(&command.words)
+        || (command.words.first().is_some_and(|w| program_name(w) == "find")
+            && command.words.iter().any(|w| w == "-delete"))
 }
 
 /// Include plain removals and commands only the whole analysis sees (`find -exec rm -rf`).
@@ -464,6 +468,8 @@ mod tests {
             "rm -rf build",
             "rm -rf target; rm ../other",
             "mv replacement target && rm -rf target/*",
+            "env -C .. rm -rf old",
+            "find ../other -delete",
             r"find target -execdir rm -rf old \;",
         ] {
             assert!(asks(&rules, &cwd, Shell::Bash, script), "{script}");
