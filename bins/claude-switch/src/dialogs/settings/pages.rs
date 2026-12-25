@@ -165,6 +165,8 @@ pub struct Settings {
     key_used: bool,
     hover: Option<usize>,
     pressed: Option<usize>,
+    /// The last click opened a page. Its remaining presses belong to the old page.
+    navigated: bool,
     /// The Appearance page's palette swatch under the pointer, and the one pressed.
     swatch_hover: Option<(u32, usize)>,
     swatch_pressed: Option<(u32, usize)>,
@@ -193,6 +195,7 @@ impl Settings {
             key_used: false,
             hover: None,
             pressed: None,
+            navigated: false,
             swatch_hover: None,
             swatch_pressed: None,
             form_held: false,
@@ -207,21 +210,44 @@ impl Settings {
         pages()[self.index].0
     }
 
-    pub(super) fn reveal_search_result(&self, st: &mut AppState, index: usize) {
-        if let Some((page, Some(id))) = self.search.jump
-            && page == index
-            && pages()[page].0 == super::cc_advanced::ADVANCED
+    pub(super) fn reveal_search_result(&mut self, st: &mut AppState, index: usize) {
+        let Some(target) = self.search.jump.as_ref().filter(|target| target.page == index) else { return };
+        if pages()[index].0 == super::cc_advanced::ADVANCED {
+            super::cc_advanced::reveal(st, target.row);
+        }
+        if let Some(search::Detail::Native(panel)) = &target.detail
+            && !native_page::reveal(st, panel.clone())
         {
-            super::cc_advanced::reveal(st, id);
+            // A provider may have disappeared while results were visible.
+            self.search.jump = None;
         }
     }
 
+    pub(super) fn mark_navigation(&mut self) {
+        self.navigated = true;
+        self.form_held = false;
+        self.pressed = None;
+        self.swatch_pressed = None;
+    }
+
+    fn continued_click(&mut self, clicks: u8) -> bool {
+        self.navigated &= clicks > 1;
+        self.navigated
+    }
+
     pub(super) fn show_page(&mut self, st: &AppState, index: usize) {
-        let jump = self.search.jump.take().filter(|(page, _)| *page == index);
+        let leaving_results = self.search.results.is_some();
+        let jump = self.search.jump.take().filter(|target| target.page == index);
         self.search = Default::default();
         self.search.jump = jump;
-        if index != self.index || jump.is_some() || self.form.footer_action_rect().w > 0. {
-            let old = std::mem::replace(&mut self.form, page_form(st, index));
+        if leaving_results || index != self.index || self.search.jump.is_some() || self.form.footer_action_rect().w > 0.
+        {
+            self.mark_navigation();
+            let next = match self.search.jump.as_ref().and_then(|target| target.detail.as_ref()) {
+                Some(search::Detail::Editor(action)) => super::editor_form(st, *action),
+                _ => page_form(st, index),
+            };
+            let old = std::mem::replace(&mut self.form, next);
             // A switch over a switch starts from the page that was being left first.
             if self.leaving.is_none() {
                 self.leaving = Some((self.index, old));
@@ -236,8 +262,8 @@ impl Settings {
         self.layout =
             Layout::new(window, if self.search.results.is_some() { None } else { group(self.category()) }, p.scale);
         let viewport = fit(self.search.results.as_mut().unwrap_or(&mut self.form), p, self.layout.viewport);
-        if let Some((_, row)) = self.search.jump.take() {
-            self.rail_focus = !row.is_some_and(|id| self.form.focus_row(id));
+        if let Some(target) = self.search.jump.take() {
+            self.rail_focus = !self.form.focus_row(target.row);
             self.key_used = true;
         }
         viewport
@@ -566,6 +592,9 @@ impl Settings {
     /// A press without text editing, for tests that only click controls.
     #[cfg(test)]
     pub(crate) fn press(&mut self, x: f32, y: f32, mods: Mods, clicks: u8) -> SettingsEvent {
+        if self.continued_click(clicks) {
+            return SettingsEvent::Form(Outcome::None);
+        }
         self.press_with(x, y, |form| form.press(x, y, mods, clicks))
     }
 
@@ -583,6 +612,9 @@ impl Settings {
         gfx: &mut Gfx,
         scale: f32,
     ) -> SettingsEvent {
+        if self.continued_click(clicks) {
+            return SettingsEvent::Form(Outcome::None);
+        }
         if !self.peeking() && !self.form.popup_open() && self.layout.search_box().contains(x, y) {
             self.rail_focus = false;
             self.search.focused = true;
@@ -634,6 +666,9 @@ impl Settings {
     }
 
     pub(crate) fn release(&mut self, x: f32, y: f32) -> SettingsEvent {
+        if self.navigated {
+            return SettingsEvent::Form(Outcome::None);
+        }
         self.form_held = false;
         if self.end_peek(peek::By::Mouse) {
             return SettingsEvent::Form(Outcome::Redraw);
@@ -721,6 +756,9 @@ impl Settings {
 
     /// The button went up on a held text drag.
     pub(crate) fn text_release(&mut self, x: f32, y: f32, now: Instant, gfx: &mut Gfx) -> SettingsEvent {
+        if self.navigated {
+            return SettingsEvent::Form(Outcome::None);
+        }
         self.form_held = false;
         if self.search.input.is_dragging() {
             self.search.input.release(&mut self.search.field, gfx, self.layout.search_area(), (x, y), now);
