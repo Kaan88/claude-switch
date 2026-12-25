@@ -241,6 +241,7 @@ impl Read {
 
     pub(crate) fn job_running_for(&self, name: &str) -> bool {
         self.job.as_ref().is_some_and(|(active, _)| active == name)
+            || self.revoking.iter().any(|(active, _)| active == name)
     }
 
     #[cfg(test)]
@@ -929,7 +930,9 @@ fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoin
     }
     rows.push(Row::action(id(i, USAGE), "What Switch used of your plan", "Open"));
     rows.push(cold_row(i, e));
-    rows.extend(model_rows(st, i, e));
+    if !crate::chatgpt_login::signed_out(&e.name) {
+        rows.extend(model_rows(st, i, e));
+    }
     rows.push(Row::action(id(i, REMOVE), "This endpoint and its sign-in", "Remove"));
     rows
 }
@@ -1009,7 +1012,7 @@ fn sign_out(st: &mut AppState, name: &str) -> bool {
             true
         }
         Err(e) => {
-            st.error("Sign-out could not start", e.to_string());
+            st.native_settings_error("Sign-out could not start", e.to_string());
             false
         }
     }
@@ -1415,6 +1418,9 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             if st.native_page.signing_in.as_ref() == Some(&name)
                 || st.native_page.revoking.iter().any(|(n, _)| n == &name) =>
         {
+            if part == REMOVE {
+                st.toast("Wait for the account change to finish, then try Remove again.".into(), Instant::now());
+            }
             return false;
         }
         (SIGN_IN, None) => sign_in(st, i, false),
@@ -1429,6 +1435,10 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
         (READ_MODELS, None) => start(st, i, true),
         (TEST, None) => start(st, i, false),
         (REMOVE, None) => {
+            if st.config_damaged {
+                st.endpoint_removal_failed("Repair the settings file first, then try again.".into());
+                return false;
+            }
             let chatgpt = st.config.native_agent.endpoints[i].chatgpt;
             if chatgpt && !sign_out(st, &name) {
                 return false;
@@ -1714,12 +1724,14 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         match job.take() {
             Some(Ok(confirmed)) => {
                 st.native_page.signed_in.remove(&name);
+                st.native_page.model_notes.remove(&name);
+                st.sync_open_native_models();
                 if !confirmed {
                     unconfirmed(st);
                 }
             }
-            Some(Err(why)) => st.error("Sign-out did not finish", why),
-            None => st.error("Sign-out did not finish", "Try signing out again.".into()),
+            Some(Err(why)) => st.native_settings_error("Sign-out did not finish", why),
+            None => st.native_settings_error("Sign-out did not finish", "Try signing out again.".into()),
         }
         refresh(st);
         revoked = true;
@@ -1870,6 +1882,7 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
             }
             st.native_page.signed_in.insert(name.clone(), Ok(stored.email));
             st.bump_native_endpoint_generation(&name);
+            st.sync_open_native_models();
             // Its models next, read with the new sign-in.
             if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
                 start(st, i, true);
@@ -2426,6 +2439,18 @@ mod tests {
         apply(&mut st, BROWSER, Some(Value::Bool(false)));
         assert!(!st.config.native_agent.mcp[0].enabled);
         assert_eq!(st.config.native_agent.mcp.len(), 1, "kept, off");
+    }
+
+    #[test]
+    fn remove_chatgpt_refuses_before_signing_out_when_settings_cannot_be_saved() {
+        let mut st = demo();
+        apply(&mut st, ADD_CHATGPT, None);
+        st.config_damaged = true;
+        st.info = None;
+        apply(&mut st, id(0, REMOVE), None);
+        assert_eq!(st.config.native_agent.endpoints.len(), 1);
+        assert_eq!(st.info.as_ref().unwrap().title(), "The endpoint was not removed");
+        assert_eq!(st.info_over_dialog.title, Some("The endpoint was not removed"));
     }
 
     #[test]

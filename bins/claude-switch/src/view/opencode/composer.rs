@@ -3323,16 +3323,13 @@ fn build_sessions_cascade(
 }
 
 fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
-    if status.models.is_empty() {
+    if status.models.is_empty() && status.native_models_note.is_none() {
         let msg = if matches!(status.link, LinkState::Connecting | LinkState::Starting) {
             "Loading models…"
         } else {
             "No models available"
         };
-        let mut nodes = vec![MarkedNode::new(Item::new(PickerChoice::Empty, msg).enabled(false))];
-        if let Some(note) = &status.native_models_note {
-            nodes.push(MarkedNode::new(Item::new(PickerChoice::Empty, note.clone()).enabled(false).sep()));
-        }
+        let nodes = vec![MarkedNode::new(Item::new(PickerChoice::Empty, msg).enabled(false))];
         return Cascade::new_marked(nodes, anchor).min_width(220.0).keys_cancel_wait(true);
     }
 
@@ -3394,8 +3391,8 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
             }
         }
     }
-    if let Some(note) = &status.native_models_note {
-        nodes.push(MarkedNode::new(Item::new(PickerChoice::Empty, note.clone()).enabled(false).sep()));
+    for note in status.native_models_note.iter().flat_map(|note| note.lines()) {
+        nodes.push(MarkedNode::new(Item::new(PickerChoice::Empty, note).enabled(false).sep()));
     }
 
     let mut cascade = Cascade::new_marked(nodes, anchor).min_width(240.0).keys_cancel_wait(true);

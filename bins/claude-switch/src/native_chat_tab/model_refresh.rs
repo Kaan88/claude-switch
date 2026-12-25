@@ -23,6 +23,12 @@ pub(crate) const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Small note shown in the model picker when a background refresh failed.
 pub(crate) const REFRESH_FAILED_NOTE: &str = "Couldn't refresh models";
 
+const SIGN_IN_NOTE: &str = "Sign in to ChatGPT";
+
+pub(super) fn signed_out(endpoint: &Endpoint) -> bool {
+    endpoint.chatgpt && crate::chatgpt_login::signed_out(&endpoint.name)
+}
+
 /// Structural identity of an endpoint for model-refresh generations. Any change to the address,
 /// format, key variable, provider values, typed models, or env-origin verification status advances
 /// the endpoint's generation automatically.
@@ -160,7 +166,7 @@ impl State {
 
 /// Whether `endpoint` can be queried for its model list automatically.
 pub(crate) fn refreshable(endpoint: &Endpoint) -> bool {
-    if endpoint.base_url.trim().is_empty() {
+    if endpoint.base_url.trim().is_empty() || signed_out(endpoint) {
         return false;
     }
     // Never send an env-var API key automatically to an origin the user just changed until they
@@ -302,6 +308,11 @@ impl AppState {
                 continue;
             }
             let endpoint = &mut self.config.native_agent.endpoints[index];
+            if signed_out(endpoint) {
+                self.native_model_refresh.failed.remove(&endpoint.name);
+                state_changed = true;
+                continue;
+            }
             match finished.result {
                 Some(Ok(read)) if !read.fallback && !read.models.is_empty() => {
                     config_changed |= crate::dialogs::merge_native_models(&mut self.config.native_agent, index, read);
@@ -356,8 +367,10 @@ impl AppState {
     /// Small note for the model picker when any current endpoint's latest refresh failed.
     pub(crate) fn native_model_refresh_note(&self) -> Option<String> {
         let endpoints = &self.config.native_agent.endpoints;
+        let prompt = endpoints.iter().any(signed_out);
         let failed: Vec<&str> = endpoints
             .iter()
+            .filter(|e| !signed_out(e))
             .filter(|e| {
                 self.native_model_refresh
                     .current_generation(e)
@@ -365,14 +378,18 @@ impl AppState {
             })
             .map(|e| e.name.as_str())
             .collect();
-        if failed.is_empty() {
-            return None;
+        let mut notes = Vec::new();
+        if prompt {
+            notes.push(SIGN_IN_NOTE.to_owned());
         }
-        if endpoints.len() == 1 || failed.len() == endpoints.len() {
-            Some(REFRESH_FAILED_NOTE.to_owned())
-        } else {
-            Some(format!("{REFRESH_FAILED_NOTE} ({})", failed.join(", ")))
+        if !failed.is_empty() {
+            notes.push(if failed.len() == endpoints.len() {
+                REFRESH_FAILED_NOTE.to_owned()
+            } else {
+                format!("{REFRESH_FAILED_NOTE} ({})", failed.join(", "))
+            });
         }
+        (!notes.is_empty()).then(|| notes.join("\n"))
     }
 }
 
@@ -789,6 +806,67 @@ mod tests {
     }
 
     #[test]
+    fn signed_out_chatgpt_replaces_saved_models_and_does_not_retry() {
+        let fake = FakeModel::start(Vec::new());
+        let gateway =
+            gateway(&unique_name("other"), &fake.url, vec![NativeModel { id: "local".into(), ..Default::default() }]);
+        let (mut st, roots, _scratch) = real_app("signed-out", vec![gateway.clone()]);
+        let tab = open_tab(&mut st, &roots.home);
+        let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+        let ep = Endpoint {
+            name: keys.endpoint("plan"),
+            chatgpt: true,
+            base_url: claude_switch_agent::chatgpt::API.into(),
+            format: NativeFormat::Responses,
+            models: vec![NativeModel { id: "saved-gpt".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        st.config.native_agent.add_endpoint(ep.clone());
+        st.save_config();
+        let now = Instant::now();
+        st.start_native_model_refresh(ep.clone());
+        wait_refreshes(&mut st, now);
+        st.note_native_models_read(&gateway, now);
+        open_model_picker(&mut st, tab, now);
+        assert_eq!(picker_rows(&st, tab), vec![("local".into(), true), ("Sign in to ChatGPT".into(), false)]);
+        assert_eq!(st.native_model_refresh.in_flight(), 0);
+        assert!(st.config.native_agent.endpoints.contains(&ep));
+
+        crate::chatgpt_login::tests::save_account(&roots, &ep.name);
+        crate::chatgpt_login::signed(&st.source, &ep).unwrap();
+        assert!(st.native_models().iter().any(|(_, _, m)| m.id == "saved-gpt"));
+        assert!(st.native_model_refresh_note().is_none());
+        claude_switch_core::secret::remove_long(&roots, &claude_switch_core::config::chatgpt_secret(&ep.name)).unwrap();
+    }
+
+    #[test]
+    fn signed_out_chatgpt_does_not_reappear_as_the_current_unlisted_model() {
+        use claude_switch_core::{config::chatgpt_secret, secret};
+        let fake = FakeModel::start(Vec::new());
+        let (mut st, roots, _scratch) = real_app("active-plan", Vec::new());
+        let name = secret::testing::Keys::new(&roots).endpoint("plan");
+        let ep = Endpoint {
+            name: name.clone(),
+            chatgpt: true,
+            base_url: fake.url.clone(),
+            format: NativeFormat::Responses,
+            models: vec![NativeModel { id: "current-gpt".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        crate::chatgpt_login::tests::save_account(&roots, &name);
+        crate::chatgpt_login::signed(&st.source, &ep).unwrap();
+        st.config.native_agent.add_endpoint(ep);
+        let tab = open_tab(&mut st, &roots.home);
+        // Another window removed the record. Sign out here too, without a live revocation.
+        secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
+        crate::chatgpt_login::logout(&roots, &name).unwrap();
+        st.sync_open_native_models();
+        open_model_picker(&mut st, tab, Instant::now());
+        assert_eq!(picker_rows(&st, tab), vec![("Sign in to ChatGPT".into(), false)]);
+        assert_eq!(st.native_model_refresh.in_flight(), 0);
+    }
+
+    #[test]
     fn failure_keeps_old_list_without_error_dialog_and_shows_picker_note() {
         let fake = FakeModel::start(Vec::new());
         fake.set_models(500, serde_json::json!({"error": "gateway down"}));
@@ -1089,6 +1167,87 @@ mod tests {
         assert_eq!(saved[0].models[0].id, "fresh");
         assert_eq!(saved[1], added);
         assert_eq!(st.config.native_agent.endpoints, saved);
+    }
+
+    #[test]
+    fn remove_chatgpt_during_an_older_refused_save_reaches_disk() {
+        use claude_switch_core::grouping::Mode;
+        let plan = Endpoint {
+            name: unique_name("plan"),
+            chatgpt: true,
+            base_url: claude_switch_agent::chatgpt::API.into(),
+            format: NativeFormat::Responses,
+            ..Default::default()
+        };
+        let (mut st, roots, _scratch) = real_app("remove-after-refusal", vec![plan]);
+        let mut other = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        other.config.sessions_mode = Mode::Topics;
+        other.save_config();
+        // The save of Projects will be refused. Remove happens after it was sent but
+        // before its reply was collected, then the window closes without any more edits.
+        let _threaded = ThreadedSaveGuard::enter();
+        st.config.sessions_mode = Mode::Projects;
+        st.save_config();
+        st.config.native_agent.endpoints.clear();
+        st.drain_config();
+        assert!(st.info.is_some(), "the conflict must still be reported");
+        let saved = claude_switch_core::config::load(&roots);
+        assert_eq!(saved.sessions_mode, Mode::Topics);
+        assert!(saved.native_agent.endpoints.is_empty());
+        assert!(st.config_is_saved());
+    }
+
+    #[test]
+    fn remove_chatgpt_reports_a_second_conflict_during_a_refused_save() {
+        use claude_switch_core::grouping::Mode;
+        let plan = Endpoint {
+            name: unique_name("plan"),
+            chatgpt: true,
+            base_url: claude_switch_agent::chatgpt::API.into(),
+            format: NativeFormat::Responses,
+            ..Default::default()
+        };
+        let (mut st, roots, _scratch) = real_app("remove-conflict", vec![plan]);
+        let mut other = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        other.config.sessions_mode = Mode::Topics;
+        other.config.native_agent.endpoints[0].cold_minutes = Some(45);
+        other.save_config();
+        let _threaded = ThreadedSaveGuard::enter();
+        st.config.sessions_mode = Mode::Projects;
+        st.save_config();
+        st.config.native_agent.endpoints.clear();
+        st.drain_config();
+        let info = st.info.as_ref().unwrap();
+        assert_eq!(info.title(), "The endpoint was not removed");
+        assert_eq!(st.info_over_dialog.title, Some(info.title()));
+        assert!(info.message().contains("sessionsMode") && info.message().contains("endpoints"));
+        assert_eq!(st.config.native_agent.endpoints[0].cold_minutes, Some(45));
+        assert_eq!(st.config.native_agent.endpoints, claude_switch_core::config::load(&roots).native_agent.endpoints);
+    }
+
+    #[test]
+    fn stale_model_refresh_cannot_restore_a_removed_chatgpt_endpoint() {
+        let server = FakeModel::start(Vec::new());
+        server.set_models(200, serde_json::json!({"data": [{"id": "fresh"}]}));
+        let kept =
+            gateway(&unique_name("kept"), &server.url, vec![NativeModel { id: "old".into(), ..Default::default() }]);
+        let plan = Endpoint {
+            name: unique_name("plan"),
+            chatgpt: true,
+            base_url: claude_switch_agent::chatgpt::API.into(),
+            format: NativeFormat::Responses,
+            ..Default::default()
+        };
+        let (mut st, roots, _scratch) = real_app("remove-refresh", vec![kept.clone(), plan]);
+        let mut other = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        st.start_native_model_refresh(kept);
+        other.config.native_agent.endpoints.pop();
+        other.save_config();
+        wait_refreshes(&mut st, Instant::now());
+        let saved = claude_switch_core::config::load(&roots);
+        assert_eq!(saved.native_agent.endpoints.len(), 1);
+        assert_eq!(saved.native_agent.endpoints[0].models[0].id, "fresh");
+        assert_eq!(st.config.native_agent.endpoints, saved.native_agent.endpoints);
     }
 
     #[test]

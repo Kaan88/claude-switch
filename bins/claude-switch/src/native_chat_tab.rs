@@ -1028,6 +1028,9 @@ impl AppState {
     pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
         let mut out = Vec::new();
         for e in &self.config.native_agent.endpoints {
+            if model_refresh::signed_out(e) {
+                continue;
+            }
             let mut plain = agent_config_at(e, String::new(), "", None);
             let catalogue = plain.catalogue().to_owned();
             let custom = plain.provider.is_none();
