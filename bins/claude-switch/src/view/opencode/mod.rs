@@ -496,6 +496,7 @@ impl OpenCodePane {
         // Construction drains the first status before the tab selects native mode.
         // Preserve restored Task links even when no further event arrives.
         self.model.native_children = Some(self.status.panels.children.clone());
+        self.panel.sync_shells(&mut self.model, &self.status.panels);
     }
 
     pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {

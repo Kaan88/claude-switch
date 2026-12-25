@@ -310,7 +310,7 @@ impl AppState {
     }
 
     pub fn command(&mut self, now: Instant, id: u32, anchor: Option<Rect>) {
-        // On the Workers tab the selected session is hidden: its commands (F2, Ctrl+D, the
+        // On the worker view the selected session is hidden: its commands (F2, Ctrl+D, the
         // palette's) do not act on it unseen.
         if self.tabs.workers_shown() && on_selected_session(id) {
             return;

@@ -1,4 +1,4 @@
-//! "Going on from here" in the Workers tab: a hint before a large session is used again. Its size
+//! "Going on from here" in the worker view: a hint before a large session is used again. Its size
 //! is the last request's input (`bridge::ledger::LARGE`), never the lifetime count: that is about
 //! what the next request reads. Two texts to copy, to go on or to start fresh with a brief. Switch
 //! starts nothing, resets nothing and chooses nothing: a small fix is often cheaper and safer in

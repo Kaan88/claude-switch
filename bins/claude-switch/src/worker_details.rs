@@ -124,6 +124,7 @@ pub struct WorkerDetails {
     pub dirs: Vec<PathBuf>,
     /// The folders follow the configs (`bridge_folders`); otherwise `dirs` stays as given.
     configured: bool,
+    project: Vec<PathBuf>,
     /// A look at the configs for the folders, while the tab is hidden.
     look: Option<Job<(Vec<PathBuf>, bool)>>,
     /// One of the folders existed when last looked at (off the window's thread).
@@ -380,16 +381,35 @@ impl WorkerDetails {
         }
     }
 
-    /// A folder existed when last looked at: the tab belongs in the strip. The look happens off
+    /// A folder existed when last looked at. The look happens off
     /// the window's thread ([`WorkerDetails::look`], the scans): a folder may be slow to answer.
     pub fn available(&self) -> bool {
         self.demo.is_some() || self.present
     }
 
+    fn set_project(&mut self, project: Vec<PathBuf>) {
+        if self.project != project {
+            self.project = project;
+            self.scan = None;
+            self.output = None;
+            self.scanned = false;
+            self.all = Arc::default();
+            self.jobs.clear();
+            self.usage = self
+                .roots
+                .as_ref()
+                .map(|roots| usage_view::Reads::kept_in(bridge::ledger::path(roots)))
+                .unwrap_or_default();
+        }
+    }
+
     fn selected_job(&self) -> Option<&BridgeJob> {
         let id = self.selected.as_deref()?;
         let dir = self.selected_dir.as_deref();
-        self.jobs.iter().find(|j| j.id == id && dir.is_none_or(|d| j.dir == d))
+        let mut matches =
+            self.all.iter().filter(|j| j.id == id && dir.is_none_or(|d| bridge::folders::same_dir(&j.dir, d)));
+        let job = matches.next()?;
+        matches.next().is_none().then_some(job)
     }
 
     /// Looks up the folders the configs set, off the window's thread, unless a look or a read runs
@@ -410,16 +430,15 @@ impl WorkerDetails {
         self.wake = Some(Arc::new(wake.clone()));
         if self.scan.is_none() {
             let (dirs, configured) = (self.dirs.clone(), self.configured);
-            let selected_dir = self.selected_dir.clone();
+            let project = self.project.clone();
             let (scanners, demo) = (self.scanners.clone(), self.demo.is_some());
             let (masks, keys, roots) = (self.masks.clone(), self.keys.clone(), self.roots.clone());
             self.scan = Job::start(wake.clone(), move |_, _| {
                 let mut dirs = if configured { crate::bridge_folders::dirs() } else { dirs };
-                if let Some(dir) = selected_dir
-                    && bridge::folders::local_dir(&dir)
-                    && !dirs.contains(&dir)
-                {
-                    dirs.push(dir);
+                for dir in project {
+                    if !dirs.iter().any(|d| bridge::folders::same_dir(d, &dir)) {
+                        dirs.push(dir);
+                    }
                 }
                 let present = dirs.iter().any(|d| d.is_dir());
                 let mut scanners = scanners.lock().unwrap_or_else(|e| e.into_inner());
@@ -468,6 +487,8 @@ impl WorkerDetails {
                 }
                 Some((dirs, present, Err(e))) => {
                     (self.dirs, self.present) = (dirs, present);
+                    self.jobs.clear();
+                    self.all = Arc::default();
                     self.error = Some(e.to_string());
                 }
                 None => {}
@@ -771,8 +792,8 @@ impl AppState {
         self.poll_workers();
     }
 
-    /// The feed timer's turn for the Workers tab and active Claude goals' verified worker launches.
-    /// The global Workers inventory is only polled while the Workers tab is shown; active goals
+    /// The feed timer's turn for the worker view and active Claude goals' verified worker launches.
+    /// The global Workers inventory is only polled while the worker view is shown; active goals
     /// read their own verified job files directly via `GoalJobWatch`.
     pub fn poll_workers(&mut self) -> bool {
         let mut polled = false;
@@ -801,6 +822,13 @@ impl AppState {
             for session in self.native_lives.keys().filter_map(|&id| self.native_session(id)) {
                 masks.also(&session.redactor());
             }
+            let project = self
+                .tabs
+                .active
+                .and_then(|id| self.native_session(id))
+                .map(|s| s.worker_state_dirs())
+                .unwrap_or_default();
+            self.workers.set_project(project);
             self.workers.masks = masks;
             self.workers.poll(move || wake());
             polled = true;
@@ -949,20 +977,44 @@ impl AppState {
             return;
         }
         let wake = self.wake_fn();
-        if let Ok(j) = Job::start(wake, move |_, _| bridge::cancel(&target, bridge::process::owner_alive)) {
+        let configured = self.workers.configured;
+        let session = self.tabs.active.and_then(|id| self.native_session(id));
+        if let Ok(j) = Job::start(wake, move |_, _| {
+            if configured
+                && !crate::bridge_folders::dirs_now().iter().any(|d| bridge::folders::same_dir(d, &target.dir))
+                && !session
+                    .is_some_and(|s| s.worker_state_dirs().iter().any(|d| bridge::folders::same_dir(d, &target.dir)))
+            {
+                return Err(Refused::Unreadable("the folder is no longer approved".into()));
+            }
+            bridge::cancel(&target, bridge::process::owner_alive)
+        }) {
             self.workers.cancel = Some((job, j));
         }
     }
 }
 
-/// Draws the tab: the jobs on the left, the selected one on the right, as Sessions is laid out.
+/// Keep the chat selected while its worker output and the job facts are open.
 pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     let pal = *st.pal();
     let back = Rect::new(area.x + 12., area.y + 6., 130., 30.);
     let target = Target::WorkerBack;
     draw_dialog_button(p, &pal, back, "‹ Agents", false, st.hover == Some(target), st.pressed == Some(target));
     st.hits.push((back, target));
-    draw_details(st, p, &pal, Rect::new(area.x, area.y + 42., area.w, (area.h - 42.).max(0.)));
+    let area = Rect::new(area.x, area.y + 42., area.w, (area.h - 42.).max(0.));
+    let wide = area.w >= 850.;
+    let facts = if wide { (area.w * 0.4).clamp(380., 540.) } else { area.w };
+    let side = Rect::new(area.right() - facts, area.y, facts, area.h);
+    if wide {
+        let main = Rect::new(area.x, area.y, area.w - facts, area.h);
+        p.fill(main, pal.page);
+        if let Some(job) = st.workers.selected_job().cloned() {
+            p.text(Face::Semibold, 17., main.x + PAD, main.y + 24., job.name(), pal.text, main.w - 2. * PAD);
+            output_section(st, p, &pal, main, &job, main.y + 50., 0.);
+        }
+        p.fill(Rect::new(main.right() - p.px(), main.y, p.px(), main.h), pal.line);
+    }
+    draw_details(st, p, &pal, side, !wide);
 }
 
 fn state_color(pal: &Palette, job: &BridgeJob) -> mdshared_ui::gfx::Rgb {
@@ -1006,11 +1058,13 @@ fn detail_facts(job: &BridgeJob, now: u64) -> [(&'static str, String); 8] {
     ]
 }
 
-fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
+fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect, inline: bool) {
     p.fill(area, pal.page);
     st.workers.details_area = area;
     let Some(job) = st.workers.selected_job().cloned() else {
-        let text = if st.workers.asked_is_gone() {
+        let text = if st.workers.error.is_some() {
+            "Could not read worker jobs."
+        } else if st.workers.asked_is_gone() {
             "This job’s output is no longer kept."
         } else if st.workers.scanned {
             "Job unavailable."
@@ -1082,7 +1136,40 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
         y += review_view::draw(st, p, pal, Rect::new(x, y, w, 0.0), &change) + 18.0;
     }
     p.fill(Rect::new(x, y - 8.0, w, p.px()), pal.line);
-    p.text(Face::Semibold, 13.0, x, y + 10.0, "Output", pal.text, w);
+    let bottom = if inline { output_section(st, p, pal, area, &job, y, offset) } else { y };
+    let content = bottom + 12.0 + offset - area.y;
+    st.workers.details_max = (content - area.h).max(0.0);
+    for (r, _) in &mut st.hits[first_hit..] {
+        let bottom = r.bottom().min(area.bottom());
+        r.y = r.y.max(area.y);
+        r.h = (bottom - r.y).max(0.0);
+    }
+    if let Some((track, thumb)) = mdshared_ui::scroll::scrollbar(area, content, area.h, offset) {
+        mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, false);
+    }
+    p.restore(clip);
+}
+
+fn output_section(
+    st: &mut AppState,
+    p: &mut Painter,
+    pal: &Palette,
+    area: Rect,
+    job: &BridgeJob,
+    mut y: f32,
+    offset: f32,
+) -> f32 {
+    let x = area.x + PAD;
+    let w = (area.w - 2. * PAD).max(40.);
+    p.text(
+        Face::Semibold,
+        13.0,
+        x,
+        y + 10.0,
+        if job.live() { "Live output" } else { "Output and result" },
+        pal.text,
+        w,
+    );
     if st.workers.output.as_ref().is_some_and(|o| o.id == job.id && o.dir == job.dir && !o.entries.is_empty()) {
         let label = "Copy output";
         let bw = (p.measure(Face::Ui, 12.0, label) + 20.0).round();
@@ -1099,17 +1186,7 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     if let Some(output) = st.workers.output.as_mut().filter(|o| o.id == job.id && o.dir == job.dir) {
         draw_output(p, pal, region, area, output);
     }
-    let content = region.bottom() + 12.0 + offset - area.y;
-    st.workers.details_max = (content - area.h).max(0.0);
-    for (r, _) in &mut st.hits[first_hit..] {
-        let bottom = r.bottom().min(area.bottom());
-        r.y = r.y.max(area.y);
-        r.h = (bottom - r.y).max(0.0);
-    }
-    if let Some((track, thumb)) = mdshared_ui::scroll::scrollbar(area, content, area.h, offset) {
-        mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, false);
-    }
-    p.restore(clip);
+    region.bottom()
 }
 
 const ENTRY_TEXT: f32 = 13.0;

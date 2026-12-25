@@ -58,7 +58,7 @@ pub enum HostAction {
     Cut(String),
     /// Open an external `http://` or `https://` link.
     OpenLink(String),
-    /// Show a worker job (by id, in this bridge state folder when known) in the Workers tab.
+    /// Show a worker job (by id, in this bridge state folder when known) in the worker view.
     ShowWorkerJob(String, Option<PathBuf>),
     DiffComment(crate::opencode_chat::panels::DiffComment),
     Fork {
@@ -785,7 +785,7 @@ impl AppState {
     }
 
     pub(crate) fn drain_opencode_chat_updates(&mut self, now: Instant) -> (bool, bool) {
-        let active = self.tabs.active;
+        let active = self.tabs.shown().map(|t| t.id);
         let mut shown_changed = false;
         let mut strip_changed = false;
         let mut save = false;

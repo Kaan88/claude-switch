@@ -498,7 +498,7 @@ fn the_count_of_running_agents_lists_them_and_opens_the_chosen_one() {
         assert!(tab.pane.conv_menu.is_none() && tab.pane.work_choices.is_empty());
         tab.pane.focus(true);
 
-        // The user picks: a worker's job goes to the Workers tab, a subagent opens here.
+        // The user picks: a worker's job goes to the worker view, a subagent opens here.
         let pick = |tab: &mut Tab, wanted: &str| {
             tab.click(button);
             let at = tab.pane.work_choices.iter().position(|work| match work {

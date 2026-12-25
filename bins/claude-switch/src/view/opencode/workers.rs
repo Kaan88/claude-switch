@@ -4,7 +4,7 @@
 //! have no file yet (for three minutes, then no more), and not again once each has ended or lost
 //! its owner. OpenCode's folders are searched first: an id in two folders is taken from there. The
 //! rows show it in the Agents tab, the working line counts the running ones, and a row opens the
-//! job in the Workers tab.
+//! job in the chat.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -28,6 +28,7 @@ type Alive = Arc<dyn Fn(u32, u64) -> bool + Send + Sync>;
 
 pub(super) struct WorkerWatch {
     watch: Arc<Mutex<Watch>>,
+    snapshot: std::collections::HashMap<String, Arc<bridge::Job>>,
     ids: Vec<String>,
     reading: Option<Job<()>>,
     next: Option<Instant>,
@@ -50,6 +51,7 @@ impl WorkerWatch {
     pub(super) fn with(dirs: Dirs, alive: Alive) -> Self {
         Self {
             watch: Arc::default(),
+            snapshot: Default::default(),
             ids: Vec::new(),
             reading: None,
             next: None,
@@ -65,6 +67,7 @@ impl WorkerWatch {
         if self.project != approved {
             self.project = approved.to_vec();
             self.watch = Arc::default();
+            self.snapshot.clear();
             self.missing_looks = 0;
             self.next = (!self.ids.is_empty()).then(Instant::now);
         }
@@ -110,6 +113,8 @@ impl WorkerWatch {
         job.take();
         self.reading = None;
         let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+        self.snapshot =
+            self.ids.iter().filter_map(|id| watch.get(id).map(|job| (id.clone(), Arc::new(job.clone())))).collect();
         // A job asked for while this read ran (not looked for yet) is read at once.
         let unread = self.ids.iter().any(|id| !watch.knows(id));
         let running = self.ids.iter().any(|id| watch.get(id).is_some_and(bridge::Job::live));
@@ -133,12 +138,12 @@ impl WorkerWatch {
 
     /// Puts what was read into `runs`. True when anything shown changed.
     pub(super) fn fill(&self, runs: &mut [WorkerRun]) -> bool {
-        let Ok(watch) = self.watch.try_lock() else { return false };
+        // Keep the last complete state while the next read owns the lock.
         let mut changed = false;
         for run in runs {
-            let state = watch.get(&run.job);
-            if run.state.as_deref() != state {
-                run.state = state.cloned().map(Arc::new);
+            let state = self.snapshot.get(&run.job);
+            if run.state.as_ref() != state {
+                run.state = state.cloned();
                 changed = true;
             }
         }
@@ -211,6 +216,11 @@ mod tests {
         watch.want(&runs, Instant::now());
         assert!(settle(&mut watch, Instant::now()));
         assert!(watch.fill(&mut runs) && runs[0].live());
+        {
+            let _reading = watch.watch.lock().unwrap();
+            runs[0].state = None;
+            assert!(watch.fill(&mut runs) && runs[0].live(), "a new status during a read still blocks restart");
+        }
         watch.set_dirs(&[]);
         assert!(watch.fill(&mut runs) && !runs[0].live());
     }

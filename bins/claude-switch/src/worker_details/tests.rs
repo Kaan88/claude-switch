@@ -16,6 +16,7 @@ fn worker_details_stay_in_the_chat_and_never_add_a_strip_tab() {
     let a = tab(&mut tabs, "a");
     tabs.worker_details = true;
     assert_eq!(tabs.shown_id(), a);
+    assert!(tabs.shown().is_none() && tabs.shown_mut().is_none());
     assert_eq!((tabs.numbered(1), tabs.numbered(2), tabs.numbered(3)), (Some(SESSIONS), Some(a), None));
     tabs.step(true);
     assert_eq!(tabs.shown_id(), SESSIONS);
@@ -308,7 +309,7 @@ fn cancel_asks_first_refuses_a_queued_job_plainly_and_the_demo_ends_nothing() {
 }
 
 #[test]
-fn commands_for_the_hidden_selected_session_do_nothing_on_the_workers_tab() {
+fn commands_for_the_hidden_selected_session_do_nothing_in_worker_details() {
     let mut st = AppState::new(crate::source::Source::Demo, Some(false), Default::default());
     st.apply_scan(crate::demo::scan(&st.config));
     st.select_first();
@@ -325,10 +326,10 @@ fn commands_for_the_hidden_selected_session_do_nothing_on_the_workers_tab() {
     assert!(st.dialog.is_some(), "on the Sessions tab it acts as before");
 }
 
-/// The Workers tab with the demo's made-up jobs, a running one selected: into `CS_CHAT_SHOTS`.
+/// The worker view with the demo's made-up jobs, a running one selected: into `CS_CHAT_SHOTS`.
 #[test]
-#[ignore = "writes pictures of the Workers tab; run by hand"]
-fn workers_tab_shots() {
+#[ignore = "writes pictures of the worker view; run by hand"]
+fn worker_details_shots() {
     use crate::view::chat::readme_shots::{self as shots, Size};
     use std::path::{Path, PathBuf};
     let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -705,7 +706,7 @@ fn a_job_of_a_reused_session_shows_its_own_use_beside_the_sessions_and_the_branc
 
 /// The usage of a job in a reused session: into `CS_CHAT_SHOTS`.
 #[test]
-#[ignore = "writes pictures of the Workers tab; run by hand"]
+#[ignore = "writes pictures of the worker view; run by hand"]
 fn worker_usage_shots() {
     use crate::view::chat::readme_shots::{self as shots, Size};
     let dir = PathBuf::from(std::env::var_os("CS_CHAT_SHOTS").expect("CS_CHAT_SHOTS"));
@@ -790,4 +791,23 @@ fn the_review_and_brief_use_the_open_tabs_masks() {
     let msg = go_on::fresh_text(job, None, change);
     assert!(msg.contains("cache.rs:118") && msg.contains("81c3f7e"));
     assert!(!msg.contains("the same tile") && msg.contains("[key removed]"));
+}
+
+#[test]
+fn a_selected_folder_does_not_grant_access_after_revocation() {
+    let scratch = crate::testing::Scratch::created("worker-approved");
+    demo_jobs(&scratch, now_ms()).unwrap();
+    let mut w = WorkerDetails::default();
+    w.demo = Some(DemoFolder(crate::testing::unique("unused-demo")));
+    w.set_project(vec![scratch.to_path_buf()]);
+    w.select_asked("job_k3x_4-tile-cache", Some(&scratch));
+    w.poll(|| {});
+    settle(&mut w);
+    assert!(w.selected_job().is_some());
+    w.set_project(Vec::new());
+    assert!(w.selected_job().is_none() && w.output.is_none());
+    w.dirs.clear();
+    w.poll(|| {});
+    settle(&mut w);
+    assert!(w.selected_job().is_none() && w.output.is_none());
 }

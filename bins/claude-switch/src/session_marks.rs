@@ -380,7 +380,7 @@ impl AppState {
     }
 
     pub fn see_shown(&mut self) {
-        if !self.window_focused || self.marks_read_only {
+        if self.tabs.workers_shown() || !self.window_focused || self.marks_read_only {
             return;
         }
         let id = if self.terminal_shown() {

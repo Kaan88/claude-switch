@@ -575,7 +575,7 @@ impl AppState {
     pub fn pump_terms(&mut self) -> Woken {
         let mut w = Woken::default();
         let mut sign_ins = Vec::new();
-        let shown = self.tabs.active;
+        let shown = self.tabs.shown().map(|t| t.id);
         let focused = self.window_focused && !self.notifications.hidden;
         let (area, metrics) = (self.term_area, self.metrics);
         for tab in &mut self.tabs.list {

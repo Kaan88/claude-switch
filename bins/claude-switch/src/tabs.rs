@@ -594,10 +594,16 @@ impl Tabs {
 
     /// The terminal tab shown, if one is.
     pub fn shown(&self) -> Option<&Tab> {
+        if self.workers_shown() {
+            return None;
+        }
         self.active.and_then(|id| self.get(id))
     }
 
     pub fn shown_mut(&mut self) -> Option<&mut Tab> {
+        if self.workers_shown() {
+            return None;
+        }
         let id = self.active?;
         self.get_mut(id)
     }
