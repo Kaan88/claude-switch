@@ -84,7 +84,7 @@ impl Tab {
         let (state, activity) = activity(status);
         let model = status
             .and_then(|status| status.model.as_ref())
-            .map(|model| prefix(&model.id, 256).into())
+            .map(|model| prefix(&claude_switch_core::config::shown_model(&model.id), 256).into())
             .unwrap_or_default();
         let notice = status.and_then(|status| status.notice.as_deref()).map(|text| prefix(text, MAX_TEXT).into());
         let cards = status.into_iter().flat_map(|status| &status.asks).take(16).map(card).collect();

@@ -617,6 +617,7 @@ fn endpoint(name: &str, url: &str) -> Endpoint {
         chatgpt: false,
         models: vec![model_info("sonnet"), model_info("opus")],
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     }
 }

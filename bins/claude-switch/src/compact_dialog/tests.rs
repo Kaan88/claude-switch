@@ -566,6 +566,7 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
             default_effort: None,
         }],
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     });
     let mut dialog = Compact::new(&st, source.clone(), None);
@@ -599,6 +600,7 @@ fn a_native_endpoint_writes_the_handover_after_its_own_consent() {
             default_effort: None,
         }],
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     });
     let source = st.selected_session().unwrap().clone();

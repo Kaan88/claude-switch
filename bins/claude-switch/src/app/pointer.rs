@@ -264,7 +264,11 @@ impl AppState {
         let tab = self.tabs.get(id)?;
         let chat = tab.opencode_chat.as_ref()?;
         let native = tab.native.as_ref()?;
-        let who = if native.model.is_empty() { "Native agent" } else { native.model.as_str() };
+        let who = if native.model.is_empty() {
+            "Native agent".into()
+        } else {
+            claude_switch_core::config::shown_model(&native.model)
+        };
         let base = if chat.running() {
             format!("{who} is working · closing this tab ends its turn")
         } else if chat.background_running() {

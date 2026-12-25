@@ -667,6 +667,7 @@ mod tests {
                 name: "A".into(),
                 variants: vec![],
                 hidden_alias: false,
+                note: None,
                 default_variant: None,
                 images: Some(false),
             }],

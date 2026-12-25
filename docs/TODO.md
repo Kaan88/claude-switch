@@ -100,15 +100,9 @@ Updated 2026-12-25. Read `DESIGN.md` first.
 - **Interface audit against Claude tabs**, using the original finding numbers:
   - **Wording:** the old examples now use native wording, refer to a real OpenCode helper, or are comments/internal
     names. No further user-facing instance is confirmed; do a final sweep before release.
-- **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25). Switch sends no
-  service tier today. [Codex's tier field and rates](NATIVE-CHATGPT-SIGNIN.md#fast-mode-for-subagents-not-implemented) are known,
-  but Fast is not verified for the sign-in path Switch uses. To do:
-  - Verify how the signed-in model list identifies Fast access and how the Responses API applies and charges for the tier.
-    Offer it only where the account has it.
-  - The models offered to the Task tool include the fast version, named as such and with what is known of its extra cost. The
-    agent picks it only when the user or an agent file asks for it.
-  - The subagent's card shows that it ran fast, also after a restart and a resume.
-  - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
+- **Try the fast GPT versions with the real ChatGPT sign-in** (owner's account). The real list names them (read once,
+  2026-12-25); the rest is tested with fakes only. Look whether a request with `service_tier` is accepted, whether the
+  answers come faster and what they take from the plan ("Fast and Ultrafast" in `NATIVE-CHATGPT-SIGNIN.md`).
 - **Remote mode: native tabs from the phone.** Resume in full (owner, 2026-12-25). R1 is in main (#201): read-only and
   off by default. First bring draft #213 (28d0d07) up to date: 1,024 commits behind at this check, with conflicts in
   `app/events.rs`, `remote/snapshot.rs`, `state/recovery.rs`, and `crates/agent/src/{session,store}.rs`.
@@ -155,6 +149,11 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
   box stays and the message waits beside it. Redo takes it out unless it was edited, and an undo can go on to an earlier message.
   Tested against the scripted model: restart from the saved row, a model switch, one send only, a failed undo, lost keys and
   pictures, and what the program wrote. Not tried in the running app.
+- Fast versions of the GPT models, for chats and subagents with the ChatGPT sign-in (owner, 2026-12-25). Offered where the sign-in's
+  list names them, sent as the real model with the list's tier, and shown on the subagent's card, also after a restart. Fakes cover
+  the list, the exact request, the picker, Task, saving, restart, fork, handover, a version that is gone and other endpoints.
+  Subagents and workflow agents of a fast chat run at normal speed unless the Task call, an agent file or a workflow step
+  names a version (owner). The real list was read once and names the tiers; no request at a tier was made with a real account.
 - Gateway models in the native picker show their backend. Floating Claude aliases are hidden unless
   already selected. A fake model list covers the three labels, saved aliases and an unrelated
   `opus`; settings tests cover old lists. No live gateway check.

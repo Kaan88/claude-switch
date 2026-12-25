@@ -150,7 +150,7 @@ pub(super) fn same_destination(owner: &Config, writer: &Config) -> bool {
     owner.endpoint_name == writer.endpoint_name
         && owner.base_url == writer.base_url
         && owner.format == writer.format
-        && owner.model == writer.model
+        && owner.base_model() == writer.base_model()
         && owner.api_key == writer.api_key
         && match (&owner.signed, &writer.signed) {
             (None, None) => true,
@@ -279,7 +279,7 @@ Focus for this summary: {focus}"
                         .transpose()
                         .map_err(|_| ProviderError::RequestFailed("Could not prepare the summary request.".into()))?;
                 let client = apart.as_ref().unwrap_or(&capture.client);
-                let model = &capture.current_model(model);
+                let model = &crate::provider::at_standard_speed(capture.current_model(model));
                 let mut messages = clean(&redact, messages)?;
                 let system = redact.text(system);
                 let tools = clean(&redact, tools)?;
@@ -664,6 +664,36 @@ mod tests {
         live.end();
         signed.signed = Some(live);
         assert!(!snapshot.matches(&signed), "a sign-in that ended");
+    }
+
+    /// A writer set to the model of a fast chat is that chat's own model: it reads the cached
+    /// conversation, whichever of the two names the speed.
+    #[test]
+    fn private_evidence_goes_by_the_model_and_not_by_its_speed() {
+        use crate::chatgpt::{Grant, Signed};
+        let grant = Grant {
+            client_id: String::new(),
+            access: String::new(),
+            refresh: String::new(),
+            id_token: None,
+            expires_at: 0,
+            scope: String::new(),
+            email: None,
+        };
+        let signed = Signed::new(grant, String::new(), |_| {});
+        let on = |model: &str| {
+            let mut config = Config::new(crate::Format::Responses, "http://endpoint/v1", crate::Secret::new(""), model);
+            config.signed = Some(signed.clone());
+            config
+        };
+        let (plain, fast) = (on("gpt-6.2-sol"), on("gpt-6.2-sol?service_tier=priority"));
+        let of = |owner: &Config| Snapshot::new(owner, Conversation::empty(), None, Redactor::default());
+        assert!(of(&fast).matches(&plain));
+        assert!(of(&plain).matches(&fast));
+        assert!(!of(&fast).matches(&on("gpt-6-luna")));
+        // With a key the id is a model's name as it stands.
+        let keyed = |config: &Config| Config { signed: None, ..config.clone() };
+        assert!(!of(&keyed(&fast)).matches(&keyed(&plain)));
     }
 
     #[test]
