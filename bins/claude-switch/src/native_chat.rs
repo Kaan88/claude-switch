@@ -38,6 +38,7 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 mod notices;
+mod peers;
 
 use notices::Notice;
 mod flows;
@@ -142,6 +143,7 @@ pub type PendingRule = (NativeRuleKind, Vec<(String, NativeCommandMatch)>, Optio
 
 #[derive(Default)]
 pub struct Meter {
+    pub(crate) peers: Mutex<peers::Peers>,
     pub(crate) limit: Mutex<limit::Limit>,
     pub(crate) goal: Mutex<Option<goal::Goal>>,
     /// Carry a finished turn's deferred title through a model switch.
@@ -259,6 +261,7 @@ impl Meter {
     pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
         use std::sync::atomic::Ordering;
         let Self {
+            peers: _,              // consent ends with this pair of live tabs
             limit,                 // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
             goal, // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
             title_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
@@ -2391,6 +2394,12 @@ impl Inner {
                 self.status.session_check = Some(SessionCheck { request, target });
                 self.status_changed = true;
             }
+            Command::Slash { operation, name, text, .. } | Command::NativeSlash { operation, name, text, .. }
+                if name.eq_ignore_ascii_case("tell") =>
+            {
+                self.ack(operation);
+                self.tell(text);
+            }
             Command::Slash { operation, id, name, text, .. }
             | Command::NativeSlash { operation, id, name, text, .. }
                 if name.eq_ignore_ascii_case(SUBAGENTS) =>
@@ -2398,6 +2407,7 @@ impl Inner {
                 self.ack(operation);
                 let _ = id;
                 match text.trim().parse::<usize>() {
+                    Ok(_) if self.session.is_read_only() => self.notice("This chat is read-only."),
                     Ok(n) if n > 0 => {
                         let set = self.session.set_subagent_limit(n);
                         self.notice(&format!("Up to {set} subagents run at once in this tab."));
@@ -3903,6 +3913,10 @@ impl Inner {
     fn load_commands(&mut self) {
         self.custom = self.session.commands(self.home.as_deref());
         let mut infos = vec![
+            CommandInfo {
+                name: "tell".into(),
+                description: "Message another open native tab. Type /tell to list tabs.".into(),
+            },
             CommandInfo { name: BTW.into(), description: "Ask a side question".into() },
             CommandInfo {
                 name: MCP.into(),
@@ -3923,7 +3937,12 @@ impl Inner {
         infos.extend(
             self.custom
                 .iter()
-                .filter(|c| c.name != SUBAGENTS && c.name != MCP && !c.name.eq_ignore_ascii_case(BTW))
+                .filter(|c| {
+                    !c.name.eq_ignore_ascii_case("tell")
+                        && c.name != SUBAGENTS
+                        && c.name != MCP
+                        && !c.name.eq_ignore_ascii_case(BTW)
+                })
                 .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
         );
         for skill in self.session.skills() {

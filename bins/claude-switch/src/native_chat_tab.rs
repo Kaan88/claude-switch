@@ -1360,12 +1360,20 @@ impl AppState {
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
         self.native_lives.insert(id, live);
+        self.refresh_tab_addresses();
         if recheck_wake && let Some(session) = next_session {
             session.recheck_wake();
         }
         self.autosave_soon(Instant::now());
         self.opencode_chat_wake()();
         Ok(())
+    }
+
+    fn refresh_tab_addresses(&self) {
+        let open: Vec<_> = self.native_lives.iter().map(|(&id, live)| (id, Arc::downgrade(&live.meter))).collect();
+        for (&id, live) in &self.native_lives {
+            live.meter.peers.lock().unwrap().refresh(id, &open);
+        }
     }
 
     pub(crate) fn native_session(&self, id: u64) -> Option<Arc<claude_switch_agent::Session>> {
@@ -1406,6 +1414,7 @@ impl AppState {
         {
             self.close_native_session_handle(session);
         }
+        self.refresh_tab_addresses();
     }
 
     /// Closes every open native tab's session on app exit or update restart, cancelling in-flight
@@ -1846,6 +1855,7 @@ impl AppState {
             }
         }
         self.native_lives.insert(id, live);
+        self.refresh_tab_addresses();
         Ok(id)
     }
 
@@ -3730,6 +3740,7 @@ impl AppState {
                     tab.attention.restore_requests(native_requests);
                 }
                 self.native_lives.insert(tab_id, live);
+                self.refresh_tab_addresses();
                 // The rules, too, are current already (reconcile_native_session_before_publish).
                 if !known {
                     self.owe_open_notice();

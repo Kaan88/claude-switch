@@ -2620,6 +2620,7 @@ impl Composer {
                 let is_native_local = self.native
                     && (name.eq_ignore_ascii_case(crate::native_chat::BTW)
                         || name.eq_ignore_ascii_case(crate::native_chat::MCP)
+                        || name.eq_ignore_ascii_case("tell")
                         || name.eq_ignore_ascii_case(crate::native_chat::SUBAGENTS));
                 if is_native_local {
                     if !matches!(status.link, LinkState::Ready { .. }) {
