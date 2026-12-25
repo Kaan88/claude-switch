@@ -54,9 +54,25 @@ impl Rules {
             return false;
         }
         let relative = stays_in_place(shell, script, &analysis.commands, env);
-        let dangerous = analysis.commands.iter().filter(|c| command_safety::script::is_dangerous(shell, c));
+        // Check every removal in a mixed script, even one without a force option.
         let mut deletes = 0;
-        for command in dangerous {
+        for (index, command) in analysis.commands.iter().enumerate() {
+            if !needs_check(shell, command) {
+                continue;
+            }
+            // An earlier program could have replaced even an absolute path with a link.
+            // Allow only simple checks, changes of directory and other checked removals.
+            if analysis.commands[..index].iter().any(|earlier| {
+                !needs_check(shell, earlier)
+                    && !earlier.words.first().is_some_and(|w| {
+                        matches!(
+                            w.to_ascii_lowercase().as_str(),
+                            "cd" | "chdir" | "set-location" | "sl" | "test-path" | "test" | "[" | "echo"
+                        )
+                    })
+            }) {
+                return false;
+            }
             if !self.deletes_inside(cwd, shell, command, relative, &analysis.commands) {
                 return false;
             }
@@ -79,9 +95,13 @@ impl Rules {
         if command.raw_words.iter().any(|w| w.contains('$') && !w.eq_ignore_ascii_case("-confirm:$false")) {
             return false;
         }
-        // `xargs` adds what it reads to the names, or puts it in for any word of them.
+        // `xargs` supplies names, `find -execdir` changes folders and `-follow` can leave
+        // the tree. Wrappers appear after the command in the analysis.
         let runs = |c: &AnalyzedCommand, program: &str| c.words.first().is_some_and(|w| program_name(w) == program);
-        if all.iter().any(|c| runs(c, "xargs")) {
+        if all.iter().any(|c| {
+            runs(c, "xargs")
+                || (runs(c, "find") && c.words.iter().any(|w| matches!(w.as_str(), "-execdir" | "-okdir" | "-follow")))
+        }) {
             return false;
         }
         let Some(mut targets) = targets(shell, &command.words) else { return false };
@@ -100,11 +120,16 @@ impl Rules {
         let (Some(folder), false) = (command.cwd.as_path(), targets.is_empty()) else { return false };
         let project = path_policy::resolve_path(Path::new(""), cwd);
         let mut roots = vec![project.clone()];
-        roots.extend(self.auto_writable.iter().map(|p| path_policy::resolve_path(Path::new(""), p)));
+        roots.extend(self.auto_writable.iter().filter(|p| crate::sandbox::unchanged_extra(p)).cloned());
         targets.iter().all(|target| {
             let Some(target) = place(folder, target).filter(|_| relative || Path::new(target).is_absolute()) else {
                 return false;
             };
+            // Removing a link removes its own entry. Checking only its destination would
+            // wrongly accept a link outside the project that points into it.
+            if path_policy::link_target(&target).is_some() {
+                return false;
+            }
             let real = path_policy::resolve_path(Path::new(""), &target);
             let inside = roots.iter().filter_map(|r| path_policy::strip_prefix_platform(&real, r));
             let inside: Vec<PathBuf> = inside.filter(|rel| !rel.as_os_str().is_empty()).collect();
@@ -113,29 +138,15 @@ impl Rules {
                 && !path_policy::path_contains(&real, &project)
                 && !path_policy::matches_git_pointer_target(&project, &real)
                 // A repository in it may hold work that is nowhere else. Where that cannot be told, it asks.
-                && crate::sandbox::scan::look(&real).is_ok_and(|f| f.git.is_empty() && f.bare.is_empty())
+                && crate::sandbox::scan::look(&real).is_ok_and(|f| f.git.is_empty() && f.bare.is_empty() && f.protected.is_empty())
         })
     }
 }
 
 /// Commands after which a relative path may mean another place: they change the folder, run a
-/// script that may, or put a link there.
-const MOVES: &[&str] = &[
-    "cd",
-    "chdir",
-    "pushd",
-    "popd",
-    "set-location",
-    "sl",
-    "push-location",
-    "pop-location",
-    "source",
-    ".",
-    "ln",
-    "mklink",
-    "new-item",
-    "ni",
-];
+/// script that may.
+const MOVES: &[&str] =
+    &["cd", "chdir", "pushd", "popd", "set-location", "sl", "push-location", "pop-location", "source", "."];
 
 /// Whether it is certain which folder each command of a script runs in. After a change of folder
 /// that is so only where every one leads to a folder that is there and `&&` alone joins the
@@ -178,10 +189,14 @@ fn joined_lists(script: &str) -> String {
     out
 }
 
-/// Whether a script has a forced delete that only the whole analysis sees (`find -exec rm -rf`).
+fn needs_check(shell: Shell, command: &AnalyzedCommand) -> bool {
+    command_safety::script::is_dangerous(shell, command) || super::is_deletion(&command.words)
+}
+
+/// Include plain removals and commands only the whole analysis sees (`find -exec rm -rf`).
 pub(super) fn hides_a_delete(shell: Shell, script: &str, cwd: &Path, env: &EnvView) -> bool {
     let analysis = command_safety::analyze_with_context(shell, script, cwd, env);
-    analysis.unanalyzable.is_none() && analysis.commands.iter().any(|c| command_safety::script::is_dangerous(shell, c))
+    analysis.commands.iter().any(|c| needs_check(shell, c))
 }
 
 /// The number of commands in a script that joins them with `&&` alone. `None` for any other one.
@@ -262,9 +277,9 @@ fn place(folder: &Path, target: &str) -> Option<PathBuf> {
     let mut pattern = false;
     for part in path.components() {
         match part {
-            Component::Normal(name) if pattern || name.to_string_lossy().contains(['*', '?']) => pattern = true,
-            // Above what a pattern found.
-            Component::ParentDir if pattern => return None,
+            // A wildcard in a parent position may traverse a link which the scan skips.
+            _ if pattern => return None,
+            Component::Normal(name) if name.to_string_lossy().contains(['*', '?']) => pattern = true,
             part => plain.push(part),
         }
     }
@@ -348,7 +363,7 @@ mod tests {
         let _sb = SandboxOverride::availability(Availability::Ready);
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().join("project");
-        let cache = dir.path().join("cache");
+        let cache = path_policy::resolve_path(Path::new(""), &dir.path().join("cache"));
         let clone = cwd.join("clone");
         std::fs::create_dir_all(clone.join(".git")).unwrap();
         std::fs::create_dir_all(cwd.join("vendor/deep/clone/.git")).unwrap();
@@ -452,6 +467,20 @@ mod tests {
             r"find target -execdir rm -rf old \;",
         ] {
             assert!(asks(&rules, &cwd, Shell::Bash, script), "{script}");
+        }
+    }
+
+    #[test]
+    fn plain_removals_outside_the_project_ask_even_with_a_broad_grant() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir(&cwd).unwrap();
+        for rules in
+            [sandbox_mode(), Rules { shell: true, ..sandbox_mode() }, Rules { all_tools: true, ..sandbox_mode() }]
+        {
+            assert!(asks(&rules, &cwd, Shell::Bash, "rm ../other"));
+            assert!(asks(&rules, &cwd, Shell::PowerShell, "Remove-Item ../other"));
         }
     }
 
