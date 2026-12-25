@@ -1511,3 +1511,53 @@ fn worker_keeps_public_ssh_git_links_readable() {
     assert_eq!(redact_worker_text("ssh://git:made-up@example.org/demo"), GONE);
     assert_eq!(redact_worker_text("https://git@example.org/demo"), GONE);
 }
+
+#[test]
+fn worker_block_keeps_markdown_table_rows() {
+    let reply = "| field | rule |\n| --- | --- |\n| password | required |\n| username | optional |";
+    assert_eq!(redact_worker_text(reply), reply);
+}
+
+#[test]
+fn worker_block_keeps_html_after_a_password_field() {
+    let reply = "<form>\n  <input type=\"password\">\n  <button>Sign in</button>\n</form>";
+    assert_eq!(redact_worker_text(reply), reply);
+}
+
+#[test]
+fn worker_block_keeps_sibling_headers_and_the_rest_of_the_example() {
+    let reply =
+        "  headers:\n    Authorization: Basic\n      made-up\n      second-part\n    Accept: text/plain\n  send()";
+    assert_eq!(
+        redact_worker_text(reply),
+        "  headers:\n[key removed]\n[key removed]\n[key removed]\n    Accept: text/plain\n  send()"
+    );
+}
+
+#[test]
+fn worker_block_keeps_text_under_a_quoted_header_name() {
+    for marker in ["`Authorization:`", "'Authorization:'", "\"Authorization:\""] {
+        let reply = format!("Look for {marker} in this example\n  Keep this line.");
+        assert_eq!(redact_worker_text(&reply), reply);
+    }
+}
+
+#[test]
+fn worker_block_masks_stripped_literal_values() {
+    let safe = redact_worker_text("api_key: |-\n  made-up\n  second-part\nvisible");
+    assert!(safe.ends_with("\nvisible") && !safe.contains("made-up") && !safe.contains("second-part"));
+}
+
+#[test]
+fn worker_block_masks_stripped_folded_values() {
+    let safe = redact_worker_text("password: >-\n  made-up\n  second-part\nvisible");
+    assert!(safe.ends_with("\nvisible") && !safe.contains("made-up") && !safe.contains("second-part"));
+}
+
+#[test]
+fn worker_block_accepts_only_the_continuation_marker_after_an_option() {
+    let safe = redact_worker_text("run --password \\\n  made-up\nvisible");
+    assert!(safe.ends_with("\nvisible") && !safe.contains("made-up"));
+    let docs = "run --password help |\n  sort";
+    assert_eq!(redact_worker_text(docs), docs);
+}
