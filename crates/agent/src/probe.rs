@@ -219,14 +219,32 @@ pub(crate) fn card_verdict(
 ) -> Option<(String, crate::Usage)> {
     let client = crate::provider::build(config).ok()?;
     crate::runtime::get().block_on(async {
-        let model = client.model.with_max_tokens(Some(16));
+        // Thinking consumes output tokens too. ChatGPT's sign-in route rejects an
+        // explicit limit, so its only limit here is the same ten-second deadline.
+        const REVIEW_OUTPUT: i32 = 2048;
+        let model = client.model.with_max_tokens(config.signed.is_none().then_some(REVIEW_OUTPUT));
         let messages = [Message::user().with_text(prompt)];
         if !ready() {
             return None;
         }
         let request = client.provider.complete(&model, system, &messages, &[]);
-        let (reply, usage) = tokio::time::timeout(Duration::from_secs(10), request).await.ok()?.ok()?;
-        Some((reply.as_concat_text(), crate::Usage::from_provider(&usage, 1)))
+        match tokio::time::timeout(Duration::from_secs(10), request).await {
+            Ok(Ok((reply, usage))) => Some((reply.as_concat_text(), crate::Usage::from_provider(&usage, 1))),
+            Ok(Err(_)) => None,
+            Err(_) => {
+                // No final usage arrived. For the estimated cost only, count the fixed
+                // prompt at one token per byte and a full review allowance. This is
+                // also an estimate for sign-ins, which have no explicit token limit.
+                let estimate = crate::Usage {
+                    input: system.len().saturating_add(prompt.len()) as u64,
+                    output: REVIEW_OUTPUT as u64,
+                    calls: 1,
+                    ..Default::default()
+                };
+                // An empty reply has no verdict, but follows the normal review cost path.
+                Some((String::new(), estimate))
+            }
+        }
     })
 }
 
