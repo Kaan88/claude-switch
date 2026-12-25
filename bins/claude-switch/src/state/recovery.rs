@@ -123,6 +123,7 @@ impl AppState {
             let (file, damaged) = source.load_config();
             if !damaged {
                 taken.native_agent = file.native_agent;
+                taken.terminal_default = file.terminal_default;
             } else {
                 taken.native_agent.card_reviewer = None;
             }

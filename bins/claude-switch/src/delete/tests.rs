@@ -649,6 +649,22 @@ fn manual_delete_asks_before_permanent_delete_and_reports_what_happened() {
     assert!(r.st.toasts.find(|t| t.contains("permanently")).is_some());
 }
 
+/// The question a delete worker ends with replaces the dialog: a review open by then is parked.
+#[test]
+fn a_delete_workers_question_parks_the_review_open_by_then() {
+    let mut r = real("manual-over-review");
+    let now = Instant::now();
+    let session = r.st.sessions[r.st.by_id[ID]].clone();
+    let target = r.st.capture_confirmed_delete(&session).unwrap();
+    put(&r.transcript, "{\"type\":\"user\",\"uuid\":\"u2\"}\n");
+    r.st.delete_confirmed(now, target, false);
+    let review = crate::compact_dialog::Compact::unopened(&r.st, session, "Edited.".into(), r.root.join("note.md"));
+    r.st.dialog = Some(Dialog::Compact(Box::new(review)));
+    r.st.settle_delete_jobs(now);
+    assert!(matches!(r.st.dialog, Some(Dialog::Confirm { .. })), "asked");
+    assert_eq!(r.st.compact.jobs.list.len(), 1, "the review was dropped with its edits");
+}
+
 #[test]
 fn manual_delete_asks_again_when_transcript_changes_before_worker_runs() {
     let mut r = real("manual-changed");

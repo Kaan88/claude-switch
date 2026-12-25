@@ -49,7 +49,8 @@ after you say yes once, and are tested before use. There is no telemetry.
 
 **🖥️ A proper terminal, too.** Tabs for Claude Code, Codex CLI and plain shells, with Windows
 Terminal mouse behaviour, Shift+Enter for new lines, your own themes, Mica and Acrylic
-transparency, and tabs that reopen after a restart.
+transparency, and session tabs that reopen after a restart. Press Ctrl+Shift+T to pick a shell
+and folder for a plain terminal without changing your default.
 
 <table>
 <tr>

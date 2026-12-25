@@ -472,3 +472,73 @@ fn a_handover_is_said_in_the_tray_when_hidden_or_when_the_taskbar_cannot_flash()
     assert_eq!(tray_notice_wanted(true, true, false, true), Some(true));
     assert_eq!(tray_notice_wanted(false, true, false, false), Some(true));
 }
+
+/// Finding: with nothing focused in it, a review that opened by itself must not take the Enter
+/// that ends a sentence typed elsewhere for Continue, however late after [`SETTLE`] it comes.
+#[test]
+fn enter_without_a_focused_button_never_starts_a_review_that_opened_by_itself() {
+    let mut st = app();
+    ask(&mut st, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    make(&mut st, rx);
+    tx.send(Ok("## Goal\n\nKeep.".into())).unwrap();
+    settle(&mut st);
+    let opened = Instant::now().checked_sub(SETTLE * 2).unwrap();
+    assert!(st.open_finished_handover(opened));
+    crate::dialogs::key(&mut st, Instant::now(), &KeyName::Enter, Mods::default(), None);
+    assert!(st.dialog.is_some(), "Enter started the handover after the guard");
+    assert!(st.toasts.is_empty());
+}
+
+/// Finding: Back and Hand over again, then Cancel (or ✕ on its failure), deleted the review that was
+/// already there with its edits.
+#[test]
+fn stopping_a_second_summary_keeps_the_review_that_was_there() {
+    for fails in [false, true] {
+        let mut st = app();
+        ask(&mut st, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        make(&mut st, rx);
+        tx.send(Ok("## Goal\n\nEarlier.".into())).unwrap();
+        settle(&mut st);
+        st.open_finished_handover(Instant::now().checked_sub(SETTLE * 2).unwrap());
+        let Some(Dialog::Compact(d)) = &mut st.dialog else { panic!("the review") };
+        d.edit_for_test(" Edited.");
+        let now = Instant::now();
+        crate::dialogs::click(&mut st, now, dialog::BACK, 0.0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        make(&mut st, rx);
+        assert_eq!(states(&st), [State::Writing]);
+        let act = if fails {
+            tx.send(Err("The writer stopped.".into())).unwrap();
+            settle(&mut st);
+            Act::Dismiss
+        } else {
+            Act::Cancel
+        };
+        st.handover_act(st.compact.jobs.list[0].id, act, now);
+        assert_eq!(states(&st), [State::Ready], "fails {fails}: the earlier review waits");
+        st.handover_act(st.compact.jobs.list[0].id, Act::Review, now);
+        assert!(review(&st).is_review() && review(&st).preview_text().ends_with("Earlier. Edited."));
+        assert_eq!(review(&st).notice_text(), None);
+        crate::dialogs::click(&mut st, now, crate::dialogs::CANCEL, 0.0);
+        st.handover_act(st.compact.jobs.list[0].id, Act::Dismiss, now);
+        assert!(st.compact.jobs.list.is_empty(), "✕ on the review itself discards it");
+    }
+}
+
+#[test]
+fn review_in_the_strip_shows_the_review_also_when_it_was_left_from_the_setup_step() {
+    let mut st = app();
+    ask(&mut st, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    make(&mut st, rx);
+    tx.send(Ok("## Goal\n\nWritten.".into())).unwrap();
+    settle(&mut st);
+    st.open_finished_handover(Instant::now().checked_sub(SETTLE * 2).unwrap());
+    let now = Instant::now();
+    crate::dialogs::click(&mut st, now, dialog::BACK, 0.0);
+    crate::dialogs::key(&mut st, now, &KeyName::Escape, Mods::default(), None);
+    st.handover_act(st.compact.jobs.list[0].id, Act::Review, now);
+    assert!(review(&st).is_review(), "Review opened the setup step");
+}

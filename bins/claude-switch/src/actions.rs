@@ -333,9 +333,9 @@ impl AppState {
                 self.warn("Desktop not installed", Refusal::NoDesktopApp.to_string());
             }
             NEW_DESKTOP => {
-                let folder = self.start_folder();
-                let account = self.folder_open(&folder, App::Desktop).0.to_owned();
-                self.new_session_now(now, App::Desktop, &account, &folder, false);
+                self.check_folders();
+                let picker = crate::dialogs::newsession::NewSession::desktop(self);
+                self.dialog = Some(Dialog::NewSession(Box::new(picker)));
             }
             crate::delete::DELETE_ROW | crate::delete::COPY_DELETE => self.delete_action(id),
             ARCHIVE_OLD | ARCHIVE_ROW | ARCHIVE_FOLDER | UNARCHIVE_ROW | UNARCHIVE_SELECTED | UNARCHIVE_ALL
@@ -381,7 +381,7 @@ impl AppState {
                 }
             }
             PASTE => self.paste(),
-            NEW_SHELL => self.new_shell(now),
+            NEW_SHELL => self.new_shell(),
             NEW_NATIVE => self.ask_new_native_tab(),
             NEW_CODEX => self.ask_new_codex_tab(),
             FIND_TERMINAL => self.open_find(),
@@ -1901,12 +1901,7 @@ impl AppState {
                     {
                         claude_switch_core::compact::mark_opened(roots, saved);
                     }
-                    if let Some(Dialog::Compact(dialog)) = &self.dialog
-                        && dialog.saved.as_deref() == pending.saved.as_deref()
-                        && let Some(Dialog::Compact(mut dialog)) = self.dialog.take()
-                    {
-                        dialog.settle_desktop_opened(self);
-                    }
+                    self.settle_desktop_review(Ok(()));
                     let msg = if pending.delete_original {
                         format!("{done} {}", crate::compact_dialog::DESKTOP_KEEPS)
                     } else {
@@ -1921,19 +1916,15 @@ impl AppState {
                 }
             }
             Some(Err(error)) => {
-                if handover.is_some()
-                    && let Some(Dialog::Compact(dialog)) = &mut self.dialog
-                {
-                    dialog.set_desktop_error(error.clone());
+                if handover.is_some() {
+                    self.settle_desktop_review(Err(error.as_str()));
                 }
                 self.error("Desktop handoff", error);
             }
             None => {
                 let error = "The handoff worker stopped.".to_owned();
-                if handover.is_some()
-                    && let Some(Dialog::Compact(dialog)) = &mut self.dialog
-                {
-                    dialog.set_desktop_error(error.clone());
+                if handover.is_some() {
+                    self.settle_desktop_review(Err(error.as_str()));
                 }
                 self.error("Desktop handoff", error);
             }
@@ -1941,48 +1932,47 @@ impl AppState {
         true
     }
 
-    /// A plain shell in a tab, in the selected session's folder or the home folder.
-    pub fn new_shell(&mut self, now: Instant) {
-        let cwd = self.start_folder();
-        let l = claude_switch_core::launch::shell(&cwd);
-        if self.source.is_demo() {
-            self.toast(format!("{} (demo: nothing started)", l.label), now);
-            return;
-        }
-        if let Err(e) = self.open_tab(&l, None, None) {
-            self.error("Could not start it", format!("{}: {e}", l.program.display()));
-        }
-    }
-
-    /// An existing folder for a shell, or the home folder.
-    fn start_folder(&self) -> PathBuf {
-        self.selected_session()
-            .map(|s| s.cwd.clone())
-            .filter(|c| !c.as_os_str().is_empty() && (self.source.is_demo() || c.is_dir()))
-            .unwrap_or_else(|| self.source.home())
-    }
-
     /// Starts a new session in `cwd` as `account` in `app`. `json`: the New session dialog's "Open
     /// in JSON mode" (CLI only): a one-off JSON opening as [`Self::open_json_now`]'s, whatever
     /// Settings › Chat says, and not remembered; the folder default keeps only account and app.
+    #[cfg(test)]
     pub fn new_session_now(&mut self, now: Instant, app: App, account: &str, cwd: &Path, json: bool) {
+        self.new_session_with_options(now, app, account, cwd, json, None);
+    }
+
+    /// As [`Self::new_session_now`]. `worktree`: the folder in a checkout just made from `cwd` where
+    /// Claude Code runs. It is started there like in any other folder, never with its own `--worktree`: the
+    /// tab's folder is then the session's, which Chat, handovers and reopening go by. The default
+    /// is remembered for `cwd`, the folder that was chosen.
+    pub(crate) fn new_session_with_options(
+        &mut self,
+        now: Instant,
+        app: App,
+        account: &str,
+        cwd: &Path,
+        json: bool,
+        worktree: Option<&Path>,
+    ) {
         let (retry_account, retry_folder) = (account.to_owned(), cwd.to_owned());
-        let key = Some(crate::launch_profiles::LaunchKey::NewSession(retry_account.clone(), retry_folder.clone()));
+        let retry_worktree = worktree.map(Path::to_owned);
+        let launch_folder = worktree.unwrap_or(cwd);
+        let key = Some(crate::launch_profiles::LaunchKey::NewSession(retry_account.clone(), launch_folder.to_owned()));
         if app == App::Cli
             && self.defer_for_launch(Some(account), key, move |st, now| {
-                st.new_session_now(now, app, &retry_account, &retry_folder, json)
+                st.new_session_with_options(now, app, &retry_account, &retry_folder, json, retry_worktree.as_deref())
             })
         {
             return;
         }
         let approval = (app == App::Cli).then(|| self.resume_approval("", account, None));
-        let l = match self.source.new_session(&self.config, account, app, cwd) {
+        let l = match self.source.new_session(&self.config, account, app, launch_folder) {
             Ok(l) => l,
             Err(r) => return self.refused("Not started", r),
         };
         let slug = account;
         let account = account.to_owned();
         let cwd = cwd.to_owned();
+        let in_worktree = worktree.is_some();
         let start = move |st: &mut Self, now| {
             let mut l = l;
             let account = account.as_str();
@@ -1994,7 +1984,11 @@ impl AppState {
                     Err(error) => return st.error("Not started", error),
                 }
             }
-            let folder = cwd.file_name().map_or_else(|| cwd.display().to_string(), |n| n.to_string_lossy().into());
+            let mut folder =
+                cwd.file_name().map_or_else(|| cwd.display().to_string(), |n| n.to_string_lossy().into_owned());
+            if in_worktree {
+                folder = format!("a new worktree of {folder}");
+            }
             let where_ = crate::folder_defaults::app_label(app);
             let name = st.account_name(account);
             let desktop = app == App::Desktop;

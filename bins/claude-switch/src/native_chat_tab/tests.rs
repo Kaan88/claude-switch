@@ -230,12 +230,16 @@ fn folder(name: &str) -> PathBuf {
 }
 
 #[test]
-fn without_an_endpoint_the_menu_entry_opens_the_settings_page() {
+fn without_an_endpoint_the_menu_entry_opens_new_session_which_leads_to_the_settings_page() {
+    use crate::dialogs::{Dialog, newsession::Kind};
     let mut st = AppState::new(Source::Demo, None, Default::default());
     st.ask_new_native_tab();
-    assert!(matches!(&st.dialog, Some(crate::dialogs::Dialog::Settings(_))));
+    let Some(Dialog::NewSession(picker)) = &st.dialog else { panic!("New session") };
+    assert_eq!((picker.kind(), picker.start_label()), (Kind::Native, "Set up endpoint…"));
+    crate::dialogs::click(&mut st, Instant::now(), crate::dialogs::OK, 0.0);
+    assert!(matches!(&st.dialog, Some(Dialog::Settings(_))));
     assert_eq!(st.settings_category, Some(crate::dialogs::NATIVE_AGENT));
-    assert!(st.info.is_some());
+    assert!(st.tabs.list.is_empty());
 }
 
 #[test]

@@ -13,6 +13,7 @@
 //!   "showArchived": false,
 //!   "showWorkers": false,
 //!   "terminalScheme": "auto",
+//!   "terminalDefault": "",
 //!   "terminalFontSize": 13,
 //!   "windowTheme": "system",
 //!   "showUsage": true,
@@ -372,6 +373,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         suggest_topics: flag("suggestTopics", false),
         settings_share: crate::settings_sync::Share::read(&file["settingsShare"]),
         terminal_scheme,
+        terminal_default: str_field(&file, "terminalDefault").unwrap_or_default().to_owned(),
         terminal_font_size,
         window_theme,
         appearance: AppearancePrefs::read(&file["appearance"]),
@@ -661,6 +663,7 @@ fn config_value(config: &Config) -> Value {
         "suggestTopics": config.suggest_topics,
         "settingsShare": config.settings_share.json(),
         "terminalScheme": config.terminal_scheme,
+        "terminalDefault": config.terminal_default,
         "terminalFontSize": config.terminal_font_size,
         "windowTheme": config.window_theme,
         "appearance": config.appearance.json(),
@@ -924,6 +927,7 @@ mod tests {
         c.show_sittings = true;
         c.suggest_topics = true;
         c.terminal_scheme = "campbell".into();
+        c.terminal_default = "wsl:Debian".into();
         c.terminal_font_size = 21;
         c.window_theme = "light".into();
         save(&roots, &c).unwrap();

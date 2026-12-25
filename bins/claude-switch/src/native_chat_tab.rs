@@ -2,6 +2,7 @@
 //! experimental), opening one in a folder on an endpoint of Settings › Native agent, and the
 //! row it is saved as. The chat is the OpenCode chat pane over [`crate::native_chat::NativePort`].
 
+pub(crate) mod choices;
 pub(crate) mod composer;
 pub(crate) mod fork;
 mod keys;
@@ -496,26 +497,49 @@ pub(crate) fn available_endpoints(endpoints: &[Endpoint]) -> impl Iterator<Item 
     endpoints.iter().filter(|e| !model_refresh::signed_out(e))
 }
 
-/// Prefer the old chat's model where it is still available, otherwise offer every usable model.
-pub(crate) fn endpoint_choices(endpoints: &[Endpoint], preferred_model: Option<&str>) -> Vec<(String, String)> {
-    let mut matching: Vec<(String, String)> = Vec::new();
-    if let Some(m) = preferred_model {
-        for e in available_endpoints(endpoints) {
-            if e.offers(m) {
-                matching.push((e.name.clone(), m.to_owned()));
-            }
-        }
-    }
-    if !matching.is_empty() {
-        return matching;
-    }
-    available_endpoints(endpoints).flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
-}
-
 /// The endpoint and model a new tab uses: the first endpoint that has a model read.
 fn default_model(st: &AppState) -> Option<(String, String)> {
-    available_endpoints(&st.config.native_agent.endpoints)
-        .find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone())))
+    choices::NativeChoices::new(&st.config.native_agent.endpoints).target()
+}
+
+/// Every model of every endpoint, as the model pickers list them: the endpoint is the provider,
+/// effort levels are the variants.
+pub(crate) fn endpoint_models(endpoints: &[Endpoint]) -> Vec<crate::native_chat::ModelLookupEntry> {
+    let mut out = Vec::new();
+    for e in available_endpoints(endpoints) {
+        let mut plain = agent_config_at(e, String::new(), "", None);
+        let catalogue = plain.catalogue().to_owned();
+        let custom = plain.provider.is_none();
+        for m in &e.models {
+            plain.model.clone_from(&m.id);
+            let default_variant = plain.default_effort().map(|effort| effort.wire().to_owned());
+            out.push((
+                catalogue.clone(),
+                custom,
+                crate::opencode_chat::types::ModelInfo {
+                    provider: e.name.clone(),
+                    id: m.id.clone(),
+                    name: match m.gateway_provider {
+                        Some(provider) => format!("{} · {}", m.id, provider.label()),
+                        None => m.id.clone(),
+                    },
+                    variants: m.efforts.clone(),
+                    default_variant,
+                    hidden_alias: m.gateway_provider == Some(claude_switch_core::config::GatewayProvider::Claude)
+                        && matches!(m.id.as_str(), "default" | "opus" | "sonnet" | "haiku" | "fable"),
+                    images: m.image_input,
+                    note: None,
+                },
+            ));
+            // Each faster version the list names is a choice of its own, right after its model.
+            let model = out.last().unwrap().clone();
+            out.extend(e.versions_of(&m.id).into_iter().map(|version| {
+                let (id, name, note) = (version.id, version.name, version.note);
+                (model.0.clone(), model.1, crate::opencode_chat::types::ModelInfo { id, name, note, ..model.2.clone() })
+            }));
+        }
+    }
+    out
 }
 
 impl AppState {
@@ -1208,48 +1232,9 @@ impl AppState {
         }
     }
 
-    /// Every model of every endpoint, as the model picker lists them: the endpoint is the
-    /// provider, effort levels are the variants.
+    /// [`endpoint_models`] of the settings.
     pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
-        let mut out = Vec::new();
-        for e in available_endpoints(&self.config.native_agent.endpoints) {
-            let mut plain = agent_config_at(e, String::new(), "", None);
-            let catalogue = plain.catalogue().to_owned();
-            let custom = plain.provider.is_none();
-            for m in &e.models {
-                plain.model.clone_from(&m.id);
-                let default_variant = plain.default_effort().map(|effort| effort.wire().to_owned());
-                out.push((
-                    catalogue.clone(),
-                    custom,
-                    crate::opencode_chat::types::ModelInfo {
-                        provider: e.name.clone(),
-                        id: m.id.clone(),
-                        name: match m.gateway_provider {
-                            Some(provider) => format!("{} · {}", m.id, provider.label()),
-                            None => m.id.clone(),
-                        },
-                        variants: m.efforts.clone(),
-                        default_variant,
-                        hidden_alias: m.gateway_provider == Some(claude_switch_core::config::GatewayProvider::Claude)
-                            && matches!(m.id.as_str(), "default" | "opus" | "sonnet" | "haiku" | "fable"),
-                        images: m.image_input,
-                        note: None,
-                    },
-                ));
-                // Each faster version the list names is a choice of its own, right after its model.
-                let model = out.last().unwrap().clone();
-                out.extend(e.versions_of(&m.id).into_iter().map(|version| {
-                    let (id, name, note) = (version.id, version.name, version.note);
-                    (
-                        model.0.clone(),
-                        model.1,
-                        crate::opencode_chat::types::ModelInfo { id, name, note, ..model.2.clone() },
-                    )
-                }));
-            }
-        }
-        out
+        endpoint_models(&self.config.native_agent.endpoints)
     }
 
     /// Moves the native tabs whose picker chose another model or effort to it, once their turn
@@ -1940,17 +1925,8 @@ impl AppState {
         self.sync_native_rules(RulesFrom::Tab(id));
     }
 
-    /// "New native agent tab…": the folder picker, or Settings › Native agent when no endpoint
-    /// has a model yet.
+    /// "New native agent tab…": New session with Native selected.
     pub(crate) fn ask_new_native_tab(&mut self) {
-        if default_model(self).is_none() {
-            self.dialog = Some(crate::dialogs::settings_page(self, Some(crate::dialogs::NATIVE_AGENT)));
-            self.note(
-                "Set up the native agent first",
-                "Add your gateway's endpoint and read its models, then open the tab again.".into(),
-            );
-            return;
-        }
         self.check_folders();
         self.dialog = Some(crate::dialogs::new_native_dialog(self));
     }
@@ -2424,7 +2400,7 @@ pub(crate) struct PendingNativeEndpoint {
     pub(crate) folder: PathBuf,
     pub(crate) file: Option<PathBuf>,
     pub(crate) session: String,
-    pub(crate) candidates: Vec<(String, String)>,
+    pub(crate) candidates: Vec<crate::opencode_chat::types::ModelInfo>,
     pub(crate) allow_unwritten: bool,
     pub(crate) require_writer: bool,
     /// When `Some`, choosing an endpoint completes a closed-session move into this folder.
@@ -2508,7 +2484,7 @@ pub(crate) enum NativeOpenIssue {
         file: Option<PathBuf>,
         folder: PathBuf,
         keep_folder_grants: bool,
-        candidates: Vec<(String, String)>,
+        candidates: Vec<crate::opencode_chat::types::ModelInfo>,
     },
 }
 
@@ -2533,7 +2509,7 @@ enum NativeOpenWorkerResult {
         file: Option<PathBuf>,
         folder: PathBuf,
         keep_folder_grants: bool,
-        candidates: Vec<(String, String)>,
+        candidates: Vec<crate::opencode_chat::types::ModelInfo>,
     },
     Refused(String),
 }
@@ -2852,7 +2828,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     }
 
     let ask = |reason: String, preferred: Option<&str>| -> NativeOpenIssue {
-        let candidates = endpoint_choices(endpoints, preferred);
+        let candidates = choices::for_chat(endpoints, preferred);
         if candidates.is_empty() {
             NativeOpenIssue::Refused("No endpoint of Settings › Native tabs › Models has a model read.".into())
         } else {
@@ -3040,11 +3016,10 @@ impl AppState {
             None => format!("{folder_name} · {} — {}", front.session, front.reason),
         };
         let mut items = vec![mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_HEADER, header).enabled(false)];
-        for (i, (ep, m)) in front.candidates.iter().enumerate() {
-            items.push(mdshared_ui::menu::Item::new(
-                NATIVE_ENDPOINT_BASE + i as u32,
-                format!("{ep} · {}", shown_model(m)),
-            ));
+        for (i, model) in front.candidates.iter().enumerate() {
+            let speed = model.note.as_deref().map_or_else(String::new, |note| format!(" · {note}"));
+            let label = format!("{} · {}{speed}", model.provider, model.shown_name());
+            items.push(mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_BASE + i as u32, label));
         }
         let anchor = mdshared_ui::gfx::Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0);
         self.menu = Some((
@@ -3125,8 +3100,10 @@ impl AppState {
     /// (`start_native_open_job` with `verify_recorded_endpoint: false`) (Item 4).
     pub(crate) fn choose_native_endpoint(&mut self, item_id: u32) {
         let Some(pending) = self.pending_native_endpoints.pop_front() else { return };
-        let Some((endpoint, model)) =
-            item_id.checked_sub(NATIVE_ENDPOINT_BASE).and_then(|i| pending.candidates.get(i as usize)).cloned()
+        let Some((endpoint, model)) = item_id
+            .checked_sub(NATIVE_ENDPOINT_BASE)
+            .and_then(|i| pending.candidates.get(i as usize))
+            .map(|m| (m.provider.clone(), m.id.clone()))
         else {
             self.keep_failed_native_open(
                 pending.restore_entry,
@@ -6647,6 +6624,51 @@ pub(crate) fn signed_out_first() -> Vec<Endpoint> {
     ]
 }
 
+/// A gateway whose list names the backends, a floating alias first, and a ChatGPT sign-in whose
+/// list has a faster version.
+#[cfg(test)]
+pub(crate) fn listed_endpoints() -> Vec<Endpoint> {
+    use claude_switch_core::config::{GatewayProvider, NativeModel, SpeedTier};
+    let model = |id: &str, gateway_provider| NativeModel { id: id.into(), gateway_provider, ..Default::default() };
+    let tier = SpeedTier::new("priority", Some("2x speed, increased usage")).unwrap();
+    vec![
+        Endpoint {
+            name: "Gateway".into(),
+            base_url: "http://localhost:9".into(),
+            models: vec![
+                model("opus", Some(GatewayProvider::Claude)),
+                model("claude-opus-4-8", Some(GatewayProvider::Claude)),
+                model("gpt-6-luna", Some(GatewayProvider::Codex)),
+            ],
+            ..Default::default()
+        },
+        Endpoint {
+            name: "ChatGPT plan".into(),
+            base_url: "http://localhost:9".into(),
+            format: NativeFormat::Responses,
+            chatgpt: true,
+            models: vec![model("gpt-6.2-sol", None)],
+            speed_tiers: Some([("gpt-6.2-sol".to_owned(), vec![tier])].into()),
+            ..Default::default()
+        },
+    ]
+}
+
+#[cfg(test)]
+pub(crate) const LISTED_FAST: &str = "gpt-6.2-sol?service_tier=priority";
+
+/// Finding: what a new session starts with was the floating alias a gateway lists first.
+#[test]
+fn a_floating_alias_is_the_new_tab_default_only_when_there_is_nothing_else() {
+    let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = listed_endpoints();
+    assert_eq!(default_model(&st), Some(("Gateway".into(), "claude-opus-4-8".into())));
+    st.config.native_agent.endpoints[0].models.truncate(1);
+    assert_eq!(default_model(&st), Some(("ChatGPT plan".into(), "gpt-6.2-sol".into())));
+    st.config.native_agent.endpoints.truncate(1);
+    assert_eq!(default_model(&st), Some(("Gateway".into(), "opus".into())));
+}
+
 #[test]
 fn signed_out_plan_cannot_be_the_new_tab_default() {
     let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
@@ -6660,7 +6682,8 @@ fn signed_out_plan_cannot_be_the_new_tab_default() {
 fn signed_out_plan_is_not_offered_for_an_old_chat() {
     let endpoints = signed_out_first();
     for preferred in [Some("plan-model"), None] {
-        assert_eq!(endpoint_choices(&endpoints, preferred), [("gateway".into(), "local".into())]);
+        let offered = choices::for_chat(&endpoints, preferred);
+        assert_eq!(offered.iter().map(|m| (&*m.provider, &*m.id)).collect::<Vec<_>>(), [("gateway", "local")]);
     }
 }
 
