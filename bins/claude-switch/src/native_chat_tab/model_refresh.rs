@@ -1477,6 +1477,31 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_off_reaches_tabs_while_native_settings_are_being_edited() {
+        let fake = FakeModel::start(Vec::new());
+        let ep = gateway(&unique_name("review-off"), &fake.url, vec![NativeModel { id:"sonnet".into(), ..Default::default() }]);
+        let (mut here, roots, _scratch) = real_app("review-off", vec![ep.clone()]);
+        here.config.native_agent.card_reviewer = Some((ep.name.clone(),ep.identity_fingerprint(),"sonnet".into()));
+        here.save_config();
+        here.drain_config();
+        let tab = open_tab(&mut here, &roots.home);
+        let rules = here.native_live_rules(tab).unwrap();
+        assert!(rules.read().unwrap().card_reviewer.is_some());
+        crate::dialogs::open_native_settings(&mut here);
+        here.config.native_agent.endpoints[0].base_url = "https://typing.invalid".into();
+        let mut other = AppState::new(Source::Real(roots), None, Default::default());
+        other.config.native_agent.card_reviewer = None;
+        other.save_config();
+        other.drain_config();
+        here.follow_native_settings();
+        here.drain_config();
+        assert!(rules.read().unwrap().card_reviewer.is_none());
+        assert!(here.native_settings_open());
+        assert_eq!(here.config.native_agent.endpoints[0].base_url, "https://typing.invalid");
+        assert!(!here.config_is_saved());
+    }
+
+    #[test]
     fn a_window_typed_in_another_switch_window_reaches_an_open_tab() {
         let fake = FakeModel::start(Vec::new());
         let ep = gateway(
