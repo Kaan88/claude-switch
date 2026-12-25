@@ -30,6 +30,7 @@ fn native_status() -> Status {
         id: "claude-sonnet-5-5".into(),
         name: "claude-sonnet-5-5".into(),
         variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        hidden_alias: false,
         default_variant: None,
         images: Some(true),
     }];
@@ -287,6 +288,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["low".into(), "medium".into(), "high".into()],
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -856,6 +858,7 @@ fn the_mode_button_says_when_a_rule_allows_everything() {
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -935,6 +938,7 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
         id: "claude-opus-5-5".into(),
         name: "claude-opus-5-5".into(),
         variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+        hidden_alias: false,
         default_variant: None,
         images: Some(true),
     });
@@ -1360,6 +1364,7 @@ fn native_goal_commands_in_composer_context_menu_and_command_palette() {
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["low".into(), "medium".into(), "high".into()],
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -1424,6 +1429,7 @@ fn native_pasted_text_cards_survive_sending_and_reopen() {
                 window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             }],
             ..Default::default()
@@ -1822,6 +1828,7 @@ fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_e
             id: "shared-sonnet".into(),
             name: "shared-sonnet".into(),
             variants: vec!["low".into(), "high".into()],
+            hidden_alias: false,
             default_variant: None,
             images: Some(true),
         },
@@ -1830,6 +1837,7 @@ fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_e
             id: "shared-sonnet".into(),
             name: "shared-sonnet".into(),
             variants: vec!["high".into()],
+            hidden_alias: false,
             default_variant: None,
             images: Some(true),
         },
@@ -2327,6 +2335,7 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: vec!["medium".into()],
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -2648,6 +2657,85 @@ fn next_prompt_suggestion_never_executes_as_command_counts_cost_and_cancels_on_s
         }
     }
     assert!(saw_suggestion.is_none(), "Stop must cancel in-flight suggestion: {saw_suggestion:?}");
+}
+
+#[test]
+fn gateway_picker_labels_and_aliases() {
+    use claude_switch_agent::fake::FakeModel;
+    use claude_switch_core::config::{Endpoint, NativeFormat};
+    use serde_json::json;
+
+    let fake = FakeModel::start(vec![]);
+    let route = |id, provider| json!({"id": id, "owned_by": "model-gateway", "gateway_provider": provider});
+    fake.set_models(
+        200,
+        json!({"data": [
+            route("default", "Claude"), route("opus", "Claude"), route("sonnet", "Claude"),
+            route("haiku", "Claude"), route("fable", "Claude"), route("named-claude", "Claude"),
+            route("named-gpt", "Codex"), route("named-gemini", "Antigravity")
+        ]}),
+    );
+    let mut st = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
+    let gateway = Endpoint {
+        name: "gw".into(),
+        format: NativeFormat::Anthropic,
+        base_url: fake.url.clone(),
+        ..Default::default()
+    };
+    let other = Endpoint {
+        name: "other".into(),
+        base_url: "https://other.example".into(),
+        models: vec![claude_switch_core::config::NativeModel { id: "opus".into(), ..Default::default() }],
+        ..Default::default()
+    };
+    let config = crate::native_chat_tab::agent_config(&gateway, String::new(), "");
+    let read = claude_switch_agent::probe::models_named_checked(&config, &[]).unwrap();
+    st.config.native_agent.endpoints = vec![gateway, other];
+    crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read);
+
+    for (endpoint, id) in [("gw", "named-claude"), ("gw", "opus"), ("other", "opus")] {
+        let mut status = native_status();
+        status.model = Some(ModelRef { provider: endpoint.into(), id: id.into(), variant: None });
+        crate::native_chat::apply_models_to_status(&mut status, &st.native_models(), None);
+        assert!(!status.native_model_unlisted);
+        let (mut pane, port) = make_native_pane(status);
+        draw_at(&mut pane, 1100, 640, true);
+        let button = pane.composer.hit_rect(ToolbarHit::Model).unwrap();
+        pane.pointer_press(button.cx(), button.cy(), Button::Left, 1, Mods::default(), Instant::now());
+        let rows = pane.composer.picker_menu_items(0);
+        let saved_alias = endpoint == "gw" && id == "opus";
+        assert_eq!(rows.contains(&("opus · Claude", true)), saved_alias);
+        for row in [
+            "default · Claude",
+            "sonnet · Claude",
+            "haiku · Claude",
+            "fable · Claude",
+            "default",
+            "sonnet",
+            "haiku",
+            "fable",
+        ] {
+            assert!(!rows.iter().any(|(label, _)| *label == row), "{rows:?}");
+        }
+        assert!(rows.contains(&("named-claude · Claude", id == "named-claude")));
+        assert!(rows.contains(&("named-gpt · Codex", false)));
+        assert!(rows.contains(&("named-gemini · Antigravity", false)));
+        assert_eq!(rows.iter().filter(|(label, _)| *label == "opus").count(), 1, "{rows:?}");
+
+        if endpoint == "other" {
+            let now = Instant::now();
+            pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
+            pane.text("/model", now);
+            draw_at(&mut pane, 1100, 640, true);
+            let first = pane.composer.slash_arg_rect(0, 0).expect("first model shortcut");
+            click(&mut pane, first);
+            let commands = port.take_commands();
+            assert!(
+                commands.iter().any(|c| matches!(c, Command::Model(m) if m.id == "named-claude")),
+                "the first model shortcut must skip the floating gateway aliases: {commands:?}"
+            );
+        }
+    }
 }
 
 /// The window reads old model lists again when the model menu opens: the bar's button, the overflow

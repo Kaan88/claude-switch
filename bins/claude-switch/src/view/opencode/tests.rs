@@ -120,6 +120,7 @@ fn ready_status() -> Status {
                 id: "claude-sonnet-4".into(),
                 name: "Claude Sonnet 4".into(),
                 variants: vec!["low".into(), "high".into()],
+                hidden_alias: false,
                 default_variant: None,
             },
             ModelInfo {
@@ -128,6 +129,7 @@ fn ready_status() -> Status {
                 id: "gpt-5".into(),
                 name: "GPT-5".into(),
                 variants: Vec::new(),
+                hidden_alias: false,
                 default_variant: None,
             },
         ],
@@ -148,6 +150,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "claude-sonnet-4".into(),
             name: "Claude Sonnet 4".into(),
             variants: vec!["low".into(), "high".into(), "max".into()],
+            hidden_alias: false,
             default_variant: None,
         },
         ModelInfo {
@@ -156,6 +159,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "claude-opus-4".into(),
             name: "Claude Opus 4".into(),
             variants: vec!["medium".into(), "high".into()],
+            hidden_alias: false,
             default_variant: None,
         },
         ModelInfo {
@@ -164,6 +168,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "claude-haiku-4".into(),
             name: "Claude Haiku 4".into(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
         },
         ModelInfo {
@@ -172,6 +177,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gpt-5".into(),
             name: "GPT-5".into(),
             variants: vec!["medium".into(), "high".into()],
+            hidden_alias: false,
             default_variant: None,
         },
         ModelInfo {
@@ -180,6 +186,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gpt-5-mini".into(),
             name: "GPT-5 Mini".into(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
         },
         ModelInfo {
@@ -188,6 +195,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "o3".into(),
             name: "o3".into(),
             variants: vec!["low".into(), "high".into()],
+            hidden_alias: false,
             default_variant: None,
         },
         ModelInfo {
@@ -196,6 +204,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gemini-2.5-pro".into(),
             name: "Gemini 2.5 Pro".into(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
         },
         ModelInfo {
@@ -204,6 +213,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "gemini-2.5-flash".into(),
             name: "Gemini 2.5 Flash".into(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
         },
         ModelInfo {
@@ -212,6 +222,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "deepseek-r1".into(),
             name: "DeepSeek R1".into(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
         },
         ModelInfo {
@@ -220,6 +231,7 @@ fn many_models() -> Vec<ModelInfo> {
             id: "deepseek-v3".into(),
             name: "DeepSeek V3".into(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
         },
     ];
@@ -1036,6 +1048,7 @@ fn the_wheel_scrolls_the_open_model_list_the_right_way_round() {
             id: format!("model-{i}"),
             name: format!("Model {i}"),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
         })
         .collect();
@@ -1109,6 +1122,7 @@ fn the_wheel_scrolls_the_field_menus_the_right_way_round() {
             id: format!("model-{i}"),
             name: format!("Model {i}"),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
         })
         .collect();
@@ -1141,6 +1155,7 @@ fn effort_menu_and_chip_show_resolved_default_and_keep_explicit_choice() {
             id: "sonnet[1m]".into(),
             name: "sonnet[1m]".into(),
             variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            hidden_alias: false,
             default_variant: Some("medium".into()),
             images: Some(true),
         },
@@ -1149,6 +1164,7 @@ fn effort_menu_and_chip_show_resolved_default_and_keep_explicit_choice() {
             id: "gpt-5".into(),
             name: "gpt-5".into(),
             variants: vec!["low".into(), "medium".into(), "high".into()],
+            hidden_alias: false,
             default_variant: None,
             images: Some(true),
         },
@@ -1896,6 +1912,7 @@ fn touched_model_picker_stays_frozen_across_hover_highlight_submenu_search_and_s
                 id: (*id).into(),
                 name: (*id).into(),
                 variants: if with_variants { vec!["low".into(), "high".into()] } else { Vec::new() },
+                hidden_alias: false,
                 default_variant: None,
                 images: None,
             })
@@ -2020,6 +2037,7 @@ fn picture_metadata_update_never_rebuilds_open_model_picker() {
             id: "alpha".into(),
             name: "alpha".into(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
             images: None,
         },
@@ -2028,6 +2046,7 @@ fn picture_metadata_update_never_rebuilds_open_model_picker() {
             id: "beta".into(),
             name: "beta".into(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
             images: None,
         },

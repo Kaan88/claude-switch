@@ -2475,6 +2475,7 @@ mod tests {
                     live_window: true,
                     efforts: Vec::new(),
                     image_input: None,
+                    gateway_provider: None,
                     default_effort: None,
                 }],
                 fallback: false,
@@ -2686,6 +2687,7 @@ mod tests {
                 window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             }],
             cold_minutes: None,
@@ -3258,6 +3260,7 @@ mod tests {
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }];
         assert!(owns(GOAL_REVIEWER));
@@ -3640,6 +3643,7 @@ mod tests {
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
@@ -3714,6 +3718,7 @@ mod tests {
                 },
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             }],
             "typed wins"

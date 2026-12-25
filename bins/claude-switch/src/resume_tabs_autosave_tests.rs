@@ -176,6 +176,7 @@ fn restoring_private_and_owner_native_rows_keeps_both_drafts_and_each_held_messa
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
     }];

@@ -104,7 +104,15 @@ pub(super) fn window(preset: &Preset, model: &str) -> Option<u64> {
 /// What Settings keeps of a model named `id`.
 pub(crate) fn listed(preset: &Preset, id: String) -> Listed {
     let window = window(preset, &id);
-    Listed { window, live_window: false, efforts: efforts(preset, &id), image_input: None, default_effort: None, id }
+    Listed {
+        window,
+        live_window: false,
+        efforts: efforts(preset, &id),
+        image_input: None,
+        default_effort: None,
+        gateway_provider: None,
+        id,
+    }
 }
 
 /// The provider's models, newest first where dates are known: its own list (text models that can
@@ -175,9 +183,9 @@ pub(crate) async fn list(
     for id in names {
         if !id.is_empty() && !out.iter().any(|l| l.id == id) {
             let mut item = listed(preset, id);
-            item.image_input = models
-                .and_then(|entries| entries.iter().find(|m| m["id"] == item.id))
-                .and_then(crate::probe::image_input);
+            let entry = models.and_then(|entries| entries.iter().find(|m| m["id"] == item.id));
+            item.image_input = entry.and_then(crate::probe::image_input);
+            item.gateway_provider = entry.and_then(crate::probe::gateway_provider);
             out.push(item);
         }
     }

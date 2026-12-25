@@ -74,6 +74,7 @@ impl Preparing {
                 id: self.model.id.clone(),
                 name: self.model.id.clone(),
                 variants: Vec::new(),
+                hidden_alias: false,
                 default_variant: None,
                 images: None,
             });

@@ -212,6 +212,7 @@ fn endpoint(url: &str) -> Endpoint {
             window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
         cold_minutes: None,
@@ -820,6 +821,7 @@ fn a_repaired_tool_result_allows_switching_compacting_and_handover_even_after_re
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         });
         st.switch_native_model(id, ModelRef { provider, id: "haiku".into(), variant: None }).unwrap();
@@ -1591,6 +1593,7 @@ fn held_open_with(fake: FakeModel, fail_first: bool, handover: bool, restore: Op
         window: Default::default(),
         efforts: Vec::new(),
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     });
     st.config.native_agent.endpoints = vec![endpoint.clone()];
@@ -1940,6 +1943,7 @@ fn restored_held_messages_survive_model_pick_while_reopened_tab_connects() {
         window: Default::default(),
         efforts: Vec::new(),
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     });
     st.config.native_agent.endpoints = vec![ep.clone()];
@@ -2042,6 +2046,7 @@ fn a_model_picked_while_a_handover_tab_opens_takes_its_first_message_with_its_ow
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
         cold_minutes: None,
@@ -2234,6 +2239,7 @@ fn endpoint_picture_reports_override_the_catalogue_only_for_that_endpoint() {
                 window: None,
                 live_window: false,
                 efforts: vec![],
+                gateway_provider: None,
                 default_effort: None,
                 image_input: report,
             },
@@ -2242,6 +2248,7 @@ fn endpoint_picture_reports_override_the_catalogue_only_for_that_endpoint() {
                 window: None,
                 live_window: false,
                 efforts: vec![],
+                gateway_provider: None,
                 default_effort: None,
                 image_input: None,
             },
@@ -2336,6 +2343,7 @@ fn the_picker_moves_the_tab_to_another_model_and_effort_once_idle() {
         window: Default::default(),
         efforts: vec!["high".into(), "max".into()],
         image_input: None,
+        gateway_provider: None,
         default_effort: Some("high".into()),
     });
     let session = st.tabs.get(id).unwrap().native.clone().unwrap().session;
@@ -2427,6 +2435,7 @@ fn a_side_question_survives_a_native_tab_model_switch() {
         window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     });
     let pane = st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
@@ -2986,6 +2995,7 @@ fn goal_tab_with_two_models(name: &str) -> (AppState, u64, FakeModel) {
         window: Default::default(),
         efforts: vec![],
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     });
     (st, id, model)
@@ -3353,6 +3363,7 @@ fn native_goal_switch_precedes_the_next_round() {
         window: Default::default(),
         efforts: vec![],
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     });
     st.set_goal(Instant::now(), id, "work");
@@ -5109,6 +5120,7 @@ fn model_switch_succeeds_while_background_call_runs_and_new_model_receives_compl
         window: Default::default(),
         efforts: Vec::new(),
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     });
     let (mut st, id, _) = tab_with_endpoint("switch-with-bg", ep);
@@ -5176,6 +5188,7 @@ fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         },
         NativeModel {
@@ -5183,6 +5196,7 @@ fn undo_history_scroll_find_panel_and_cost_survive_model_change_and_reopen() {
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         },
     ];
@@ -5573,6 +5587,7 @@ fn model_switch_during_inflight_goal_review_keeps_valid_review_without_duplicate
         window: Default::default(),
         efforts: Vec::new(),
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     });
     let (mut st, id, _) = tab_with_endpoint("goal-switch-review", ep);
@@ -5710,6 +5725,7 @@ fn model_switch_via_composer_succeeds_while_background_mcp_call_runs_and_new_mod
         window: Default::default(),
         efforts: Vec::new(),
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     });
     let (mut st, id, _) = tab_with_endpoint("switch-mcp-call", ep);
@@ -6048,6 +6064,7 @@ fn b4_reopen_via_worker_reconciles_learned_window_mcp_search_suggestions_ui_memo
             window: claude_switch_core::config::ModelWindow { reported: Some(1_000_000), ..Default::default() },
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
         ..Default::default()
@@ -6198,6 +6215,7 @@ fn renamed_folder_with_same_identity_asks_again_for_project_mcp_on_both_open_pat
             window: claude_switch_core::config::ModelWindow { reported: Some(200_000), ..Default::default() },
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }],
         ..Default::default()

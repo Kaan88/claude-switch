@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use claude_switch_core::config::GatewayProvider;
 use oi_kit_provider_types::base::model_info_for_provider_model;
 use oi_kit_provider_types::conversation::message::Message;
 use oi_kit_providers::anthropic::ANTHROPIC_API_VERSION;
@@ -14,6 +15,7 @@ use crate::config::{Config, Effort, Format};
 /// else oi-kit's catalogue (when it knows the id).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Listed {
+    pub gateway_provider: Option<GatewayProvider>,
     pub id: String,
     pub window: Option<u64>,
     /// The endpoint confirmed the value for this model.
@@ -36,6 +38,14 @@ pub struct ModelRead {
     pub base_windows: std::collections::BTreeMap<String, u64>,
     /// True when the live inventory request failed and static catalogue/definition data was returned.
     pub fallback: bool,
+}
+
+/// Identify gateway routes by both fields, independently of picture support.
+pub(crate) fn gateway_provider(entry: &Value) -> Option<GatewayProvider> {
+    if entry["owned_by"] != "model-gateway" {
+        return None;
+    }
+    GatewayProvider::from_wire(entry["gateway_provider"].as_str()?)
 }
 
 /// Read only explicit input declarations. Missing information keeps the catalogue fallback.
@@ -140,6 +150,7 @@ pub async fn models_async(config: &Config) -> Result<Vec<Listed>, String> {
         let default_effort =
             m["default_effort"].as_str().and_then(Effort::from_wire).map(|effort| effort.wire().to_owned());
         out.push(Listed {
+            gateway_provider: gateway_provider(m),
             id: id.to_owned(),
             window,
             live_window: given.is_some(),

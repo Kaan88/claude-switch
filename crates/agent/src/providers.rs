@@ -463,6 +463,7 @@ pub fn listed(id: &str, model: &str) -> crate::probe::Listed {
             live_window: false,
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         },
     }

@@ -193,6 +193,7 @@ fn sample_pane() -> OpenCodePane {
             id: "claude-sonnet-4".into(),
             name: "Claude Sonnet 4".into(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
         }],
         loaded: true,

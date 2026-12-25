@@ -4371,6 +4371,7 @@ fn picker_models_equal(
                 && x.name == y.name
                 && x.variants == y.variants
                 && x.default_variant == y.default_variant
+                && x.hidden_alias == y.hidden_alias
         })
 }
 

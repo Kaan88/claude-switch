@@ -888,6 +888,7 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
             id: cur.id.clone(),
             name: cur.id.clone(),
             variants: Vec::new(),
+            hidden_alias: false,
             default_variant: None,
             images,
         });
@@ -1077,6 +1078,7 @@ impl NativePort {
                 id: model.id.clone(),
                 name: model.id.clone(),
                 variants: Vec::new(),
+                hidden_alias: false,
                 default_variant: session.default_effort().map(|e| e.wire().to_owned()),
                 images: None,
             }],

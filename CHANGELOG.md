@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The native model picker labels gateway models by backend and hides floating Claude aliases unless already selected. Use **Read models** to refresh a saved list.
+
 - An “always allow” rule removed in another Switch window now stops applying in open native tabs. If native Settings is open, this happens when you close it or save a change.
 - If a renewed ChatGPT sign-in cannot be saved, Switch tries again while idle. A signed-out tab keeps its place and asks you to sign in again.
 - A provider’s key is deleted only after its removal is saved. **View command** hides keys passed to Docker servers.

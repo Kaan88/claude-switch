@@ -881,13 +881,11 @@ fn native_arg_choices(action: ClientAction, status: &Status, sandbox_available: 
                     raw.to_owned()
                 }
             };
-            status
-                .models
-                .iter()
+            super::composer::picker_models(status)
                 .take(4)
                 .map(|m| {
                     let short = short_of(m);
-                    let duplicate = status.models.iter().any(|other| {
+                    let duplicate = super::composer::picker_models(status).any(|other| {
                         other.provider != m.provider
                             && (other.id.eq_ignore_ascii_case(&m.id) || short_of(other).eq_ignore_ascii_case(&short))
                     });

@@ -113,9 +113,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
   - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
     `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
-- **Gateway models in the picker** (left over from #186, closed 2026-12-25), not started. Show each model's provider (Claude, Codex
-  or Antigravity) beside its name, and leave out the gateway's five Claude aliases (`default`, `opus`, `sonnet`, `haiku`, `fable`),
-  while a saved choice of one still works. Picture support is in main (#240).
 - **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25), not started. Switch sends no
   service tier today. To do:
   - Find out from the signed-in model list, or from Codex's source, which models have a fast tier, how a request asks for it
@@ -163,6 +160,10 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- Gateway models in the native picker show their backend. Floating Claude aliases are hidden unless
+  already selected. A fake model list covers the three labels, saved aliases and an unrelated
+  `opus`; settings tests cover old lists. No live gateway check.
 
 - Follow-ups to D1 and D2 (#252). Open tabs obey rules removed in another window, unsaved ChatGPT renewals are saved again while idle,
   provider keys go only after the save, and MCP commands hide Docker keys. Each has a regression test. No live
