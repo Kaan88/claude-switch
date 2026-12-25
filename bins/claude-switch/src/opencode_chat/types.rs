@@ -181,6 +181,9 @@ pub struct PromptText {
     pub pastes: Vec<Range<usize>>,
     pub pictures: std::sync::Arc<Vec<Picture>>,
     pub unavailable: bool,
+    /// The line the user typed, when `full` is the text of the custom command it names. An undo
+    /// gives this line back.
+    pub typed: Option<Box<PromptText>>,
 }
 
 pub fn image_support(model: Option<&ModelRef>, models: &[ModelInfo]) -> Option<bool> {
@@ -398,6 +401,11 @@ impl Unsent {
         Self::new(format!("draft_{}", super::new_session_id()), text)
     }
 
+    /// What an undo to `message` gives back, as the draft it is when the box has another one.
+    pub(crate) fn undone(message: &str, text: PromptText) -> Self {
+        Self::new(format!("{UNDONE_ID}{message}"), text)
+    }
+
     /// Older saved windows used this prefix for a draft they moved out of the composer.
     pub(crate) fn is_draft(&self) -> bool {
         let mut id = self.id.as_str();
@@ -412,6 +420,9 @@ impl Unsent {
         Some(DraftText { prompt: unsent.remove(at).text, shown: Vec::new() })
     }
 }
+
+/// The id of a draft that an undo gave back, before the id of its message.
+pub(crate) const UNDONE_ID: &str = "draft_undone_";
 
 /// Why a native tab sends no older message again yet.
 pub(crate) const EARLIER_SAVING: &str = "Wait until the message you sent before it has gone.";
@@ -907,6 +918,15 @@ pub enum Update {
         remove: Vec<ItemId>,
     },
     Status(Box<Status>),
+    /// An undo was staged, or Redo took one back: once each, never for one that a reopened chat
+    /// comes with. `taken` is what the undo before had given back, which goes unless the user
+    /// changed it. `given` goes into the message box, or beside a draft that is in it.
+    Undone {
+        taken: Option<Unsent>,
+        given: Option<Unsent>,
+        /// What of `given` did not come back.
+        note: Option<String>,
+    },
     /// The text of a message taken back or refused: it goes into the message box.
     PutBack {
         id: String,
@@ -960,7 +980,7 @@ pub enum Command {
         operation: u64,
         id: String,
         text: PromptText,
-        expected: RevertInfo,
+        expected: Box<RevertInfo>,
     },
     /// Saved messages from another row of the same session. They enter the outbox under their own
     /// ids and go through server reconciliation before anything is offered; never sent by

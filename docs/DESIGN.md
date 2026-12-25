@@ -2505,6 +2505,18 @@ reviews and child requests leave that clock alone. An older build stores none, a
 has one, and a fork carries no budget. So a file is read with the later of the saved time and the
 last retained answer's timestamp. A clock that moved backwards cannot expire the cache early.
 
+**The undone message in a native chat.** When the undo job ends, the port sends one
+`Update::Undone`: the message to give back, and the one the undo before it gave. A failed undo sends
+none, and neither does a chat that opens with an undo staged, so a message returns once. From then
+on it is an ordinary draft: the box's own, or a held `draft_undone_<message id>` beside a draft,
+saved with the tab and carried by a model or account switch. The pane takes it out again only while
+it is exactly as given. `Session::undone_prompt` decides who wrote a prompt, from the `own` mark and
+the `message-box` note set when it was sent (a handover, or a custom command's typed line). Older
+messages count by their id. An undo that goes on to an earlier prompt adds its file changes to the staged
+plan with copies of their own, and Redo puts each file back in one step to what it held before the first
+of them. The plan holds the last undo first, as builds before this change redo files in the order of the
+plan. A file that Redo put back leaves the plan at once, so the pane reads the plan again when a Redo fails.
+
 The native opening worker reads the conversation up to a staged undo, after final cuts and forks.
 It stops at the newest measured answer or summary. An estimate counts what a request would carry,
 so nothing from before a summary but the projection's recent messages. After a takeover or Redo a

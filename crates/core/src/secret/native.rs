@@ -126,6 +126,16 @@ pub fn queue_remove(roots: &Roots, name: &str) -> io::Result<()> {
 /// after it had reported it gone (on GitHub's Windows Server), for a reason not found.
 const STAYS_AWAY: Duration = Duration::from_millis(if cfg!(windows) { 150 } else { 0 });
 
+/// A test's entries are in a file, where nothing comes back.
+fn stays_away(target: &str) -> Duration {
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    if super::imp::of_a_test(target) {
+        return Duration::ZERO;
+    }
+    let _ = target;
+    STAYS_AWAY
+}
+
 /// Removes an entry and watches that it stays away for `watch`; one that comes back is removed
 /// again, three times in all.
 fn remove_for_good(
@@ -157,9 +167,7 @@ fn remove_for_good(
 /// Removes the entries `targets` in their order, up to the first that fails, watched together: a
 /// long value is kept in several.
 pub(super) fn remove_entries(roots: &Roots, targets: &[String]) -> io::Result<()> {
-    if targets.is_empty() {
-        return Ok(());
-    }
+    let Some(first) = targets.first() else { return Ok(()) };
     remove_for_good(
         || targets.iter().try_for_each(|target| super::entry::remove(roots, target)),
         || {
@@ -170,7 +178,7 @@ pub(super) fn remove_entries(roots: &Roots, targets: &[String]) -> io::Result<()
             }
             Ok(false)
         },
-        STAYS_AWAY,
+        stays_away(first),
     )
 }
 
@@ -181,7 +189,7 @@ fn remove_pending(roots: &Roots, path: &Path, name: &str) -> io::Result<()> {
         remove_for_good(
             || super::remove(roots, name),
             || Ok(super::entry::shown(roots, &target)?.is_some()),
-            STAYS_AWAY,
+            stays_away(&target),
         )?;
         let _held = in_turn(path)?;
         let mut names = pending(path)?;

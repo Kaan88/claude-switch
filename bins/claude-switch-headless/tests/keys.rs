@@ -47,8 +47,8 @@ fn a_saved_key_is_used_at_its_own_address_only() {
     let mine = FakeModel::start(vec![says("Hi.")]);
     let elsewhere = FakeModel::start(Vec::new());
     let roots = roots_of(&place);
-    // Under a name of the guard's own (on Windows the store is the user's Credential Manager),
-    // removed with it: also after a panic.
+    // Under a name of the guard's own, which keeps it out of the user's Credential Manager, also
+    // for the binary started here; removed with the guard.
     let saved = secret::testing::Keys::new(&roots);
     let name = saved.endpoint("Keys headless fixture");
     settings_at(&place, &name, &mine.url);

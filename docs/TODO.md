@@ -155,6 +155,10 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
   temporary repositories and a stand-in for Claude Code. No real windows, shell launches or live
   model calls were tried.
 
+- **Undo puts the undone message back in the message box** (owner, 2026-12-25), with its pictures and pasted cards. A draft in the
+  box stays and the message waits beside it. Redo takes it out unless it was edited, and an undo can go on to an earlier message.
+  Tested against the scripted model: restart from the saved row, a model switch, one send only, a failed undo, lost keys and
+  pictures, and what the program wrote. Not tried in the running app.
 - Fast versions of the GPT models, for chats and subagents with the ChatGPT sign-in (owner, 2026-12-25). Offered where the sign-in's
   list names them, sent as the real model with the list's tier, and shown on the subagent's card, also after a restart. Fakes cover
   the list, the exact request, the picker, Task, saving, restart, fork, handover, a version that is gone and other endpoints.

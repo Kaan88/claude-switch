@@ -2,12 +2,14 @@
 
 ## Unreleased
 
+- Reading a provider's model list no longer fails when it is the first thing Switch does on the network after it starts.
 - In native chats, subagents, worker jobs and workflows in **Agents** open in place with their facts, latest text and buttons. **Stop…** is inside the box and asks first. A subagent has a details page with its usage and result.
 - Send a message to a running worker job from its page. Switch says when it was not sent and when the worker may have got it without confirming, and keeps the draft in both cases.
 - **Other jobs** is now only in the main menu, under **Agents › Other jobs**. Ending a worker job is called **Stop** everywhere.
 - Ctrl+Shift+T opens New terminal. Pick a shell and folder for a plain tab; changing the default is a separate action.
 - Review handover puts the editable name and summary first. Pick where to continue below them, or copy, save or share the summary without starting a session.
 - New session puts folders and search together, with Claude, Native and Codex options beside them. Claude CLI can start in a new worktree of the folder, made from its last commit, in the same subfolder. The tab has Chat and JSON mode and reopens after a restart like any other.
+- Undo and Rewind in a native chat put your undone message back in the message box, with its pictures and pasted text. If the box has a draft, the message waits below the conversation. Redo takes it out again unless you changed it. You can also undo further back while an undo is waiting.
 - A compaction summary in a chat is one closed line again. Click it to read the whole summary. Search in the chat finds text inside it and opens it at the match, and right-click copies it.
 - Opening a line at the end of a chat no longer scrolls it away. The chat goes back to the end when you send a message.
 - A copy of a native session keeps what the original spent.

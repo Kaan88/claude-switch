@@ -70,6 +70,8 @@ pub fn models_named(config: &Config, named: &[String]) -> Result<Vec<Listed>, St
 /// discovery failure.
 pub fn models_named_checked(config: &Config, named: &[String]) -> Result<ModelRead, String> {
     if let Some(choice) = &config.provider {
+        // The client is built before the runtime is asked for, which would do this.
+        crate::runtime::install_crypto();
         let client = crate::providers::build_for_models(config, choice).map_err(|e| clean(config, &e.to_string()))?;
         let preset = crate::providers::find(&choice.id).ok_or("The provider is not known.")?;
         let read = crate::runtime::get().block_on(crate::providers::list(&client, preset, config, named));
