@@ -46,6 +46,12 @@ fn editor(text: &str) -> TextArea {
 }
 
 impl Card {
+    pub(super) fn feedback_open(&self) -> bool {
+        self.rejecting
+    }
+    pub(super) fn clear_preedits(&mut self) -> bool {
+        self.reason.set_preedit(None) | self.doc.set_preedit(None)
+    }
     pub(super) fn field(&self) -> &TextArea {
         if self.rejecting { &self.reason } else { &self.doc }
     }
@@ -105,10 +111,16 @@ impl Card {
             self.held = None;
             self.accepting = false;
             self.button_focus = None;
+            // Feedback belongs to the revision the user saw. Show the change
+            // before letting them reopen their notes and submit them again.
+            if self.rejecting {
+                self.reason.cancel();
+                self.rejecting = false;
+            }
             // Acknowledge the submitted snapshot, not the potentially newer text
             // in the editor. Keeping the TextArea also keeps undo, caret and scroll.
             let submitted = self.submitted.take();
-            if self.doc.text() == plan.text
+            if (self.revision.is_some() && self.doc.text() == plan.text)
                 || (submitted.as_ref() == Some(&plan.text)
                     && self.revision.and_then(|r| r.checked_add(1)) == Some(plan.revision))
             {

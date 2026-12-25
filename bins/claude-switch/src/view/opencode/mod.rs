@@ -215,6 +215,7 @@ enum ImeSurface {
     Asks,
     Child,
     Plan,
+    PlanFeedback,
     PickerFilter,
 }
 
@@ -1124,7 +1125,7 @@ impl OpenCodePane {
         } else if self.asks.has_focus() {
             ImeSurface::Asks
         } else if self.plan.focused {
-            ImeSurface::Plan
+            if self.plan.feedback_open() { ImeSurface::PlanFeedback } else { ImeSurface::Plan }
         } else if self.child_box.focused {
             ImeSurface::Child
         } else if self.model.agent.is_some() {
@@ -1144,7 +1145,7 @@ impl OpenCodePane {
 
     pub fn clear_all_preedits(&mut self) -> bool {
         let mut cleared = self.composer.clear_all_preedits();
-        cleared |= self.plan.field_mut().preedit_input(None).redraw();
+        cleared |= self.plan.clear_preedits();
         cleared |= self.child_box.input.preedit(&mut self.child_box.field, None).redraw();
         cleared |= self.asks.preedit(None).is_some();
         if let Some(find) = self.ui.find_mut() {
