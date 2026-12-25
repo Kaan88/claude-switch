@@ -544,11 +544,15 @@ impl Settings {
 
     fn enter_form(&mut self, reverse: bool) {
         self.rail_focus = false;
-        if let Some(id) = self.first_row() {
-            // The native form may use the first Tab just to reveal focus. Put the
-            // ring on the first control, or on Close if entering backwards.
+        let first = self.first_row();
+        if let Some(id) = first {
             self.form.focus_row(id);
-            let _ = self.form.key(&KeyName::Tab, Mods { shift: reverse, ..Mods::default() }, None);
+        }
+        // On a page of notes only, Tab puts the ring on Close, its only stop.
+        let _ = self.form.key(&KeyName::Tab, Mods { shift: reverse, ..Mods::default() }, None);
+        if let Some(id) = first {
+            // The first Tab may only reveal focus. Enter on the first control
+            // going forwards and on Close going backwards.
             if reverse {
                 if !self.form.focus_on_close() {
                     let _ = self.form.key(&KeyName::Tab, Mods { shift: true, ..Mods::default() }, None);
@@ -812,6 +816,24 @@ mod tests {
     const MIN_WINDOW: Rect = Rect::new(0.0, 0.0, 760.0, 480.0);
 
     #[test]
+    fn tab_visits_close_and_returns_to_the_rail_on_a_note_only_page() {
+        let st = AppState::new(Source::Demo, Some(true), Default::default());
+        for shift in [false, true] {
+            let mut settings = Settings::new(&st, super::super::page_index(native_page::PERMISSIONS));
+            // With Sandbox locked and no saved rules or folders the page has only notes and headings.
+            let notes = native_page::permissions(&st).into_iter().filter(|row| row.id().is_none_or(is_note)).collect();
+            settings.form.set_rows(notes);
+            let mods = Mods { shift, ..Mods::default() };
+            assert_eq!(settings.first_row(), None);
+            settings.key(&st.config, &KeyName::Tab, mods, None);
+            assert!(settings.form.focus_on_close());
+            assert!(!settings.rail_focus);
+            settings.key(&st.config, &KeyName::Tab, mods, None);
+            assert!(settings.rail_focus);
+        }
+    }
+
+    #[test]
     fn rail_controls_and_close_fit_at_minimum_size_with_tab_revealing_every_row() {
         let st = AppState::new(Source::Demo, Some(true), Default::default());
         let mut gfx = Gfx::new();
@@ -875,7 +897,7 @@ mod tests {
                 }
                 settings.key(&st.config, &KeyName::Tab, mods, None);
                 let close = settings.form.close_rect();
-                assert!(settings.form.focus_on_close());
+                assert!(settings.form.focus_on_close(), "{label}");
                 assert!(close.y >= body.bottom() && close.bottom() < card.bottom());
                 settings.key(&st.config, &KeyName::Tab, mods, None);
                 assert!(settings.rail_focus);
