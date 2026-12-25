@@ -1416,13 +1416,96 @@ fn a_run_under_way_says_what_it_expects_to_start_and_use() {
     let flow = s.workflows().remove(0);
     let expected = flow.expected.unwrap();
     // Two files were found for a step that may start four, and one agent sums up: three agents at
-    // the least and five at the most. Each is a reply at the least, and all are far from the limit.
+    // the least and five at the most. The tokens are what the three send for sure.
     assert_eq!((expected.agents, expected.most_agents), (3, 5));
-    assert!(expected.tokens > 2_100 && expected.tokens < flow.limit_tokens, "{}", expected.tokens);
+    assert!(expected.tokens > 0 && expected.tokens < flow.limit_tokens, "{}", expected.tokens);
     assert!(requests(&model).1.iter().all(|r| asked(r).contains("Review this file.")), "only the run's own agents ask");
     open_gate.send(()).unwrap();
     until(&s, &wake, "told", told);
     let flow = s.workflows().remove(0);
     assert_eq!((flow.state, flow.agents, flow.expected), (FlowState::Done, 3, None), "over, it says what it took");
+    assert!(expected.tokens <= flow.spent, "it expected {} or more and took {}", expected.tokens, flow.spent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn what_a_card_expects_is_the_least_its_run_takes() {
+    let dir = scratch("least");
+    // Agents with a tool that answer at once, and a step that runs only if none of them found
+    // anything: whether it runs is known when they have answered.
+    let plan = json!({"budget": {"parallel": 1}, "steps": [
+        {"id": "kinds", "list": ["one", "two"]},
+        {"id": "check", "agents": {"each": "kinds", "max": 2, "prompt": "Check {{item}}", "tools": ["Read"]}},
+        {"id": "high", "lines": {"from": "check", "match": "^HIGH"}},
+        {"id": "none", "unless": "high", "agent": {"prompt": "Say that nothing was high."}},
+        {"id": "sum", "if": "none", "agent": {"prompt": "Sum up.\n{{none}}"}}
+    ]});
+    let (open_gate, gate) = gate();
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("It runs."), say("Done.")], move |_| {
+        held(&gate, said("HIGH it is wrong", 900, 20))
+    });
+    let (s, wake) = open(&model, &dir, no_wait);
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    until(&s, &wake, "sized", |_, s| s.workflows()[0].expected.is_some());
+    let expected = s.workflows()[0].expected.unwrap();
+    // The two that check are sure to start. The step that waits for what they find is not, and
+    // nor is the one that waits for that step: neither is counted.
+    assert_eq!(expected.agents, 2);
+    open_gate.send(()).unwrap();
+    until(&s, &wake, "told", told);
+    let flow = s.workflows().remove(0);
+    assert_eq!((flow.state, flow.agents), (FlowState::Done, 2));
+    assert_eq!(flow.phases[3][0].state, StepState::Skipped, "something was high");
+    // They answered in one call each, without their tool: no allowance for a reply or a tool
+    // call is in what the card said, so "or more" was true.
+    assert!(expected.tokens <= flow.spent, "it expected {} or more and took {}", expected.tokens, flow.spent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_run_that_goes_on_is_sized_with_the_replies_it_kept() {
+    let dir = scratch("least-kept");
+    let plan = json!({"budget": {"parallel": 1}, "steps": [
+        {"id": "first", "agent": {"prompt": "Check first"}},
+        {"id": "second", "agent": {"prompt": "Sum up.\n{{first}}"}}
+    ]});
+    // The first agent's reply is long. The second one's request is refused once, and held the
+    // second time.
+    let long = "found ".repeat(2_000);
+    let (open_gate, gate) = gate();
+    let seconds = Mutex::new(0);
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("It failed."), say("Done.")], {
+        let long = long.clone();
+        move |body| {
+            if !asked(body).contains("Sum up.") {
+                return said(&long, 100, 3_000);
+            }
+            let mut seconds = seconds.lock().unwrap();
+            *seconds += 1;
+            if *seconds == 1 {
+                refused(429, "rate_limit_error", "no more runs today")
+            } else {
+                held(&gate, said("summed", 3_400, 10))
+            }
+        }
+    });
+    let (s, wake) = open(&model, &dir, |_| {});
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    let flow = s.workflows().remove(0);
+    assert_eq!(flow.state, FlowState::Failed);
+    s.resume_workflow(&flow.id).unwrap();
+    until(&s, &wake, "sized", |_, s| s.workflows()[0].expected.is_some());
+    let expected = s.workflows()[0].expected.unwrap();
+    // The first agent's reply was kept: it starts no agent, and the second one is sized with that
+    // reply in its message, 12,000 characters, as the run sends it.
+    assert_eq!(expected.agents, 1);
+    assert!(expected.tokens >= long.len() as u64 / 4, "{}", expected.tokens);
+    open_gate.send(()).unwrap();
+    until(&s, &wake, "told", told);
+    let flow = s.workflows().remove(0);
+    assert_eq!(flow.state, FlowState::Done);
+    assert!(expected.tokens <= flow.spent, "it expected {} or more and took {}", expected.tokens, flow.spent);
     let _ = std::fs::remove_dir_all(&dir);
 }
