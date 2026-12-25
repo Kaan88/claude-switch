@@ -107,6 +107,8 @@ enum CommandRuleKind {
 
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
+    /// Plan mode permits local inspection and edits of the plan document only.
+    pub plan: bool,
     commands: Vec<(Vec<String>, CommandRuleKind)>,
     /// The texts of the rules for one exact command, which may be a whole script.
     exact_texts: Vec<String>,
