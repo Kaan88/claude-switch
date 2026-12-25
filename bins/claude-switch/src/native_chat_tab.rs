@@ -457,9 +457,32 @@ pub(crate) fn keeps_cache(e: &Endpoint) -> bool {
     e.provider.as_ref().map_or_else(|| e.caches_between_turns(), marks)
 }
 
+/// Keep the original list for saved identities. Picks only use endpoints whose
+/// last credential check has not confirmed a sign-out.
+pub(crate) fn available_endpoints(endpoints: &[Endpoint]) -> impl Iterator<Item = &Endpoint> {
+    endpoints.iter().filter(|e| !model_refresh::signed_out(e))
+}
+
+/// Prefer the old chat's model where it is still available, otherwise offer every usable model.
+pub(crate) fn endpoint_choices(endpoints: &[Endpoint], preferred_model: Option<&str>) -> Vec<(String, String)> {
+    let mut matching: Vec<(String, String)> = Vec::new();
+    if let Some(m) = preferred_model {
+        for e in available_endpoints(endpoints) {
+            if e.models.iter().any(|x| x.id == m) {
+                matching.push((e.name.clone(), m.to_owned()));
+            }
+        }
+    }
+    if !matching.is_empty() {
+        return matching;
+    }
+    available_endpoints(endpoints).flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
+}
+
 /// The endpoint and model a new tab uses: the first endpoint that has a model read.
 fn default_model(st: &AppState) -> Option<(String, String)> {
-    st.config.native_agent.endpoints.iter().find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone())))
+    available_endpoints(&st.config.native_agent.endpoints)
+        .find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone())))
 }
 
 impl AppState {
@@ -1027,10 +1050,7 @@ impl AppState {
     /// provider, effort levels are the variants.
     pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
         let mut out = Vec::new();
-        for e in &self.config.native_agent.endpoints {
-            if model_refresh::signed_out(e) {
-                continue;
-            }
+        for e in available_endpoints(&self.config.native_agent.endpoints) {
             let mut plain = agent_config_at(e, String::new(), "", None);
             let catalogue = plain.catalogue().to_owned();
             let custom = plain.provider.is_none();
@@ -2589,23 +2609,8 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
         return Err(NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into()));
     }
 
-    let all_candidates = |preferred_model: Option<&str>| -> Vec<(String, String)> {
-        let mut matching: Vec<(String, String)> = Vec::new();
-        if let Some(m) = preferred_model {
-            for e in endpoints {
-                if e.models.iter().any(|x| x.id == m) {
-                    matching.push((e.name.clone(), m.to_owned()));
-                }
-            }
-        }
-        if !matching.is_empty() {
-            return matching;
-        }
-        endpoints.iter().flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
-    };
-
     let ask = |reason: String, preferred: Option<&str>| -> NativeOpenIssue {
-        let candidates = all_candidates(preferred);
+        let candidates = endpoint_choices(endpoints, preferred);
         if candidates.is_empty() {
             NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into())
         } else {
@@ -2707,7 +2712,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
 
     if let Some(m) = model.as_deref() {
         let matching: Vec<_> = endpoints.iter().filter(|e| e.models.iter().any(|x| x.id == m)).collect();
-        if matching.len() == 1 {
+        if matching.len() == 1 && !model_refresh::signed_out(matching[0]) {
             return Ok(ResolvedNativeOpen {
                 file: exact_file,
                 stamp,
@@ -2723,12 +2728,12 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
                 "Multiple endpoints offer \u{201c}{m}\u{201d} and this history has no recorded endpoint. Choose one:"
             )
         } else {
-            format!("No configured endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
+            format!("No available endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
         };
         return Err(ask(reason, Some(m)));
     }
     let with_models: Vec<_> = endpoints.iter().filter(|e| !e.models.is_empty()).collect();
-    if with_models.len() == 1 {
+    if with_models.len() == 1 && !model_refresh::signed_out(with_models[0]) {
         return Ok(ResolvedNativeOpen {
             file: exact_file,
             stamp,
@@ -6266,5 +6271,37 @@ fn past(point: HardPoint, tokens: u64, window: Option<u64>) -> bool {
 
 #[cfg(test)]
 mod random_tests;
+
+#[cfg(test)]
+pub(crate) fn signed_out_first() -> Vec<Endpoint> {
+    let scratch = crate::testing::Scratch::created("signed-out-choices");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+    let name = keys.endpoint("plan");
+    assert!(crate::chatgpt_login::read(&roots, &name).unwrap().is_none());
+    let model = |id: &str| vec![claude_switch_core::config::NativeModel { id: id.into(), ..Default::default() }];
+    vec![
+        Endpoint { name, chatgpt: true, models: model("plan-model"), ..Default::default() },
+        Endpoint { name: "gateway".into(), models: model("local"), ..Default::default() },
+    ]
+}
+
+#[test]
+fn signed_out_plan_cannot_be_the_new_tab_default() {
+    let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = signed_out_first();
+    assert_eq!(default_model(&st), Some(("gateway".into(), "local".into())));
+    st.config.native_agent.endpoints.pop();
+    assert_eq!(default_model(&st), None);
+}
+
+#[test]
+fn signed_out_plan_is_not_offered_for_an_old_chat() {
+    let endpoints = signed_out_first();
+    for preferred in [Some("plan-model"), None] {
+        assert_eq!(endpoint_choices(&endpoints, preferred), [("gateway".into(), "local".into())]);
+    }
+}
+
 #[cfg(test)]
 mod tests;

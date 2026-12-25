@@ -298,12 +298,7 @@ pub(super) fn store_name() -> &'static str {
 }
 
 fn reviewers(st: &AppState) -> Vec<(String, String)> {
-    st.config
-        .native_agent
-        .endpoints
-        .iter()
-        .flat_map(|e| e.models.iter().map(|m| (e.name.clone(), m.id.clone())))
-        .collect()
+    crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None)
 }
 
 /// Whether auto mode is offered on this build at all (not locked behind Windows rollout approval).
@@ -326,18 +321,18 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
 pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<Row> {
     let page = &st.native_page;
     let models = reviewers(st);
-    let labels: Vec<_> = models.iter().map(|(e, m)| format!("{e} · {m}")).collect();
-    let mut names = vec!["Tab’s model"];
-    names.extend(labels.iter().map(String::as_str));
+    let mut labels = vec!["Tab’s model".to_owned()];
+    labels.extend(models.iter().map(|(e, m)| format!("{e} · {m}")));
     let selected = st.config.native_agent.goal_reviewer.as_ref().map_or(0, |r| {
         models.iter().position(|x| x == r).map_or_else(
             || {
-                names.push("Unavailable");
-                names.len() - 1
+                labels.push(format!("{} · {} (unavailable)", r.0, r.1));
+                labels.len() - 1
             },
             |i| i + 1,
         )
     });
+    let names: Vec<_> = labels.iter().map(String::as_str).collect();
     let mut rows = Vec::new();
     for e in st.config.native_agent.endpoints.iter().take(SHOWN_ENDPOINTS) {
         let Some(&i) = page.endpoint_slots.get(&e.name) else { continue };
@@ -2596,6 +2591,25 @@ mod tests {
         apply(&mut st, id(0, REMOVE_KEY), None);
         wait(&mut st);
         assert_eq!(claude_switch_core::secret::read(&roots, "GPT").unwrap(), None);
+    }
+
+    #[test]
+    fn signed_out_plan_is_not_a_reviewer_and_a_saved_choice_is_marked() {
+        let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+        st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
+        let name = st.config.native_agent.endpoints[0].name.clone();
+        assert_eq!(reviewers(&st), [("gateway".into(), "local".into())]);
+        st.config.native_agent.goal_reviewer = Some((name.clone(), "plan-model".into()));
+        let Some(Row::Choice { options, value, .. }) =
+            rows(&st).into_iter().find(|row| row.id() == Some(GOAL_REVIEWER))
+        else {
+            panic!("missing reviewer")
+        };
+        assert!(
+            options[value].contains(&name)
+                && options[value].contains("plan-model")
+                && options[value].contains("unavailable")
+        );
     }
 
     #[test]
