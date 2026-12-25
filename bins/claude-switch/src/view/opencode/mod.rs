@@ -493,7 +493,9 @@ impl OpenCodePane {
         self.revert.native = true;
         self.panel.enable_diff_comments();
         self.ui.allow_shift_copy = true;
-        self.model.native_children = Some(Default::default());
+        // Construction drains the first status before the tab selects native mode.
+        // Preserve restored Task links even when no further event arrives.
+        self.model.native_children = Some(self.status.panels.children.clone());
     }
 
     pub(crate) fn set_picture_wake(&mut self, wake: crate::opencode_chat_tab::Wake) {

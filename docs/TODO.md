@@ -154,18 +154,10 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - A list of sites the sandbox may reach: branch `feat/net-allowlist`, on top of stage 4.
 - **The interface audit against Claude tabs** (owner, 2026-12-21: "also do audit items properly"): 78 findings. 17 are merged
   (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
-  - **New plan** (2026-12-23, `notes/audit-fable-1223.md` on the owner's PC): native tabs move onto the Claude chat's message rows,
-    transcript decoder and Details pages, with Claude's wording; only the message bar and the permission cards stay their own. It
-    replaces the order below. The Workers tab's facts go into the side panel. Links and opening a subagent (11, 54) are
-    merged (#209).
-  - Transcript, 14 not started: what a permission card shows, with diffs (5); actions and times on answers in between (9);
-    detailed timeline (10); running and finished times (30, 31); patches and tool details (32); waiting,
-    denied and interrupted calls (34-36); Undo under a prompt (44); "copied" said too early (50); branch after an answer (53);
-    pictures from tools (55); who a queued prompt was from (56).
-  - Panels, 13 not started: files of the whole session (16); shells one can look into (17); cost and reasoning (29); goal and limit
+  - Share the transcript decoder and Details pages. Move worker facts into the chat.
+  - Panels to check include files of the whole session (16); shells one can look into (17); cost and reasoning (29); goal and limit
     details (39, 40); from a task to its place (58); tasks after an undo (59); the first panel shown (60); a shell sent to the
-    background (62); background MCP calls (63); recovery of a failed MCP server (64); outputs (65); unfinished work from the
-    tab menu (67).
+    background (62); background MCP calls (63); recovery of a failed MCP server (64); outputs (65).
   - Larger parts, 7 not started: shell commands from the box (52); Send now (57); a message to a running subagent (61); topics and
     suggested names (72); related sessions (73); plan mode (76); a compaction point per tab (77).
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
@@ -215,6 +207,10 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- Native chats share full message rows, file and Task links, Rewind and Branch actions and jump
+  previews with Claude chats. Approval cards keep native scopes and show changes or arguments.
+  Copy waits for the clipboard. An interactive Windows check is still open.
 
 - **Remove OpenCode tabs** (#232). Removed the tab compatibility probe, recorder and converter.
   Mixed snapshots and missing pictures tested on Linux, including secondary windows. No live Windows trial.
