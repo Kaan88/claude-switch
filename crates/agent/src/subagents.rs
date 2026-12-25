@@ -623,6 +623,35 @@ impl Subagents {
         self.place.notify_waiters();
     }
 
+    /// The workflow agents that ran in the turns of `prompts`, which are undone: each ends as by
+    /// [`Self::discard_lean`], also one that has finished, and the background work it started
+    /// ends with it. A run that went on in such a turn stays with its earlier turn, so
+    /// [`Self::discard_from`] does not reach its agents, and what one of them left in the
+    /// background is not found by its launch ([`Shells::kill_undone_child_shells`]).
+    pub(crate) fn discard_lean_of(&self, prompts: &[String]) {
+        let of_them: Vec<Arc<Child>> = {
+            let children = self.children.lock().unwrap();
+            let ran_there =
+                |c: &&Arc<Child>| c.lean.is_some() && c.anchor.as_ref().is_some_and(|anchor| prompts.contains(anchor));
+            children.iter().filter(ran_there).cloned().collect()
+        };
+        if of_them.is_empty() {
+            return;
+        }
+        for child in &of_them {
+            let _run = child.run.lock().unwrap();
+            child.stop.store(true, Ordering::SeqCst);
+            if let Some(s) = child.session.get() {
+                s.discard_child();
+            }
+        }
+        // Their turns are stopped, so nothing new starts. A child's own closing leaves what it
+        // started in the parent's list, where it is named by the child that owns it.
+        let owners: Vec<String> = of_them.iter().map(|child| child.id.clone()).collect();
+        self.shells.kill_undone_owners(&owners);
+        self.place.notify_waiters();
+    }
+
     /// What a waiting agent asks before it takes a place changed ([`Lean::may_start`]): its
     /// workflow goes on after a pause.
     pub(crate) fn places_changed(&self) {

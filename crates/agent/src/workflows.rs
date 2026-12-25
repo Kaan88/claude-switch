@@ -952,6 +952,8 @@ impl Workflows {
 
     /// The turns of `prompts` are undone: a run that one of them let go on ends with them, as
     /// what a turn started does. Its call is of an earlier turn, so the run itself stays, stopped.
+    /// Its agents of those turns end with what they left in the background, also those that had
+    /// finished and where the run itself is over: no command of an undone turn runs on.
     pub(crate) fn undone_turns(&self, prompts: &[String]) {
         let went_on: Vec<Arc<Flow>> = {
             let flows = self.flows.lock().unwrap();
@@ -964,6 +966,7 @@ impl Workflows {
         for flow in &went_on {
             self.halt(flow, Halt::Gone);
         }
+        self.subagents.discard_lean_of(prompts);
         if !went_on.is_empty() {
             self.changed();
         }

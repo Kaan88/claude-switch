@@ -1588,3 +1588,63 @@ fn calls_that_give_no_counts_are_taken_for_the_whole_request_they_sent() {
     assert!(flow.spent >= sent as u64 / 4, "{} counted for {sent} characters sent", flow.spent);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn undoing_the_turn_a_run_went_on_in_ends_what_its_finished_agents_left_running() {
+    let dir = scratch("undo-finished");
+    let command = if cfg!(windows) {
+        "Set-Content -Path 'started' -Value '1'; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 50 }; Set-Content -Path 'escaped' -Value '1'"
+    } else {
+        "touch started; while [ ! -f release ]; do sleep 0.05; done; touch escaped"
+    };
+    let plan = json!({"steps": [{"id": "watch", "agent": {"prompt": "Start the watcher.", "tools": ["Bash"]}}]});
+    // The agent's first request is refused, so the run of the first turn fails. Asked again, it
+    // starts a command in the background and ends.
+    let calls = Mutex::new(0);
+    let model = model(
+        vec![workflow("w1", json!({"plan": plan})), say("It failed."), say("Second."), say("It is done.")],
+        move |body| {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
+                refused(429, "rate_limit_error", "no more runs today")
+            } else if asked(body).contains("tool_result") {
+                say("The watcher runs.")
+            } else {
+                let input = json!({"command": command, "run_in_background": true, "description": "watcher"});
+                fake::anthropic_turn(&[], &[Call("bg", "Bash", input)], Tokens::default())
+            }
+        },
+    );
+    let (s, wake) = open_saved(&model, &dir, |_| {});
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    let id = s.workflows()[0].id.clone();
+    assert_eq!(s.workflows()[0].state, FlowState::Failed);
+    // A later turn, in which the user lets the run go on: its agent starts the command and ends.
+    s.send("second");
+    until(&s, &wake, "second idle", idle);
+    s.resume_workflow(&id).unwrap();
+    until(&s, &wake, "the run is over and its command runs on", |events, s| {
+        for child in s.children() {
+            for ask in &child.asks {
+                s.answer_child(&child.id, &ask.id, Answer::Once);
+            }
+        }
+        told(events, s) && dir.join("started").exists()
+    });
+    assert_eq!(s.workflows()[0].state, FlowState::Done);
+    assert!(s.shells().iter().any(|shell| shell.ended.is_none()), "{:?}", s.shells());
+    // Undoing that turn takes back what it started. The run's call is of the first turn and the
+    // agent has ended, so nothing but the turn it ran in says that its command is of this one.
+    s.stage_undo(&prompt_id(&s, "second"), false).unwrap();
+    let ended = soon(&s, &wake, |s| s.shells().iter().all(|shell| shell.ended.is_some()));
+    assert!(ended, "the command of an undone turn runs on: {:?}", s.shells());
+    claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+    std::fs::write(dir.join("release"), "1").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!dir.join("escaped").exists(), "the command was not ended");
+    assert_eq!((s.workflows()[0].id.as_str(), s.workflows()[0].state), (id.as_str(), FlowState::Done));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
