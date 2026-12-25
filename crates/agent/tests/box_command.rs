@@ -1,0 +1,80 @@
+//! The ! prefix belongs to the composer. A generated prompt never asks to execute a command.
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use claude_switch_agent::fake::{self, FakeModel, Tokens};
+use claude_switch_agent::{Answer, Config, End, Event, Format, Secret, Session};
+
+fn open(model: &FakeModel, dir: &std::path::Path) -> Session {
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("test-command-key"), "sonnet");
+    config.cwd = dir.to_owned();
+    config.claude_home = None;
+    Session::open_file("commands", config, &dir.join("commands.jsonl"), Arc::new(|| {})).unwrap()
+}
+
+fn until(session: &Session, test: impl Fn(&Event) -> bool) -> Vec<Event> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut events = Vec::new();
+    loop {
+        events.extend(session.drain());
+        if events.iter().any(&test) {
+            return events;
+        }
+        assert!(Instant::now() < deadline, "missing session event: {events:?}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn box_command_waits_for_permission_and_preserves_the_result_without_inference() {
+    for allow in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(Vec::new());
+        let session = open(&model, dir.path());
+        let script = "!echo ran > proof".to_owned();
+        assert!(session.try_box_command("m1".into(), script.clone()).unwrap());
+        let ask = until(&session, |e| matches!(e, Event::Ask { .. }));
+        let call = ask
+            .iter()
+            .find_map(|e| match e {
+                Event::Ask { id, name, input } if name == "Bash" && input["command"] == &script[1..] => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(!dir.path().join("proof").exists());
+        assert!(session.try_box_command("m2".into(), script.clone()).is_err());
+        session.answer(call, if allow { Answer::Once } else { Answer::Reject });
+        let events = until(&session, |e| matches!(e, Event::Idle(_)));
+        assert!(events.contains(&Event::Idle(End::Done)), "{events:?}");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ToolResult { id, is_error, .. } if id == call && *is_error != allow))
+        );
+        assert_eq!(dir.path().join("proof").exists(), allow);
+        assert!(!session.try_box_command("m1".into(), script.clone()).unwrap());
+        assert!(session.admitted_calls().is_empty());
+        drop(session);
+        let reopened = open(&model, dir.path());
+        assert!(!reopened.try_box_command("m1".into(), script).unwrap());
+        assert!(model.model_requests().is_empty());
+    }
+}
+
+#[test]
+fn box_commands_do_not_run_redacted_text_or_turn_generated_messages_into_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["OK"], &[], Tokens::default())]);
+    let session = open(&model, dir.path());
+    assert!(session.try_box_command("m0".into(), "!  ".into()).is_err());
+    assert!(session.try_box_command("m1".into(), "!echo test-command-key > proof".into()).unwrap());
+    let events = until(&session, |e| matches!(e, Event::Idle(_)));
+    assert!(events.iter().any(|e| matches!(e, Event::Idle(End::Failed { .. }))));
+    assert!(!format!("{events:?}").contains("test-command-key"));
+    assert!(!dir.path().join("proof").exists());
+    session.send_handover("!echo ran > proof".into());
+    let events = until(&session, |e| matches!(e, Event::Idle(_)));
+    assert!(events.contains(&Event::Idle(End::Done)));
+    assert_eq!(model.model_requests().len(), 1);
+    assert!(!dir.path().join("proof").exists());
+}

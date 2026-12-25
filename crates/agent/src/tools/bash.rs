@@ -213,7 +213,10 @@ pub(crate) async fn run_in_step(
     let shell = super::shells::spawn(cx, request_id, &command, about, prepared.command, sandbox_run, &gate)?;
     // Ends the command when this future is dropped (the turn was stopped).
     let mut end_on_drop = EndOnDrop(Some(shell.clone()));
-    let mut foreground = cx.wake.then(|| cx.shells.foreground());
+    // A command typed by the user has no model waiting for a later report.
+    use oi_kit_agent::machine::MachineSession as _;
+    let wake = cx.wake && !step.and_then(|s| s.conversation()).is_some_and(crate::session::command::command_turn);
+    let mut foreground = wake.then(|| cx.shells.foreground());
     let (in_time, waited) = match &mut foreground {
         Some(wait) => tokio::select! {
             biased;
@@ -224,7 +227,7 @@ pub(crate) async fn run_in_step(
         None => (tokio::time::timeout_at(deadline, shell.wait()).await.is_ok(), None),
     };
     drop(foreground);
-    if !in_time && cx.wake {
+    if !in_time && wake {
         end_on_drop.0 = None;
         let moved = super::shells::MOVED_LIMIT;
         return Ok(super::shells::off_runtime(|| cx.shells.take_over(&shell, waited, moved, step, cancel)));
