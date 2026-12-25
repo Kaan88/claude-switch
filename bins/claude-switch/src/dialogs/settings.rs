@@ -271,6 +271,8 @@ fn tokens_at(percent: u8) -> String {
 /// (`autoCompactWindow` per model and top level, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
 /// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
 fn claude_points(st: &AppState) -> (String, String) {
+    #[cfg(test)]
+    claude_code::READS.set(claude_code::reads() + 1);
     use crate::auto_handover::{account_limits, point, tokens_label};
     let account = st.current();
     let enabled = match &st.source {

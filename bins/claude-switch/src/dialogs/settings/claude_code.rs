@@ -79,7 +79,7 @@ fn options(saved: Option<serde_json::Value>, setting: Setting) -> (Vec<(String, 
 }
 
 #[cfg(test)]
-thread_local! { static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! { pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[cfg(test)]
 pub(in crate::dialogs::settings) fn reads() -> usize {
     READS.get()
