@@ -557,8 +557,11 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   Opening the picker checks every ChatGPT account again on a worker, including those
   previously signed out. Saved reviewers and search models stay visible as unavailable.
   Sign-out clears the active record before revocation. A rotation can only replace the
-  grant it started with, checked under the credential writer lock. When sign-in succeeds,
-  open chats with an ended grant switch once idle, keeping the conversation and draft.
+  grant it started with, checked under the credential writer lock. Windows adopt a newer
+  rotation of the same registration in place. If saving fails, the running tab keeps the
+  rotated credential and retries against the last saved version. After sign-in, idle tabs
+  reconnect automatically only for the same known user and workspace. For a different or
+  unknown identity the draft stays in place until you choose a model in that tab.
 - An automatic chat title can change without an extra model request. Every eight user
   prompts Switch looks for a new phrase shared by the last three. A name you chose wins.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
