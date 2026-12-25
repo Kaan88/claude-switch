@@ -563,12 +563,30 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-            for label in
-                pages().iter().map(|p| p.0).chain(["Search", "Chips", "Focus texts", "Provider detail", "Add provider"])
-            {
+            st.config.native_agent.mcp.push(claude_switch_core::config::NativeMcpServer {
+                name: "Project notes".into(),
+                command: "/usr/bin/node".into(),
+                args: vec!["/opt/project/notes.js".into(), "--port".into(), "8081".into()],
+                ..Default::default()
+            });
+            st.config.native_agent.search.push(claude_switch_core::config::SearchProvider {
+                name: "Local search".into(),
+                kind: claude_switch_core::config::SearchKind::SearXng,
+                base_url: "http://localhost:8888".into(),
+                key_env: None,
+            });
+            for label in pages().iter().map(|p| p.0).chain([
+                "Search",
+                "Chips",
+                "Focus texts",
+                "Provider detail",
+                "Add provider",
+                "Server command",
+            ]) {
                 native_page::reset_panel(&mut st);
                 let page_name = match label {
                     "Search" => GENERAL,
+                    "Server command" => native_page::TOOLS,
                     "Chips" => CHAT,
                     "Focus texts" => HANDOVERS,
                     "Provider detail" | "Add provider" => NATIVE_AGENT,
@@ -579,6 +597,7 @@ mod tests {
                 match label {
                     "Provider detail" => native_page::show_provider(&mut st, 0),
                     "Add provider" => native_page::show_add(&mut st),
+                    "Server command" => native_page::show_command(&mut st, "Project notes"),
                     _ => {}
                 }
                 let slug = label.replace(" › ", "-").replace(' ', "-").to_lowercase();

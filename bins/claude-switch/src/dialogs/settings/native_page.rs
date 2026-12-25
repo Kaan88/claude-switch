@@ -29,6 +29,11 @@ mod layout;
 mod removal;
 #[cfg(test)]
 pub(super) use layout::{BACK, NEW_PROVIDER, SEARCH, SERVER, show_add, show_provider};
+
+#[cfg(test)]
+pub(super) fn show_command(st: &mut AppState, name: &str) {
+    st.native_page.panel = layout::Panel::Command(name.to_owned());
+}
 pub(super) use layout::{
     INSTRUCTIONS, PERMISSIONS, SearchPanel, TOOLS, index_rows, instructions, is_native, is_note, mark, permissions,
     reset_panel, reveal, rows, title, tools,
