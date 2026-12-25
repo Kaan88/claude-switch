@@ -1497,6 +1497,7 @@ mod tests {
             assert_eq!(pages().len(), expected.len());
             let before = (st.config.clone(), st.win_file.clone());
             st.dialog = Some(settings_page(&mut st, Some(GENERAL)));
+            let mut native_ids = Vec::new();
             for (index, ids) in expected.iter().enumerate() {
                 let name = pages()[index].0;
                 settings_event(&mut st, SettingsEvent::Page(index));
@@ -1511,14 +1512,24 @@ mod tests {
                 }
                 assert!(st.config == before.0 && st.win_file == before.1, "{name}");
                 if native_page::is_native(name) {
-                    if name != NATIVE_AGENT {
+                    let links = [native_page::NEW_PROVIDER, native_page::SERVER, native_page::SEARCH];
+                    for link in links {
+                        if actual.contains(&link) {
+                            settings_outcome(&mut st, Outcome::Action(link));
+                            native_ids.extend(collect(&st));
+                            settings_outcome(&mut st, Outcome::Action(native_page::BACK));
+                            assert_eq!(collect(&st), actual);
+                        }
+                    }
+                    native_ids
+                        .extend(actual.into_iter().filter(|id| !links.contains(id) && !native_page::is_note(*id)));
+                    assert!(st.config == before.0 && st.win_file == before.1);
+                    if name != native_page::INSTRUCTIONS {
                         continue;
                     }
-                    actual = native_page::rows_with_auto_offered(&st, shows_auto_writable)
-                        .iter()
-                        .filter_map(Row::id)
-                        .collect();
+                    actual = std::mem::take(&mut native_ids);
                 }
+                let ids = if name == native_page::INSTRUCTIONS { expected[page_index(NATIVE_AGENT)] } else { *ids };
                 // Mica, Acrylic and the terminal opacity over them are Windows' own, and so is the
                 // console window a CLI session can open in instead of a tab. Auto-mode rows follow
                 // whether auto mode is offered on this build and whether the sandbox check is pending.
@@ -1534,6 +1545,10 @@ mod tests {
                 let mut ids = ids;
                 if name == crate::workers_page::WORKERS {
                     ids.extend(crate::workers_page::rows(&st).iter().filter_map(Row::id));
+                }
+                if name == native_page::INSTRUCTIONS {
+                    actual.sort_unstable();
+                    ids.sort_unstable();
                 }
                 assert_eq!(actual, ids, "{name}");
             }
