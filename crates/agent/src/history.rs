@@ -751,6 +751,8 @@ impl History {
     /// Copies a native transcript's effective conversation history (replaying any `cut` and
     /// `replace` operations, omitting live work ledgers and undone turns) into a new session file
     /// under its own exclusive writer lock. Refuses to overwrite an existing destination (L4).
+    /// What the source spent stays, also on what was undone: each answer keeps its price, and the
+    /// rest are charges of their own at the same place, so a branch of the copy costs the same too.
     pub fn copy_effective(
         source: &Path,
         target: &Path,
@@ -839,7 +841,19 @@ impl History {
                 output.write_all(b"\n")?;
             }
             let mut parent_uuid: Option<String> = None;
+            let mut payments = child_cost::payments(&snapshot);
+            let mut next = 0;
             for msg in loaded.conversation.messages() {
+                // What was paid before this message and is not on one the copy has goes before it.
+                let mut paid = None;
+                let place = payments[next..].iter().position(|p| p.message.is_some() && p.message == msg.id);
+                if let Some(place) = place.map(|n| next + n) {
+                    for payment in &mut payments[next..place] {
+                        payment.write(&mut output, session_id)?;
+                    }
+                    paid = payments[place].charge.take();
+                    next = place + 1;
+                }
                 let uuid = uuid::Uuid::new_v4().to_string();
                 let mut rec = format_record(
                     session_id,
@@ -859,9 +873,13 @@ impl History {
                 {
                     rec["message"]["usage"] = u.clone();
                 }
+                child_cost::keep(&mut rec, paid);
                 serde_json::to_writer(&mut output, &rec).map_err(io::Error::other)?;
                 output.write_all(b"\n")?;
                 parent_uuid = Some(uuid);
+            }
+            for payment in &mut payments[next..] {
+                payment.write(&mut output, session_id)?;
             }
             if loaded.plan.revision != 0 {
                 serde_json::to_writer(&mut output, &plan_record(session_id, &loaded.plan)).map_err(io::Error::other)?;
@@ -2641,7 +2659,10 @@ fn read<R: Read + Seek>(
         }
         // The second form was written for a while before the first.
         if record["type"] == COST_TYPE || (record["type"] == OWN_TYPE && record["op"] == "cost") {
-            cost.note(record["nanos"].as_u64());
+            match child_cost::unpriced(&record) {
+                Some(usage) => cost.legacy.push(usage),
+                None => cost.note(record["nanos"].as_u64()),
+            }
             cost.incomplete |= record["incomplete"] == true;
             continue;
         }
@@ -2686,14 +2707,10 @@ fn read<R: Read + Seek>(
                 crate::session::command::restore_local_call(conversation.messages().last(), &mut m);
                 counted.push(has_count);
                 conversation.push(m);
-                if record["type"] == "assistant" || record["native_cost_tracked"] == true {
-                    if record["native_cost_nanos"].is_u64() || record["native_cost_tracked"] == true {
-                        cost.note(record["native_cost_nanos"].as_u64());
-                    } else if let Some(parsed) = parse_claude_usage(usage)
-                        && let Some(model) = record["message"]["model"].as_str()
-                    {
-                        cost.legacy.push((model.to_owned(), parsed));
-                    }
+                if child_cost::priced(&record) {
+                    cost.note(record["native_cost_nanos"].as_u64());
+                } else {
+                    cost.legacy.extend(child_cost::unpriced(&record));
                 }
             }
             // An undo made final: the message it names and what follows are gone for good.

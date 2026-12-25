@@ -170,6 +170,7 @@ const WORDS: &[&str] = &[
     "native-subagent-limit",
     "native_cost_nanos",
     "native_cost_tracked",
+    "native_cost_usage",
     "notificationType",
     "num_turns",
     "operation",
