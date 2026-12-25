@@ -993,10 +993,22 @@ impl Workflows {
         self.changed();
     }
 
-    /// The user's Stop: every run that is under way stops, as every subagent does.
-    pub(crate) fn stop_all(&self) {
-        let running: Vec<Arc<Flow>> =
-            self.flows.lock().unwrap().iter().filter(|f| f.inner.lock().unwrap().running).cloned().collect();
+    /// Every run that is under way stops, as every subagent does: at the user's Stop of the turn,
+    /// which holds automatic work by itself until their next message, or (`held`) at the user's
+    /// stop of the subagents alone, where the turn goes on. There the runs are held as the card's
+    /// Stop holds one ([`Self::stop`]), or the model would let them go on in the same turn.
+    pub(crate) fn stop_all(&self, held: bool) {
+        let running: Vec<Arc<Flow>> = {
+            let flows = self.flows.lock().unwrap();
+            let stops = |f: &&Arc<Flow>| {
+                let mut inner = f.inner.lock().unwrap();
+                if inner.running && held {
+                    inner.held = Some(Held::Stopped);
+                }
+                inner.running
+            };
+            flows.iter().filter(stops).cloned().collect()
+        };
         for flow in &running {
             self.halt(flow, Halt::Stop);
         }

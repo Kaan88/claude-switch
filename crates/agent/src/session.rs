@@ -2592,10 +2592,11 @@ impl Session {
     }
 
     /// Stops all active subagents of this session without pausing or stopping the parent turn,
-    /// and the workflows that run with them.
+    /// and the workflows that run with them. It is the user's word and the turn goes on, so the
+    /// runs are held as by Stop on their cards: only the user lets them go on.
     pub fn stop_children(&self) {
         if let Some(w) = &self.inner.workflows {
-            w.stop_all();
+            w.stop_all(true);
         }
         if let Some(s) = &self.inner.subagents {
             s.stop_all();
@@ -3598,7 +3599,7 @@ impl Session {
         // Stop children AFTER cancelling `state.cancel` and setting `calls.stopped` so a
         // racing `Subagents::start` cannot slip in between `stop_all()` and `cancel.cancel()`.
         if let Some(w) = &self.inner.workflows {
-            w.stop_all();
+            w.stop_all(false);
         }
         if let Some(s) = &self.inner.subagents {
             s.stop_all();

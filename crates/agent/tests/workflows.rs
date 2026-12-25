@@ -1509,3 +1509,44 @@ fn a_run_that_goes_on_is_sized_with_the_replies_it_kept() {
     assert!(expected.tokens <= flow.spent, "it expected {} or more and took {}", expected.tokens, flow.spent);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn stopping_the_subagents_holds_a_run_as_stop_on_its_card_does() {
+    let dir = scratch("stop-children");
+    let (_open_gate, gate) = gate();
+    let turn = Mutex::new(0);
+    let model = FakeModel::start_dynamic(move |request| {
+        let body = request.json();
+        if is_agent(&body) {
+            return held(&gate, checked(&body));
+        }
+        let mut turn = turn.lock().unwrap();
+        *turn += 1;
+        match *turn {
+            1 => workflow("w1", json!({"plan": checks(&["one"])})),
+            2 => workflow("w2", json!({"id": run_named_in(&body), "action": "resume"})),
+            _ => say("So it stands."),
+        }
+    });
+    // The call still waits for its run when the user stops the subagents. That does not stop the
+    // turn, so the model reads of the run's end at once and can act on it.
+    let (s, wake) = open(&model, &dir, |_| {});
+    s.send("go");
+    until(&s, &wake, "the agent asks", |_, _| requests(&model).1.len() == 1);
+    let id = s.workflows()[0].id.clone();
+    s.stop_children();
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    assert!(is_error && text.contains("stopped"), "{text}");
+    assert!(!text.contains("\"resume\"") && text.contains("Only the user"), "the model is not told to go on: {text}");
+    // The model tries all the same, in the same turn: the user's word stands.
+    let (text, is_error) = result_of(&events, "w2");
+    assert!(is_error && text.contains("The user stopped it"), "{text}");
+    assert_eq!(requests(&model).1.len(), 1, "no agent started after the user stopped them");
+    assert_eq!(s.workflows()[0].state, FlowState::Stopped);
+    // Resume on the card is the user's, and goes on.
+    s.resume_workflow(&id).unwrap();
+    until(&s, &wake, "done", |_, s| s.workflows()[0].state == FlowState::Done && !s.is_running());
+    assert_eq!(requests(&model).1.len(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
