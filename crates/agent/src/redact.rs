@@ -371,6 +371,31 @@ impl Redactor {
         Cow::Owned(out)
     }
 
+    /// A worker field as displayed or copied. A command's output tail starts with
+    /// an ellipsis when the bridge reader dropped its beginning. That cut may have
+    /// left the end of a key, in addition to the trailing cuts handled by ended_text.
+    pub fn worker_text(&self, text: &str) -> String {
+        if claude_switch_core::bridge::sensitive_text(text) {
+            return GONE.into();
+        }
+        if let Some(tail) = text.strip_prefix('…') {
+            let suffix = |key: &Secret| {
+                let key = key.expose().as_bytes();
+                let limit = tail.len().min(key.len());
+                (SHORTEST..=limit).rev().find(|&n| tail.as_bytes().starts_with(&key[key.len() - n..]))
+            };
+            if let Some(n) = self.keys.iter().filter_map(suffix).max() {
+                // A second key may straddle the end of this fragment. Do not
+                // turn such a match into an unrecognizable second fragment.
+                if self.cut(tail.as_bytes(), n, None) != n {
+                    return GONE.into();
+                }
+                return format!("…{GONE}{}", self.ended_text(&self.text(&tail[n..])));
+            }
+        }
+        self.ended_text(&self.text(text))
+    }
+
     pub(crate) fn stream_prefix(&self, text: &str) -> String {
         let ready = OutputMask::default().release(self, text.as_bytes(), false);
         String::from_utf8(ready).expect("redaction keeps UTF-8 text")
@@ -472,6 +497,20 @@ impl Redactor {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn workers_hide_both_ends_of_cut_keys_and_credentials_unknown_to_switch() {
+        let r = Redactor::new(&Secret::new("fixture-private-élève"));
+        assert_eq!(r.worker_text("…private-élève visible"), "…[key removed] visible");
+        assert_eq!(r.worker_text("…fixture-private-élève visible"), "…[key removed] visible");
+        assert_eq!(r.worker_text("…a normal tail"), "…a normal tail");
+        assert_eq!(r.worker_text("uncut private-élève"), "uncut private-élève");
+        assert_eq!(r.worker_text("before fixture-private…"), "before ***************…");
+        assert_eq!(r.worker_text("full fixture-private-élève"), "full [key removed]");
+        assert_eq!(Redactor::default().worker_text("Authorization: Bearer sample"), GONE);
+        let both = r.and(&Secret::new("élève-other-private"));
+        assert_eq!(both.worker_text("…private-élève-other-private"), GONE);
+    }
 
     #[test]
     fn a_part_of_a_key_left_where_a_tool_cut_its_text_goes() {
