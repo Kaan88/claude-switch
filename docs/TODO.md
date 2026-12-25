@@ -163,7 +163,10 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
   session options; Review handover **A** gives the editable summary a full-width preview; New
   terminal **B** separates a one-off shell choice from changing the default. See
   `docs/mockups/README.md` at d38c8178 (#239). Checked by focused behaviour and offscreen light
-  and dark tests. No real windows, shell launches or live model calls were tried.
+  and dark tests. A new worktree is made by Switch and opens an ordinary Claude tab; Enter needs a
+  focused button in a review; Cancel leaves a review that is opening. The worktree tests use
+  temporary repositories and a stand-in for Claude Code. No real windows, shell launches or live
+  model calls were tried.
 
 - Follow-ups to D1 and D2 (#252). Open tabs obey rules removed in another window, unsaved ChatGPT renewals are saved again while idle,
   provider keys go only after the save, and MCP commands hide Docker keys. Each has a regression test. No live

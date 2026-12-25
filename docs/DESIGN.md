@@ -1836,6 +1836,8 @@ order they finished. It opens over the Chat composer or a terminal with the dial
 editor or name field: typing edits nothing until a click in one of them, or Tab (to the name
 field). For its first 300 ms it also ignores keys, typed text and clicks that would
 start a continuation or change the deletion choice, so a key already on its way cannot act in it.
+After that, Enter still does nothing until Tab or a click has put the focus on a button, and a held,
+repeating Enter never acts in this window.
 The name and editable summary take the full width. **Continue in** chooses Claude, Native or Codex;
 choosing a destination or a model does not start it. Claude shows the account and the available
 CLI or Desktop options; Native shows its model. Copy, Save as and ChatGPT (when installed) stay
@@ -1862,8 +1864,10 @@ handovers, even when another window saves twenty later revisions. The handover i
 **Handovers…** at once, and the model's work survives a crash. Open keeps that same
 file when the text was not edited (an edited text is kept as a new file and the arrival copy is
 deleted) and removes the mark. Back returns to setup without throwing away the summary or its
-edits; **Return to review** brings them back. Closing the review leaves it in the strip;
-✕ in the strip discards its copy. A handover written again replaces the unopened copy of
+edits; **Return to review** brings them back. Closing the review leaves it in the strip, also with
+Cancel or Esc while its text is being saved or Claude Desktop is opening. The save then still ends
+but starts nothing. An opening of Claude Desktop goes on: when it succeeds the review in the strip is
+settled, and when it fails the review says why. ✕ in the strip discards its copy. A handover written again replaces the unopened copy of
 the one before only after the replacement is saved. Only a file of the handover folder that
 still has its mark is deleted.
 
@@ -4634,13 +4638,28 @@ marks file cannot be written) it opens through the terminal and the status says 
 below on a narrow window), choose Claude, Native or Codex. The existing commands open the same
 picker with the requested destination selected. Claude shows the folder's remembered account and
 lets you override it for the launch. Desktop chooses its own folder. Native shows configured
-endpoint models, or takes you to endpoint setup and returns to the same draft; Codex uses your CLI
-setup without a Claude account.
+endpoint models, or takes you to endpoint setup and returns to the same draft when Settings closes
+(the draft is dropped when another window replaces Settings); Codex uses your CLI
+setup without a Claude account. A folder changes the account, and the app only when it has a saved
+default for the CLI; otherwise the app chosen stays.
 
 **Open in JSON mode** is a one-off Claude CLI option, shown only when Chat normally uses the
 terminal. Switching away from CLI hides it without changing the choice; a new opening always
-starts with it off. The checks and fallback are the same as above. **Use a new worktree** passes
-Claude Code's worktree option for this opening only.
+starts with it off. The checks and fallback are the same as above.
+
+**Use a new worktree** applies to this opening only and starts off. The folder job makes the
+worktree with `add_worktree`, as for native tabs, before anything starts: a new branch
+`worktree-claude-<six characters>` from the folder's checked-out commit, without its uncommitted
+work, in the project's worktree folder (normally `.claude/worktrees`). Claude Code then starts in
+it as in any other folder, never with its own `--worktree`, so the tab has Chat, JSON mode,
+handovers and reopening after a restart, and reopening makes no second worktree. The folder
+default is remembered for the project, not the worktree. When Git cannot make one (no repository,
+no commit yet), or the start is refused before that, the window stays open with its choices and
+the reason. A worktree made for a start given up meanwhile is taken back, unforced. If its
+submodules are missing, a notice gives the command to fetch them.
+
+In New session, Review handover and New terminal, what is chosen or ticked has a quiet fill with an
+accent outline and accent text (`Draw::mark_chosen`); solid accent is for the main button only.
 
 Archive is independent of Hide and of the Desktop app’s archive flag (`isArchived`). The UI keeps
 the two apart by name: "Archived" alone always means Switch's archive (the **Archived here** chip,
