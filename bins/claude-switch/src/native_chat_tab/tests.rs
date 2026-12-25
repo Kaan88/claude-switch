@@ -6024,6 +6024,15 @@ fn a_native_summary_never_goes_to_an_account_with_only_paid_extra_usage_left() {
 mod idle;
 
 #[test]
+fn native_plan_menu_cannot_hide_an_unsaved_edit() {
+    let (mut st, id, _model) = unsaved_plan_tab("plan-unsaved-mode");
+    st.tab_menu_chosen(Instant::now(), id, NATIVE_ASK);
+    assert_eq!(st.tabs.get(id).unwrap().native.as_ref().unwrap().mode, NativeMode::Plan);
+    assert!(st.toasts.find(|t| t.contains("unsaved plan")).is_some());
+    assert!(st.has_native_plan_draft(id));
+}
+
+#[test]
 fn native_plan_menu_saves_the_mode_and_only_the_reviewed_plan_can_start_in_ask() {
     let reply = || fake::anthropic_turn(&["Understood."], &[], Tokens::default());
     let model = FakeModel::start(vec![reply(), reply(), reply()]);

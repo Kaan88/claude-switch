@@ -5074,3 +5074,30 @@ fn native_plan_editor_reopens_feedback_only_after_reviewing_the_changed_plan() {
     assert_eq!(port.take_commands(), vec![Command::RejectPlan { revision: 2, reason: "Please add tests".into() }]);
     assert_eq!(pane.draft(), "draft");
 }
+
+#[test]
+fn native_plan_start_clears_feedback_left_by_back() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    pane.set_native();
+    editor_update(&mut pane, &port, 1, "Reviewed");
+    let now = Instant::now();
+    let button = |p: &mut OpenCodePane, label| {
+        draw_frame(p, &dark_pal(), 1050., 720., 1., now);
+        let r = p.plan.button(label, &p.status).unwrap();
+        click(p, r, now)
+    };
+    button(&mut pane, "Request changes");
+    pane.text("Add tests", now);
+    button(&mut pane, "Back");
+    assert!(pane.plan.has_draft());
+    button(&mut pane, "Accept plan");
+    assert!(pane.plan.has_draft(), "acceptance can still be cancelled");
+    assert_eq!(
+        button(&mut pane, "Start · Ask"),
+        Some(PaneEvent::AcceptPlan { revision: 1, mode: super::NativeMode::Ask })
+    );
+    assert!(!pane.plan.has_draft(), "a hidden note must not block handover");
+    assert_eq!(pane.draft(), "draft");
+    assert!(port.take_commands().is_empty());
+}

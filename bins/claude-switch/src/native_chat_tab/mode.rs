@@ -81,7 +81,7 @@ impl AppState {
     pub(crate) fn set_native_mode(&mut self, id: u64, mode: NativeMode) {
         let Some(now) = self.tabs.get(id).and_then(|t| t.native.as_ref()).map(|n| n.mode) else { return };
         if mode == NativeMode::Sandbox {
-            if now != mode {
+            if now != mode && self.can_leave_native_mode(id, now) {
                 self.check_native_sandbox(id);
             }
             return;
@@ -93,20 +93,31 @@ impl AppState {
         self.put_native_mode(id, mode);
     }
 
+    fn can_leave_native_mode(&mut self, id: u64, current: NativeMode) -> bool {
+        if current == NativeMode::Plan && self.has_native_plan_draft(id) {
+            self.toast(
+                "Save or discard the unsaved plan and send or clear draft feedback before changing mode.".into(),
+                Instant::now(),
+            );
+            return false;
+        }
+        true
+    }
+
     /// Sets the mode as it is, a sandbox's check being done.
     pub(crate) fn put_native_mode(&mut self, id: u64, mode: NativeMode) {
         let Some(current) = self.tabs.get(id).and_then(|t| t.native.as_ref()).map(|n| n.mode) else { return };
+        // A draft can appear while the sandbox check is running.
+        if current == mode || !self.can_leave_native_mode(id, current) {
+            return;
+        }
         if (current == NativeMode::Plan || mode == NativeMode::Plan)
-            && current != mode
             && (self.native_goal_active(id) || !self.native_session(id).is_some_and(|s| s.can_change_plan_mode()))
         {
             self.toast("Finish or stop active work and save the plan before changing mode.".into(), Instant::now());
             return;
         }
         let Some(native) = self.tabs.get_mut(id).and_then(|t| t.native.as_mut()) else { return };
-        if native.mode == mode {
-            return;
-        }
         native.mode = mode;
         native.network = false;
         self.sync_native_rules(RulesFrom::Tab(id));

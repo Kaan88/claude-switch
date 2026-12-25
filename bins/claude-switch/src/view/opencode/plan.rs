@@ -332,6 +332,8 @@ impl Card {
                 self.button_focus = Some(Act::Back);
             }
             Act::Start(mode) => {
+                // Back keeps feedback available until the user chooses execution.
+                self.reason = editor("");
                 self.accepting = false;
                 self.focused = false;
                 return Some(PaneEvent::AcceptPlan { revision, mode });
