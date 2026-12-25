@@ -938,6 +938,29 @@ mod tests {
     }
 
     #[test]
+    fn signed_out_mcp_allow_refuses_before_approval_or_model_switch_and_keeps_the_goal() {
+        use claude_switch_core::{config, secret};
+        let (mut st, roots, _scratch, ep, tab) = active_plan("signed-out-mcp", KNOWN);
+        let folder = st.tabs.get(tab).unwrap().folder.clone().unwrap();
+        std::fs::write(folder.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
+        let server = config::project_mcp(&folder).pop().unwrap();
+        assert!(st.set_native_goal(tab, "Finish this task"));
+        secret::remove_long(&roots, &config::chatgpt_secret(&ep.name)).unwrap();
+        assert!(crate::chatgpt_login::read(&roots, &ep.name).unwrap().is_none());
+        st.native_lives[&tab].meter.allow_mcp.lock().unwrap().push((server.name.clone(), server.fingerprint()));
+
+        st.allow_native_mcp();
+
+        let meter = &st.native_lives[&tab].meter;
+        assert!(meter.allow_mcp.lock().unwrap().is_empty());
+        assert!(meter.switch.lock().unwrap().is_none());
+        assert!(meter.switch_key.lock().unwrap().is_none());
+        assert!(st.native_goal_active(tab));
+        assert!(st.config.native_agent.mcp_allowed.is_empty());
+        assert!(st.info.as_ref().is_some_and(|i| i.message().contains("Signed out of ChatGPT")));
+    }
+
+    #[test]
     fn signing_in_again_rebinds_the_open_session_without_losing_its_draft() {
         check_rebind(KNOWN, KNOWN, true);
     }
