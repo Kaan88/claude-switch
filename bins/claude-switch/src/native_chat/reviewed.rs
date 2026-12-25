@@ -24,6 +24,7 @@ impl Pair {
 #[derive(Clone)]
 pub(super) struct Comparison {
     folder: std::path::PathBuf,
+    started: std::time::SystemTime,
     category: &'static str,
     pair: Arc<Mutex<Pair>>,
 }
@@ -37,7 +38,7 @@ impl Comparison {
         };
         if let Some((verdict, user)) = result {
             let _ = std::thread::Builder::new().name("review-log".into()).spawn(move || {
-                review_log::record(&self.folder, self.category, verdict, user);
+                review_log::record_since(&self.folder, self.started, self.category, verdict, user);
             });
         }
     }
@@ -68,7 +69,7 @@ pub(super) fn observe(
         return None;
     }
     let (category, data) = facts(name, input, child);
-    let comparison = Comparison { folder, category, pair: Arc::default() };
+    let comparison = Comparison { started: std::time::SystemTime::now(), folder, category, pair: Arc::default() };
     let worker = comparison.clone();
     let id = id.to_owned();
     std::thread::Builder::new()
@@ -129,6 +130,20 @@ fn facts(name: &str, input: &Value, child: bool) -> (&'static str, Value) {
 }
 
 #[cfg(test)]
+pub(super) fn pending_test(folder: &std::path::Path) -> (Comparison, impl Fn() -> bool + use<>) {
+    let pair = Arc::new(Mutex::new(Pair::default()));
+    (
+        Comparison {
+            started: std::time::SystemTime::now(),
+            folder: folder.to_owned(),
+            category: "Build",
+            pair: pair.clone(),
+        },
+        move || pair.lock().unwrap().user.is_some(),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -167,12 +182,4 @@ mod tests {
         }
         assert!(!reserve(&meter));
     }
-}
-
-#[cfg(test)]
-pub(super) fn pending_test(folder: &std::path::Path) -> (Comparison, impl Fn() -> bool + use<>) {
-    let pair = Arc::new(Mutex::new(Pair::default()));
-    (Comparison { folder: folder.to_owned(), category: "Build", pair: pair.clone() }, move || {
-        pair.lock().unwrap().user.is_some()
-    })
 }

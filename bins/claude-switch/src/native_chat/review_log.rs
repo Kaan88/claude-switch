@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use claude_switch_core::{lock_app_file, read_bounded, write_recovery_file};
 use serde::{Deserialize, Serialize};
@@ -53,19 +53,30 @@ pub(crate) fn refresh(folder: &Path) {
 }
 
 /// Called on a worker after the user decides. A missing suggestion never counts as disagreement.
+#[cfg(test)]
 pub(crate) fn record(folder: &Path, category: &'static str, suggested: Option<bool>, approved: bool) {
-    update(folder, Some(Entry { category: category_name(category).into(), suggested, approved }), false);
+    record_since(folder, SystemTime::now(), category, suggested, approved);
+}
+
+pub(crate) fn record_since(
+    folder: &Path,
+    started: SystemTime,
+    category: &'static str,
+    suggested: Option<bool>,
+    approved: bool,
+) {
+    update(folder, Some(Entry { category: category_name(category).into(), suggested, approved }), false, Some(started));
 }
 
 pub(crate) fn ready(folder: &Path) -> bool {
-    update(folder, None, false)
+    update(folder, None, false, None)
 }
 
 pub(crate) fn clear(folder: &Path) {
-    update(folder, None, true);
+    update(folder, None, true, None);
 }
 
-fn update(folder: &Path, entry: Option<Entry>, clear: bool) -> bool {
+fn update(folder: &Path, entry: Option<Entry>, clear: bool, started: Option<SystemTime>) -> bool {
     let path = folder.join(FILE);
     let deadline = Instant::now() + Duration::from_secs(2);
     // Hold the same lock through publication so a slow refresh cannot overwrite newer rows.
@@ -76,15 +87,27 @@ fn update(folder: &Path, entry: Option<Entry>, clear: bool) -> bool {
             Err(_) => break None,
         }
     };
+    // Keep only a deletion boundary, never review data, across windows. A card
+    // already showing at deletion must not recreate the history when answered.
+    let boundary = folder.join("review-cleared");
     let result = if lock.is_none() {
         Err("locked or read-only")
     } else if clear {
-        match std::fs::remove_file(&path) {
+        match write_recovery_file(&boundary, b"").map_err(|_| ()).and_then(|_| match std::fs::remove_file(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r.map_err(|_| ()),
+        }) {
             Ok(()) => Ok(summary(&[])),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(summary(&[])),
             Err(_) => Err("could not be deleted"),
         }
     } else {
+        if let Some(when) = started {
+            match boundary.symlink_metadata() {
+                Ok(m) if m.modified().is_ok_and(|cutoff| cutoff < when) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return false,
+            }
+        }
         load(&path, entry)
     };
     let ok = result.is_ok();
@@ -230,7 +253,9 @@ mod tests {
         assert!(!cached(folder).contains("untrusted"));
         assert!(cached(folder).contains("damaged"));
         assert!(!ready(folder));
+        let old = SystemTime::UNIX_EPOCH;
         clear(folder);
+        record_since(folder, old, "Write", Some(true), true);
         assert!(!file.exists());
         assert!(ready(folder));
     }
