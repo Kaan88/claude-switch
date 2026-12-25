@@ -4637,6 +4637,57 @@ fn native_shell_badge_and_tail_follow_the_launch_call_only() {
     assert!(!pane.model.shell_tails.contains_key(&tool));
 }
 
+/// Several subagents write at once: their pieces are no change of the conversation around them.
+#[test]
+fn what_subagents_write_does_not_lay_the_conversation_out_again() {
+    use crate::opencode_chat::panels::{Child, ChildState};
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: vec![(ItemId { offset: 1, block: 0 }, shell_tool_item())],
+        remove: vec![],
+    });
+    let mut st = ready_status();
+    let child = |n| Child { id: format!("c{n}"), state: ChildState::Running, started: 1, ..Default::default() };
+    st.panels.children = Arc::new((0..3).map(child).collect());
+    let mut gfx = Gfx::new();
+    let mut bmp = Bitmap::new(900, 700);
+    let mut frame = |pane: &mut OpenCodePane, st: &Status| {
+        port.push_status(st.clone());
+        pane.drain();
+        let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+        pane.draw(&mut p, &mdshared_ui::theme::DARK, Rect::new(0., 0., 900., 700.), Instant::now(), false, true);
+        (pane.model.revision, pane.ui.rows_gen)
+    };
+    frame(&mut pane, &st);
+    let before = frame(&mut pane, &st);
+    for n in 0..60 {
+        let work = &mut Arc::make_mut(&mut st.panels.children)[n % 3].work;
+        work.text = Some("piece ".repeat(n + 1).into());
+        work.last_tool = Some(format!("Read {n}"));
+        assert_eq!(frame(&mut pane, &st), before, "piece {n}");
+    }
+    assert_eq!(pane.status.panels.children[2].work.last_tool.as_deref(), Some("Read 59"), "the panel has it");
+    // Each of what the rows and the header say of a subagent does.
+    let mut last = before;
+    let changes: [fn(&mut Child); 5] = [
+        |c| c.title = "Other".into(),
+        |c| c.name = "explore".into(),
+        |c| c.started = 2,
+        |c| c.state = ChildState::Finished,
+        |c| c.ended = Some(3),
+    ];
+    for change in changes {
+        change(&mut Arc::make_mut(&mut st.panels.children)[0]);
+        let now = frame(&mut pane, &st);
+        assert!(now.0 > last.0 && now.1 > last.1);
+        last = now;
+    }
+}
+
 /// Some providers count their call IDs from the start again: a newer call with the ID of the one
 /// that a background row came from is not that call, whether or not the real one is loaded.
 #[test]

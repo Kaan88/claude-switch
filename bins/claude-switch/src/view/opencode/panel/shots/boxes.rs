@@ -32,7 +32,8 @@ fn boxes_pane() -> OpenCodePane {
     a.model = Some(ModelRef { provider: "stub".into(), id: "claude-sonnet-4".into(), variant: Some("high".into()) });
     a.work = ChildWork {
         last_tool: Some("Grep scroll place".into()),
-        text: Some("The offset is kept in the panel's own state. Next I look at the restore path.".into()),
+        start: Some("The offset is kept in the panel's own state. Next I look at the restore path.".into()),
+        text: Some("…is kept in the panel's own state. The restore path reads it back before the first frame.".into()),
         usage: Some(claude_switch_agent::Usage {
             input: 48_200,
             output: 1_900,
@@ -141,7 +142,7 @@ fn a_press_acts_on_the_agent_it_was_drawn_for_after_the_list_reorders() {
     assert_eq!(click_panel(&mut pane, full.cx(), full.cy()), Some(PanelEvent::Work(result)));
     // Drawn again between the press and the release: the release is over something else.
     let r = rect(&pane, &a, Act::Open);
-    pane.panel.pointer_press(r.cx(), r.cy(), Button::Left, Mods::default());
+    pane.panel.pointer_press(r.cx(), r.cy(), Button::Left, 1, Mods::default());
     Arc::make_mut(&mut pane.status.panels.children).insert(0, agent("ses_d", ChildState::Running, i64::MAX / 2 + 1));
     draw(&mut pane);
     let event = pane.panel.pointer_release(r.cx(), r.cy(), Button::Left, &pane.status.panels);
@@ -189,6 +190,120 @@ fn stop_asks_inside_the_box_and_a_double_click_never_confirms_it() {
     Arc::make_mut(&mut pane.status.panels.children)[0].workflow_managed = true;
     draw(&mut pane);
     assert_eq!(names(&pane, &key), [Act::Open, Act::Details]);
+}
+
+#[test]
+fn the_second_press_of_a_double_click_never_lands_on_a_button() {
+    // An opened box low in the list scrolls up, and its buttons come under the pointer.
+    let many = || {
+        let mut pane = boxes_pane();
+        let children = Arc::make_mut(&mut pane.status.panels.children);
+        for n in 1..8 {
+            let one = Child { id: format!("ses_{n}"), started: children[0].started - n, ..children[0].clone() };
+            children.push(one);
+        }
+        pane
+    };
+    let mut met = 0;
+    for height in [700., 820., 940.] {
+        for key in (1..8).map(|n| child(&format!("ses_{n}"))) {
+            let mut pane = many();
+            render_at(&mut pane, true, height, 1.);
+            let Some(head) = pane.panel.hits.iter().find(|(_, h)| *h == PanelHit::Box(key.clone())).map(|(r, _)| *r)
+            else {
+                continue;
+            };
+            for (part, x) in [1., 2., 3.].into_iter().flat_map(|part| [(part, head.x + 30.), (part, head.x + 90.)]) {
+                let y = head.y + head.h * part / 4.;
+                let mut pane = many();
+                render_at(&mut pane, true, height, 1.);
+                click_panel(&mut pane, x, y);
+                render_at(&mut pane, true, height, 1.);
+                if !matches!(pane.panel.hit(x, y), Some(PanelHit::Act(..))) {
+                    continue;
+                }
+                met += 1;
+                pane.panel.pointer_press(x, y, Button::Left, 2, Mods::default());
+                assert_eq!(pane.panel.pressed, None, "{key:?} at {height}");
+                let event = pane.panel.pointer_release(x, y, Button::Left, &pane.status.panels);
+                assert!(matches!(event, None | Some(PanelEvent::Redraw)), "{event:?}");
+                assert!(pane.panel.confirm.is_none() && pane.panel.open.contains(&key));
+                // A press of its own takes the button.
+                pane.panel.pointer_press(x, y, Button::Left, 1, Mods::default());
+                assert!(matches!(pane.panel.pressed, Some(PanelHit::Act(..))));
+            }
+        }
+    }
+    assert!(met > 0, "no button came under the pointer: the panel is not short enough");
+}
+
+#[test]
+fn open_follows_the_conversation_that_is_shown() {
+    let mut pane = boxes_pane();
+    let (a, b) = (child("ses_a"), child("ses_b"));
+    toggle(&mut pane, &a);
+    toggle(&mut pane, &b);
+    for viewing in [Some("ses_a"), Some("ses_b"), None] {
+        pane.status.panels.viewing = viewing.map(str::to_owned);
+        draw(&mut pane);
+        for (key, id) in [(&a, "ses_a"), (&b, "ses_b")] {
+            assert_eq!(names(&pane, key).contains(&Act::Open), viewing != Some(id), "{id} while {viewing:?}");
+        }
+    }
+}
+
+#[test]
+fn show_call_never_leads_to_a_newer_call_with_the_same_id() {
+    use claude_switch_core::transcript::timestamp_ms;
+    let mut pane = boxes_pane();
+    let key = child("ses_a");
+    let children = Arc::make_mut(&mut pane.status.panels.children);
+    children[0].call = "call_a".into();
+    children[0].started = timestamp_ms("2026-12-16T10:15:07Z").unwrap();
+    let call = |time: &str| {
+        let mut item = crate::view::opencode::tests::edit_tool_item();
+        item.timestamp = Some(time.into());
+        if let ItemKind::Tool { id, .. } = &mut item.kind {
+            *id = "call_a".into();
+        }
+        item
+    };
+    let (own, newer) = (ItemId { offset: 3, block: 0 }, ItemId { offset: 9, block: 0 });
+    pane.model.set_items([(newer, call("2026-12-16T10:20:00Z"))]);
+    pane.model.revision += 1;
+    toggle(&mut pane, &key);
+    assert_eq!(pane.call_of(&key), None, "its own call is not loaded");
+    assert!(!names(&pane, &key).contains(&Act::Call));
+    pane.model.set_items([(own, call("2026-12-16T10:15:06Z")), (newer, call("2026-12-16T10:20:00Z"))]);
+    pane.model.revision += 1;
+    draw(&mut pane);
+    assert_eq!(pane.call_of(&key), Some(own));
+    assert!(names(&pane, &key).contains(&Act::Call));
+}
+
+#[test]
+fn only_an_open_box_is_laid_out_again_for_what_its_agent_does() {
+    let mut pane = boxes_pane();
+    let work = |pane: &mut OpenCodePane, tool: &str| {
+        let work = &mut Arc::make_mut(&mut pane.status.panels.children)[0].work;
+        work.last_tool = Some(tool.into());
+        work.start = Some(format!("After {tool}").into());
+        pane.panel.observe_order(&pane.status.panels);
+    };
+    work(&mut pane, "Read a");
+    let first = ordered(&mut pane, 100).unwrap();
+    work(&mut pane, "Read b");
+    assert!(Arc::ptr_eq(&first, &ordered(&mut pane, 100).unwrap()), "every box is closed");
+    pane.panel.toggle_box(child("ses_b"));
+    work(&mut pane, "Read c");
+    let other = ordered(&mut pane, 100).unwrap();
+    work(&mut pane, "Read d");
+    assert!(Arc::ptr_eq(&other, &ordered(&mut pane, 100).unwrap()), "another one is open");
+    pane.panel.toggle_box(child("ses_a"));
+    work(&mut pane, "Read e");
+    let open = ordered(&mut pane, 100).unwrap();
+    work(&mut pane, "Read f");
+    assert!(!Arc::ptr_eq(&open, &ordered(&mut pane, 100).unwrap()), "its open box says it");
 }
 
 /// The worker jobs of a native chat; the running one has a process and takes messages if `able`.

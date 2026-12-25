@@ -2279,6 +2279,7 @@ impl Inner {
                 call: c.call.clone(),
                 work: crate::opencode_chat::panels::ChildWork {
                     last_tool: c.work.last_tool.clone(),
+                    start: c.work.start.clone(),
                     text: c.work.text.clone(),
                     result: c.work.result.clone(),
                     usage: c.work.usage,

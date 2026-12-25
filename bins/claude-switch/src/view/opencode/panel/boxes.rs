@@ -99,7 +99,7 @@ pub(super) fn child(
         let asked = confirm.is_some_and(|(key, at)| *at == c.started && matches!(key, Key::Child(id) if *id == c.id));
         note = stop_acts(&mut acts, asked, "Stop agent", "Ends this subagent. What it already changed stays.");
     }
-    let text = c.work.result.as_deref().or(c.work.text.as_deref()).and_then(preview);
+    let text = c.work.result.as_deref().or(c.work.start.as_deref()).and_then(preview);
     Body { facts: child_facts(c, folder, native), text, acts, note, stamp: c.started }
 }
 
@@ -171,8 +171,8 @@ pub(super) fn worker(
         note = stop_acts(
             &mut acts,
             asked,
-            "End job",
-            "Ends the worker and the processes it started. What it already changed stays.",
+            "Stop job",
+            "Stops the worker and the processes it started. What it already changed stays.",
         );
     }
     Body { facts: worker_facts(run, text), text: reply.and_then(preview), acts, note, stamp }

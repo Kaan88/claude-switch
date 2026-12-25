@@ -12,6 +12,7 @@
 //! lists its children and opens them, to read.
 
 use std::path::PathBuf;
+mod live;
 mod panel;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -203,7 +204,9 @@ impl ChildRecord {
 pub struct ChildWork {
     /// Its last tool call: the tool and what it was for, in one line.
     pub last_tool: Option<String>,
-    /// The start of the text it writes, or wrote last.
+    /// The start of the text it writes, or wrote last, with "…" where it is cut.
+    pub start: Option<Arc<str>>,
+    /// The end of that text, which is its latest, with "…" where it is cut.
     pub text: Option<Arc<str>>,
     /// Its last message, or why there is none, once it ended.
     pub result: Option<Arc<str>>,
@@ -212,9 +215,6 @@ pub struct ChildWork {
     /// What those cost, by the catalogue's prices; `None` when one has no price.
     pub cost_nanos: Option<u64>,
 }
-
-/// How much of a child's running text the window gets.
-const TEXT_START: usize = 1200;
 
 impl ChildWork {
     fn count(&mut self, usage: crate::Usage, nanos: Option<u64>) {
@@ -1671,7 +1671,7 @@ impl Subagents {
         // A queued note can start another turn before this reader drains the preceding Idle.
         // Retain the text after the last tool call separately for each completed turn.
         let mut answers = Vec::new();
-        let mut text = String::new();
+        let mut live = live::Live::default();
         loop {
             let notified = woke.notified();
             let mut end = None;
@@ -1706,26 +1706,18 @@ impl Subagents {
                     }
                     // Settled without this side: nobody answered the card in time.
                     Event::ToolResult { id, .. } => self.card_gone(child, &id),
-                    Event::Text { text: piece, .. } => {
-                        let start = text.len() < TEXT_START;
-                        text.push_str(&piece);
-                        if start && !text.trim().is_empty() {
-                            let head: String = text.chars().take(TEXT_START).collect();
-                            // The end may be the first half of a key.
-                            let head = self.masked(&head);
-                            let head = self.used.held().ended_text(&head);
-                            child.run.lock().unwrap().work.text = Some(head.into());
-                        }
-                    }
+                    Event::Text { text: piece, .. } => live.push(&piece),
                     Event::ToolCall { name, input, .. } => {
-                        text.clear();
+                        self.tell(child, &mut live, true);
+                        live.end();
                         child.run.lock().unwrap().work.last_tool = Some(self.tool_line(&name, &input));
                     }
                     Event::Idle(e) => {
+                        self.tell(child, &mut live, true);
+                        let text = live.end();
                         if e == End::Done {
-                            answers.push(std::mem::take(&mut text));
+                            answers.push(text);
                         }
-                        text.clear();
                         end = Some(e);
                     }
                     Event::Unsent(prompts) => {
@@ -1756,6 +1748,7 @@ impl Subagents {
                     _ => {}
                 }
             }
+            changed |= self.tell(child, &mut live, false);
             if changed {
                 self.changed();
             }
@@ -1795,8 +1788,27 @@ impl Subagents {
             if session.is_closed() && !session.is_running() {
                 return Err("The subagent was stopped.".into());
             }
-            notified.await;
+            match live.due() {
+                // The last piece shows though no other one comes to wake this.
+                Some(due) => tokio::select! {
+                    () = notified => {}
+                    () = tokio::time::sleep_until(due.into()) => {}
+                },
+                None => notified.await,
+            }
         }
+    }
+
+    /// Gives the window what the child writes, when it is time or `last`: true when it did.
+    fn tell(&self, child: &Child, live: &mut live::Live, last: bool) -> bool {
+        let Some(text) = live.take(std::time::Instant::now(), last) else { return false };
+        // The whole of it is masked before a cut can leave half a key, and its end may be one.
+        let text = self.masked(text);
+        let text = self.used.held().ended_text(&text);
+        let mut run = child.run.lock().unwrap();
+        run.work.start = Some(live::start(&text));
+        run.work.text = Some(live::end(&text));
+        true
     }
 }
 

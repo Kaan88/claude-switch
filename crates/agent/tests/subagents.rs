@@ -148,6 +148,60 @@ fn what_a_child_did_and_used_is_known_without_the_keys() {
 }
 
 #[test]
+fn a_childs_long_text_is_shown_by_its_end_and_says_that_it_is_cut() {
+    let words: Vec<String> = (0..600).map(|n| format!("word{n} ")).collect();
+    let pieces: Vec<&str> = words.iter().map(String::as_str).collect();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Write", "prompt": "Write"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&pieces, &[], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "long");
+    s.send("write");
+    until(&s, &wake, "idle", idle);
+    let work = s.children()[0].work.clone();
+    let text = work.text.unwrap();
+    assert!(text.starts_with('…') && text.trim_end().ends_with("word599"), "{text}");
+    assert!(text.chars().count() <= 1201, "{}", text.chars().count());
+    let start = work.start.unwrap();
+    assert!(start.starts_with("word0 word1 ") && start.ends_with('…') && start.chars().count() == 401, "{start}");
+}
+
+#[test]
+fn a_childs_last_piece_shows_though_nothing_follows_it() {
+    let Reply::Sse(mut stream) = fake::anthropic_turn(&["One ", "two ", "three."], &[], Tokens::default()) else {
+        unreachable!()
+    };
+    // The pieces come one by one, and the end of the answer long after the last.
+    for (at, wait) in [(3, 50), (4, 50), (5, 6000)] {
+        stream[at].0 = Duration::from_millis(wait);
+    }
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t1", "Task", json!({"description": "Count", "prompt": "Count"}))],
+            Tokens::default(),
+        ),
+        Reply::Sse(stream),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "silence");
+    s.send("count");
+    until(&s, &wake, "the last piece", |_, s| {
+        s.children().first().is_some_and(|c| {
+            assert!(c.state != ChildState::Done, "it showed only at the end: {:?}", c.work);
+            c.work.text.as_deref() == Some("One two three.")
+        })
+    });
+    until(&s, &wake, "idle", idle);
+    assert_eq!(s.children()[0].work.result.as_deref(), Some("One two three."));
+}
+
+#[test]
 fn a_task_sets_an_effort_its_model_takes() {
     let task = |id, extra: serde_json::Value| {
         let mut input = json!({"description": "Look", "prompt": "Look"});

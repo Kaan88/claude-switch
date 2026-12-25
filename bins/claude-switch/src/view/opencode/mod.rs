@@ -630,9 +630,12 @@ impl OpenCodePane {
                     if st.session.is_some() {
                         self.planned_session = None;
                     }
-                    if self.model.native_children.as_ref() != Some(&st.panels.children)
-                        || self.model.agent != st.panels.viewing
-                    {
+                    // Not for what the subagents write: their rows in the conversation do not have it.
+                    let alike = self.model.native_children.as_ref().is_some_and(|old| {
+                        let new = &st.panels.children;
+                        old.len() == new.len() && old.iter().zip(new.iter()).all(|(a, b)| a.drawn_alike(b))
+                    });
+                    if !alike || self.model.agent != st.panels.viewing {
                         if self.model.agent != st.panels.viewing {
                             self.lost_press();
                             if self.native {
@@ -2747,17 +2750,13 @@ impl OpenCodePane {
     /// The item of the call that started a subagent or a worker job, while the tab's own
     /// conversation shows it and nothing else could be meant.
     fn call_of(&self, key: &panel::Key) -> Option<claude_switch_core::transcript::ItemId> {
-        use claude_switch_core::transcript::ItemKind;
         if !self.native || self.model.agent.is_some() {
             return None;
         }
         match key {
             panel::Key::Child(id) => {
                 let child = self.status.panels.children.iter().find(|c| c.id == *id && !c.call.is_empty())?;
-                let mut calls = self.model.items.iter().filter_map(|(&at, item)| {
-                    matches!(&item.kind, ItemKind::Tool { id, .. } if *id == child.call).then_some(at)
-                });
-                calls.next().filter(|_| calls.next().is_none())
+                panel::launch_call(&self.model, &child.call, Some(child.started).filter(|&at| at > 0))
             }
             panel::Key::Worker(job) => self.worker_call(job),
             _ => None,
@@ -3523,7 +3522,7 @@ impl OpenCodePane {
         }
         // 0. Panel modal overlays (diff viewer).
         if self.panel.overlay_open() {
-            let ev = self.panel.pointer_press(x, y, button, mods).unwrap_or(PanelEvent::Redraw);
+            let ev = self.panel.pointer_press(x, y, button, clicks, mods).unwrap_or(PanelEvent::Redraw);
             return self.handle_panel_event(ev);
         }
         // 1. Conversation context menu.
@@ -3625,7 +3624,7 @@ impl OpenCodePane {
 
         self.focus_before_press = self.ui.focused;
         // The rail and chip are painted above the cards.
-        if let Some(ev) = self.panel.pointer_press(x, y, button, mods) {
+        if let Some(ev) = self.panel.pointer_press(x, y, button, clicks, mods) {
             self.asks.clear_focus();
             self.ui.pointer_lost();
             return self.handle_panel_event(ev);

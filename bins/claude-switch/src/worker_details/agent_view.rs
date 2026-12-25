@@ -234,7 +234,8 @@ fn draw_facts(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect, vie
         p.text(Face::Semibold, 13., x, y + 10., heading(view), pal.text, w);
         y += 26.;
         let start;
-        let shown = if full || !long {
+        // The latest text is its end already, and there is no button for more of it.
+        let shown = if full || !long || view.child.work.result.is_none() {
             text
         } else {
             start = text.lines().take(4).collect::<Vec<_>>().join("\n").chars().take(320).collect::<String>() + "…";

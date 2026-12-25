@@ -255,6 +255,8 @@ pub struct Child {
 pub struct ChildWork {
     pub last_tool: Option<String>,
     /// The start of what it writes, or wrote last.
+    pub start: Option<std::sync::Arc<str>>,
+    /// The end of that text, which is its latest.
     pub text: Option<std::sync::Arc<str>>,
     /// Its last message, or why there is none, once it ended.
     pub result: Option<std::sync::Arc<str>>,
@@ -293,6 +295,16 @@ impl AgentView {
 }
 
 impl Child {
+    /// Whether the conversation's rows and header say the same of both. What a subagent does
+    /// meanwhile is only in the panel and on its page.
+    pub fn drawn_alike(&self, other: &Child) -> bool {
+        let Child { workflow_managed, model, id, parent, name, title, state, started, ended, call, work: _ } = self;
+        (workflow_managed, model, id, parent, name)
+            == (&other.workflow_managed, &other.model, &other.id, &other.parent, &other.name)
+            && (title, state, started, ended, call)
+                == (&other.title, &other.state, &other.started, &other.ended, &other.call)
+    }
+
     /// The open agent's header: its name and the first line of its task (marked "…" when more
     /// follows), then its state, model and effort, kept apart so a long task cannot hide them.
     pub fn header(&self) -> (String, String) {

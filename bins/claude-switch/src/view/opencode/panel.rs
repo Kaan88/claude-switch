@@ -39,6 +39,7 @@ use crate::view::{
 
 mod details;
 pub(super) use self::boxes::{WorkerText, child_facts};
+pub(super) use self::details::launch_call;
 use self::diff_view::DiffOverlay;
 pub(super) use self::order::Key;
 use crate::opencode_chat::panels::{PanelRequest, WorkAction};
@@ -173,6 +174,8 @@ pub(super) struct SidePanel {
     opened: u64,
     /// The box just opened: its start is scrolled into view.
     reveal: Option<Key>,
+    /// The box the last click opened: the list may have scrolled under the pointer since.
+    just_opened: Option<Key>,
     /// The boxes whose call is in the loaded conversation.
     loaded: BTreeSet<Key>,
     worker_texts: std::collections::HashMap<String, WorkerText>,
@@ -658,7 +661,7 @@ impl SidePanel {
         PanelEvent::None
     }
 
-    pub fn pointer_press(&mut self, x: f32, y: f32, button: Button, mods: Mods) -> Option<PanelEvent> {
+    pub fn pointer_press(&mut self, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> Option<PanelEvent> {
         if self.diff_overlay.is_open() {
             let _ = self.diff_overlay.pointer_press(x, y, button, mods);
             return Some(PanelEvent::Redraw);
@@ -680,7 +683,14 @@ impl SidePanel {
                 return Some(PanelEvent::Redraw);
             }
         }
+        if clicks < 2 {
+            self.just_opened = None;
+        }
         if let Some(h) = self.hit(x, y) {
+            // The second press of the double click that opened a box was meant for its head.
+            if self.just_opened.as_ref().is_some_and(|key| *h != PanelHit::Box(key.clone())) {
+                return Some(PanelEvent::None);
+            }
             self.pressed = Some(h.clone());
             return Some(PanelEvent::Redraw);
         }
@@ -722,7 +732,8 @@ impl SidePanel {
                 }
             }
             PanelHit::Box(key) => {
-                self.toggle_box(key);
+                self.toggle_box(key.clone());
+                self.just_opened = self.open.contains(&key).then_some(key);
                 Some(PanelEvent::Redraw)
             }
             PanelHit::Act(key, stamp, act) => Some(self.act(key, stamp, act, panels)),
@@ -1428,7 +1439,7 @@ impl SidePanel {
 
     /// Update the order keys and counts when publishers deliver panel data, outside paint.
     pub fn observe_order(&mut self, panels: &PanelSnapshot) {
-        self.agent_revision = order::Order::agents_revision(panels);
+        self.agent_revision = order::Order::agents_revision(panels, &self.open);
         self.shell_revision = order::Order::shells_revision(panels);
         self.agent_count = agents_count(panels);
         self.shell_count = (panels.shells.iter().filter(|s| s.state.active()).count(), panels.shells.len());

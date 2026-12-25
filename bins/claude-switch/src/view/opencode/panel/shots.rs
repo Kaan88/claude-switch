@@ -605,7 +605,7 @@ fn exact_region_boundaries_and_scroll_anchors() {
 }
 
 fn click_panel(pane: &mut OpenCodePane, x: f32, y: f32) -> Option<PanelEvent> {
-    pane.panel.pointer_press(x, y, Button::Left, Mods::default());
+    pane.panel.pointer_press(x, y, Button::Left, 1, Mods::default());
     pane.panel.pointer_release(x, y, Button::Left, &pane.status.panels)
 }
 

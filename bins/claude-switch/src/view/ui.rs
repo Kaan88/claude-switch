@@ -171,7 +171,7 @@ pub struct Ui {
     /// The conversation's bar is not the one in use (the drawer has the keyboard): no marks, no search.
     find_hidden: bool,
     /// Counts the layouts of the rows: what was found in one names rows of that one only.
-    rows_gen: u64,
+    pub(super) rows_gen: u64,
     /// The message a right-click menu was opened on.
     menu_row: Option<Id>,
     /// The message with buttons the pointer is over (or over its buttons): they show.
