@@ -47,6 +47,7 @@ pub(crate) fn refresh_native_rows_after_save(st: &mut AppState, before: &claude_
         && (agent.rules != before.rules
             || agent.outside_sandbox_rules != before.outside_sandbox_rules
             || agent.auto_writable != before.auto_writable
+            || agent.auto_extra_sites != before.auto_extra_sites
             || agent.mcp != before.mcp
             || agent.mcp_allowed != before.mcp_allowed
             || agent.search != before.search

@@ -143,12 +143,7 @@ fn all_native_rows_have_distinct_ids_with_sandbox_offered() {
     let agent = &mut st.config.native_agent;
     agent.endpoints.push(Endpoint {
         name: "Gateway".into(),
-        models: vec![config::NativeModel {
-            id: "model".into(),
-            window: Default::default(),
-            efforts: vec![],
-            default_effort: None,
-        }],
+        models: vec![config::NativeModel { id: "model".into(), ..Default::default() }],
         ..Default::default()
     });
     agent.endpoints.push(Endpoint { name: "Plan".into(), chatgpt: true, ..Default::default() });
@@ -171,6 +166,10 @@ fn all_native_rows_have_distinct_ids_with_sandbox_offered() {
     agent.mcp.push(config::browse_server(std::path::Path::new("browse")));
     agent.search.push(SearchProvider { name: "Search".into(), kind: SearchKind::Brave, ..Default::default() });
     agent.auto_writable.push("fixture".into());
+    agent.auto_extra_sites.push("registry.example.org".into());
+    st.native_page
+        .caches
+        .push(claude_switch_agent::sandbox::caches::Cache { name: "Cargo builds", path: "cache".into() });
     agent.mcp.push(NativeMcpServer {
         name: "fixture".into(),
         command: "worker".into(),
@@ -180,10 +179,14 @@ fn all_native_rows_have_distinct_ids_with_sandbox_offered() {
     });
     sync_endpoint_rows(&mut st);
     let mut inventory = rows_with_auto_offered(&st, true);
+    // Also cover the site controls on platforms that do not display them.
+    if !claude_switch_agent::sandbox::SITE_LIST {
+        inventory.extend(extra_site_rows(&st.config.native_agent.auto_extra_sites, "", true));
+    }
     // Demo has no active native tab. Include both per-tab switches.
     inventory.extend(auto_mode_rows_for(Availability::Ready, false, Some((true, true))));
     // Include navigation and notes from the list pages alongside the editable controls.
-    inventory.extend(model_list(&st).into_iter().filter(|r| r.id() != Some(GOAL_REVIEWER)));
+    inventory.extend(model_list(&st).into_iter().filter(|r| !matches!(r.id(), Some(GOAL_REVIEWER | SUBAGENT_LIMIT))));
     inventory.extend(permissions(&st).into_iter().filter(|r| r.id() == Some(PERMISSIONS_NOTE)));
     inventory.extend(
         tools(&st)

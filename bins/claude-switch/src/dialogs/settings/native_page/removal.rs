@@ -113,7 +113,9 @@ pub(super) fn finish_key_removals(st: &mut AppState) {
     let mut kept = false;
     let search = std::mem::take(&mut st.native_page.pending_search_keys);
     let endpoints = std::mem::take(&mut st.native_page.pending_endpoint_keys);
-    for ((key, keyed), is_search) in search.into_iter().map(|k| (k,true)).chain(endpoints.into_iter().map(|k| (k,false))) {
+    for ((key, keyed), is_search) in
+        search.into_iter().map(|k| (k, true)).chain(endpoints.into_iter().map(|k| (k, false)))
+    {
         if st.config_damaged
             || key_users(&st.saved_config().native_agent, &key) > 0
             || key_users(&st.config.native_agent, &key) > 0
@@ -122,7 +124,9 @@ pub(super) fn finish_key_removals(st: &mut AppState) {
             continue;
         }
         st.native_page.typed_keys.remove(&key);
-        if is_search { st.search_key_gone(&key); }
+        if is_search {
+            st.search_key_gone(&key);
+        }
         if keyed {
             remove_key(st, &key);
         }
