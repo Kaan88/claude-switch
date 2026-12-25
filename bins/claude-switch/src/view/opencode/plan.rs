@@ -49,6 +49,9 @@ impl Card {
     pub(super) fn field_mut(&mut self) -> &mut TextArea {
         if self.rejecting { &mut self.reason } else { &mut self.doc }
     }
+    pub(super) fn has_draft(&self) -> bool {
+        self.dirty() || self.draft.is_some() || !self.reason.is_empty() || self.reason.preedit().is_some()
+    }
     fn dirty(&self) -> bool {
         self.doc.text() != self.original || self.doc.preedit().is_some()
     }

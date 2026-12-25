@@ -4343,6 +4343,15 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    fn has_plan_draft(&self) -> bool {
+        self.plan.has_draft()
+    }
+
+    #[cfg(test)]
+    fn stage_plan_draft(&mut self) {
+        self.plan.field_mut().set_text("A pending plan edit");
+    }
+
     fn remote_parent(&self) -> Option<crate::remote::Parent> {
         self.port.remote_parent()
     }
