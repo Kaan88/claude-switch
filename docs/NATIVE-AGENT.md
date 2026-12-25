@@ -165,8 +165,9 @@ skills, and the tools of the tab's MCP servers.
     the like) still ask.
   - **Sandbox**: auto mode, below, with network access as its option. Commands run in a sandbox
     without asking. Write and Edit run as in Edits, also in the temporary folders. The extra
-    folders of Settings are for commands only. WebFetch, WebSearch, WebResearch and MCP tools ask as in Ask,
-    unless a saved rule allows all tools.
+    folders of Settings are for commands only. Full network access also allows WebFetch,
+    WebSearch and WebResearch. A command’s site list alone grants none of these tools.
+    Otherwise the web tools and MCP tools use their own permissions as in Ask.
 
   Native tabs saved before there were modes move to Open, which the window says until you close
   the message. A mode you pick is kept with the conversation: opened again from the list, copied or
@@ -292,8 +293,8 @@ skills, and the tools of the tab's MCP servers.
   lets through a script whose every command starts with an allowed prefix. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
   unavailable pending disposable-VM verification and owner approval; its availability check runs
   off the window thread only when a user first switches it on.
-- **What Sandbox mode asks about.** With network access on, WebFetch and WebSearch run unasked; MCP tools
-  always ask, as they run outside. A forced delete runs unasked where every path it names is written out
+- **What Sandbox mode asks about.** With full network access, WebFetch, WebSearch and WebResearch
+  run without asking. MCP permissions remain separate. A forced delete runs unasked where every path it names is written out
   and lies inside the writable folders. It asks for the project folder itself, a protected file, a folder
   with a repository in it, a path the script does not show, and a relative path after a change of folder,
   unless `&&` alone joins the commands and the folder is there. It also asks where the script uses `xargs`. Programs that reach past the sandbox
@@ -967,7 +968,9 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
   its own).
 - Goal reviews use the selected reviewer model on the tab’s endpoint.
 - WebFetch fetches the address the model asks for, and WebSearch sends the query to your search
-  provider: at once in Open mode, else after you allow it.
+  provider and, when needed, its configured fallback. WebResearch sends the query to Brave and
+  can fall back to SearXNG. Open mode and Sandbox with full network access allow both.
+  When permission is required, WebSearch and WebResearch have separate grants.
 - The handover writer in Settings receives assistant text, focus and tool categories. Only the
   session’s own model can also receive user text, arguments and results when it writes summaries.
 - Nothing else. Switch has no telemetry.
