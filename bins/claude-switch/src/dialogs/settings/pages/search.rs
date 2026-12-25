@@ -350,6 +350,7 @@ mod tests {
             base_url: "https://example.invalid/v1".into(),
             ..Default::default()
         }];
+        native_page::sync_endpoint_rows(&mut st);
         let mut page = Settings::new(&st, 0);
         page.search.field.set_text("Studio cold cache");
         page.search.update(&st);
@@ -368,6 +369,7 @@ mod tests {
             base_url: "https://example.invalid/v1".into(),
             ..Default::default()
         }];
+        native_page::sync_endpoint_rows(&mut st);
         let mut page = Settings::new(&st, page_index(GENERAL));
         page.search.field.set_text(query);
         page.search.update(&st);
