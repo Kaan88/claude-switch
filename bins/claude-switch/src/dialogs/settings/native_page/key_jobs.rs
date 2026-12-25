@@ -274,12 +274,18 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         }
         Some(Update::Loaded { saved, signed_in }) => {
             st.native_page.saved.extend(saved);
+            let checked_accounts = !signed_in.is_empty();
             for (name, email) in signed_in {
-                if let Some(email) = email {
+                if crate::chatgpt_login::signed_out(&name) {
+                    st.native_page.signed_in.remove(&name);
+                } else if let Some(email) = email {
                     st.native_page.signed_in.insert(name, email);
                 } else {
                     st.native_page.signed_in.remove(&name);
                 }
+            }
+            if checked_accounts {
+                st.sync_open_native_models();
             }
         }
         Some(Update::Changed { name, typed, then, origin, result: Ok(()) }) => {

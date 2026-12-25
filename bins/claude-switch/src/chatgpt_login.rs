@@ -3,6 +3,7 @@
 //! a log or a saved tab row.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use claude_switch_agent::chatgpt::{self, Grant, Signed};
 use claude_switch_core::config::{Endpoint, chatgpt_secret};
@@ -108,7 +109,9 @@ impl Accounts {
 }
 
 pub(crate) fn read(roots: &Roots, name: &str) -> Result<Option<Stored>, String> {
-    Ok(Accounts::load(roots, name)?.active)
+    let slot = slot(name);
+    let live = slot.read().unwrap();
+    Ok(live.load(roots, name)?.active)
 }
 
 // Only replacing or ending the grant takes the write lock. Cold readers
@@ -116,9 +119,25 @@ pub(crate) fn read(roots: &Roots, name: &str) -> Result<Option<Stored>, String> 
 // within the shared read guard.
 #[derive(Default)]
 struct Live {
+    // A cold cache or an unreadable entry is not a confirmed sign-out.
+    signed_out: AtomicBool,
     loading: std::sync::Mutex<()>,
     grant: std::sync::OnceLock<Arc<Signed>>,
 }
+impl Live {
+    fn load(&self, roots: &Roots, name: &str) -> Result<Accounts, String> {
+        let result = Accounts::load(roots, name);
+        self.signed_out.store(result.as_ref().is_ok_and(|a| a.active.is_none()), Ordering::Relaxed);
+        result
+    }
+}
+
+/// Only worker threads look in the credential store. The picker can check their last
+/// observation without waiting for a login or a revocation.
+pub(crate) fn signed_out(name: &str) -> bool {
+    slot(name).try_read().is_ok_and(|live| live.signed_out.load(Ordering::Relaxed))
+}
+
 type Slot = Arc<std::sync::RwLock<Live>>;
 const CHANGING: &str = "The ChatGPT sign-in is changing.";
 
@@ -149,7 +168,7 @@ pub(crate) fn signed(source: &crate::source::Source, e: &Endpoint) -> Result<Arc
     if let Some(s) = live.grant.get() {
         return Ok(s.clone());
     }
-    let accounts = Accounts::load(roots, &e.name)?;
+    let accounts = live.load(roots, &e.name)?;
     let grant = make_signed(roots, &e.name, accounts)?;
     Ok(live.grant.get_or_init(|| grant).clone())
 }
@@ -309,6 +328,7 @@ pub(crate) fn login(
         } else {
             save()?;
         }
+        live.signed_out.store(false, Ordering::Relaxed);
         live.grant = std::sync::OnceLock::from(make_signed(roots, name, accounts)?);
         drop(live);
         let previous_ended =
@@ -336,14 +356,20 @@ fn logout_with(roots: &Roots, name: &str, revoke: impl FnOnce(&Stored) -> bool) 
             let _ = claude_switch_agent::runtime::get().block_on(s.end_with_grant());
         }
         secret::remove_long(roots, &chatgpt_secret(name)).map_err(|_| "The ChatGPT sign-in could not be removed.")?;
+        live.signed_out.store(true, Ordering::Relaxed);
         return Ok(false);
     }
-    let Some(mut stored) = accounts.active.take() else { return Ok(true) };
+    let Some(mut stored) = accounts.active.take() else {
+        live.grant.take();
+        live.signed_out.store(true, Ordering::Relaxed);
+        return Ok(true);
+    };
     if let Some(s) = live.grant.take() {
         stored.grant = claude_switch_agent::runtime::get().block_on(s.end_with_grant());
     }
     let confirmed = revoke(&stored);
     accounts.save(roots, name)?;
+    live.signed_out.store(true, Ordering::Relaxed);
     Ok(confirmed)
 }
 
@@ -445,6 +471,7 @@ pub(crate) mod tests {
             true
         })
         .unwrap();
+        assert!(signed_out(&e.name));
         secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
     }
 
@@ -458,6 +485,7 @@ pub(crate) mod tests {
         secret::save_long(&roots, &chatgpt_secret(&name), "private-broken-data").unwrap();
         let why = read(&roots, &name).err().unwrap();
         assert!(!why.contains("private-broken-data"));
+        assert!(!signed_out(&name));
         assert!(!logout_with(&roots, &name, |_| panic!("no usable grant")).unwrap());
         assert!(secret::read_long(&roots, &chatgpt_secret(&name)).unwrap().is_none());
     }

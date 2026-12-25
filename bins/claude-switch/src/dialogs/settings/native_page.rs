@@ -241,6 +241,7 @@ impl Read {
 
     pub(crate) fn job_running_for(&self, name: &str) -> bool {
         self.job.as_ref().is_some_and(|(active, _)| active == name)
+            || self.revoking.iter().any(|(active, _)| active == name)
     }
 
     #[cfg(test)]
@@ -929,7 +930,9 @@ fn chatgpt_rows(st: &AppState, i: usize, e: &claude_switch_core::config::Endpoin
     }
     rows.push(Row::action(id(i, USAGE), "What Switch used of your plan", "Open"));
     rows.push(cold_row(i, e));
-    rows.extend(model_rows(st, i, e));
+    if !crate::chatgpt_login::signed_out(&e.name) {
+        rows.extend(model_rows(st, i, e));
+    }
     rows.push(Row::action(id(i, REMOVE), "This endpoint and its sign-in", "Remove"));
     rows
 }
@@ -1714,6 +1717,8 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         match job.take() {
             Some(Ok(confirmed)) => {
                 st.native_page.signed_in.remove(&name);
+                st.native_page.model_notes.remove(&name);
+                st.sync_open_native_models();
                 if !confirmed {
                     unconfirmed(st);
                 }
@@ -1870,6 +1875,7 @@ fn take_endpoint_job(st: &mut AppState) -> bool {
             }
             st.native_page.signed_in.insert(name.clone(), Ok(stored.email));
             st.bump_native_endpoint_generation(&name);
+            st.sync_open_native_models();
             // Its models next, read with the new sign-in.
             if let Some(i) = st.config.native_agent.endpoints.iter().position(|e| e.name == name) {
                 start(st, i, true);
