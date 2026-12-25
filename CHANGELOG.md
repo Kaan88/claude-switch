@@ -39,7 +39,7 @@
 - Native tabs and subagents use the endpoint’s picture support for each model. Text-only models receive a note in place of image data.
 - Crowded tabs stay clear of the view buttons. Very narrow tabs show a status dot.
 - Signing out hides ChatGPT models until you sign back in. Settings reports a failed endpoint removal.
-- A native chat can update its automatic title when the subject changes. Choosing a different model reads long conversations in the background.
+- The name of a native chat follows its work. About every eight messages, and once after a compaction, its model is asked whether the name still fits. A name you gave stays, and notifications now show it. Choosing a different model reads long conversations in the background.
 - Choose Plan in a native chat to inspect the project without running commands or
   changing its files. Edit the plan together, request changes or approve the saved
   version and start it in Ask or Edits.
