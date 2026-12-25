@@ -597,6 +597,48 @@ fn a_selection_is_asked_about_once_and_goes_to_the_bin_and_cancel_keeps_the_page
     assert_eq!(t.page().why.as_ref(), Some(&kept[0]));
 }
 
+#[test]
+fn the_question_counts_ignored_files_in_words_that_fit() {
+    let text = |files: &[&str]| {
+        let files: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
+        worktree_text("topic", "1234567890abcdef", "origin/main", &files)
+    };
+    let none = text(&[]);
+    assert!(none.contains("commit 123456789 of branch topic, which is in origin/main and on the remote."), "{none}");
+    assert!(none.contains("The branch stays.") && none.contains("It holds no other files."), "{none}");
+    assert!(text(&["a"]).contains("This ignored file is in no commit and is gone once"));
+    let two = text(&["a", "out/b"]);
+    assert!(two.contains("These 2 ignored files are in no commit and are gone once"), "{two}");
+    assert!(two.contains(if cfg!(windows) { "\n  out\\b\n" } else { "\n  out/b\n" }), "{two}");
+}
+
+#[cfg(windows)]
+#[test]
+fn a_finished_worktree_goes_after_a_question_that_says_what_is_saved() {
+    let mut t = Real::new("cs-hk-worktree");
+    let (main, tree) = (t.root.join("repo"), t.root.join("done"));
+    put(&main.join(".git/info/exclude"), "*.log\n");
+    put(&tree.join("notes/a.log"), "in no commit");
+    rest(&tree);
+    t.st.ask_housekeeping();
+    t.page().expanded = [GroupKind::Worktrees].into();
+    t.page().rebuild_lines();
+    let row = line_of(t.page(), "branch done");
+    t.press(PICK_ROW + row as u32);
+    t.press(REMOVE);
+    let (_, text) = t.question();
+    let path = tree.display().to_string();
+    assert!(path.contains('\\') && text.lines().any(|line| line == path), "{path} is not in\n{text}");
+    assert!(text.contains("of branch done, which is in main and on the remote. The branch stays."), "{text}");
+    assert!(text.contains("This ignored file is in no commit") && text.contains("  notes\\a.log\n"), "{text}");
+    assert!(text.contains("Git still lists the worktree until `git worktree prune` runs"), "{text}");
+    assert!(text.contains("Restore the folder before that and it works again."), "{text}");
+    crate::dialogs::click(&mut t.st, Instant::now(), crate::dialogs::OK, 0.0);
+    t.finish();
+    assert!(!tree.exists() && t.bin.moved().len() == 1, "{:?}", t.page().kept);
+    assert!(main.join(".git/worktrees/done").is_dir() && main.join(".git/refs/heads/done").is_file());
+}
+
 /// The list was made while nothing ran. A session started since, in another window or a terminal,
 /// is only in the records on disk.
 #[test]
@@ -735,7 +777,7 @@ fn a_row_that_cannot_go_has_no_box_and_says_why() {
     d.rebuild_lines();
     for (title, why) in [
         ("branch eviction", "not merged"),
-        ("branch cache", "only lists worktrees"),
+        ("branch cache", if cfg!(windows) { ", so Switch only lists it." } else { "only lists worktrees" }),
         ("00000000-note.md", "not opened yet"),
         ("Tile cache review", "90 days"),
     ] {

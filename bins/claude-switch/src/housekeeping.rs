@@ -58,7 +58,7 @@ enum Line {
         detail: String,
         expanded: bool,
     },
-    Item(ReportItem),
+    Item(Box<ReportItem>),
     /// A plain line of guidance or an error.
     Note {
         text: String,
@@ -567,7 +567,7 @@ impl Housekeeping {
             if let Some(hint) = group.empty_hint.filter(|_| shown.is_empty()) {
                 self.lines.push(Line::Note { text: hint.into(), error: false });
             }
-            self.lines.extend(shown.into_iter().cloned().map(Line::Item));
+            self.lines.extend(shown.into_iter().cloned().map(Box::new).map(Line::Item));
         }
         self.lines.extend(report.problems.iter().map(|p| Line::Note { text: p.clone(), error: true }));
         let max_scroll = self.lines.len().saturating_sub(self.rows_in_view);
@@ -690,6 +690,24 @@ impl Housekeeping {
     }
 }
 
+/// What the question says of a worktree: what of it is saved and where, and what is not.
+fn worktree_text(branch: &str, commit: &str, merged_into: &str, ignored: &[PathBuf]) -> String {
+    let commit = commit.get(..9).unwrap_or(commit);
+    let mut text = format!(
+        "Its files equal commit {commit} of branch {branch}, which is in {merged_into} and on the remote. \
+         The branch stays.\n"
+    );
+    text.push_str(&match ignored.len() {
+        0 => "It holds no other files.\n".to_owned(),
+        1 => "This ignored file is in no commit and is gone once the Recycle Bin is emptied:\n".to_owned(),
+        n => format!("These {n} ignored files are in no commit and are gone once the Recycle Bin is emptied:\n"),
+    });
+    for file in ignored {
+        text.push_str(&format!("  {}\n", hk::shown_path(file)));
+    }
+    text
+}
+
 /// What `--demo` shows: made up, nothing on this computer.
 fn demo() -> Found {
     let p =
@@ -701,6 +719,7 @@ fn demo() -> Found {
         branch: Some(branch.into()),
         base: Some("main".into()),
         merged: Some(merged),
+        compared: vec!["main".into()],
         unpushed,
         locked: false,
         prunable: false,
@@ -708,6 +727,8 @@ fn demo() -> Found {
         size,
         busy: false,
         history_error: None,
+        head: String::new(),
+        removal: None,
     };
     let build =
         Build { path: drive.join("cargo-build").join("tiles"), drive: drive.clone(), size: 14_800_000_000, kept: None };
@@ -954,10 +975,25 @@ impl Housekeeping {
                 let size = size_text(of.iter().map(|pick| pick.size).sum());
                 text.push_str(&format!("{}, {size}:\n", Report::counted(kind, of.len())));
                 for pick in of {
-                    text.push_str(&format!("{}\n", pick.removal.path().display()));
+                    text.push_str(&format!("{}\n", hk::shown_path(pick.removal.path())));
+                    if let Removal::Worktree { branch, commit, merged_into, ignored, .. } = &pick.removal {
+                        text.push_str(&worktree_text(branch, commit, merged_into, ignored));
+                    }
                 }
                 text.push('\n');
             }
+        }
+        let trees = picks.iter().filter(|pick| matches!(pick.removal, Removal::Worktree { .. })).count();
+        if trees > 0 {
+            let (them, folder, works) = if trees == 1 {
+                ("the worktree", "the folder", "it works")
+            } else {
+                ("the worktrees", "a folder", "that worktree works")
+            };
+            text.push_str(&format!(
+                "Git still lists {them} until `git worktree prune` runs, which Git's own cleanup can also do for \
+                 one unused for three months. Restore {folder} before that and {works} again.\n\n"
+            ));
         }
         if picks.iter().any(|pick| matches!(pick.removal, Removal::Build(_))) {
             text.push_str(

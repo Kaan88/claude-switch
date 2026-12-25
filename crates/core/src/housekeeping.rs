@@ -73,8 +73,11 @@ pub struct Worktree {
     pub branch: Option<String>,
     /// The branch of the main worktree, which "merged" is measured against.
     pub base: Option<String>,
-    /// Whether its commit is in `base`, when that branch and its history are known.
+    /// Whether its commit is in `base` or in the remote branch `base` follows, as last fetched,
+    /// when those and their history are known.
     pub merged: Option<bool>,
+    /// The branch that holds its commit (`origin/main`), or all it was looked for in.
+    pub compared: Vec<String>,
     /// Commits of its own that no remote branch has.
     pub unpushed: usize,
     pub locked: bool,
@@ -86,6 +89,9 @@ pub struct Worktree {
     pub busy: bool,
     /// A failure to read commit history.
     pub history_error: Option<String>,
+    pub head: String,
+    /// The inventory worker alone prepares the exact choice shown for confirmation.
+    pub removal: Option<Result<remove::Removal, String>>,
 }
 
 /// A folder that once was a worktree: its `.git` file names a worktree record git no longer has.
@@ -201,7 +207,36 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
     let mut registered_trees: HashSet<String> = HashSet::new();
     for main in repos.iter().filter(|_| git_available) {
         match worktrees(main, &busy) {
-            Ok(list) => {
+            Ok(mut list) => {
+                if cfg!(windows) {
+                    for w in &mut list {
+                        if !w.gone
+                            && !w.busy
+                            && !w.locked
+                            && !w.prunable
+                            && w.branch.is_some()
+                            && w.history_error.is_none()
+                            && w.merged == Some(true)
+                            && w.unpushed == 0
+                        {
+                            w.removal = Some(remove::preview(&w.repo, &w.path, places).and_then(|choice| {
+                                let latest = listed_worktrees(&w.repo).map_err(|e| e.to_string())?;
+                                if latest[0].branch != w.base
+                                    || !latest.iter().skip(1).any(|entry| {
+                                        entry.path == w.path
+                                            && entry.head == w.head
+                                            && entry.branch == w.branch
+                                            && !entry.locked
+                                            && !entry.prunable
+                                    })
+                                {
+                                    return Err("The worktree changed during the scan.".into());
+                                }
+                                Ok(choice)
+                            }));
+                        }
+                    }
+                }
                 confirmed_repos.insert(key(main));
                 registered_trees.insert(key(main));
                 for w in &list {
@@ -561,7 +596,11 @@ fn git_command() -> Command {
 }
 
 fn git(dir: &Path, args: &[&str]) -> io::Result<String> {
-    git_output(git_command().arg("-C").arg(dir).args(args))
+    git_checked(dir, args, &|| false)
+}
+
+fn git_checked(dir: &Path, args: &[&str], cancelled: &dyn Fn() -> bool) -> io::Result<String> {
+    git_result(timed::output_checked(git_command().arg("-C").arg(dir).args(args), timed::GIT_LIMIT, cancelled)?)
 }
 
 fn check_git_version() -> io::Result<()> {
@@ -590,7 +629,10 @@ fn supports_git(output: &str) -> bool {
 }
 
 fn git_output(command: &mut Command) -> io::Result<String> {
-    let out = timed::output(command, timed::GIT_LIMIT)?;
+    git_result(timed::output(command, timed::GIT_LIMIT)?)
+}
+
+fn git_result(out: std::process::Output) -> io::Result<String> {
     if out.status.success() && out.stderr.is_empty() {
         String::from_utf8(out.stdout).map_err(io::Error::other)
     } else {
@@ -642,7 +684,11 @@ fn parse_list(text: &str) -> io::Result<Vec<Listed>> {
 }
 
 fn listed_worktrees(repo: &Path) -> io::Result<Vec<Listed>> {
-    let listed = parse_list(&git(repo, &["worktree", "list", "--porcelain", "-z"])?)?;
+    listed_worktrees_checked(repo, &|| false)
+}
+
+fn listed_worktrees_checked(repo: &Path, cancelled: &dyn Fn() -> bool) -> io::Result<Vec<Listed>> {
+    let listed = parse_list(&git_checked(repo, &["worktree", "list", "--porcelain", "-z"], cancelled)?)?;
     if listed.first().is_none_or(|main| key(&main.path) != key(repo)) {
         return Err(io::Error::other("git listed a different main worktree"));
     }
@@ -654,9 +700,11 @@ fn worktrees(main: &Path, busy: &Busy) -> io::Result<Vec<Worktree>> {
     let mut listed = listed_worktrees(main)?.into_iter();
     let Some(first) = listed.next() else { return Ok(Vec::new()) };
     let base = first.branch.clone();
+    let refs = base.as_deref().map(|base| merge_refs(&first.path, base, &|| false)).transpose();
+    let refs = refs.map_err(|e| e.to_string());
     Ok(listed
         .map(|l| {
-            let mut worktree = read_worktree(&first.path, base.clone(), l, busy);
+            let mut worktree = read_worktree(&first.path, base.clone(), &refs, l, busy);
             if !worktree.gone && check_path(&worktree.path).is_ok() {
                 worktree.size = size_of(&worktree.path);
             }
@@ -665,7 +713,10 @@ fn worktrees(main: &Path, busy: &Busy) -> io::Result<Vec<Worktree>> {
         .collect())
 }
 
-fn read_worktree(repo: &Path, base: Option<String>, l: Listed, busy: &Busy) -> Worktree {
+/// What [`merge_refs`] gave for the repository's base; `None` when there is no base.
+type MergeRefs = Result<Option<Vec<String>>, String>;
+
+fn read_worktree(repo: &Path, base: Option<String>, refs: &MergeRefs, l: Listed, busy: &Busy) -> Worktree {
     let gone = std::fs::symlink_metadata(&l.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
     let mut w = Worktree {
         repo: repo.to_owned(),
@@ -674,40 +725,89 @@ fn read_worktree(repo: &Path, base: Option<String>, l: Listed, busy: &Busy) -> W
         branch: l.branch,
         base,
         merged: None,
+        compared: Vec::new(),
         unpushed: 0,
         locked: l.locked,
         prunable: l.prunable,
         gone,
         size: 0,
         history_error: None,
+        head: l.head.clone(),
+        removal: None,
     };
-    w.history_error = read_commit_state(&mut w, &l.head).err().map(|e| e.to_string());
+    w.history_error = read_commit_state(&mut w, &l.head, refs).err().map(|e| e.to_string());
     w
 }
 
-fn read_commit_state(w: &mut Worktree, head: &str) -> io::Result<()> {
+fn read_commit_state(w: &mut Worktree, head: &str, refs: &MergeRefs) -> io::Result<()> {
     if head.is_empty() {
         return Err(io::Error::other("Git did not report the checkout's commit"));
     }
-    if let Some(base) = &w.base {
-        w.merged = Some(is_ancestor(&w.repo, head, base)?);
+    if let Some(refs) = refs.as_ref().map_err(|e| io::Error::other(e.clone()))? {
+        let holder = holding(&w.repo, head, refs, &|| false)?;
+        w.merged = Some(holder.is_some());
+        w.compared = holder.map_or_else(|| short_refs(refs), |name| short_refs(std::slice::from_ref(name)));
     }
     let count = git(&w.repo, &["rev-list", "--count", head, "--not", "--remotes", "--"])?;
     w.unpushed = count.trim().parse().map_err(|_| io::Error::other("git gave no count"))?;
     Ok(())
 }
 
-fn is_ancestor(repo: &Path, head: &str, base: &str) -> io::Result<bool> {
-    let base = format!("refs/heads/{base}");
-    let mut command = git_command();
-    command.arg("-C").arg(repo).args(["merge-base", "--is-ancestor", head, &base]);
-    match timed::output(&mut command, timed::GIT_LIMIT)?.status.code() {
-        Some(0) => Ok(true),
-        Some(1) => Ok(false),
-        _ => Err(io::Error::other(format!("{base} could not be compared"))),
+/// The refs a merged commit is in: the remote-tracking branch that `base` follows, when there is
+/// one, and `base` itself, which can be far behind it. Nothing is fetched.
+fn merge_refs(repo: &Path, base: &str, cancelled: &dyn Fn() -> bool) -> io::Result<Vec<String>> {
+    let own = format!("refs/heads/{base}");
+    let list = |format: &str, name: &str| git_checked(repo, &["for-each-ref", format, name], cancelled);
+    let mut refs = Vec::new();
+    let upstream = list("--format=%(refname) %(upstream)", &own)?;
+    let upstream = upstream.lines().filter_map(|line| line.split_once(' ')).find(|(name, _)| *name == own);
+    // A branch can also follow a local one, and one that is gone is still named.
+    if let Some((_, upstream)) = upstream.filter(|(_, upstream)| upstream.starts_with("refs/remotes/"))
+        && list("--format=%(refname)", upstream)?.lines().any(|name| name == upstream)
+    {
+        refs.push(upstream.to_owned());
     }
+    refs.push(own);
+    Ok(refs)
 }
 
+/// The first of `refs` that holds the commit `head`. A replacement commit proves nothing.
+fn holding<'a>(
+    repo: &Path,
+    head: &str,
+    refs: &'a [String],
+    cancelled: &dyn Fn() -> bool,
+) -> io::Result<Option<&'a String>> {
+    for name in refs {
+        let missing = ["--no-replace-objects", "rev-list", "-1", head, "--not", name, "--"];
+        if git_checked(repo, &missing, cancelled)?.is_empty() {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// `refs` as they are shown: `main`, `origin/main`.
+fn short_refs(refs: &[String]) -> Vec<String> {
+    let short = |name: &String| {
+        let short = name.strip_prefix("refs/heads/").or_else(|| name.strip_prefix("refs/remotes/"));
+        short.unwrap_or(name).to_owned()
+    };
+    refs.iter().map(short).collect()
+}
+
+fn not_merged(compared: &[String]) -> String {
+    format!("It is not merged: the tip of its branch is not in {}", compared.join(" or "))
+}
+
+const SQUASHED: &str = "After a squash or rebase merge Git cannot tell that the work is there.";
+const ONLY_BRANCHES: &str = "Switch only moves worktrees on a branch.";
+
+/// `path` as this system writes it: on Windows Git prints `C:/repo`.
+pub fn shown_path(path: &Path) -> String {
+    let text = path.display().to_string();
+    if cfg!(windows) { text.replace('/', "\\") } else { text }
+}
 fn former_contents(path: &Path) -> io::Result<()> {
     check_path(path)?;
     for entry in std::fs::read_dir(path)? {

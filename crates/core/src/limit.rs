@@ -86,7 +86,11 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 }
 
 fn year_of(days: i64) -> i64 {
-    // Inverse of days_from_civil, year only.
+    civil_from_days(days).0
+}
+
+/// The inverse of [`days_from_civil`]: year, month, day.
+pub(crate) fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -94,7 +98,7 @@ fn year_of(days: i64) -> i64 {
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    yoe + era * 400 + i64::from(m <= 2)
+    (yoe + era * 400 + i64::from(m <= 2), m, doy - (153 * mp + 2) / 5 + 1)
 }
 
 /// "3pm", "3:30pm", "3 pm", "15:00": hour and minute.

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::compact::{HandoverMarker, HandoverNote};
 
 use super::remove::Removal;
-use super::{Build, Drive, Found, Loose, Worktree, size_text};
+use super::{Build, Drive, Found, Loose, ONLY_BRANCHES, SQUASHED, Worktree, not_merged, shown_path, size_text};
 
 /// Groups below this total size start collapsed by default (unless every non-empty group is small,
 /// in which case the largest non-empty group starts expanded).
@@ -48,7 +48,7 @@ impl GroupKind {
     pub fn about(self) -> &'static str {
         match self {
             Self::BuildFolders => "Cargo makes its output again with the next build",
-            Self::Worktrees => "Only listed; Git takes one away with git worktree remove",
+            Self::Worktrees => "On Windows, only idle, clean worktrees with merged and pushed commits can go",
             Self::FormerWorktrees => "Git no longer knows them; removable when nothing but its marker is left",
             Self::HandoverNotes => "Removable a day after they were saved, unless they wait to be opened",
             Self::SessionMarks => "Names and pins of sessions that are gone; Switch clears them after 90 days",
@@ -372,35 +372,49 @@ fn worktree_item(w: &Worktree) -> ReportItem {
     ReportItem {
         title: format!("{}  ·  {branch}  ·  {}", name(&w.path), name(&w.repo)),
         summary,
-        path_note: Some(w.path.display().to_string()),
+        path_note: Some(shown_path(&w.path)),
         size: w.size,
         safety,
         action: ItemAction::CopyCommand(command),
         open_folder: (!w.gone).then(|| w.path.clone()),
-        removal: Err(worktree_stays(w)),
+        removal: w.removal.clone().unwrap_or_else(|| Err(worktree_stays(w))),
     }
 }
 
-/// Worktrees are only listed: Switch cannot yet tell for certain that nobody needs one.
+/// Explain a missing or ineligible checkout.
 fn worktree_stays(w: &Worktree) -> String {
-    let state = if w.gone {
+    let (state, more) = if w.gone {
         return "Its folder is already gone. Copy command gives a preview of what Git would clear.".into();
     } else if w.busy {
-        "A session or tab works in it."
+        ("A session or tab works in it".to_owned(), "")
     } else if w.locked {
-        "It is locked in Git."
+        ("It is locked in Git".into(), "")
+    } else if w.prunable {
+        ("Git marks its registration as prunable".into(), "")
+    } else if w.branch.is_none() {
+        ("It is on no branch".into(), ONLY_BRANCHES)
     } else if w.history_error.is_some() || w.merged.is_none() {
-        "Git could not tell whether its commits are in the main branch."
+        ("Git could not tell whether its commits are in the main branch".into(), "")
     } else if w.merged == Some(false) {
-        "Its branch is not merged into the main branch."
+        (not_merged(&w.compared), SQUASHED)
     } else if w.unpushed > 0 {
-        "It has commits that are on no remote."
+        (format!("{} on no remote", commits(w.unpushed)), "")
+    } else if cfg!(windows) {
+        ("Its commits are merged and pushed, but its files were not checked".into(), "")
     } else {
-        "Its commits are merged and pushed."
+        ("Its commits are merged and pushed".into(), "")
     };
-    format!("{state} Switch only lists worktrees; git worktree remove takes one away.")
+    let end = if cfg!(windows) {
+        ", so Switch only lists it."
+    } else {
+        ". Switch only lists worktrees here. Moving worktrees is available only on Windows."
+    };
+    format!("{state}{end} {more}").trim_end().to_owned()
 }
 
+fn commits(count: usize) -> String {
+    if count == 1 { "1 of its commits is".into() } else { format!("{count} of its commits are") }
+}
 fn worktree_assessment(w: &Worktree) -> (Safety, String) {
     if w.gone {
         if w.locked {
@@ -409,6 +423,18 @@ fn worktree_assessment(w: &Worktree) -> (Safety, String) {
         return (Safety::LikelySafe, "Folder gone · stale Git registration can be pruned".into());
     }
 
+    match &w.removal {
+        Some(Ok(Removal::Worktree { ignored, merged_into, .. })) => {
+            let ignored = match ignored.len() {
+                0 => "no other files".into(),
+                1 => "1 ignored file".into(),
+                n => format!("{n} ignored files"),
+            };
+            return (Safety::LikelySafe, format!("Clean, merged into {merged_into}, pushed  ·  {ignored}"));
+        }
+        Some(Err(why)) => return (Safety::Keep, why.clone()),
+        _ => {}
+    }
     let mut parts: Vec<String> = Vec::new();
     if w.busy {
         parts.push("In use".into());
@@ -423,17 +449,19 @@ fn worktree_assessment(w: &Worktree) -> (Safety, String) {
     let safety = if let Some(error) = &w.history_error {
         parts.push(format!("Commit history unavailable: {error}"));
         if w.busy || w.locked { Safety::Keep } else { Safety::Unknown }
+    } else if w.prunable {
+        // Git no longer finds the checkout behind this registration: its commits say nothing of the folder.
+        if w.busy || w.locked { Safety::Keep } else { Safety::Unknown }
     } else {
-        let merged_into = w.base.as_deref().zip(w.merged);
-        let looks_safe = !w.busy && !w.locked && matches!(merged_into, Some((_, true))) && w.unpushed == 0;
+        let base = w.compared.join(" or ");
+        let looks_safe = !w.busy && !w.locked && w.merged == Some(true) && w.unpushed == 0;
         if looks_safe {
-            let base = w.base.as_deref().unwrap_or("main");
             parts.push(format!("Merged into {base}, pushed"));
             Safety::LikelySafe
         } else {
-            parts.push(match merged_into {
-                Some((base, true)) => format!("Merged into {base}"),
-                Some((base, false)) => format!("Not merged into {base}"),
+            parts.push(match w.merged {
+                Some(true) => format!("Merged into {base}"),
+                Some(false) => format!("Not merged into {base}"),
                 None => "Merge status unknown".into(),
             });
             parts.push(match w.unpushed {
@@ -441,11 +469,7 @@ fn worktree_assessment(w: &Worktree) -> (Safety, String) {
                 1 => "1 commit on no remote".into(),
                 n => format!("{n} commits on no remote"),
             });
-            if w.busy || w.locked || matches!(merged_into, Some((_, false))) || w.unpushed > 0 {
-                Safety::Keep
-            } else {
-                Safety::Unknown
-            }
+            if w.busy || w.locked || w.merged == Some(false) || w.unpushed > 0 { Safety::Keep } else { Safety::Unknown }
         }
     };
 
@@ -640,6 +664,7 @@ mod tests {
             branch: Some(name.into()),
             base: merged.map(|_| "main".into()),
             merged,
+            compared: merged.map(|_| "main".into()).into_iter().collect(),
             unpushed,
             locked: false,
             prunable: false,
@@ -647,7 +672,17 @@ mod tests {
             size,
             busy: false,
             history_error: None,
+            head: String::new(),
+            removal: None,
         }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_clean_worktree_explains_the_platform_limit() {
+        let why = worktree_item(&wt("clean", 0, Some(true), 0)).removal.unwrap_err();
+        assert!(why.contains("only on Windows"), "{why}");
+        assert!(!why.contains("cannot safely"));
     }
 
     #[test]
@@ -819,7 +854,8 @@ mod tests {
         let ok = find_wt("merged-ok");
         assert_eq!(ok.safety, Safety::LikelySafe);
         assert!(ok.summary.contains("uncommitted work not checked"), "{}", ok.summary);
-        assert!(ok.removal.as_ref().is_err_and(|why| why.contains("only lists worktrees")));
+        let only_lists = if cfg!(windows) { ", so Switch only lists it." } else { "only lists worktrees" };
+        assert!(ok.removal.as_ref().is_err_and(|why| why.contains(only_lists)));
         assert!(ok.open_folder.is_some());
 
         let unk = find_wt("detached-base");
@@ -851,6 +887,31 @@ mod tests {
         assert_eq!((absent.safety, absent.removal.is_ok()), (Safety::LikelySafe, true));
         assert!(unopened.removal.is_err() && unk.removal.is_err() && gl.removal.is_err() && g.removal.is_err());
         assert!(empty_loose.removal.is_ok() && files_loose.removal.is_err());
+    }
+
+    #[test]
+    fn a_worktree_that_stays_says_what_is_the_matter_with_it() {
+        let row = |change: &dyn Fn(&mut Worktree)| {
+            let mut tree = wt("tree", 10, Some(true), 0);
+            change(&mut tree);
+            let item = worktree_item(&tree);
+            (item.summary, item.removal.unwrap_err())
+        };
+        let (summary, why) = row(&|w| w.prunable = true);
+        assert!(!format!("{summary} {why}").contains("erged") && why.contains("prunable"), "{summary} / {why}");
+        let (_, why) = row(&|w| w.branch = None);
+        assert!(why.starts_with("It is on no branch") && why.ends_with(ONLY_BRANCHES), "{why}");
+        let (summary, why) = row(&|w| {
+            w.merged = Some(false);
+            w.compared = vec!["origin/main".into(), "main".into()];
+        });
+        assert!(summary.starts_with("Not merged into origin/main or main"), "{summary}");
+        assert!(
+            why.contains("the tip of its branch is not in origin/main or main") && why.ends_with(SQUASHED),
+            "{why}"
+        );
+        assert!(row(&|w| w.unpushed = 1).1.starts_with("1 of its commits is on no remote"));
+        assert!(row(&|w| w.unpushed = 2).1.starts_with("2 of its commits are on no remote"));
     }
 
     #[test]

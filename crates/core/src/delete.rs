@@ -140,6 +140,10 @@ pub(crate) struct Held {
 }
 
 impl Held {
+    pub(crate) fn identity(&self) -> String {
+        self.id.key()
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         let mut options = std::fs::OpenOptions::new();
         #[cfg(windows)]

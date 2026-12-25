@@ -15,7 +15,7 @@ pub(super) fn git_global_config() -> std::ffi::OsString {
 /// Git in `dir`, as a fixture's author, with no system or user configuration. Without the upkeep a
 /// commit starts: on macOS and Linux it goes on in the background and touches the repository while
 /// a test compares its files.
-fn run(dir: &Path, args: &[&str]) -> String {
+pub(super) fn run(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
         .args(["-c", "maintenance.auto=false"])
         .arg("-C")
@@ -34,7 +34,7 @@ fn run(dir: &Path, args: &[&str]) -> String {
 }
 
 /// A repository `repo` on `main` with one commit, ignoring `target/`.
-fn repo(root: &Path) -> Option<PathBuf> {
+pub(super) fn repo(root: &Path) -> Option<PathBuf> {
     if let Err(error) = check_git_version() {
         assert!(error.to_string().contains("requires Git 2.45.1"), "{error}");
         return None;
@@ -486,6 +486,28 @@ fn a_cargo_include_only_marks_folders_with_that_config_in_their_chain() {
         BTreeSet::from([workspace.join("target"), member_b.join("member-output")])
     );
     assert!(found.problems.is_empty());
+}
+
+/// The local base can be far behind: what its upstream holds is merged too. Nothing is fetched.
+#[test]
+fn the_scan_counts_what_the_upstream_of_the_base_holds_as_merged() {
+    let t = TempDir::new("hk-scan-upstream");
+    let Some(main) = repo(&t.0) else { return };
+    run(&main, &["config", "remote.origin.url", "nowhere"]);
+    run(&main, &["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+    run(&main, &["config", "branch.main.remote", "origin"]);
+    run(&main, &["config", "branch.main.merge", "refs/heads/main"]);
+    for name in ["there", "nowhere"] {
+        let tree = t.0.join(name);
+        run(&main, &["worktree", "add", "-qb", name, tree.to_str().unwrap()]);
+        run(&tree, &["commit", "-q", "--allow-empty", "-m", name]);
+        run(&main, &["update-ref", &format!("refs/remotes/origin/{name}"), name]);
+    }
+    run(&main, &["update-ref", "refs/remotes/origin/main", "there"]);
+    let roots = t.roots();
+    let found = scan(&places(&t.0, &[&main]), &roots, &config_with(&roots, &[]), &HashSet::new());
+    let state = |name: &str| (by_name(&found, name).merged, by_name(&found, name).unpushed);
+    assert_eq!((state("there"), state("nowhere")), ((Some(true), 0), (Some(false), 0)));
 }
 
 #[test]
@@ -1195,6 +1217,36 @@ mod removal {
     }
 
     #[test]
+    fn confirmation_binds_the_worktree_and_names_every_ignored_file() {
+        use crate::housekeeping::remove::preview;
+        let mut place = Place::new("hk-linked");
+        let Some(main) = repo(&place.base) else { return };
+        place.in_use.home = Some(place.base.clone());
+        run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&main, &["worktree", "add", "-q", "-b", "topic", "../linked"]);
+        let path = place.base.join("linked");
+        put(&path.join("target/my draft"), "mine");
+        rest(&path);
+        let item = preview(&main, &path, &place.in_use).unwrap();
+        assert!(matches!(&item, Removal::Worktree {ignored, ..} if ignored == &[PathBuf::from("target/my draft")]));
+        place.in_use.busy.push(main.clone());
+        let why = preview(&main, &path, &place.in_use).unwrap_err();
+        assert!(why.contains("main checkout") && why.contains(&main.display().to_string()), "{why}");
+        place.in_use.busy.clear();
+        put(&path.join("target/later"), "also mine");
+        rest(&path);
+        assert_ne!(preview(&main, &path, &place.in_use).unwrap(), item);
+        assert!(place.remove(&item).is_err());
+        assert!(path.join("target/later").is_file());
+        #[cfg(windows)]
+        {
+            let fresh = preview(&main, &path, &place.in_use).unwrap();
+            place.remove(&fresh).unwrap();
+            assert!(main.join(".git/worktrees/linked").exists());
+        }
+    }
+
+    #[test]
     fn a_former_worktree_goes_only_while_nothing_but_its_marker_is_left() {
         let mut place = Place::new("hk-rm-former");
         let Some((main, done)) = former(&place) else { return };
@@ -1644,11 +1696,74 @@ fn the_real_recycle_bin_takes_whole_what_may_go_and_nothing_else() {
     std::fs::remove_dir_all(main.join(".git/worktrees/was")).unwrap();
     std::fs::remove_file(was.join(".gitignore")).unwrap();
     let as_git_prints = PathBuf::from(was.to_str().unwrap().replace('\\', "/"));
-    assert_eq!(go(&Removal::Former { repo: main, path: as_git_prints }), Ok(()));
+    assert_eq!(go(&Removal::Former { repo: main.clone(), path: as_git_prints }), Ok(()));
     assert!(!was.exists());
+
+    // A clean worktree with one ignored file. `Ok` means it was found in the bin.
+    run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    run(&main, &["worktree", "add", "-q", "-b", "finished", "../finished"]);
+    let finished = base.join("finished");
+    put(&finished.join("target/ignored.txt"), "in no commit");
+    rest(&finished);
+    let idle = Places { home: Some(base.clone()), ..places(&base, &[]) };
+    let item = super::remove::preview(&main, &finished, &idle).unwrap();
+    assert!(matches!(&item, Removal::Worktree { ignored, .. } if ignored == &[PathBuf::from("target/ignored.txt")]));
+    let result = remove(&item, &roots, &|| Ok(idle.clone()), &crate::delete::RecycleBin, &|| false);
+    println!("{}: {result:?}", finished.display());
+    assert_eq!(result, Ok(()));
+    assert!(!finished.exists() && main.join(".git/worktrees/finished/HEAD").is_file());
+    assert!(run(&main, &["branch", "--list", "finished"]).contains("finished"));
 
     let note = crate::compact::save(&roots, "aaaaaaaa-0000-4000-8000-000000000001", "a note").unwrap();
     rest(&note);
     assert_eq!(go(&Removal::Note(note.clone())), Ok(()));
     assert!(!note.exists());
+}
+
+#[test]
+fn a_session_only_protects_its_registered_checkout_and_the_repository_root() {
+    let t = TempDir::new("hk-siblings");
+    let Some(main) = repo(&t.0) else { return };
+    run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    let trees = main.join(".claude/worktrees");
+    for branch in ["selected", "other"] {
+        run(&main, &["worktree", "add", "-qb", branch, trees.join(branch).to_str().unwrap()]);
+    }
+    let selected = trees.join("selected");
+    let other = trees.join("other/src");
+    std::fs::create_dir_all(&other).unwrap();
+    rest(&selected);
+    let check = |busy: PathBuf| {
+        let places = Places { busy: vec![busy], home: Some(t.0.clone()), ..Places::default() };
+        remove::preview(&main, &selected, &places)
+    };
+    check(other.clone()).unwrap();
+    check(t.0.join("vanished")).unwrap();
+    assert!(check(main.clone()).unwrap_err().contains("repository"));
+    assert!(check(selected.clone()).unwrap_err().contains("selected worktree"));
+    assert!(check(selected.join("gone")).is_err());
+    assert!(check(PathBuf::from("relative")).unwrap_err().contains("locate"));
+    std::fs::create_dir_all(trees.join("not-registered")).unwrap();
+    assert!(check(trees.join("not-registered")).is_err());
+    // Git may still list the sibling after its marker has been replaced.
+    put(&trees.join("other/.git"), "gitdir: /no/such/git/dir\n");
+    assert!(check(other).is_err());
+}
+
+#[test]
+fn cancelling_a_git_wait_interrupts_the_open_pipe() {
+    let t = TempDir::new("hk-cancel-wait");
+    let marker = t.0.join("started");
+    let mut command = if cfg!(windows) {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "echo yes >started & ping -n 6 127.0.0.1 >nul"]);
+        cmd
+    } else {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo yes >started; sleep 5"]);
+        cmd
+    };
+    let result =
+        timed::output_checked(command.current_dir(&t.0), std::time::Duration::from_secs(3), &|| marker.exists());
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
 }

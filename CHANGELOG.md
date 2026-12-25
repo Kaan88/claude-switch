@@ -59,6 +59,13 @@
 
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
 
+- On Windows, Housekeeping can move clean, idle Git worktrees to the Recycle Bin. The question says which
+  commit and branch each one equals, where that is merged, which ignored files are in no commit, and
+  how to get the worktree back. A branch counts as merged when your main branch or the remote branch
+  it follows holds it, so a local `main` that is behind no longer matters after a fetch. Amended and rebased
+  branches can go too. A tab in a different registered checkout does not block the whole repository. A
+  worktree that stays says why, with the file, folder or commit it is about.
+
 - Native subagent cards show the effort chosen for the task, including after a resume or restart.
 
 - New Claude Code versions can be approved sooner: when a version fails the daily check only because the check's own tests are out of date, the tests are now corrected, checked against the real Claude Code, reviewed and merged automatically, without a new release of Switch. A version that needs a fix in Switch still waits for one.

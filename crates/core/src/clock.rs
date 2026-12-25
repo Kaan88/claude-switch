@@ -9,6 +9,19 @@ pub fn local_offset_minutes() -> i32 {
     imp::offset()
 }
 
+/// The local day and minute of a time close to now ("2026-12-25 14:03"), by the offset in force now.
+pub(crate) fn local_minute(at: std::time::SystemTime) -> String {
+    let secs = at.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    minute_by(secs, local_offset_minutes())
+}
+
+fn minute_by(secs: i64, offset: i32) -> String {
+    let secs = secs.saturating_add(i64::from(offset) * 60);
+    let (year, month, day) = crate::limit::civil_from_days(secs.div_euclid(86_400));
+    let minutes = secs.rem_euclid(86_400) / 60;
+    format!("{year:04}-{month:02}-{day:02} {:02}:{:02}", minutes / 60, minutes % 60)
+}
+
 /// The offset from what Windows says: the zone's `Bias` (minutes to add to local time to get
 /// UTC) plus the standard or the daylight bias, by which one is in force (`TIME_ZONE_ID_*`: 1
 /// standard, 2 daylight, 0 a zone without daylight time). `None` for the error answer.
@@ -79,6 +92,14 @@ mod tests {
         // A zone without daylight time, India: Bias -330.
         assert_eq!(offset_from(0, -330, 0, 0), Some(330));
         assert_eq!(offset_from(u32::MAX, -60, 0, -60), None);
+    }
+
+    #[test]
+    fn a_minute_is_written_by_the_offset_across_a_day_and_a_leap_day() {
+        let at = crate::limit::civil_seconds(2028, 2, 29, 23, 30, 59);
+        assert_eq!(minute_by(at, 0), "2028-02-29 23:30");
+        assert_eq!(minute_by(at, 60), "2028-03-01 00:30");
+        assert_eq!(minute_by(crate::limit::civil_seconds(2027, 1, 1, 0, 5, 0), -300), "2026-12-31 19:05");
     }
 
     #[test]
