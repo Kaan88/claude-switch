@@ -32,6 +32,13 @@ impl Conversation {
         let mut reader = Memory::new();
         let mut conversation = Self::default();
         for s in shown.iter().take_while(|s| undone.is_none_or(|at| s.message < at)) {
+            // An older task change may still define the current plan, but paged-out
+            // replies, images and other tool results have no visible row to build.
+            if s.message < cutoff
+                && !matches!(&s.kind,ShownKind::Tool{name,..} if matches!(name.as_str(),"TodoWrite"|"mcp__ccd_turn__update_plan"|"TaskCreate"|"TaskUpdate"))
+            {
+                continue;
+            }
             let at = ItemId { offset: s.message as u64 + base, block: s.block };
             let timestamp = (s.created > 0).then(|| claude_switch_agent::history::timestamp(s.created));
             let assistant = |reader: &mut Memory, block, result| {
@@ -45,11 +52,11 @@ impl Conversation {
                     let Some(kind) = assistant(&mut reader, json!({"type":"text","text":text}), None) else { continue };
                     kind
                 }
-                ShownKind::Thought(text) => {
-                    let Some(kind) = assistant(&mut reader, json!({"type":"thinking","thinking":text}), None) else {
-                        continue;
-                    };
-                    kind
+                // The terminal's bounded notice decoder trims whitespace and limits
+                // thoughts to 8 KiB. Native reasoning already arrived as masked text.
+                ShownKind::Thought(text) => ItemKind::Notice { kind: NoticeKind::Thought, text: text.clone() },
+                ShownKind::Tool { input: Value::String(error), .. } => {
+                    ItemKind::Notice { kind: NoticeKind::ApiError, text: error.clone() }
                 }
                 ShownKind::Tool { id, name, input, result, exit_code } => {
                     let block = json!({"type":"tool_use","id":id,"name":name,"input":input});
@@ -225,4 +232,42 @@ fn duplicate_message_ids_cannot_swap_a_prompts_picture_and_a_tool_result() {
         let ItemKind::Tool { pictures, .. } = &items.next().unwrap().kind else { panic!() };
         assert_eq!(pictures[0].bytes(), Some(&b"b"[..]));
     }
+}
+
+#[test]
+fn malformed_tool_and_long_masked_thought_keep_their_original_slots() {
+    let piece = |block, kind| Shown {
+        message: 5,
+        block,
+        message_id: Some("x".into()),
+        kind,
+        inherited: false,
+        created: 10,
+        pictures: vec![],
+        pastes: vec![],
+        subagent: None,
+        trace: Default::default(),
+    };
+    let text = format!("   {}   ", "masked ".repeat(2000));
+    let thought = piece(0, ShownKind::Thought(text.clone()));
+    let tool = piece(
+        2,
+        ShownKind::Tool {
+            id: "bad".into(),
+            name: String::new(),
+            input: Value::String("Bad input [masked]".into()),
+            result: None,
+            exit_code: None,
+        },
+    );
+    let decoded = Conversation::decode(&[thought, tool], true, 1, 0, None, &mut Pictures::default());
+    assert_eq!(
+        decoded.items[&ItemId { offset: 6, block: 0 }].kind,
+        ItemKind::Notice { kind: NoticeKind::Thought, text }
+    );
+    assert_eq!(
+        decoded.items[&ItemId { offset: 6, block: 2 }].kind,
+        ItemKind::Notice { kind: NoticeKind::ApiError, text: "Bad input [masked]".into() }
+    );
+    assert!(decoded.running.is_empty());
 }
