@@ -253,8 +253,14 @@ impl Store {
         self.cache().leaving.get_or_init(|| Arc::new(crate::news::answered(&conversation))).clone()
     }
 
+    /// Return just what a lookup needs. The conversation stays locked during the lookup:
+    /// no I/O, other locks or calls back into the store. Use a snapshot for longer work.
+    pub(crate) fn read<T>(&self, lookup: impl FnOnce(&Conversation) -> T) -> T {
+        lookup(&self.conversation.lock().unwrap())
+    }
+
     pub fn snapshot(&self) -> Conversation {
-        self.conversation.lock().unwrap().clone()
+        self.read(Clone::clone)
     }
 
     /// The ids among `ids` the conversation does not hold, in their order.
