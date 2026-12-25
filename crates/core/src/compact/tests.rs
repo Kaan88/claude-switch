@@ -539,6 +539,23 @@ fn the_title_is_taken_from_the_answer_or_from_its_wrapper() {
 }
 
 #[test]
+fn an_answer_is_broken_by_its_title_only_where_no_readable_object_holds_it() {
+    for (answer, broken) in [
+        (r#"{"goal":"fix fn a() { x","title":"unknown"}"#, false),
+        (r#"{"result":{"goal":"a { b { c","title":7}}"#, false),
+        (r#"{"title":"Garden plan","goal":"g"}"#, false),
+        (r#"{"goal":"g"} with no "title" of its own"#, false),
+        (r#"The "title" is missing: {"goal":"g"}"#, false),
+        (r#"{"goal":"g"}"#, false),
+        (r#"{"goal":"e"} {"title":"The "dry" bed","goal":"g"}"#, true),
+        // An empty object in a string can be read, but does not hold the title.
+        (r#"{"goal":"e"} {"goal":"fix {} here","title":"The "dry" bed"}"#, true),
+    ] {
+        assert_eq!(broken_by_title(answer), broken, "{answer}");
+    }
+}
+
+#[test]
 fn a_trailing_partial_object_never_replaces_a_more_complete_answer() {
     let full = r#"{"goal":"Ship 0.1.9","stands":"Tests pass","in_flight":"none","decisions":"Keep the gate","instructions":"Use spaces","errors":"None left","open":"Docs","not_verified":"Clippy"}"#;
     let answer = format!(r#"{full} Note: the config {{"instructions": "use tabs"}} was left unchanged."#);

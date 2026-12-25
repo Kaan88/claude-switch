@@ -271,7 +271,9 @@ Focus for this summary: {focus}"
         // Single request budget shared across cached-prefix attempt, splitting, retries and consolidation.
         let remaining = std::cell::Cell::new(MAX_RECOVERY_REQUESTS);
         let title = format!("\n{TITLE}");
-        let ask =
+        // A first answer that can be read, while a better one is asked for.
+        let first = std::cell::Cell::new(None);
+        let tries =
             |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: Text, retry_thin: bool| {
                 if stopped() {
                     return Err(ProviderError::RequestFailed("Stopped.".into()));
@@ -364,12 +366,14 @@ Focus for this summary: {focus}"
                     let text = redact.debug_text(&answer.as_concat_text());
                     if answer.get_tool_request_ids().is_empty()
                         && let Some((summary, title)) = own_summary(&text)
-                        && (retry || !retry_thin || title.is_some() || !broken_by_title(&text))
                     {
-                        if let Some(title) = title.as_deref().and_then(crate::session::clean_title) {
-                            *self.title.held() = Some(title);
+                        if retry || !retry_thin || title.is_some() || !broken_by_title(&text) {
+                            if let Some(title) = title.as_deref().and_then(crate::session::clean_title) {
+                                *self.title.held() = Some(title);
+                            }
+                            return Ok(Some(summary));
                         }
-                        return Ok(Some(summary));
+                        first.set(Some(summary));
                     }
                     messages.pop();
                     if retry || !retry_thin {
@@ -381,6 +385,15 @@ Focus for this summary: {focus}"
                 }
                 Ok(None)
             };
+        // The first answer stays when the second try brings none, except after Stop.
+        let ask = |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: Text, retry: bool| {
+            let answer = tries(model, system, messages, tools, text, retry);
+            let stopped = || stopped() || writer.summary_cancel.as_ref().is_some_and(|c| c.is_cancelled());
+            match (answer, first.take()) {
+                (Ok(None) | Err(_), Some(first)) if !stopped() => Ok(Some(first)),
+                (answer, _) => answer,
+            }
+        };
         let fits = |body: &str| message_tokens(&Message::user().with_text(body)) <= limit;
         let finish = |mut summary: Option<String>| {
             if let Some(text) = &summary {
