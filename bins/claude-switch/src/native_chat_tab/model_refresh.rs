@@ -840,6 +840,49 @@ mod tests {
     }
 
     #[test]
+    fn restoring_a_signed_out_chatgpt_tab_keeps_the_sign_in_prompt_alone() {
+        use crate::native_chat::{Meter, Wake};
+        use crate::native_chat_tab::preparing::Preparing;
+        use crate::opencode_chat::types::{LinkState, ModelRef, Port, Update};
+        let ep = Endpoint {
+            name: unique_name("signed-out-at-restart"),
+            chatgpt: true,
+            base_url: claude_switch_agent::chatgpt::API.into(),
+            format: NativeFormat::Responses,
+            models: vec![NativeModel { id: "saved-gpt".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        let (mut st, _roots, _scratch) = real_app("restore-plan", vec![ep.clone()]);
+        st.refresh_native_models_on_start();
+        wait_refreshes(&mut st, Instant::now());
+        let (wake, woken) = mpsc::channel();
+        let wake: Wake = Arc::new(move || {
+            let _ = wake.send(());
+        });
+        let model = ModelRef { provider: ep.name.clone(), id: "saved-gpt".into(), variant: None };
+        let source = st.source.clone();
+        let port = Preparing::start(
+            wake,
+            Arc::new(Meter::default()),
+            model,
+            st.native_models().into_iter().map(|(_, _, m)| m).collect(),
+            st.native_model_refresh_note(),
+            Vec::new(),
+            move || {
+                config_for(&source, &ep, "saved-gpt", None)?;
+                panic!("the signed-out account unexpectedly opened")
+            },
+        )
+        .unwrap();
+        woken.recv_timeout(Duration::from_secs(10)).unwrap();
+        let updates = port.drain();
+        let [Update::Status(status)] = updates.as_slice() else { panic!("expected the failed restore status") };
+        assert!(matches!(status.link, LinkState::Unsupported { .. }));
+        assert_eq!(status.native_models_note.as_deref(), Some("Sign in to ChatGPT"));
+        assert!(status.models.is_empty() && !status.native_model_unlisted);
+    }
+
+    #[test]
     fn signed_out_chatgpt_does_not_reappear_as_the_current_unlisted_model() {
         use claude_switch_core::{config::chatgpt_secret, secret};
         let fake = FakeModel::start(Vec::new());

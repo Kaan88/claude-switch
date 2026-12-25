@@ -800,6 +800,16 @@ struct Inner {
     wake: Wake,
 }
 
+/// A missing current model stays available during restore and in an open tab,
+/// except when its configured ChatGPT account has signed out. A gateway may
+/// reuse the old account's name and supply models of its own.
+pub(crate) fn keep_unlisted_model(cur: &ModelRef, models: &[ModelInfo], note: Option<&str>) -> bool {
+    !models.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
+        && (note.is_none()
+            || models.iter().any(|m| m.provider == cur.provider)
+            || !crate::chatgpt_login::signed_out(&cur.provider))
+}
+
 /// Applies `models` and `note` from the live config onto `status`, preserving cached picture
 /// support per `(provider, id)` and keeping the tab's current model selected (marked unlisted) if
 /// it disappeared from its endpoint's list. Returns `true` when anything in `status` changed.
@@ -818,11 +828,7 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
         .collect();
     let mut unlisted = false;
     if let Some(cur) = &status.model
-        && !next.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
-        // A non-ChatGPT gateway can reuse an account's old name. Keep its
-        // unlisted selection when that gateway supplies the picker rows.
-        && (note.is_none() || next.iter().any(|m| m.provider == cur.provider)
-            || !crate::chatgpt_login::signed_out(&cur.provider))
+        && keep_unlisted_model(cur, &next, note.as_deref())
     {
         unlisted = true;
         let images =
