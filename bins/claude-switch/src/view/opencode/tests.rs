@@ -3421,7 +3421,7 @@ fn side_panel_toggles_opens_diff_and_respects_lost_press() {
             step_breakdown: Some(TokenBreakdown {
                 input: 40_000,
                 output: 3_000,
-                reasoning: 1_000,
+                reasoning: Some(1_000),
                 cache_read: 4_000,
                 cache_write: 0,
             }),
@@ -4569,7 +4569,7 @@ fn native_shell_badge_and_tail_follow_the_launch_call_only() {
         id: "sh1".into(),
         state: ChildState::Running,
         title: "cargo test".into(),
-        started: Some(1),
+        started: claude_switch_core::transcript::timestamp_ms("2026-12-16T10:15:05Z"),
         ended: None,
         is_call: false,
         script: false,
@@ -4585,6 +4585,50 @@ fn native_shell_badge_and_tail_follow_the_launch_call_only() {
     pane.drain();
     assert!(pane.model.shells.is_empty());
     assert!(!pane.model.shell_tails.contains_key(&tool));
+}
+
+/// Some providers count their call IDs from the start again: a newer call with the ID of the one
+/// that a background row came from is not that call, whether or not the real one is loaded.
+#[test]
+fn a_background_row_never_points_at_a_newer_call_with_the_same_id() {
+    use crate::opencode_chat::panels::{ChildState, Shell};
+    use claude_switch_core::transcript::{ShellKind, timestamp_ms};
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+    let (launch, newer) = (ItemId { offset: 1, block: 0 }, ItemId { offset: 5, block: 0 });
+    let later = Item { timestamp: Some("2026-12-16T10:20:00Z".into()), ..shell_tool_item() };
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: vec![(launch, shell_tool_item()), (newer, later)],
+        remove: vec![],
+    });
+    let row = |id: &str, started: &str| Shell {
+        id: id.into(),
+        state: ChildState::Running,
+        title: "test/run".into(),
+        started: timestamp_ms(started),
+        ended: None,
+        is_call: true,
+        script: false,
+    };
+    let mut st = ready_status();
+    st.panels.shells = vec![row("call_1", "2026-12-16T10:15:06Z"), row("call_2", "2026-12-16T10:20:01Z")];
+    for id in ["call_1", "call_2"] {
+        st.panels.work.calls.insert(id.into(), "oc_shell_1".into());
+    }
+    port.push_status(st);
+    assert!(pane.drain());
+    let rows = |pane: &OpenCodePane| -> Vec<_> {
+        assert!(pane.model.shells.iter().all(|s| s.kind == ShellKind::McpCall));
+        pane.model.shells.iter().map(|s| (s.id.clone(), s.tool)).collect()
+    };
+    assert_eq!(rows(&pane), [("call_1".into(), launch), ("call_2".into(), newer)]);
+
+    port.push(Update::Items { message_ids: Default::default(), reset: false, upsert: vec![], remove: vec![launch] });
+    pane.drain();
+    assert_eq!(rows(&pane), [("call_2".into(), newer)], "the real call is not loaded");
 }
 
 #[test]

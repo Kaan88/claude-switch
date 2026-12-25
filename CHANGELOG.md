@@ -4,6 +4,11 @@
 
 - A compaction summary in a chat is one closed line again. Click it to read the whole summary.
 - The native model picker labels gateway models by backend and hides floating Claude aliases unless already selected. Use **Read models** to refresh a saved list.
+- Native Details opens on Tasks first when there are tasks and keeps the page you choose. In Shells, background MCP calls are labeled **MCP task**; click a loaded call's name to jump to it.
+- Native tab tooltips say when a compaction or handover summary is being written.
+- Retry a native MCP server that failed to start or reconnect from Details or with `/mcp retry NAME`.
+- Native Context includes subagent spend at each agent's model price and shows their share separately. An unknown price leaves the total incomplete.
+- Native Context shows thinking tokens when the provider reports them, without counting them twice.
 
 - An “always allow” rule removed in another Switch window now stops applying in open native tabs. If native Settings is open, this happens when you close it or save a change.
 - If a renewed ChatGPT sign-in cannot be saved, Switch tries again while idle. A signed-out tab keeps its place and asks you to sign in again.

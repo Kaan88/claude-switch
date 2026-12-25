@@ -24,6 +24,9 @@ pub const OWN_TYPE: &str = "native-agent";
 const FORK_PREFIX: &str = "fork-prefix";
 const PASTES: &str = "switch-pastes";
 
+pub(crate) mod child_cost;
+pub use child_cost::ChildCost;
+
 pub(crate) fn set_pastes(message: &mut Message, text_len: usize, pastes: &[std::ops::Range<usize>]) {
     let mut valid: Vec<[usize; 2]> = Vec::new();
     let mut prev_end = 0;
@@ -147,6 +150,7 @@ pub struct History {
     model: String,
     catalogue: Mutex<String>,
     cost: Mutex<RecordedCost>,
+    child_cost_run: Mutex<Option<(String, String)>>,
     costs: Mutex<CostQueue>,
     /// Who has the writer since a model change ([`Self::replaced_by`]).
     successor: std::sync::OnceLock<Arc<History>>,
@@ -194,6 +198,7 @@ fn plan_record(session: &str, plan: &crate::plan::Plan) -> Value {
 #[derive(Default)]
 struct CostQueue {
     nanos: u64,
+    incomplete: bool,
     /// How much of `nanos` no window shows yet ([`RecordedCost::unshown`]).
     unshown: u64,
     /// A worker writes it.
@@ -208,22 +213,34 @@ struct RecordedCost {
     /// Recorded without the window, which adds it to what it shows ([`History::take_unshown_cost`]).
     unshown: u64,
     estimated: bool,
-    /// True once any legacy assistant usage record has been seen (even if unpriced).
-    had_legacy: bool,
+    /// At least one recorded model call had no price.
+    incomplete: bool,
+    /// Detached costs copied into a fork, independent of the source's child files.
+    inherited_children: Vec<child_cost::Charge>,
     /// Assistant usage records written before `native_cost_tracked` was stored.
     legacy: Vec<(String, crate::Usage)>,
 }
 
 impl RecordedCost {
     fn total(&self) -> (u64, Option<bool>) {
-        let estimated = if self.estimated {
-            Some(true)
-        } else if self.had_legacy {
+        let estimated = if self.incomplete {
             Some(false)
+        } else if self.estimated {
+            Some(true)
         } else {
             None
         };
         (self.nanos, estimated)
+    }
+
+    fn note(&mut self, nanos: Option<u64>) {
+        match nanos {
+            Some(nanos) => {
+                self.nanos = self.nanos.saturating_add(nanos);
+                self.estimated = true;
+            }
+            None => self.incomplete = true,
+        }
     }
 }
 
@@ -783,6 +800,9 @@ impl History {
         let mut output = OpenOptions::new().write(true).create_new(true).open(&temporary)?;
         let cwd_str = cwd.to_string_lossy().into_owned();
         let result = (|| {
+            let mut charges = loaded.cost.inherited_children.clone();
+            child_cost::collect(source, &loaded.children, None, &mut charges);
+            child_cost::write(&mut output, session_id, &charges)?;
             if let Some((date, branch)) = &loaded.environment {
                 let mut env_rec = json!({
                     "type": OWN_TYPE,
@@ -889,7 +909,10 @@ impl History {
             let mut line = Vec::new();
             let mut offset = 0;
             let mut plan = crate::plan::Plan::empty();
-            loop {
+            let mut children = Vec::new();
+            let mut charges = Vec::new();
+            let mut saw_fork = false;
+            let cutoff = loop {
                 line.clear();
                 let read = input.read_until(b'\n', &mut line)? as u64;
                 if read == 0 {
@@ -902,7 +925,19 @@ impl History {
                 let selected = record["native"]["id"].as_str() == Some(prompt);
                 let end_here = selected && include_answer && kind == Some("assistant");
                 if selected && kind == Some("user") {
-                    break;
+                    break child_cost::time(&record).map(str::to_owned);
+                }
+                if let Some(charge) = child_cost::Charge::from_archive(&record) {
+                    charges.push(charge);
+                    continue;
+                }
+                if kind == Some(CHILD_TYPE) {
+                    children.extend(<ChildRecord as serde::Deserialize>::deserialize(&record["child"]).ok());
+                    continue;
+                }
+                if record["op"] == FORK_PREFIX {
+                    saw_fork = true;
+                    children.clear();
                 }
                 if kind == Some(PLAN_TYPE) {
                     if claude_switch_core::transcript::native_record_at(&record, at) {
@@ -910,12 +945,21 @@ impl History {
                     }
                     continue;
                 }
+                // What the session paid beside its answers up to here stays with the copy, as the
+                // answers' own cost does.
+                if kind == Some(COST_TYPE) || (kind == Some(OWN_TYPE) && record["op"] == "cost") {
+                    record["type"] = json!(COST_TYPE);
+                    record["sessionId"] = json!(session);
+                    serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
+                    output.write_all(b"\n")?;
+                    continue;
+                }
                 if !matches!(kind, Some("user" | "assistant" | OWN_TYPE)) {
                     continue;
                 }
                 // The live ledger is not the conversation's: the fork starts none of the source's
                 // work and is told of none, as it goes on in the source.
-                if record["op"] == "work" || record["op"] == "cost" {
+                if record["op"] == "work" {
                     continue;
                 }
                 // A replacement counts only at the byte it was written for. Read as it was here,
@@ -930,24 +974,28 @@ impl History {
                 serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
                 output.write_all(b"\n")?;
                 if end_here {
+                    break child_cost::time(&record).map(str::to_owned);
+                }
+            };
+            // An inherited prefix's archive may follow the selected message. Also reject reuse of
+            // the selected answer ID, since providers can reuse IDs after retries or Undo.
+            while include_answer || !saw_fork {
+                line.clear();
+                if input.read_until(b'\n', &mut line)? == 0 {
                     break;
                 }
-            }
-            if include_answer {
-                // IDs from providers can be reused after a retry or rewind.
-                // Never publish a branch at a different occurrence.
-                loop {
-                    line.clear();
-                    if input.read_until(b'\n', &mut line)? == 0 {
-                        break;
-                    }
-                    if let Ok(record) = serde_json::from_slice::<Value>(&line)
-                        && record["native"]["id"].as_str() == Some(prompt)
-                    {
-                        return Err(io::Error::other("This message ID occurs more than once."));
-                    }
+                let Ok(record) = serde_json::from_slice::<Value>(&line) else { continue };
+                if include_answer && record["native"]["id"].as_str() == Some(prompt) {
+                    return Err(io::Error::other("This message ID occurs more than once."));
+                }
+                if !saw_fork {
+                    charges.extend(child_cost::Charge::from_archive(&record));
+                    saw_fork = record["op"] == FORK_PREFIX;
                 }
             }
+            charges.retain(|charge| charge.before(cutoff.as_deref()));
+            child_cost::collect(source, &children, cutoff.as_deref(), &mut charges);
+            child_cost::write(&mut output, session, &charges)?;
             if plan.revision != 0 {
                 serde_json::to_writer(&mut output, &plan_record(session, &plan)).map_err(io::Error::other)?;
                 output.write_all(b"\n")?;
@@ -1167,6 +1215,7 @@ impl History {
             model: model.into(),
             catalogue: Mutex::new(String::new()),
             cost: Mutex::new(cost),
+            child_cost_run: Mutex::default(),
             costs: Default::default(),
             successor: Default::default(),
             writable: active.into(),
@@ -1408,9 +1457,14 @@ impl History {
     /// a worker writes it, or whoever closes or replaces the writer first. `failed` runs on the
     /// worker when some of it could not be written ([`Self::take_lost_cost`]).
     pub(crate) fn queue_cost(self: &Arc<Self>, nanos: u64, failed: impl FnOnce() + Send + 'static) {
+        self.queue_model_cost(Some(nanos), failed);
+    }
+
+    pub(crate) fn queue_model_cost(self: &Arc<Self>, price: Option<u64>, failed: impl FnOnce() + Send + 'static) {
         let mut costs = self.costs.lock().unwrap();
-        costs.nanos = costs.nanos.saturating_add(nanos);
-        if costs.nanos == 0 || std::mem::replace(&mut costs.writing, true) {
+        costs.nanos = costs.nanos.saturating_add(price.unwrap_or(0));
+        costs.incomplete |= price.is_none();
+        if (costs.nanos == 0 && !costs.incomplete) || std::mem::replace(&mut costs.writing, true) {
             return;
         }
         drop(costs);
@@ -1419,7 +1473,7 @@ impl History {
             loop {
                 history.settle_costs();
                 let mut costs = history.costs.lock().unwrap();
-                if costs.nanos == 0 {
+                if costs.nanos == 0 && !costs.incomplete {
                     costs.writing = false;
                     let lost = costs.lost;
                     drop(costs);
@@ -1449,9 +1503,10 @@ impl History {
         let mut state = self.state.lock().unwrap();
         if let (Writer::Closed, Some(next)) = (&state.writer, self.successor.get()) {
             drop(state);
-            let (nanos, unshown) = self.take_queued();
+            let (nanos, unshown, incomplete) = self.take_queued();
             {
                 let mut costs = next.costs.lock().unwrap();
+                costs.incomplete |= incomplete;
                 costs.nanos = costs.nanos.saturating_add(nanos);
                 costs.unshown = costs.unshown.saturating_add(unshown);
             }
@@ -1460,9 +1515,9 @@ impl History {
         self.write_costs(&mut state);
     }
 
-    fn take_queued(&self) -> (u64, u64) {
+    fn take_queued(&self) -> (u64, u64, bool) {
         let mut costs = self.costs.lock().unwrap();
-        (std::mem::take(&mut costs.nanos), std::mem::take(&mut costs.unshown))
+        (std::mem::take(&mut costs.nanos), std::mem::take(&mut costs.unshown), std::mem::take(&mut costs.incomplete))
     }
 
     /// What was recorded without the window and not taken yet.
@@ -1471,11 +1526,12 @@ impl History {
     }
 
     fn write_costs(&self, state: &mut State) {
-        let (nanos, unshown) = self.take_queued();
-        if nanos == 0 {
+        let (nanos, unshown, incomplete) = self.take_queued();
+        if nanos == 0 && !incomplete {
             return;
         }
-        let record = json!({"type": COST_TYPE, "nanos": nanos, "sessionId": self.session_id, "timestamp": now()});
+        let record = json!({"type": COST_TYPE, "nanos": nanos, "incomplete": incomplete,
+            "sessionId": self.session_id, "timestamp": now()});
         let written = self.write(state, record, false).is_ok();
         // Under one lock with the total, so that a window that starts now has it once.
         let mut cost = self.cost.lock().unwrap();
@@ -1484,8 +1540,8 @@ impl History {
             self.costs.lock().unwrap().lost = true;
             return;
         }
-        cost.nanos = cost.nanos.saturating_add(nanos);
-        cost.estimated = true;
+        cost.note(Some(nanos));
+        cost.incomplete |= incomplete;
     }
 
     /// Whether extra cost was lost since the last call.
@@ -1500,13 +1556,9 @@ impl History {
         if cost.legacy.is_empty() {
             return;
         }
-        cost.had_legacy = true;
         let legacy = std::mem::take(&mut cost.legacy);
         for (model, usage) in legacy {
-            if let Some(usd) = crate::probe::estimate_cost(fallback_catalogue, &model, &usage) {
-                cost.nanos = cost.nanos.saturating_add((usd * 1e9).round() as u64);
-                cost.estimated = true;
-            }
+            cost.note(child_cost::price(fallback_catalogue, &model, &usage));
         }
     }
 
@@ -1524,6 +1576,47 @@ impl History {
         let mut cost = self.cost.lock().unwrap();
         cost.unshown = 0;
         cost.total()
+    }
+
+    pub(crate) fn read_child_costs(&self, records: &[ChildRecord], catalogue: &str) -> child_cost::Tally {
+        let mut charges = self.cost.lock().unwrap().inherited_children.clone();
+        child_cost::collect(self.path(), records, None, &mut charges);
+        child_cost::Tally::read(&charges, catalogue)
+    }
+
+    /// [`Self::read_child_costs`] for a worker, as the journals can be large: they are read when it
+    /// is called, and it holds neither this instance nor its writer. What is spent after this was
+    /// made is left out: the session notes that itself.
+    pub(crate) fn child_costs_until_now(
+        &self,
+        records: Vec<ChildRecord>,
+        catalogue: String,
+    ) -> impl FnOnce() -> child_cost::Tally + Send + use<> {
+        let mut charges = self.cost.lock().unwrap().inherited_children.clone();
+        let path = self.path().to_path_buf();
+        let until = stamp(clock_ms());
+        move || {
+            child_cost::collect(&path, &records, None, &mut charges);
+            charges.retain(|charge| charge.before(Some(&until)));
+            child_cost::Tally::read(&charges, &catalogue)
+        }
+    }
+
+    pub(crate) fn set_cost_run(&self, launch: Option<String>, call: String) {
+        *self.child_cost_run.lock().unwrap() = launch.map(|launch| (launch, call));
+    }
+
+    /// A child's usage without an assistant row, such as its own summary or a rejected response.
+    pub(crate) fn record_child_extra(&self, nanos: Option<u64>) -> io::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        let mut record = json!({"type": COST_TYPE, "nanos": nanos, "sessionId": self.session_id,
+            "nativeCostAt": stamp(clock_ms())});
+        if let Some(run) = self.child_cost_run.lock().unwrap().as_ref() {
+            record["nativeCostRun"] = json!(run);
+        }
+        self.write(&mut state, record, false)?;
+        self.cost.lock().unwrap().note(nanos);
+        Ok(())
     }
 
     pub(crate) fn with_endpoint(mut self, name: Option<String>, id: Option<String>) -> Self {
@@ -1961,15 +2054,14 @@ impl History {
         });
         let record = self.record(message, usage, &uuid, first.as_deref().or(state.parent.as_deref()));
         let recorded_nanos = record["native_cost_nanos"].as_u64();
+        let tracked = record["native_cost_tracked"] == true;
         self.write_prefixed(&mut state, prefix, record, message.is_compaction_summary())?;
         state.parent = Some(uuid);
         if let Some(id) = submission_id(message) {
             state.submissions.insert(id.to_owned());
         }
-        if let Some(nanos) = recorded_nanos {
-            let mut cost = self.cost.lock().unwrap();
-            cost.nanos = cost.nanos.saturating_add(nanos);
-            cost.estimated = true;
+        if tracked {
+            self.cost.lock().unwrap().note(recorded_nanos);
         }
         self.write_children(&mut state);
         self.write_plan(&mut state);
@@ -2016,17 +2108,25 @@ impl History {
             uuid,
             parent,
         );
+        record["nativeCostAt"] = json!(stamp(clock_ms()));
         if message.role == Role::Assistant
-            && message.metadata.user_visible
-            && message.metadata.agent_visible
             && let Some(u) = usage.filter(|u| crate::event::counted(u))
         {
+            if let Some(run) = self.child_cost_run.lock().unwrap().as_ref() {
+                record["nativeCostRun"] = json!(run);
+            }
             let catalogue = self.catalogue.lock().unwrap().clone();
             if !catalogue.is_empty() {
                 record["native_cost_tracked"] = json!(true);
-                let u = crate::Usage::from_provider(u, 1);
-                if let Some(usd) = crate::probe::estimate_cost(&catalogue, &self.model, &u) {
-                    record["native_cost_nanos"] = json!((usd * 1e9).round() as u64);
+                let calls = message
+                    .metadata
+                    .operation_note("native", "usage-calls")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .unwrap_or(1);
+                let u = crate::Usage::from_provider(u, calls);
+                if let Some(nanos) = child_cost::price(&catalogue, &self.model, &u) {
+                    record["native_cost_nanos"] = json!(nanos);
                 }
             }
         }
@@ -2112,6 +2212,17 @@ fn format_record(
     record
 }
 
+fn clock_ms() -> u64 {
+    SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+fn stamp(ms: u64) -> String {
+    let mut stamp = timestamp((ms / 1000) as i64);
+    stamp.truncate(stamp.len() - 4);
+    stamp.push_str(&format!("{:03}Z", ms % 1000));
+    stamp
+}
+
 fn now() -> String {
     timestamp(
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0),
@@ -2149,6 +2260,9 @@ fn claude_usage(u: &ProviderUsage) -> Value {
         "input_tokens": (n(u.usage.input_tokens) - read - write).max(0),
         "output_tokens": n(u.usage.output_tokens),
     });
+    if let Some(reasoning) = u.usage.reasoning_tokens {
+        out["reasoning_tokens"] = json!(reasoning);
+    }
     if u.usage.cache_read_input_tokens.is_some() {
         out["cache_read_input_tokens"] = json!(read);
     }
@@ -2517,16 +2631,18 @@ fn read<R: Read + Seek>(
             }
             continue;
         }
+        if let Some(charge) = child_cost::Charge::from_archive(&record) {
+            cost.inherited_children.push(charge);
+            continue;
+        }
         if record["type"] == CHILD_TYPE {
             children.extend(<ChildRecord as serde::Deserialize>::deserialize(&record["child"]).ok());
             continue;
         }
         // The second form was written for a while before the first.
         if record["type"] == COST_TYPE || (record["type"] == OWN_TYPE && record["op"] == "cost") {
-            if let Some(nanos) = record["nanos"].as_u64() {
-                cost.nanos = cost.nanos.saturating_add(nanos);
-                cost.estimated = true;
-            }
+            cost.note(record["nanos"].as_u64());
+            cost.incomplete |= record["incomplete"] == true;
             continue;
         }
         if record["type"] == OWN_TYPE && record["op"] == "told" {
@@ -2570,12 +2686,10 @@ fn read<R: Read + Seek>(
                 crate::session::command::restore_local_call(conversation.messages().last(), &mut m);
                 counted.push(has_count);
                 conversation.push(m);
-                if record["type"] == "assistant" {
-                    if let Some(nanos) = record["native_cost_nanos"].as_u64() {
-                        cost.nanos = cost.nanos.saturating_add(nanos);
-                        cost.estimated = true;
-                    } else if record["native_cost_tracked"].as_bool() != Some(true)
-                        && let Some(parsed) = parse_claude_usage(usage)
+                if record["type"] == "assistant" || record["native_cost_tracked"] == true {
+                    if record["native_cost_nanos"].is_u64() || record["native_cost_tracked"] == true {
+                        cost.note(record["native_cost_nanos"].as_u64());
+                    } else if let Some(parsed) = parse_claude_usage(usage)
                         && let Some(model) = record["message"]["model"].as_str()
                     {
                         cost.legacy.push((model.to_owned(), parsed));
@@ -2680,7 +2794,14 @@ fn parse_claude_usage(usage: &Value) -> Option<crate::Usage> {
     let cache_read = u("cache_read_input_tokens");
     let cache_write = u("cache_creation_input_tokens");
     let input = uncached.saturating_add(cache_read.unwrap_or(0)).saturating_add(cache_write.unwrap_or(0));
-    (input > 0 || output > 0).then_some(crate::Usage { input, output, cache_read, cache_write, calls: 1 })
+    (input > 0 || output > 0).then_some(crate::Usage {
+        input,
+        output,
+        reasoning: u("reasoning_tokens"),
+        cache_read,
+        cache_write,
+        calls: 1,
+    })
 }
 /// Of the current turn's model calls, how many came without a count since the last one that had a
 /// count; `counted` says of each message whether its answer kept one. The gateway gives zeros for

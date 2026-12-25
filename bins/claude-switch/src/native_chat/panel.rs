@@ -14,6 +14,11 @@ pub(super) struct Read {
 impl Inner {
     pub(super) fn panel_request(&mut self, request: PanelRequest) {
         self.status.panels.work.notice = match request {
+            PanelRequest::RetryMcp { name, generation } => {
+                self.session.retry_mcp(&name, Some(generation));
+                self.mcp_panel();
+                return;
+            }
             PanelRequest::Read { id, call } => {
                 let panels = &self.status.panels;
                 if self.shell_read.is_some() || panels.work.calls.get(&id) != Some(&call) {

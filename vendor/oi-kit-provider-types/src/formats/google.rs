@@ -439,7 +439,8 @@ pub fn get_usage(data: &Value) -> Result<Usage> {
             .get("cachedContentTokenCount")
             .and_then(|v| v.as_i64());
         Ok(Usage::new(input_tokens, output_tokens, total_tokens)
-            .with_cache_tokens(cached_tokens, None))
+            .with_cache_tokens(cached_tokens, None)
+            .with_reasoning_tokens(thoughts_tokens))
     } else {
         tracing::debug!(
             "Failed to get usage data: {}",

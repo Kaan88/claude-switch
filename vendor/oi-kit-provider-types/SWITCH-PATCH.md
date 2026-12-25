@@ -23,3 +23,9 @@ nothing for. Switch shows how long a service has been silent by it.
 
 `formats/openai.rs`, `formats/anthropic.rs`: a conversation refused as too long in an open stream is
 `ContextLengthExceeded`, as it is when refused with a status. Upstream makes a server or request error of it.
+
+`conversation/token_usage.rs`, `formats/openai.rs`, `formats/openai_responses.rs`, `formats/google.rs`:
+`Usage::reasoning_tokens` keeps the thinking tokens a service reports. They are part of `output_tokens`,
+never on top of it. A Chat Completions service may count them outside `completion_tokens`: only when its
+total is prompt + completion + reasoning are they added to the output, as upstream already does for
+Gemini. Upstream does not keep the number.

@@ -139,6 +139,30 @@ fn shell_actions_are_bound_to_the_expanded_row_and_refuse_stale_or_finished_stop
     );
 }
 
+#[test]
+fn background_mcp_task_row_jumps_to_its_call() {
+    use claude_switch_core::transcript::{BackgroundShell, ShellKind, ShellStatus};
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let mut model = Model::new(Source::Demo(demo.path().into()), demo.cwd().into(), || {});
+    let id = put_tool(&mut model, demo.cwd(), 2, "mcp__test__run", "", ToolState::Ok);
+    model.shells.push(BackgroundShell {
+        kind: ShellKind::McpCall,
+        tool: id,
+        id: "job_one".into(),
+        command: "test/run".into(),
+        output: String::new(),
+        status: ShellStatus::Running,
+        start_ms: None,
+        end_ms: None,
+    });
+    let mut details = Details::default();
+    details.refresh(&model, demo.cwd(), Side::Shells);
+    let open = hit(&model, Side::Shells, 0, Part::Open);
+    assert_eq!(details.action(&model, TAB, Side::Shells, open), Some(Action::Jump(id)));
+    model.items.remove(&id);
+    assert_eq!(details.action(&model, TAB, Side::Shells, open), None);
+}
+
 fn put_tool(model: &mut Model, cwd: &Path, offset: u64, name: &str, path: &str, state: ToolState) -> ItemId {
     let id = ItemId { offset, block: 0 };
     let kind = ItemKind::Tool {

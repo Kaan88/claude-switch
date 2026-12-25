@@ -411,7 +411,9 @@ on, or ends its turn, and is told when the work ends.
 - **Commands:** started in the background, or moved there when they reach their time limit (2
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.
-- **MCP calls** move there after 2 minutes, and are ended after 12 hours.
+- **MCP calls** move there after 2 minutes, and are ended after 12 hours. They appear as **MCP task**
+  rows in **Shells**. Click the name to jump to the call when it is in the loaded conversation;
+  expand the row for output and controls.
 - **Workers' jobs:** for each job that `run` starts, the tab waits in the background. The agent can
   list, message and cancel jobs meanwhile.
 
@@ -697,7 +699,9 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   In Sandbox mode it stays in the sandbox, so a command that must leave it, such as `!git commit`, fails:
   switch the tab to Ask first.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
-  `.mcp.json` servers run.
+  `.mcp.json` servers run. If an allowed server fails to start, or stops and cannot reconnect, choose
+  **Retry** in Details → MCP or type `/mcp retry NAME`. This starts it in the background without sending
+  a message to the model.
 - `/compact` writes a summary and goes on from it in the same session (below).
 - An answer streams into the tab as the model writes it. If the turn then fails before the answer is saved (the disk
   full, the gateway gone), the text stays on screen and the notice says it was not saved: copy it if you need it, as it
@@ -900,8 +904,14 @@ fails, cannot be started, or twice gives a part without a usable field, is not t
 again. One that was ended or found the saved parts in use tries again in the next turn. A summary waits for the
 saved parts for up to three minutes, and Stop, closing and a cancel end that wait.
 Stop also clears any compaction waiting for the end of this turn.
-The context panel includes reported outside writer tokens and costs in the totals. It shows
+The Context panel splits out thinking tokens when the provider reports them. They are already
+part of the output used for pricing and context size. The panel includes reported outside writer
+tokens and costs in the totals. It shows
 **not counted** when a writer gives no counts. Summary requests do not fill the tab's window.
+The total includes what each subagent spent at its own model's price, separately listed under
+**Subagents**. Their tokens do not fill the parent tab's window. Unknown prices keep the total
+incomplete. Undo does not refund calls already made; a branch keeps charges from the copied part.
+Older chats can recover charges from their saved child journals, but not costs that were never saved.
 
 When the context passes the handover point in Settings › Handovers, the tab is compacted (hand over
 automatically), asked (ask) or left alone (off). **Where it continues** there is for Claude tabs only:
