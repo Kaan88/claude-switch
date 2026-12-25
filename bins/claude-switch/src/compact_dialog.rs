@@ -1929,8 +1929,21 @@ impl Compact {
             }
             self.desktop = cfg!(windows) && !st.desktop_missing();
         }
-        self.native_targets.refresh(&st.config.native_agent.endpoints);
+        let picked = self.native_label(self.native_targets.at).map(|(name, _)| name);
+        let stays = self.native_targets.refresh(&st.config.native_agent.endpoints);
         self.native = !self.native_targets.list.is_empty();
+        // Continue would send the summary to another model than the one picked: say so.
+        if self.destination == NATIVE_DESTINATION
+            && !stays
+            && let Some(gone) = picked
+        {
+            let now = self.native_label(self.native_targets.at).map_or_else(|| "Claude".into(), |(name, _)| name);
+            let said = format!("{gone} is not available now. {now} is selected.");
+            match &mut self.message {
+                Some((text, _)) => *text = format!("{said} {text}"),
+                None => self.message = Some((said, false)),
+            }
+        }
         self.refresh_paid(st);
         self.choice = None;
         self.settle_until = settle_from.map(|at| at + crate::handover_jobs::SETTLE);

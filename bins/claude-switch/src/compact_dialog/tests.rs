@@ -1045,9 +1045,15 @@ fn the_native_targets_are_the_ones_of_a_native_tabs_picker() {
     st.config.native_agent.endpoints.reverse();
     dialog.reopened(&st, None);
     assert_eq!(dialog.native_label(dialog.native_targets.at).unwrap().0, want[3].0);
+    assert_eq!(dialog.message, None);
     st.config.native_agent.endpoints.remove(0);
     dialog.reopened(&st, None);
     assert_eq!(dialog.native_label(dialog.native_targets.at).unwrap().0, want[0].0);
+    let said = format!("{} is not available now. {} is selected.", want[3].0, want[0].0);
+    assert_eq!(dialog.message, Some((said, false)), "Continue would go to another model");
+    dialog.message = None;
+    dialog.reopened(&st, None);
+    assert_eq!(dialog.message, None, "nobody picked the one that is selected now");
 }
 
 /// Finding: the summary writers named gateway models without their backend and offered floating
