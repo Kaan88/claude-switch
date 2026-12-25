@@ -1170,6 +1170,19 @@ impl<'a> LaunchGate<'a> {
         Ok(())
     }
 
+    // Only at the last gate. A repository scan can take seconds, so check Stop and policy
+    // again afterwards before letting the process run.
+    fn check_before_run(&self) -> Result<(), String> {
+        if let Some((grant, input)) = self.grant {
+            self.cx.recheck_git(grant, input)?;
+        }
+        self.check()?;
+        if self.until.is_some_and(|until| Instant::now() >= until) {
+            return Err("The command reached its time limit before launch.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn check(&self) -> Result<(), String> {
         self.check_lifecycle()?;
         if let Some((grant, input)) = self.grant {
@@ -1191,6 +1204,9 @@ fn started(cmd: Command, sandboxed: bool, gate: &LaunchGate<'_>) -> Result<tree:
     use std::sync::mpsc::RecvTimeoutError;
     let failed = |e: std::io::Error| format!("Cannot start the shell: {e}");
     let (made, arrives) = std::sync::mpsc::channel();
+    // Unix starts immediately. Windows creates a suspended process.
+    #[cfg(unix)]
+    gate.check_before_run()?;
     bash::create_apart(cmd, sandboxed, move |created| {
         let _ = made.send(created);
     })
@@ -1207,6 +1223,9 @@ fn started(cmd: Command, sandboxed: bool, gate: &LaunchGate<'_>) -> Result<tree:
             }
         }
     };
+    #[cfg(windows)]
+    gate.check_before_run()?;
+    #[cfg(unix)]
     gate.check()?;
     created.resume().map(|(tree, _)| tree).map_err(failed)
 }
