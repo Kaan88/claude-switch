@@ -659,6 +659,15 @@ fn a_background_shell_shows_in_the_shells_panel_until_it_is_ended() {
     let shell = &pane.status.panels.shells[0];
     assert_eq!((shell.title.as_str(), shell.state, shell.ended), ("Wait a minute", ChildState::Running, None));
     assert!(shell.started.is_some());
+    use crate::opencode_chat::panels::PanelRequest;
+    let id = shell.id.clone();
+    let call = pane.status.panels.work.calls[&id].clone();
+    assert_eq!(call, "b1");
+    assert!(pane.port.send(Command::Panel(PanelRequest::Read { id: id.clone(), call: call.clone() })));
+    pane.until("worker read", |p| p.status.panels.work.output.as_ref().is_some_and(|(s, c, _)| s == &id && c == &call));
+    assert!(pane.port.send(Command::Panel(PanelRequest::StopShell { id, call: "stale".into() })));
+    pane.until("stale stop refused", |p| p.status.panels.work.notice.is_some());
+    assert_eq!(pane.status.panels.shells[0].state, ChildState::Running);
     pane.send(2, "msg-2", "End it");
     pane.until("ended", |p| p.status.panels.shells.first().is_some_and(|s| s.state == ChildState::Stopped));
     assert!(pane.status.panels.shells[0].ended.is_some());

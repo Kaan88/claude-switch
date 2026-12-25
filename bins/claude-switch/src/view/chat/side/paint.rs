@@ -644,7 +644,28 @@ impl Details {
             out.push(SECTION, Line::Section { part: Part::Context, title: "Context", note, folded });
             if !folded {
                 out.detail(p, width, format!("Model · {}", f.model.chat.model.as_deref().unwrap_or("Not reported")));
-                out.detail(p, width, "Last context usage reported by Claude Code.".into());
+                if let Some(used) = f.model.chat.effective_context()
+                    && let Some(model) = f.model.chat.model.as_deref()
+                {
+                    let window = crate::auto_handover::model_window(Some(model), used, &Default::default());
+                    out.push(14., Line::Bar(used.min(window) as usize, window as usize));
+                    out.detail(
+                        p,
+                        width,
+                        format!("Estimated window · {} tokens", crate::auto_handover::tokens_label(window)),
+                    );
+                }
+                if f.model.chat.compacted {
+                    out.detail(p, width, "After compaction · waiting for the next usage report.".into());
+                } else if let Some(at) = f.model.chat.usage_ms {
+                    out.detail(
+                        p,
+                        width,
+                        format!("Last usage · {}", crate::local_clock::date_time(at.div_euclid(1000))),
+                    );
+                } else {
+                    out.detail(p, width, "No usage time reported by Claude Code.".into());
+                }
             }
             let folded = !self.expanded.contains(&Key::Servers);
             let note = self.servers.as_ref().map_or_else(

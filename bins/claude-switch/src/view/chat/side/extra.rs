@@ -9,6 +9,24 @@ use super::*;
 use crate::view::outputs::Destination;
 
 impl Details {
+    pub(in crate::view) fn clear_shell_snapshots(&mut self) {
+        self.frozen.clear();
+        self.confirm_shell = None;
+    }
+
+    pub(in crate::view) fn retain_shell_snapshots(&mut self, shells: &[BackgroundShell]) {
+        self.frozen.retain(|id, _| shells.iter().any(|s| s.tool == *id && s.status == ShellStatus::Running));
+        if self.confirm_shell.as_ref().is_some_and(|(tool, id)| {
+            !shells.iter().any(|s| s.tool == *tool && &s.id == id && s.status == ShellStatus::Running)
+        }) {
+            self.confirm_shell = None;
+        }
+    }
+
+    pub(in crate::view) fn shell_paused(&self, tool: ItemId) -> bool {
+        self.frozen.contains_key(&tool)
+    }
+
     pub(in crate::view) fn select_shell(&mut self, id: ItemId, generation: u64) {
         if self.generation != Some(generation) {
             *self = Self { generation: Some(generation), ..Self::default() };
@@ -140,7 +158,7 @@ impl Details {
                     .get(&shell.tool)
                     .map_or_else(|| (true, f.model.shell_tails.get(&shell.tool)), |frozen| (false, Some(frozen)));
                 let lines = match snapshot {
-                    None => vec!["Reading named output…".into()],
+                    None => vec!["Reading output…".into()],
                     Some(None) => vec!["Output file unavailable.".into()],
                     Some(Some(lines)) if lines.is_empty() => vec!["No output yet.".into()],
                     Some(Some(lines)) => lines.clone(),
@@ -149,7 +167,9 @@ impl Details {
                 out.push(8.0 * 15.0 + 8.0, Line::Tail(shell.tool, lines));
                 if running {
                     if self.confirm_shell.as_ref().is_some_and(|(tool, id)| *tool == shell.tool && *id == shell.id) {
-                        actions.extend([("Stop shell", Part::End), ("Cancel", Part::Cancel)]);
+                        // Keep the destructive action off the original Stop… target.
+                        out.push(ROW, Line::Button { label: "Cancel".into(), index, part: Part::Cancel });
+                        actions.push(("Stop shell", Part::End));
                     } else {
                         actions.push((if follow { "Following" } else { "Follow" }, Part::Follow));
                         actions.push(("Stop…", Part::Stop));

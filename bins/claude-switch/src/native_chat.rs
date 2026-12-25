@@ -690,7 +690,10 @@ enum Reverted {
     Redone(Vec<PathBuf>, OpeningContext),
 }
 
+mod panel;
+
 struct Inner {
+    shell_read: Option<panel::Read>,
     #[cfg(test)]
     revert_gate: Option<std::sync::mpsc::Receiver<()>>,
     revert_hold: Option<claude_switch_agent::session::PendingRevert>,
@@ -1083,6 +1086,7 @@ impl NativePort {
             revert_hold: None,
             reverting: None,
             context_read: None,
+            shell_read: None,
             mask_revision: 0,
             mcp_waiting: Vec::new(),
             viewing: None,
@@ -2181,12 +2185,7 @@ impl Inner {
     fn command(&mut self, command: Command) {
         let handover = matches!(&command, Command::Handover { .. });
         match command {
-            Command::Panel(request) => {
-                self.status.panels.apply_request(&self.session, request);
-                self.status_changed = true;
-                self.shells();
-                self.children();
-            }
+            Command::Panel(request) => self.panel_request(request),
             Command::Send { operation, id, text } | Command::Handover { operation, id, text } => {
                 self.ack(operation);
                 if self.status.outgoing.iter().any(|o| o.id == id) {
@@ -3310,6 +3309,9 @@ impl Inner {
         let revision = self.session.mask_revision();
         if revision != self.mask_revision {
             self.mask_revision = revision;
+            self.status.panels.work.mask_revision = revision;
+            self.status.panels.work.output = None;
+            self.status_changed = true;
             self.children();
             self.shells();
             self.notices_changed = true;
@@ -3445,6 +3447,7 @@ impl Inner {
         }
         self.was_read_only = read_only;
         self.finish_context_read();
+        self.finish_panel_read();
         // An undo waits for the turn's end, which may come with no event left to say so.
         if self.pending_undo.is_some() && !self.session.is_running() && !self.session.is_asking() {
             let (message_id, files) = self.pending_undo.take().unwrap();

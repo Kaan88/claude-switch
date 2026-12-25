@@ -148,6 +148,7 @@ pub(super) struct SidePanel {
     read_at: Option<Instant>,
     read_index: usize,
     has_outputs: bool,
+    mask_revision: usize,
     pub(super) compaction: Option<(String, Option<f32>)>,
     /// `None` = auto (open on wide screens when panel has content); `Some(bool)` = user choice.
     choice: Option<bool>,
@@ -1060,11 +1061,12 @@ impl SidePanel {
                     let r = if self.native && c.state.active() && c.name != "workflow" {
                         let b = Rect::new(r.x + 5., r.bottom() - 26., 81., 23.);
                         if self.confirm_child.as_ref().is_some_and(|(id, t)| id == &c.id && *t == c.started) {
-                            let hot = add_hit(b, PanelHit::EndChild(c.id.clone(), c.started));
-                            runs::paint_action(p, pal, b, "Stop agent", hot);
-                            let b = Rect::new(b.right() + 4., b.y, 63., b.h);
+                            // A double click on Stop… must never confirm it.
                             let hot = add_hit(b, PanelHit::CancelChild);
                             runs::paint_action(p, pal, b, "Cancel", hot);
+                            let b = Rect::new(b.right() + 4., b.y, 85., b.h);
+                            let hot = add_hit(b, PanelHit::EndChild(c.id.clone(), c.started));
+                            runs::paint_action(p, pal, b, "Stop agent", hot);
                         } else {
                             let hot = add_hit(b, PanelHit::StopChild(c.id.clone(), c.started));
                             runs::paint_action(p, pal, b, "Stop…", hot);

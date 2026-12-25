@@ -7,6 +7,12 @@ use std::time::{Duration, Instant};
 impl SidePanel {
     pub(in crate::view::opencode) fn sync_shells(&mut self, model: &mut Model, panels: &PanelSnapshot) {
         self.has_outputs = !model.output_list.is_empty();
+        if self.mask_revision != panels.work.mask_revision {
+            self.mask_revision = panels.work.mask_revision;
+            model.shell_tails.clear();
+            self.shared.clear_shell_snapshots();
+            self.read_at = None;
+        }
         let shells: Vec<_> = panels
             .shells
             .iter()
@@ -36,6 +42,7 @@ impl SidePanel {
             })
             .collect();
         if model.shells != shells {
+            self.shared.retain_shell_snapshots(&shells);
             model.shell_tails.retain(|id, _| shells.iter().any(|s| s.tool == *id && model.shells.contains(s)));
             model.shells = shells;
             model.refresh_running_shells();
@@ -62,8 +69,9 @@ impl SidePanel {
             let tool = visible[self.read_index % visible.len()];
             self.read_index = self.read_index.wrapping_add(1);
             let Some(shell) = model.shells.iter().find(|s| s.tool == tool) else { continue };
-            if model.shell_tails.contains_key(&tool)
-                && (!model.shell_running(shell) || self.read_at.is_some_and(|at| at > now))
+            if self.shared.shell_paused(tool)
+                || model.shell_tails.contains_key(&tool)
+                    && (!model.shell_running(shell) || self.read_at.is_some_and(|at| at > now))
             {
                 continue;
             }

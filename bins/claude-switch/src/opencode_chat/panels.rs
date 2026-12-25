@@ -381,6 +381,7 @@ pub enum PanelRequest {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelWork {
+    pub mask_revision: usize,
     /// Shell ID to its launch call. No output paths are accepted from the transcript.
     pub calls: std::collections::BTreeMap<String, String>,
     pub output: Option<(String, String, std::sync::Arc<str>)>,
@@ -398,21 +399,5 @@ impl PanelSnapshot {
         }) {
             self.work.output = None;
         }
-    }
-
-    pub fn apply_request(&mut self, session: &claude_switch_agent::Session, request: PanelRequest) {
-        self.work.notice = match request {
-            PanelRequest::Read { id, call } => {
-                let output = session.panel_shell_output(&id, &call).unwrap_or_else(|| "Output unavailable.".into());
-                self.work.output = Some((id, call, output.into()));
-                self.work.notice
-            }
-            PanelRequest::StopShell { id, call } => {
-                (!session.stop_panel_shell(&id, &call)).then_some("That shell is no longer running.")
-            }
-            PanelRequest::StopChild { id, started } => {
-                (!session.stop_panel_child(&id, started)).then_some("That agent is no longer running.")
-            }
-        };
     }
 }
