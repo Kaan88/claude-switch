@@ -141,6 +141,10 @@ fn history(admin: &Path, head: &str) -> Result<BTreeSet<String>> {
         match item.file_name().to_str() {
             Some("HEAD" | "gitdir" | "commondir" | "index" | "COMMIT_EDITMSG" | "FETCH_HEAD")
                 if item.file_type()?.is_file() => {}
+            // Git rerere can leave an empty record after all conflicts have gone.
+            Some("MERGE_RR") if item.file_type()?.is_file() => {
+                read_regular_bounded(&path, 0)?;
+            }
             Some("ORIG_HEAD") => {
                 ids.insert(text(&path, 128)?.trim_end().to_owned());
             }
