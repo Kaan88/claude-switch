@@ -2240,7 +2240,7 @@ fn unread_message_preserves_the_child_exit_reason() {
                 &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
                 Tokens::default(),
             ),
-            Reply::Gate(gate, Box::new(Reply::status(400, json!({"error":{"message":"invalid input"}})))),
+            Reply::Gate(gate, Box::new(fake::error(true, 401, "authentication_error", "invalid key"))),
             fake::anthropic_turn(&["done"], &[], Tokens::default()),
         ]);
         let (s, wake) = open(&model, if stopped { "miss-stop" } else { "miss-fail" });
