@@ -56,7 +56,7 @@ pub(crate) fn refresh_native_rows_after_save(st: &mut AppState, before: &claude_
             || agent.search_default != before.search_default);
     // An endpoint refresh already redraws the page, but open tabs still need the merged rules.
     if rules_changed {
-        st.sync_native_rules(crate::native_chat_tab::RulesFrom::Settings);
+        st.sync_native_rules(crate::native_chat_tab::RulesFrom::AfterSave);
     }
     refresh_native_endpoint_rows(st, &before.endpoints);
     if lists_changed {
