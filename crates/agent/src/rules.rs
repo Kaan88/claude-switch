@@ -28,12 +28,18 @@ type ApprovalQueue = Mutex<crate::bash_approval::Approvals>;
 pub struct LiveRules {
     rules: RwLock<Rules>,
     revision: AtomicU64,
+    reviewer_generation: AtomicU64,
     queues: Mutex<Vec<Weak<ApprovalQueue>>>,
 }
 
 impl Default for LiveRules {
     fn default() -> Self {
-        Self { rules: RwLock::default(), revision: AtomicU64::new(1), queues: Mutex::default() }
+        Self {
+            rules: RwLock::default(),
+            revision: AtomicU64::new(1),
+            reviewer_generation: AtomicU64::new(1),
+            queues: Mutex::default(),
+        }
     }
 }
 
@@ -45,7 +51,15 @@ impl LiveRules {
     /// This preference never grants permission. Leave waiting cards and saved
     /// session approvals untouched, including their policy revision.
     pub fn set_card_reviewer(&self, reviewer: Option<(String, String)>) {
-        self.rules.write().unwrap().card_reviewer = reviewer;
+        let mut rules = self.rules.write().unwrap();
+        if rules.card_reviewer != reviewer {
+            rules.card_reviewer = reviewer;
+            self.reviewer_generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    pub(crate) fn reviewer_generation(&self) -> u64 {
+        self.reviewer_generation.load(Ordering::Acquire)
     }
 
     /// Monotonic policy revision incremented on every mutable write to the rules.

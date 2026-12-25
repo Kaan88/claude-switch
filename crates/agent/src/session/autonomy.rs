@@ -320,7 +320,8 @@ impl Session {
         let consent = || {
             let rules = self.rules().read().ok()?;
             let (chosen, reviewer) = rules.card_reviewer.as_ref()?;
-            (chosen == endpoint && reviewer == model).then(|| self.rules().revision())
+            (chosen == endpoint && reviewer == model)
+                .then(|| (self.rules().revision(), self.rules().reviewer_generation()))
         };
         if model.trim().is_empty() || endpoint.is_empty() {
             return None;
@@ -442,7 +443,7 @@ mod card_tests {
 
     #[test]
     fn a_review_held_after_provider_setup_rechecks_consent_and_credentials() {
-        for change in ["selection", "consent", "key", "stop", "close"] {
+        for change in ["selection", "consent", "toggle", "key", "stop", "close"] {
             let model = FakeModel::start(vec![
                 fake::anthropic_turn(&[], &[Call("card", "Bash", json!({"command":"echo hello"}))], Tokens::default()),
                 fake::anthropic_turn(&["ALLOW"], &[], Tokens::default()),
@@ -468,6 +469,10 @@ mod card_tests {
                 match change {
                     "selection" => session.selection_invalid(true),
                     "consent" => session.rules().write().unwrap().card_reviewer = None,
+                    "toggle" => {
+                        session.rules().set_card_reviewer(None);
+                        session.rules().set_card_reviewer(Some(("endpoint".into(), "small".into())));
+                    }
                     "key" => session.key_change_flag().store(true, Ordering::Release),
                     "stop" => session.stop(),
                     _ => session.close(),
