@@ -33,6 +33,7 @@ use crate::tools::{Context, Tools};
 mod autonomy;
 pub(crate) mod command;
 mod foreground;
+mod planning;
 #[cfg(any(test, feature = "fake"))]
 pub use autonomy::AdmittedCall;
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
@@ -435,6 +436,7 @@ struct Inner {
     used: Arc<std::sync::Mutex<crate::redact::Redactor>>,
     store: Store,
     tools: Arc<Tools>,
+    plan: Arc<crate::plan::Document>,
     events: Events,
     turn: Mutex<Turn>,
     state: Arc<Mutex<State>>,
@@ -1587,8 +1589,10 @@ impl Session {
             ))
         });
         config.shared_mcp = Some(mcp.clone());
+        let plan = crate::plan::Document::new(file.as_ref());
+        plan.set_wake(events.wake.clone());
         let mut tools = Tools::all(Arc::new(cx), config.shell_env_remove.clone()).with_history(used.clone());
-        tools = tools.with_mcp(mcp.clone());
+        tools = tools.with_mcp(mcp.clone()).with_plan(plan.clone());
         if let Some(names) = &config.tools_only {
             tools = tools.only(names);
         }
@@ -1733,6 +1737,7 @@ impl Session {
             OpeningContext::default()
         };
         let inner = Arc::new(Inner {
+            plan,
             opening_context,
             id,
             config,
@@ -2624,6 +2629,9 @@ impl Session {
     /// without being done runs again with the replies it has. Its result is told to the model
     /// when it ends, as for any run in the background.
     pub fn resume_workflow(&self, id: &str) -> Result<String, String> {
+        if self.rules().read().unwrap().plan {
+            return Err("A workflow cannot resume in Plan mode.".into());
+        }
         let workflows = self.inner.workflows.as_ref().ok_or("This session has no workflows.")?;
         let anchor = crate::shown::shown(&self.inner.store.snapshot()).into_iter().rev().find_map(|s| match s.kind {
             crate::shown::ShownKind::Prompt(_) => s.message_id,

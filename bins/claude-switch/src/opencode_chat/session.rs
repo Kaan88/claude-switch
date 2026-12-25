@@ -2863,7 +2863,11 @@ impl Chat {
                 }
             }
             Command::SendNow { id } => self.send_now(id, effects),
-            Command::MoveForeground { .. } | Command::StopChild(_) | Command::MessageChild { .. } => {}
+            Command::SavePlan { .. }
+            | Command::RejectPlan { .. }
+            | Command::MoveForeground { .. }
+            | Command::StopChild(_)
+            | Command::MessageChild { .. } => {}
 
             Command::ViewChild(id) => {
                 if let Some(id) = id {
@@ -3768,6 +3772,7 @@ impl Chat {
                 .collect(),
             sending_now: self.send_now.is_some(),
             can_move_foreground: false,
+            native_plan: None,
             answers: AnswerProgress {
                 processed: self.answer_commands,
                 succeeded: self.successful_answers.clone(),

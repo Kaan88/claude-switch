@@ -531,6 +531,7 @@ impl AppState {
                 _ => {}
             }
         }
+        rules.plan = native.mode == NativeMode::Plan;
         rules.open = native.mode == NativeMode::Open;
         rules.auto = native.mode == NativeMode::Sandbox
             && matches!(
@@ -6147,6 +6148,7 @@ pub(crate) const NATIVE_COMPACT: u32 = 100_032;
 pub(crate) const NATIVE_ALL_TOOLS: u32 = 100_039;
 /// The tab's modes ([`NativeMode`]); `NATIVE_AUTO` is Sandbox.
 pub(crate) const NATIVE_EDITS: u32 = 100_031;
+pub(crate) const NATIVE_PLAN: u32 = 100_059;
 pub(crate) const NATIVE_ASK: u32 = 100_042;
 pub(crate) const NATIVE_OPEN: u32 = 100_043;
 pub(crate) const NATIVE_AUTO: u32 = 100_033;

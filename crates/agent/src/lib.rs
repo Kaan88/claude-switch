@@ -30,6 +30,7 @@ pub mod panics;
 pub mod path_policy;
 pub mod pdf_worker;
 mod pictures;
+pub mod plan;
 pub mod probe;
 pub mod prompt;
 pub mod provider;

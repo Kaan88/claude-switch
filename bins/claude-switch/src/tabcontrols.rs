@@ -242,6 +242,7 @@ impl AppState {
             crate::native_chat_tab::NATIVE_HANDOVER => self.start_native_handover(id),
             crate::native_chat_tab::NATIVE_COMPACT => self.ask_native_compaction(id),
             crate::native_chat_tab::NATIVE_ALL_TOOLS => self.toggle_native_all_tools(id),
+            crate::native_chat_tab::NATIVE_PLAN => self.set_native_mode(id, NativeMode::Plan),
             crate::native_chat_tab::NATIVE_ASK => self.set_native_mode(id, NativeMode::Ask),
             crate::native_chat_tab::NATIVE_EDITS => self.set_native_mode(id, NativeMode::Edits),
             crate::native_chat_tab::NATIVE_OPEN => self.set_native_mode(id, NativeMode::Open),

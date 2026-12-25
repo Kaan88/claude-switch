@@ -808,6 +808,7 @@ pub struct Status {
     pub sending_now: bool,
     /// A native step can keep its command or subagent running while reading a queued message.
     pub can_move_foreground: bool,
+    pub native_plan: Option<claude_switch_agent::plan::Plan>,
     /// Oldest first; the pane shows the first and how many wait.
     pub asks: Vec<Ask>,
     pub answers: AnswerProgress,
@@ -886,6 +887,14 @@ pub enum Update {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
+    SavePlan {
+        revision: u64,
+        text: String,
+    },
+    RejectPlan {
+        revision: u64,
+        reason: String,
+    },
     ViewChild(Option<String>),
     /// Pauses, resumes or stops the workflow `id` of a native chat.
     Workflow {

@@ -37,6 +37,9 @@ impl Session {
         if text.strip_prefix('!').is_none_or(|cmd| cmd.trim().is_empty()) {
             return Err(ActionError::Changed("Type a command after !."));
         }
+        if self.rules().read().unwrap().plan {
+            return Err(ActionError::Changed("Commands cannot run in Plan mode."));
+        }
         if self.inner.caller != Caller::Parent || !self.inner.tools.names().iter().any(|n| n == "Bash") {
             return Err(ActionError::Changed("Shell commands are unavailable here."));
         }

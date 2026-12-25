@@ -29,6 +29,7 @@ fn mode_label(prefs: &NativeComposerPrefs) -> &'static str {
         NativeMode::Ask if prefs.all_tools => "Ask · all allowed ▾",
         NativeMode::Edits if prefs.all_tools => "Edits · all allowed ▾",
         NativeMode::Sandbox if prefs.all_tools => "Sandbox · all allowed ▾",
+        NativeMode::Plan => "Plan ▾",
         NativeMode::Ask => "Ask ▾",
         NativeMode::Edits => "Edits ▾",
         NativeMode::Open => "Open ▾",

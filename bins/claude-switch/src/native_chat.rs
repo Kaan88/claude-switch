@@ -1162,6 +1162,19 @@ impl Port for NativePort {
         {
             return false;
         }
+        if matches!(command, Command::SavePlan { .. } | Command::RejectPlan { .. }) {
+            let result = match command {
+                Command::SavePlan { revision, text } => inner.session.edit_plan(revision, text).map(|_| ()),
+                Command::RejectPlan { revision, reason } => inner.session.reject_plan(revision, &reason),
+                _ => unreachable!(),
+            };
+            if let Err(why) = &result {
+                inner.notice(why);
+            }
+            drop(inner);
+            (self.wake)();
+            return result.is_ok();
+        }
         if let Command::MessageChild { id, text } = &command {
             if inner.viewing.as_ref() != Some(id) || inner.changing_endpoint() || !inner.session.message_child(id, text)
             {
@@ -3465,6 +3478,11 @@ impl Inner {
         }
         self.refresh_bash_asks();
         self.refresh_ask_deadlines();
+        let plan = self.session.current_plan();
+        if self.status.native_plan != plan {
+            self.status.native_plan = plan;
+            self.status_changed = true;
+        }
         let movable = self.session.can_move_foreground();
         if self.status.can_move_foreground != movable {
             self.status.can_move_foreground = movable;
