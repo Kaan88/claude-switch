@@ -381,3 +381,6 @@ pub(in super::super) fn is_note(row: u32) -> bool {
 pub(in super::super) fn reset_panel(st: &mut AppState) {
     st.native_page.panel = Panel::List;
 }
+
+#[cfg(test)]
+mod tests;
