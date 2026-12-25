@@ -237,10 +237,12 @@ pub fn remove(
                     return Err("The worktree changed since the scan.".into());
                 }
                 idle(repo, path, &in_use()?)?;
-                if &registration::verify(repo, path)? != registration {
+                let latest =
+                    registration::inspect(repo, path, || contents::unchanged(path, &before).map_err(io::Error::other))
+                        .map_err(|e| format!("The worktree could not be verified ({e})."))?;
+                if &latest != registration {
                     return Err("The Git registration changed.".into());
                 }
-                contents::unchanged(path, &before)?;
                 go_on()
             };
             verify()?;

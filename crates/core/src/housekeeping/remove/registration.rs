@@ -9,7 +9,7 @@ use super::super::{check_path, git, listed_worktrees};
 use crate::util::{dir_id, path_file_id, read_regular_bounded};
 
 pub(super) fn verify(repo: &Path, path: &Path) -> std::result::Result<String, String> {
-    inspect(repo, path, || {}).map_err(|e| format!("Git could not confirm that this worktree can go ({e})."))
+    inspect(repo, path, || Ok(())).map_err(|e| format!("Git could not confirm that this worktree can go ({e})."))
 }
 
 fn text(path: &Path, limit: usize) -> Result<String> {
@@ -34,7 +34,7 @@ fn same(actual: &Path, expected: &Path) -> Result<()> {
     Ok(())
 }
 
-fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce()) -> Result<String> {
+pub(super) fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce() -> Result<()>) -> Result<String> {
     let common = repo.join(".git");
     let marker = path.join(".git");
     check_path(&common)?;
@@ -107,7 +107,7 @@ fn inspect(repo: &Path, path: &Path, after_walk: impl FnOnce()) -> Result<String
             return Err(Error::other("the worktree's reflog still holds local commits"));
         }
     }
-    after_walk();
+    after_walk()?;
     if listed_worktrees(repo)? != list
         || text(&marker, 65536)? != registration
         || text(&backlink, 65536)? != back
@@ -221,6 +221,7 @@ mod tests {
             run(&tree, &["checkout", "-q", "--detach"]);
             run(&tree, &["commit", "-q", "--allow-empty", "-m", "private"]);
             run(&tree, &["checkout", "-q", "topic"]);
+            Ok(())
         });
         assert!(changed.unwrap_err().to_string().contains("during the history check"));
     }

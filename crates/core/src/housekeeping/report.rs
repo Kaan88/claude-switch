@@ -410,7 +410,9 @@ fn worktree_assessment(w: &Worktree) -> (Safety, String) {
     }
 
     match &w.removal {
-        Some(Ok(Removal::Worktree { ignored, .. })) => return (Safety::LikelySafe, format!("Clean, merged and pushed. {} ignored files.", ignored.len())),
+        Some(Ok(Removal::Worktree { ignored, .. })) => {
+            return (Safety::LikelySafe, format!("Clean, merged and pushed. {} ignored files.", ignored.len()));
+        }
         Some(Err(why)) => return (Safety::Keep, why.clone()),
         _ => {}
     }
@@ -651,7 +653,8 @@ mod tests {
             gone: false,
             size,
             busy: false,
-            history_error: None, head: String::new(),
+            history_error: None,
+            head: String::new(),
             removal: None,
         }
     }

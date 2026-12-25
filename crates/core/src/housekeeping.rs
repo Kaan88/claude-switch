@@ -216,8 +216,16 @@ pub fn scan(places: &Places, roots: &Roots, config: &Config, known: &HashSet<Str
                             && w.unpushed == 0
                         {
                             w.removal = Some(remove::preview(&w.repo, &w.path, places).and_then(|choice| {
-                                let latest=listed_worktrees(&w.repo).map_err(|e| e.to_string())?;
-                                if latest[0].branch != w.base || !latest.iter().skip(1).any(|entry| entry.path == w.path && entry.head == w.head && entry.branch == w.branch && !entry.locked && !entry.prunable) {
+                                let latest = listed_worktrees(&w.repo).map_err(|e| e.to_string())?;
+                                if latest[0].branch != w.base
+                                    || !latest.iter().skip(1).any(|entry| {
+                                        entry.path == w.path
+                                            && entry.head == w.head
+                                            && entry.branch == w.branch
+                                            && !entry.locked
+                                            && !entry.prunable
+                                    })
+                                {
                                     return Err("The worktree changed during the scan.".into());
                                 }
                                 Ok(choice)
