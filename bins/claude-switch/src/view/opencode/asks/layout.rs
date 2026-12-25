@@ -762,3 +762,31 @@ pub(super) fn thumb_rect(track: Rect, view_h: f32, over: f32, scroll: f32) -> Op
     let y = track.y + (track.h - h) * frac;
     Some(Rect::new(track.x, y, track.w, h))
 }
+
+#[test]
+fn argument_bar_counts_wrapped_lines_instead_of_arguments() {
+    use crate::opencode_chat::types::AskKey;
+    use mdshared_text::Bitmap;
+    use mdshared_ui::gfx::Gfx;
+
+    let mut bmp = Bitmap::new(500, 300);
+    let mut gfx = Gfx::new();
+    let mut painter = Painter::new(&mut bmp, &mut gfx, 1.);
+    let card = PermissionAsk {
+        key: AskKey { session: "ses_1".into(), id: "call".into(), revision: 1 },
+        action: "mcp__server__run".into(),
+        resources: vec!["echo".into()],
+        preview: std::sync::Arc::new(vec![format!(r#""argument": "{}""#, "x".repeat(2000))]),
+        subagent: None,
+        save: vec![],
+        message: None,
+        native_scope: None,
+        for_session: false,
+        covers: Default::default(),
+        incomplete: false,
+    };
+    let well = measure_well(&card, 440., false, &mut painter);
+    assert!(well.overflow && well.lines.len() > 8);
+    assert_eq!(well.preview_count, well.lines.len());
+    assert_eq!(well.resource_end, well.lines.last().unwrap().content.end);
+}
