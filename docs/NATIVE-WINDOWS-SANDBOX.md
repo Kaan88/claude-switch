@@ -17,7 +17,7 @@ owner approval:
 - Run every VM group in a disposable Windows 11 clone via `tools/vm-auto-mode.ps1` and inspect the
   plain result table (`smoke`, `files`, `protected_files`, `file_aliases`, `escape_vectors`,
   `window_messages` in the signed-in interactive user session, `limits_and_stop`, `inbound`,
-  `builds` inside `<repo>\.claude\worktrees\<name>`, `git_main`, `git_worktree`, `git_extra`, `network`, and `observe_crash` / `observe_power`).
+  `builds` inside `<repo>\.claude\worktrees\<name>`, `git_main`, `git_worktree`, `git_extra`, `network`, `sites`, and `observe_crash` / `observe_power`).
 - Confirm that single-folder container `AC\Temp`, pre-filter private-folder `denied_paths`,
   nested/worktree read-only rules (including `<repo>\.claude\worktrees\<name>`), hard-link
   creation denial, aggregate resource budgets, non-blocking Stop handling, and locked three-state
@@ -77,12 +77,45 @@ tab's folder. Turning auto mode off resets network permission for that tab.
 | Other local files | Fixed local drive roots are read-only outside the denied list: personal documents, other projects, and unlisted application state on local drives remain readable by sandboxed commands. Removable volumes, mapped network drives (`subst`), and UNC shares get no implicit write grants. |
 | Hard links | Creating a new hard link to an outside file requires write-attribute access to the target and is blocked by Windows PSEC (and verified live by the install check and VM suite). **Known limit:** Windows ProcessContainer is path-based, so **existing** hard links inside the project folder or any extra writable folder pointing to files outside those writable folders retain independent path permissions and are not blocked (matching OpenAI Codex `mxc-sandbox`). Do not enable auto mode when the project folder or any extra writable folder contains pre-existing hard links to outside files; the tab menu and Settings toggle state this plainly when switching on. |
 | Supported shells & Git Bash | Windows PowerShell (`powershell.exe`) and PowerShell 7 (`pwsh.exe`) run inside the sandbox. **Known limit:** **Git Bash (MSYS2 `bash.exe`) does not start inside Windows ProcessContainer** (its MSYS2 runtime fails DLL initialization with `STATUS_DLL_INIT_FAILED` / `0xC0000142` under the AppContainer token). Use Windows PowerShell or PowerShell 7 inside auto mode, or approve running Git Bash outside the sandbox when explicitly needed. |
-| Network | The tab switch controls outbound, inbound, and host loopback access together. Offline requests deny all three; online requests allow all three, including local services. Turning auto mode off resets network access to off. |
+| Network | With the tab's network switch on, outbound, inbound and host loopback access are all allowed, local services included. With it off a command reaches only the known sites, through a proxy of Switch's own: see [The site list](#the-site-list). A sandbox outside a tab's Sandbox mode has no site list and no network at all. Turning auto mode off resets network access to off. |
 | Approval consistency & outside-sandbox rules | Every Bash authorization carries a `LiveRules` policy revision revalidated right before launch (after waiting for a concurrency slot and after preparation, across foreground, background, queued, batched, and subagent calls); if settings changed and the effective decision differs, fresh approval is required. Ordinary allow rules never authorize leaving the Windows sandbox. A separate **"Always run outside the sandbox"** rule for one non-shell, non-interpreter command prefix (such as `windows-ci` or `linux-ci`) can be created **only** by clicking Always on a refusal card, is shown and removable in Settings › Native agent, and is never offered for shells or interpreters. |
 | Aggregate job limits | A **per-Switch-process** `SandboxBudget` limits concurrent sandboxed commands to 3 at once (excess foreground calls wait inside their deadline; excess background starts report that slots are full) and shares an aggregate memory envelope leaving at least `max(4 GiB, 25% RAM)` for the PC (capped at 16 GiB total, aligned to 1 MiB per slot) and 128 active processes per slot (384 aggregate). **Note:** these limits apply per Switch process, not machine-wide across multiple concurrent Switch instances. Limits stack over MXC's nested `UiJobObject`. |
 | Preparation, Stop & shutdown | Blocking sandbox preparation runs off the shared Tokio runtime inside the command's single cancellable deadline. Process-tree termination is idempotent and separated into non-blocking `request_end()` (used by Stop, `KillShell`, tab close, MCP servers, and `Drop`, never blocking the window thread or destructors) and bounded one-time `drain_end()` + bounded pipe draining on the existing waiter thread, reporting any termination, job-accounting, or timeout failure explicitly. Background shells continue on Stop and hold their completion notice until the user's next message. |
 | Refusals & headless | Preparation errors, trusted Windows launcher failures (via a parent-owned status file inside Switch's denied state dir), foreground exits, explicit background exits, and timeout hand-overs share one structured `SandboxRefusal` outcome with platform-accurate wording. Untrusted command output only adds a careful hint (naming the denied folder when visible) and never fabricates launcher refusals or recommends widening permissions. Duplicate outside-sandbox refusal cards are suppressed within a turn, and unattended headless runs emit a clear final refusal. |
 | Desktop & services | PowerShell needs desktop and Win32k access (`ProcessContainerUiIsolation::Desktop`). Clipboard and input-injection restrictions remain enabled via MXC's `UiJobObject`, and window-message isolation is verified in the signed-in interactive user session (`window_messages` VM group). Registry read access (`registryRead`) is requested; persistent registry writes such as `HKCU\...\Run` are not granted. MXC 1.3.0's public `v1::ContainerRequest` / `ProcessContainerConfig` does not expose a `services` field (only the internal `dev` contract exposes `services.enumerate_visible` for PSEC 1.3); read-only service status queries (`sc.exe query`) are harmless, while AppContainer tokens drop Administrators privileges and SCM DACLs block creating, reconfiguring, starting, stopping, or deleting services. |
+
+## The site list
+
+Without full network access a command in Sandbox mode reaches package registries, Git hosts, toolchains
+and distribution mirrors, and the sites added under **Settings › Native agent**. The list, with the
+source of each entry and what was left out, is in `crates/agent/src/sandbox/allowlist.rs`; the proxy is
+`sandbox/proxy.rs`. macOS works the same way (Seatbelt then allows only the proxy's port on this
+computer). **Linux has no site list**: its filters cannot let a command reach one address and no other,
+so the network there stays on or off.
+
+- Each command has its own proxy on a random port of 127.0.0.1, with a random password. It ends with the
+  command, and its open connections with it.
+- Windows is asked to deny all outbound traffic but to that proxy. MXC sets the proxy variables without
+  the password, so the command's PowerShell sets `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` first.
+- Only names are taken, on port 443 (TLS whose server name is the site asked for) and port 80 (plain HTTP
+  whose `Host` is that site, one request per connection). A name is looked up once, and the connection goes
+  to an address of that answer. If any of them is not public (loopback, private, link-local, cloud metadata,
+  IPv4 inside IPv6) the site is refused, also one you added.
+- When a command fails and the proxy had refused a site, the agent is told which one, and that
+  `outside_sandbox` asks you.
+
+Limits:
+
+- The proxy does not read what is inside TLS. A command can send what it read to a listed site that takes
+  uploads, such as a Git host or registry it has an account for, and to another site behind the same
+  provider if that provider ignores the TLS name.
+- Tools that ignore the proxy variables (Java, older .NET programs, plain sockets, SSH) have no network.
+- Windows asks certificate issuers about revoked certificates past any proxy. Git and Cargo are told not
+  to (`http.schannelCheckRevoke`, `CARGO_HTTP_CHECK_REVOKE`); certificates are still checked otherwise.
+  `curl.exe` may need `--ssl-no-revoke`.
+- Where the only way out is a company proxy, listed sites are not reached.
+- MXC wants inbound traffic allowed beside a proxy. The VM group `sites` shows whether another program can
+  then connect to a server that a command starts; it has not been run yet.
 
 ## Crash and power-loss recovery
 

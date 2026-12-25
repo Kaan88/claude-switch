@@ -66,6 +66,45 @@ fn the_network_is_off_unless_allowed() {
     assert!(ok && text.contains("connected"), "{text}");
 }
 
+/// Sandbox mode without full network access: on macOS the site list's proxy is all that opens, on
+/// Linux nothing does. Needs no Internet, as every request is refused.
+#[test]
+fn without_the_network_only_the_site_list_is_reached() {
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = other.local_addr().unwrap().port();
+    assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+    let work = outside("sites");
+    let sb = Sandbox::for_folder(&work, false).guarding(true).with_sites(&[]);
+    let script = format!(
+        r#"p=${{HTTPS_PROXY##*:}}
+        (exec 3<>/dev/tcp/127.0.0.1/$p) && echo proxy-open
+        (exec 3<>/dev/tcp/127.0.0.1/{port}) && echo past-other-port
+        (exec 3<>/dev/tcp/1.1.1.1/443) && echo past-address
+        curl -q -sS --max-time 20 --noproxy '*' -o /dev/null https://example.com/ && echo past-direct
+        curl -q -sS --max-time 20 -o /dev/null -w 'name=%{{http_connect}}\n' https://example.com/
+        curl -q -sS --max-time 20 -o /dev/null -w 'address=%{{http_code}}\n' http://127.0.0.1:{port}/
+        exit 0"#
+    );
+    let mut cmd = Command::new("bash");
+    cmd.args(["-c", &script]).current_dir(&work);
+    // What Switch itself was started with does not lead past the proxy.
+    for key in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+        cmd.env(key, format!("http://127.0.0.1:{port}"));
+    }
+    cmd.env("NO_PROXY", "*").env("no_proxy", "*");
+    let mut prepared = sandbox::prepare_command(&sb, cmd).unwrap();
+    let out = prepared.command.output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && !text.contains("past-"), "{text}");
+    if sandbox::SITE_LIST {
+        for line in ["proxy-open", "name=403", "address=403"] {
+            assert!(text.lines().any(|l| l == line), "{line}: {text}");
+        }
+        assert_eq!(prepared.proxy.unwrap().blocked(), ["example.com"]);
+    } else {
+        assert!(prepared.proxy.is_none() && !text.contains("proxy-open") && !text.contains("=403"), "{text}");
+    }
+}
 #[cfg(target_os = "linux")]
 #[test]
 fn linux_sandbox_allows_owned_file_metadata_changes_and_still_protects_contents() {

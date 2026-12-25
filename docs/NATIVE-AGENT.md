@@ -276,12 +276,12 @@ skills, and the tools of the tab's MCP servers.
   tab in the tab's `⋯` menu or switched on in Settings › Native agent for the tab shown. Linux needs kernel 6.2 or later. On Linux and macOS, commands can read almost all your files, including browser profiles,
   SSH files and Switch's own settings and sessions, and can write in the project and shared
   temporary folders (such as `/tmp`), plus any extra build-cache folders you explicitly allow in
-  Settings › Native agent. If you allow network access, commands can send what they read and accept
-  incoming connections; turning auto mode off resets network access to off. On these two systems
-  commands can also change `.git` and the project's settings, and reach the sockets of services such
-  as Docker's. A command asks first when it looks dangerous, starts a program that reaches past the
-  sandbox (`docker`, `systemctl`, `kill`, `osascript`), names Switch's settings folder, or is to run
-  outside the sandbox. An ordinary saved command rule answers that question, but the command still runs in the sandbox. Refusals report a
+  Settings › Native agent. With full network access off, macOS commands may still reach
+  [known package and Git sites](NATIVE-WINDOWS-SANDBOX.md#the-site-list) and exact hosts you add.
+  Linux blocks the network. Windows Sandbox mode stays locked pending VM validation.
+  Full network access allows sending data anywhere and accepting connections. Turning auto mode off
+  resets network access. Commands that need outside services or touch private settings ask first.
+  A saved command rule does not by itself move a command outside the sandbox. Refusals report a
   structured platform-accurate explanation across foreground, background, timeout hand-over, and
   preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
   refusal card can save a separate "always run outside the sandbox" rule for each non-shell command

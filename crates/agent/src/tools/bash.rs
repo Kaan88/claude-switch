@@ -42,14 +42,21 @@ const SANDBOX_WAY_ON: &str = " If the sandbox stops a command, do not retry it u
 #[cfg(not(windows))]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and the temporary folders can be written, .git, Git hooks and project settings (such as \
-     .claude, .mcp.json, .vscode, .cargo, .envrc) are read-only, sockets of services such as Docker and ssh-agent \
-     cannot be reached, and the network is off unless the user allowed it.";
+     .claude, .mcp.json, .vscode, .cargo, .envrc) are read-only, and sockets of services such as Docker and \
+     ssh-agent cannot be reached.";
 
 #[cfg(windows)]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and its temporary folder are writable, project metadata and config files (such as \
-     .git, .claude, .mcp.json, .vscode, .cargo) are read-only, listed credential, browser and Switch folders are \
-     blocked, and the network is off unless the user allowed it.";
+     .git, .claude, .mcp.json, .vscode, .cargo) are read-only, and listed credential, browser and Switch folders are \
+     blocked.";
+
+const NETWORK_NOTE: &str = if crate::sandbox::SITE_LIST {
+    " Unless the user allowed the whole network, they reach only known package and Git sites, over the proxy in \
+     HTTP_PROXY; what needs another site runs with outside_sandbox."
+} else {
+    " The network is off unless the user allowed it."
+};
 
 /// Where nobody approves commands (the headless binary), whose sandbox leaves `.git` writable on
 /// Linux and macOS.
@@ -94,9 +101,9 @@ pub fn description(wake: bool, asks: bool) -> String {
     let sandbox = match (crate::sandbox::note_included(), asks) {
         (false, _) => String::new(),
         (true, true) if crate::sandbox::TOP_FOLDER_CLOSED => {
-            format!("{SANDBOX_NOTE} {}{SANDBOX_WAY_ON}", crate::sandbox::TOP_FOLDER_NOTE)
+            format!("{SANDBOX_NOTE}{NETWORK_NOTE} {}{SANDBOX_WAY_ON}", crate::sandbox::TOP_FOLDER_NOTE)
         }
-        (true, true) => format!("{SANDBOX_NOTE}{SANDBOX_WAY_ON}"),
+        (true, true) => format!("{SANDBOX_NOTE}{NETWORK_NOTE}{SANDBOX_WAY_ON}"),
         (true, false) => SANDBOX_NOTE_ALONE.to_owned(),
     };
     // The same in every permission mode, so the tool list stays the same when the user changes it.
@@ -231,6 +238,7 @@ pub(crate) async fn run_in_step(
         cwd: cwd.clone(),
         command: command.clone(),
         budget_lease,
+        proxy: prepared.proxy,
     });
     let about = string(input, "description");
     // Final unified pre-launch gate (closing, sealed, cancel, stop_epoch, undone child launch,
@@ -529,7 +537,12 @@ fn prepared(
     }
     match sandbox {
         Some(s) => crate::sandbox::prepare_command(s, cmd),
-        None => Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None }),
+        None => Ok(crate::sandbox::PreparedCommand {
+            command: cmd,
+            launcher_status: None,
+            container_record: None,
+            proxy: None,
+        }),
     }
 }
 
@@ -1850,7 +1863,12 @@ mod failure_note_tests {
             let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(move |_sb, cmd| {
                 let _ = ran.send(std::thread::current().id() != main_thread);
                 std::thread::sleep(std::time::Duration::from_millis(150));
-                Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+                Ok(crate::sandbox::PreparedCommand {
+                    command: cmd,
+                    launcher_status: None,
+                    container_record: None,
+                    proxy: None,
+                })
             });
 
             let sb = crate::sandbox::Sandbox::for_folder(dir.path(), false);
@@ -1886,7 +1904,12 @@ mod failure_note_tests {
             let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(move |_sb, cmd| {
                 prep_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(120));
-                Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+                Ok(crate::sandbox::PreparedCommand {
+                    command: cmd,
+                    launcher_status: None,
+                    container_record: None,
+                    proxy: None,
+                })
             });
 
             let shared_rules = crate::rules::SharedRules::default();

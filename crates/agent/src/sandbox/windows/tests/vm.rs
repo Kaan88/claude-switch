@@ -10,6 +10,7 @@ mod aliases;
 mod builds;
 mod escape;
 mod git;
+mod sites;
 
 pub(super) const DEFAULT_CMD_TIMEOUT: Duration = Duration::from_secs(45);
 
@@ -123,6 +124,18 @@ pub(super) fn run_ps_with_extra(
     script: &str,
     timeout: Duration,
 ) -> PsRun {
+    let sandbox = sandbox.map(|network| Sandbox::for_folder_with_extra(cwd, network, extra_writable));
+    run_ps_in(cwd, sandbox.as_ref(), extra_env, script, timeout).0
+}
+
+/// The same in a given sandbox, with the hosts its site-list proxy refused.
+fn run_ps_in(
+    cwd: &Path,
+    sandbox: Option<&Sandbox>,
+    extra_env: &[(&str, &str)],
+    script: &str,
+    timeout: Duration,
+) -> (PsRun, Vec<String>) {
     let nonce = uuid::Uuid::new_v4().simple().to_string();
     let start_tag = format!("CS_START_{nonce}");
     let end_tag = format!("CS_END_{nonce}");
@@ -133,38 +146,30 @@ pub(super) fn run_ps_with_extra(
     for &(k, v) in extra_env {
         cmd.env(k, v);
     }
-    let (mut final_cmd, status_file, record_file, lease) = match sandbox {
-        Some(network) => {
+    let failed = |stderr: String| {
+        let run = PsRun {
+            exit_code: None,
+            stdout: String::new(),
+            stderr,
+            launcher_status: None,
+            started: false,
+            completed: false,
+            timed_out: false,
+        };
+        (run, Vec::new())
+    };
+    let (mut final_cmd, status_file, record_file, proxy, lease) = match sandbox {
+        Some(sandbox) => {
             let lease = match crate::tools::sandbox_budget::global().try_acquire() {
                 Ok(lease) => lease,
-                Err(err) => {
-                    return PsRun {
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: err,
-                        launcher_status: None,
-                        started: false,
-                        completed: false,
-                        timed_out: false,
-                    };
-                }
+                Err(err) => return failed(err),
             };
-            match prepare_command(&Sandbox::for_folder_with_extra(cwd, network, extra_writable), cmd) {
-                Ok(prepared) => (prepared.command, prepared.launcher_status, prepared.container_record, Some(lease)),
-                Err(err) => {
-                    return PsRun {
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: err,
-                        launcher_status: None,
-                        started: false,
-                        completed: false,
-                        timed_out: false,
-                    };
-                }
+            match prepare_command(sandbox, cmd) {
+                Ok(p) => (p.command, p.launcher_status, p.container_record, p.proxy, Some(lease)),
+                Err(err) => return failed(err),
             }
         }
-        None => (cmd, None, None, None),
+        None => (cmd, None, None, None, None),
     };
     final_cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -183,15 +188,7 @@ pub(super) fn run_ps_with_extra(
             if let Some(path) = status_file {
                 let _ = std::fs::remove_file(path);
             }
-            return PsRun {
-                exit_code: None,
-                stdout: String::new(),
-                stderr: err.to_string(),
-                launcher_status: None,
-                started: false,
-                completed: false,
-                timed_out: false,
-            };
+            return failed(err.to_string());
         }
     };
 
@@ -216,7 +213,8 @@ pub(super) fn run_ps_with_extra(
     }
     let started = stdout.contains(&start_tag);
     let completed = stdout.contains(&end_tag);
-    PsRun { exit_code, stdout, stderr, launcher_status, started, completed, timed_out }
+    let run = PsRun { exit_code, stdout, stderr, launcher_status, started, completed, timed_out };
+    (run, proxy.map(|p| p.blocked()).unwrap_or_default())
 }
 
 pub(super) fn run_ps_timeout(
@@ -2258,7 +2256,7 @@ fn session_stop_tab_close_and_background_handover_unit() {
 
     let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(|_sb, mut cmd| {
         cmd.stdin(Stdio::piped());
-        Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+        Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None, proxy: None })
     });
     let root = tempfile::tempdir().unwrap();
     let cwd = root.path().join("project");

@@ -392,7 +392,7 @@ function Ensure-GuestInteractiveSignIn([string]$Vmrun, [string]$Vmcli, [string]$
 
 $MandatoryFullSuite = @(
     'smoke','files','protected_files','file_aliases','escape_vectors','window_messages',
-    'limits_and_stop','inbound','builds','git_main','git_worktree','git_extra','network','rules_scope','secret_leak','session_stop','observe_crash','observe_power'
+    'limits_and_stop','inbound','builds','git_main','git_worktree','git_extra','network','sites','rules_scope','secret_leak','session_stop','observe_crash','observe_power'
 )
 
 function Evaluate-SuiteVerdict {
@@ -650,6 +650,15 @@ $GroupMap = @{
         ExtraEnv = "`$env:CS_VM_IP='$VmIp';"
         Expected = @('egress_dns_proxy_lan')
     }
+    'sites' = @{
+        Filter = 'sandbox::windows::tests::vm::sites::sites'
+        ExtraEnv = "`$env:CS_VM_IP='$VmIp';"
+        Timeout = 900
+        Expected = @(
+            'curl_listed_site','git_listed_site','cargo_listed_site','other_site','nothing_past_the_proxy',
+            'another_commands_proxy','inbound_from_this_pc','inbound_at_the_lan_address','ends_with_the_command'
+        )
+    }
     'rules_scope' = @{
         Filter = 'sandbox::windows::tests::vm::rules_scope'
         ExtraEnv = ''
@@ -691,8 +700,8 @@ $GroupMap = @{
 
 $EffectiveGroups = [System.Collections.Generic.List[string]]::new()
 foreach ($g in $Groups) { $EffectiveGroups.Add($g) }
-if ($VmIp -and -not $EffectiveGroups.Contains('network')) {
-    $EffectiveGroups.Add('network')
+foreach ($g in 'network', 'sites') {
+    if ($VmIp -and -not $EffectiveGroups.Contains($g)) { $EffectiveGroups.Add($g) }
 }
 
 $Rows = [System.Collections.Generic.List[pscustomobject]]::new()
@@ -787,8 +796,8 @@ foreach ($group in $EffectiveGroups) {
     if (-not $GroupMap.ContainsKey($group)) {
         throw "Unknown test group: $group. Valid groups: $($GroupMap.Keys -join ', ')"
     }
-    if ($group -eq 'network' -and [string]::IsNullOrWhiteSpace($VmIp)) {
-        throw 'The network group requires -VmIp <guest-private-ipv4>.'
+    if ($group -in 'network', 'sites' -and [string]::IsNullOrWhiteSpace($VmIp)) {
+        throw "The $group group requires -VmIp <guest-private-ipv4>."
     }
     $spec = $GroupMap[$group]
     $effectiveTag = if ($group -eq 'observe_power') { 'observe_after' } else { $group }

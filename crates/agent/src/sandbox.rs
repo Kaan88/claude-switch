@@ -1,6 +1,7 @@
 //! The sandbox Bash runs in when a tab is in auto mode (roadmap M6, decision E11): the tab's folder
 //! and the temporary folders are writable, everything else is read-only, and the network is off
-//! unless the tab allows it. The Windows policy also protects project metadata; in a tab's
+//! unless the tab allows it. In a tab's Sandbox mode on Windows and macOS "off" still reaches the
+//! sites of [`allowlist`], through a proxy of Switch's own ([`proxy`]). The Windows policy also protects project metadata; in a tab's
 //! Sandbox mode Linux and macOS keep it and what Git takes commands from read-only ([`keep`]).
 //!
 //! - **Linux:** Landlock for files (ABI 3, kernel 6.2 or later, so truncating is covered too) and
@@ -12,6 +13,9 @@
 //! - **macOS:** `/usr/bin/sandbox-exec` with a profile written here.
 //! - **Windows:** Microsoft MXC ProcessContainer only. Off pending owner approval.
 //!
+//! Linux has no site list: the seccomp filter cannot tell one address from another, and Landlock's
+//! rule for TCP names only a port, so a server anywhere on the proxy's port would be reachable too.
+//!
 //! Known limits: outside a tab's Sandbox mode a Unix socket file stays reachable, so a program that
 //! talks to a local daemon through one (Docker's, systemd's user bus) is not stopped by the sandbox
 //! itself; the commands that do that ask even in auto mode ([`crate::rules`]). Before Linux 6.12 a
@@ -21,10 +25,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+pub mod allowlist;
 pub mod caches;
 pub(crate) mod git;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod keep;
+pub mod proxy;
 pub(crate) mod scan;
 #[cfg(target_os = "linux")]
 mod top;
@@ -35,8 +41,11 @@ pub(crate) mod trust;
 pub struct Sandbox {
     /// Folders the command may write in, with what is under them.
     pub writable: Vec<PathBuf>,
-    /// IP sockets are allowed.
+    /// Unrestricted IP sockets are allowed.
     pub network: bool,
+    /// Only without `network`: the known sites can be reached, and these of the user's. `None` for
+    /// no network at all.
+    pub sites: Option<Vec<String>>,
     /// A tab's Sandbox mode, on Linux and macOS: what programs outside take commands from stays
     /// read-only inside the writable folders, as it always does on Windows, and services outside
     /// cannot be reached through their sockets.
@@ -97,6 +106,8 @@ pub enum SandboxRefusal {
     Launcher { reason: String },
     /// Uncertain: command ran in the sandbox and exited nonzero with matching diagnostic text.
     PossibleHint { category: SandboxHint },
+    /// Trusted: the site-list proxy refused these hosts, and the command failed.
+    SitesBlocked { hosts: Vec<String> },
 }
 
 /// The way on that keeps the command in the sandbox.
@@ -151,6 +162,18 @@ impl SandboxRefusal {
                 };
                 format!("The {sys} sandbox launcher could not run this command: {reason}.{tail}").replace("..", ".")
             }
+            Self::SitesBlocked { hosts } => {
+                let tail = if unattended {
+                    "This session is unattended and cannot ask for more; do not retry this command."
+                } else {
+                    "If the command needs it, run it again with outside_sandbox, which asks the user. The user can \
+                     also add a site under Settings › Native agent."
+                };
+                format!(
+                    "Note: the {sys} sandbox reaches only known package and Git sites, and refused {}. {tail}",
+                    hosts.join(", ")
+                )
+            }
             Self::PossibleHint { category } => {
                 let body = match (platform, category) {
                     (SandboxPlatform::Windows, SandboxHint::ProtectedMetadata) => {
@@ -159,7 +182,7 @@ impl SandboxRefusal {
                          access error near such a path, which may come from the sandbox or from the command itself."
                     }
                     (SandboxPlatform::Windows, SandboxHint::NetworkOff) if !network => {
-                        "Note: this command ran in the Windows sandbox with network access off. The output mentions \
+                        "Note: this command ran in the Windows sandbox with full network access off. The output mentions \
                          a network error, which may come from the sandbox or from the command itself."
                     }
                     (SandboxPlatform::Windows, SandboxHint::FilesystemAccess { folder: Some(folder) }) => {
@@ -208,7 +231,7 @@ impl SandboxRefusal {
                          sandbox or from the command itself."
                     }
                     (SandboxPlatform::MacOs, SandboxHint::NetworkOff) if !network => {
-                        "Note: this command ran in the macOS sandbox with IP network access off. The output mentions \
+                        "Note: this command ran in the macOS sandbox with full network access off. The output mentions \
                          a network error, which may come from the sandbox or from the command itself."
                     }
                     (SandboxPlatform::MacOs, SandboxHint::FilesystemAccess { folder: Some(folder) }) => {
@@ -259,6 +282,8 @@ pub struct PreparedCommand {
     /// Parent-allocated container ledger record path on Windows, settled only after the job
     /// is confirmed ended and the container is confirmed gone.
     pub container_record: Option<PathBuf>,
+    /// The command's way to the known sites. To be kept while the command runs, and dropped then.
+    pub proxy: Option<proxy::SiteProxy>,
 }
 
 /// Settles a Windows container tracking record after the outer job is confirmed ended.
@@ -311,7 +336,22 @@ impl Sandbox {
                 seen.push(real);
             }
         }
-        Sandbox { writable: seen, network, guarded: false, services: false }
+        Sandbox { writable: seen, network, sites: None, guarded: false, services: false }
+    }
+
+    /// The same with the known sites and `extra` reachable, where [`SITE_LIST`] says that can be
+    /// done. Nothing changes with the whole network on.
+    pub fn with_sites(mut self, extra: &[String]) -> Sandbox {
+        self.sites = (SITE_LIST && !self.network).then(|| extra.to_vec());
+        self
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    fn start_proxy(&self) -> Result<Option<proxy::SiteProxy>, String> {
+        match &self.sites {
+            Some(extra) if !self.network => proxy::SiteProxy::start(allowlist::Allowlist::with_extra(extra)?).map(Some),
+            _ => Ok(None),
+        }
     }
 
     /// The same with [`Self::guarded`] set.
@@ -348,6 +388,10 @@ pub(crate) fn guarded_folders<'a>(
 ) -> Vec<PathBuf> {
     project.into_iter().chain(extra.into_iter().filter(|p| !caches::is_cache(p))).cloned().collect()
 }
+
+/// Without full network access a command in Sandbox mode reaches the known sites ([`allowlist`]).
+/// Elsewhere it then reaches nothing.
+pub const SITE_LIST: bool = cfg!(any(windows, target_os = "macos"));
 
 /// On Linux a command in Sandbox mode can make no new folder directly in the project folder.
 pub const TOP_FOLDER_CLOSED: bool = cfg!(target_os = "linux");
@@ -587,7 +631,7 @@ pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
         return match (ov.availability, ov.launcher) {
             (Availability::Ready, Some(launcher)) => launcher(sandbox, cmd).map(|p| p.command).map_err(|r| match r {
                 SandboxRefusal::Preparation { reason } | SandboxRefusal::Launcher { reason } => reason,
-                SandboxRefusal::PossibleHint { .. } => "Sandbox launcher refused.".into(),
+                _ => "Sandbox launcher refused.".into(),
             }),
             (Availability::Ready, None) => {
                 Err("No test sandbox launcher injected; refusing to invoke host sandbox.".into())
@@ -617,14 +661,14 @@ pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<PreparedComman
         };
     }
     available().map_err(|reason| SandboxRefusal::Preparation { reason })?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        windows::prepare_command(sandbox, cmd).map_err(|reason| SandboxRefusal::Preparation { reason })
+        imp::prepare_command(sandbox, cmd).map_err(|reason| SandboxRefusal::Preparation { reason })
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         imp::command(sandbox, cmd)
-            .map(|command| PreparedCommand { command, launcher_status: None, container_record: None })
+            .map(|command| PreparedCommand { command, launcher_status: None, container_record: None, proxy: None })
             .map_err(|reason| SandboxRefusal::Preparation { reason })
     }
 }
@@ -922,8 +966,9 @@ mod imp {
 mod imp {
     use std::process::Command;
 
-    use super::Sandbox;
     use super::keep::{Kept, innermost, kept};
+    use super::proxy::{Address, SiteProxy};
+    use super::{PreparedCommand, Sandbox};
 
     const SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 
@@ -936,8 +981,9 @@ mod imp {
     }
 
     /// The profile: everything allowed but writing outside the writable folders and, without
-    /// network, IP traffic. The folders come in as parameters, so no path is quoted into it.
-    pub fn profile(sandbox: &Sandbox, kept: &Kept) -> String {
+    /// network, IP traffic but to `proxy`. The folders come in as parameters, so no path is quoted
+    /// into it.
+    pub fn profile(sandbox: &Sandbox, kept: &Kept, proxy: Option<&Address>) -> String {
         let mut p = String::from("(version 1)\n(allow default)\n(deny file-write*)\n(allow file-write*\n");
         for (i, w) in sandbox.writable.iter().enumerate() {
             if !kept.roots.contains(w) {
@@ -998,6 +1044,9 @@ mod imp {
             p.push_str(
                 "(deny network-outbound (remote ip \"*:*\"))\n(deny network-inbound (local ip \"*:*\"))\n(deny network-bind (local ip \"*:*\"))\n",
             );
+            if let Some(proxy) = proxy {
+                p.push_str(&format!("(allow network-outbound (remote ip \"localhost:{}\"))\n", proxy.port()));
+            }
         }
         p
     }
@@ -1027,9 +1076,19 @@ mod imp {
     }
 
     pub fn command(sandbox: &Sandbox, cmd: Command) -> Result<Command, String> {
+        with_proxy(sandbox, cmd, None)
+    }
+
+    pub fn prepare_command(sandbox: &Sandbox, cmd: Command) -> Result<PreparedCommand, String> {
+        let proxy = sandbox.start_proxy()?;
+        let command = with_proxy(sandbox, cmd, proxy.as_ref().map(SiteProxy::address))?;
+        Ok(PreparedCommand { command, launcher_status: None, container_record: None, proxy })
+    }
+
+    fn with_proxy(sandbox: &Sandbox, cmd: Command, proxy: Option<&Address>) -> Result<Command, String> {
         let kept = kept(sandbox)?;
         let mut out = Command::new(SANDBOX_EXEC);
-        out.arg("-p").arg(profile(sandbox, &kept));
+        out.arg("-p").arg(profile(sandbox, &kept, proxy));
         for (letter, paths) in [("W", &sandbox.writable), ("K", &kept.readonly), ("U", &kept.above)] {
             for (i, path) in paths.iter().enumerate() {
                 let mut d = std::ffi::OsString::from(format!("{letter}{i}="));
@@ -1046,6 +1105,9 @@ mod imp {
                 Some(v) => out.env(k, v),
                 None => out.env_remove(k),
             };
+        }
+        if let Some(proxy) = proxy {
+            proxy.apply(&mut out);
         }
         Ok(out)
     }
@@ -1098,7 +1160,7 @@ mod override_tests {
         }
         {
             let _guard = testing::SandboxOverride::ready_with_launcher(|_sb, cmd| {
-                Ok(PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+                Ok(PreparedCommand { command: cmd, launcher_status: None, container_record: None, proxy: None })
             });
             assert!(available().is_ok());
             let sb = Sandbox::for_folder(&std::env::temp_dir(), true);
