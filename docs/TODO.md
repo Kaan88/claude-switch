@@ -153,6 +153,11 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
 
 ## Completed follow-ups
 
+- **Agents boxes in native chats** (owner, 2026-12-25; `feat/agent-box-parity`). Subagents, worker jobs and workflows open in
+  place like the boxes in Claude chats, with Stop… and its question inside the box. A subagent has a page like a worker job's.
+  A running worker job can be messaged through its bridge (`bridge::message`). The Other jobs button is gone from the side
+  panels; the page stays in the main menu. Checked by unit tests and offscreen frames in both themes and a narrow window, and
+  the message against a stand-in for the bridge. Not tried: a message to a real job, and the boxes in the running app.
 - **Native interface audit:** Context includes subagent costs at each model's rate and shows their share separately.
   It splits reported thinking tokens from the rest of the output (29).
   Hover shows goal rounds or what it waits for, usage-limit reset or continuation,

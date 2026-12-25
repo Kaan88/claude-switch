@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- In native chats, subagents, worker jobs and workflows in **Agents** open in place with their facts, latest text and buttons. **Stop…** is inside the box and asks first. A subagent has a details page with its usage and result.
+- Send a message to a running worker job from its page. Switch says whether the job’s bridge took it and keeps the draft if not.
+- **Other jobs** is now only in the main menu, under **Agents › Other jobs**.
+
 - Native Details opens on Tasks first when there are tasks and keeps the page you choose. In Shells, background MCP calls are labeled **MCP task**; click a loaded call's name to jump to it.
 - Native tab tooltips say when a compaction or handover summary is being written.
 - Retry a failed native MCP server from Details or with `/mcp retry NAME`.

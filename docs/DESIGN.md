@@ -524,11 +524,27 @@ the folders). The bridge reads them.
 
 ### Worker details in a chat
 
-Open Agents in a Claude or native chat and select a worker. The chat stays selected while the
+Open Agents in a Claude or native chat, open a worker's box and choose its page (**Output** or **Open**). The chat stays selected while the
 output and job facts are open. Back or Escape returns to the conversation. On a wide window
 the facts and usage sit beside the output. Narrow windows stack them. A hidden native chat
 continues checking running jobs so a finished job stops blocking restart. While a read is in
-flight, a new status uses the last completed snapshot.
+flight, a new status uses the last completed snapshot. **Agents › Other jobs** in the main menu lists
+the jobs without a row in the chat; the side panels have no button for it (owner, 2026-12-25).
+
+A native subagent has its page here too (`worker_details/agent_view.rs`): the same facts, buttons and
+usage table, from what the chat knows of it. Its usage is the sum of its own model calls since its latest
+start in this window (`subagents::ChildWork`), with a cost only when every call has a price. Nothing is
+read from disk for it, and there are no session or branch columns.
+
+**A message to a running job** (`bridge::message`, `worker_details/message.rs`) takes the route one bridge
+instance uses to reach a job of another. Switch writes `<job>.<uuid>.message` in the job's state folder with
+`{instance, deadline, text}`. The instance that runs the job looks for such files every second, hands
+the text to its worker and replaces the file with `{reply: [text, refused?]}`. Switch waits up to 15 seconds
+on a worker thread and removes the file. Only a job whose state says `messageRelay: true`, names its
+instance and is not `standalone` gets a message box. The folder is checked again before the write, as for
+Cancel. A refusal, an ended job and no answer in time are said apart and keep the draft; no answer does
+not say that the message was lost. This is the bridge's own protocol, not a published one: if the
+bridge changes it, messages end as not confirmed.
 
 The bridge's server instances share a state folder, `%TEMP%\claude-workers` (Node's `os.tmpdir()`:
 `TEMP`, then `TMP`), unless the MCP entry that starts one sets `WORKERS_STATE_DIR` in its
@@ -1122,6 +1138,18 @@ title, type and model when known, depth, tool-call count, elapsed time, last too
 Click an agent card to open its transcript.
 An update elsewhere in the conversation does not cancel a press on an agent card. Releasing
 over a different agent after the cards move, or after following a different session, opens nothing.
+
+**Boxes in a native chat's Agents page** (owner, 2026-12-25; `view/opencode/panel/boxes.rs`). Subagents,
+worker jobs and workflows open in place like a background MCP job's box in a Claude chat: an arrow on
+the head, one frame around the head and the rows, and one group of buttons under them. The facts of both
+come from `agent_card::facts`, which leaves out what is not known. The open head shows the whole title,
+since the facts repeat the rest. Which boxes are open is kept by ID, so a new state or order does not
+close one. Every button carries the ID and the start (for a job, the process) it was drawn for, and both
+are looked up again on the click. Stop… is replaced by Cancel at the same place, with Stop agent or
+End job after it, so a double click takes the question back. The place of a button is also below the
+closed card's height: a double click on a closed card presses none. Rows and heights are made again only
+when the list, a box, or the width with a box open changes. Texts from a job's file are masked with the
+session's keys when they arrive, not while drawing.
 
 **Subagent states.** Every place agents show (Details › Background, the header of a subagent's
 conversation, the Agents page) says one of running, waiting, finished or stopped (the word "Interrupted"
