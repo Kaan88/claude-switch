@@ -183,7 +183,7 @@ pub struct WorkerDetails {
     cancel: Option<(JobKey, Job<Result<Ended, Refused>>)>,
     /// What is missing for workers, with directions (`helpers::workers_notes`).
     pub notes: Vec<String>,
-    /// What the last cancel did, for the job it was for.
+    /// What the last stop did, for the job it was for.
     notice: Option<(JobKey, Severity, &'static str, String)>,
     /// A job the panel's "Output" asked for by id: when the scan does not list it (old, removed or
     /// from another bridge folder) the tab says so instead of showing the newest job (review of
@@ -589,9 +589,9 @@ impl WorkerDetails {
             let result = job.take();
             self.cancel = None;
             self.notice = Some(match result {
-                Some(Ok(ended)) => (id, Severity::Info, "Job cancelled", ended_text(&ended)),
-                Some(Err(why)) => (id, Severity::Warning, "Not cancelled", why.to_string()),
-                None => (id, Severity::Warning, "Not cancelled", "The cancel did not finish.".into()),
+                Some(Ok(ended)) => (id, Severity::Info, "Job stopped", ended_text(&ended)),
+                Some(Err(why)) => (id, Severity::Warning, "Not stopped", why.to_string()),
+                None => (id, Severity::Warning, "Not stopped", "The stop did not finish.".into()),
             });
             changed = true;
         }
@@ -718,7 +718,8 @@ fn ended_text(ended: &Ended) -> String {
     } else {
         "Its server is gone, so its file still says running."
     };
-    format!("Ended the worker (process {}){under}. {after}", ended.pid)
+    let were = if under.is_empty() { "was" } else { "were" };
+    format!("The worker (process {}){under} {were} stopped. {after}", ended.pid)
 }
 
 /// The demo's owner pid that is "gone".
@@ -1111,7 +1112,7 @@ impl AppState {
         let Some(job) = self.workers.selected_job() else { return };
         let (dir, id) = key(job);
         let refused =
-            |why: Refused| Some(((dir.clone(), id.clone()), Severity::Warning, "Not cancelled", why.to_string()));
+            |why: Refused| Some(((dir.clone(), id.clone()), Severity::Warning, "Not stopped", why.to_string()));
         // Only a job of a folder the configs still name (and `bridge::folders` allowed) is ended.
         if !self.workers.dirs.iter().any(|d| bridge::folders::same_dir(d, &dir)) {
             self.workers.notice = refused(Refused::Unreadable("its state folder is no longer one Switch reads".into()));
@@ -1151,12 +1152,12 @@ impl AppState {
             " The bridge then marks it ended."
         };
         self.dialog = Some(Dialog::Confirm {
-            title: "Cancel this job?".into(),
+            title: "Stop this job?".into(),
             text: format!(
-                "Ends the worker of \"{}\" (process {pid}) and the processes it started, if that process is still the job's. Edits it already made stay on disk.{gone}",
+                "Stops the worker of \"{}\" (process {pid}) and the processes it started, if that process is still the job's. Edits it already made stay on disk.{gone}",
                 job.name()
             ),
-            ok: "End the job".into(),
+            ok: "Stop job".into(),
             then: Pending::CancelWorker(target),
         });
     }
@@ -1165,7 +1166,7 @@ impl AppState {
     pub fn cancel_worker(&mut self, target: bridge::CancelTarget) {
         let job = (target.dir.clone(), target.id.clone());
         if self.workers.demo.is_some() {
-            self.workers.notice = Some((job, Severity::Info, "Not cancelled", "The demo ends nothing.".into()));
+            self.workers.notice = Some((job, Severity::Info, "Not stopped", "The demo stops nothing.".into()));
             return;
         }
         self.end_worker(job, move || Ok(target));
@@ -1174,7 +1175,7 @@ impl AppState {
     /// Stop, confirmed in the job's box: the process with the number it had when the user was asked.
     pub(crate) fn stop_worker_job(&mut self, id: String, dir: PathBuf, owner_pid: u32, worker_pid: u32, now: Instant) {
         if self.workers.cancel.is_some() {
-            self.toast("Another job is being ended. Try again in a moment.".into(), now);
+            self.toast("Another job is being stopped. Try again in a moment.".into(), now);
             return;
         }
         self.end_worker((dir.clone(), id.clone()), move || {
@@ -1390,7 +1391,7 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect, i
     }
     if job.pending() {
         let busy = st.workers.cancel.is_some();
-        let label = if busy { "Ending\u{2026}" } else { "Cancel job\u{2026}" };
+        let label = if busy { "Stopping\u{2026}" } else { "Stop\u{2026}" };
         let r = Rect::new(x, y, (p.measure(Face::Semibold, 13.0, label) + 32.0).round(), 32.0);
         let t = Target::WorkerCancel;
         if busy {

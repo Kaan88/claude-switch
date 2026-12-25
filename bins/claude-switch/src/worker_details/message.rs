@@ -7,7 +7,7 @@ use claude_switch_core::bridge::message::{Outcome, send};
 use mdshared_app::job::Job;
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::keys::{KeyName, Mods};
-use mdshared_ui::textfield::{FieldHit, TextField};
+use mdshared_ui::textfield::{EditKey, FieldHit, TextField};
 use mdshared_ui::theme::Palette;
 
 use super::{BridgeJob, JobKey, PAD, bridge, key};
@@ -28,7 +28,39 @@ pub(crate) struct Message {
     pub(crate) caret: bool,
     sending: Option<(JobKey, String, Job<Outcome>)>,
     /// What became of the last one, for the job it was for.
-    said: Option<(JobKey, bool, String)>,
+    said: Option<(JobKey, Said, String)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Said {
+    Sent,
+    /// It did not reach the worker: sending it again is safe.
+    Refused,
+    /// The worker may have it.
+    Unsure,
+}
+
+/// What is left of a draft once `sent`, its start, went out: what was typed meanwhile, with the
+/// caret where it was. A field of its own, so that no undo brings back what the worker has. None
+/// when the draft no longer starts with it: that text is the user's again.
+fn rest(field: &TextField, sent: &str) -> Option<TextField> {
+    let left = field.text().strip_prefix(sent)?.trim_start();
+    let after = field.text().len() - field.caret().0;
+    let mut next = undoable();
+    next.set_text(left);
+    while next.text().len() - next.caret().0 < after && next.caret().0 > 0 {
+        next.key(EditKey::Left, false, false);
+    }
+    next.set_preedit(field.preedit().cloned());
+    Some(next)
+}
+
+/// The bridge's words as a sentence: some of them start small and have no full stop.
+fn sentence(said: &str) -> String {
+    let mut rest = said.trim().chars();
+    let Some(first) = rest.next() else { return String::new() };
+    let stop = if said.trim().ends_with(['.', '!', '?', '…']) { "" } else { "." };
+    format!("{}{}{stop}", first.to_uppercase(), rest.as_str())
 }
 
 /// The job runs and its bridge takes messages for it.
@@ -37,7 +69,7 @@ fn takes(job: &BridgeJob) -> bool {
 }
 
 impl Message {
-    fn follow(&mut self, job: &JobKey) {
+    pub(super) fn follow(&mut self, job: &JobKey) {
         if self.job.as_ref() == Some(job) {
             return;
         }
@@ -54,8 +86,18 @@ impl Message {
         self.sending.as_ref().is_some_and(|(k, ..)| k == job)
     }
 
-    fn said(&self, job: &JobKey) -> Option<(bool, &str)> {
-        self.said.as_ref().filter(|(k, ..)| k == job).map(|(_, ok, text)| (*ok, text.as_str()))
+    fn said(&self, job: &JobKey) -> Option<(Said, &str)> {
+        self.said.as_ref().filter(|(k, ..)| k == job).map(|(_, how, text)| (*how, text.as_str()))
+    }
+
+    /// What the button says.
+    pub(super) fn action(&self, job: &JobKey, can: bool) -> &'static str {
+        match (self.sending(job), can) {
+            (true, _) => "Sending…",
+            (_, false) => "Job ended",
+            _ if self.said(job).is_some_and(|(how, _)| how == Said::Refused) => "Retry",
+            _ => "Send",
+        }
     }
 
     /// The box's height under the page of `job`: none when it cannot take a message and no draft waits.
@@ -74,26 +116,25 @@ impl Message {
             return false;
         }
         let Some((id, text, job)) = self.sending.take() else { return false };
-        let (ok, said) = match job.take() {
-            Some(Outcome::Sent(how)) => (true, format!("Sent. {how}")),
-            Some(Outcome::Refused(why)) => (false, format!("Not sent. {why}")),
-            Some(Outcome::Ended) => (false, "Not confirmed: the job has ended.".into()),
-            Some(Outcome::Unconfirmed) => {
-                (false, "Not confirmed in time. It may have arrived: check the output first.".into())
-            }
-            None => (false, "Not confirmed: the sending did not finish.".into()),
+        const UNSURE: &str = "Not confirmed. The worker may have got it: check its output first.";
+        let (how, said) = match job.take() {
+            Some(Outcome::Sent(how)) => (Said::Sent, format!("Sent. {}", sentence(&how))),
+            Some(Outcome::Refused(why)) => (Said::Refused, format!("Not sent. {}", sentence(&why))),
+            Some(Outcome::Ended) => (Said::Unsure, "Not confirmed: the job ended. The worker may have got it.".into()),
+            Some(Outcome::Unconfirmed(why)) => (Said::Unsure, format!("{UNSURE} {}", sentence(&why))),
+            None => (Said::Unsure, UNSURE.into()),
         };
-        if ok {
-            // What was typed meanwhile stays.
-            if self.job.as_ref() == Some(&id) {
-                if self.field.text() == text {
-                    self.field = undoable();
-                }
-            } else if self.drafts.get(&id).is_some_and(|f| f.text() == text) {
-                self.drafts.remove(&id);
+        if how == Said::Sent {
+            let shown = self.job.as_ref() == Some(&id);
+            let field = if shown { Some(&mut self.field) } else { self.drafts.get_mut(&id) };
+            if let Some(field) = field
+                && let Some(rest) = rest(field, &text)
+            {
+                *field = rest;
             }
+            self.drafts.retain(|_, draft| !draft.is_empty());
         }
-        self.said = Some((id, ok, said.trim_end().to_owned()));
+        self.said = Some((id, how, said.trim_end().to_owned()));
         true
     }
 }
@@ -129,7 +170,7 @@ impl AppState {
             return;
         }
         if self.workers.demo.is_some() {
-            self.workers.message.said = Some((id, false, "Not sent. The demo has no bridge.".into()));
+            self.workers.message.said = Some((id, Said::Refused, "Not sent. The demo has no bridge.".into()));
             return;
         }
         let masks = self.workers.output_masks.as_ref().unwrap_or(&self.workers.masks);
@@ -144,7 +185,7 @@ impl AppState {
             send(&dir, &name, &text)
         }) {
             Ok(sending) => self.workers.message.sending = Some((id, draft, sending)),
-            Err(e) => self.workers.message.said = Some((id, false, format!("Not sent. {e}"))),
+            Err(e) => self.workers.message.said = Some((id, Said::Refused, format!("Not sent. {e}"))),
         }
     }
 }
@@ -167,21 +208,14 @@ pub(super) fn draw(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect
     p.fill(Rect::new(area.x, top, area.w, p.px()), pal.line);
     let (x, w) = (area.x + PAD, area.w - 2. * PAD);
     let mut y = top;
-    if let Some((ok, text)) = message.said(&id) {
-        let ink = if ok { pal.muted } else { mdshared_ui::tokens::legible(pal.warn, pal.page, 4.5) };
+    if let Some((how, text)) = message.said(&id) {
+        let ink = if how == Said::Sent { pal.muted } else { mdshared_ui::tokens::legible(pal.warn, pal.page, 4.5) };
         p.text(Face::Ui, 12., x, y + 13., text, ink, w);
         y += NOTE;
     }
     if h > NOTE {
-        let sending = message.sending(&id);
-        let refused = message.said(&id).is_some_and(|(ok, _)| !ok);
         let enabled = can && message.sending.is_none() && !message.field.text().trim().is_empty();
-        let action = match (sending, can) {
-            (true, _) => "Sending…",
-            (_, false) => "Job ended",
-            _ if refused => "Retry",
-            _ => "Send",
-        };
+        let action = message.action(&id, can);
         let target = Target::WorkerSend;
         let placed = message_box::draw(
             p,

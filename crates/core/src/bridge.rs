@@ -673,7 +673,7 @@ impl Watch {
     }
 }
 
-/// Why a job cannot be cancelled from here, in words for the window.
+/// Why a job cannot be stopped from here, in words for the window.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
     /// The file says it is not queued or running.
@@ -706,34 +706,34 @@ impl std::fmt::Display for Refused {
         match self {
             Self::NotRunning(state) => write!(f, "The job is no longer running ({}).", state.to_lowercase()),
             Self::Queued => f.write_str(
-                "The job is still queued and has no process to end. Cancel it from Claude (the bridge's cancel tool), which can take it out of the bridge's queue.",
+                "The job is still queued and has no process to stop. Ask Claude to stop it with the bridge's cancel tool, which can take it out of the bridge's queue.",
             ),
-            Self::NoProcess => f.write_str("The job's file names no worker process, so there is nothing to end."),
+            Self::NoProcess => f.write_str("The job's file names no worker process, so there is nothing to stop."),
             Self::Ended(pid) => write!(f, "Its process ({pid}) has already ended."),
             Self::NotTheJobs(pid) => write!(
                 f,
-                "Process {pid} is no longer the job's: the system has given its number to another program. Nothing was ended."
+                "Process {pid} is no longer the job's: the system has given its number to another program. Nothing was stopped."
             ),
             Self::OwnerGone(pid) => write!(
                 f,
-                "The bridge server that started process {pid} has ended, so Switch cannot tell whether the process is still the job's worker. Nothing was ended."
+                "The bridge server that started process {pid} has ended, so Switch cannot tell whether the process is still the job's worker. Nothing was stopped."
             ),
             Self::Unknown(pid) => write!(
                 f,
-                "Process {pid} could not be checked (it may belong to another user or run elevated), so it was not ended."
+                "Process {pid} could not be checked (it may belong to another user or run elevated), so it was not stopped."
             ),
             Self::Protected(pid) => write!(
                 f,
-                "Process {pid} runs as another user or elevated, so Switch does not end it. Nothing was ended."
+                "Process {pid} runs as another user or elevated, so Switch does not stop it. Nothing was stopped."
             ),
-            Self::Denied(pid, why) => write!(f, "Process {pid} could not be ended: {why}"),
+            Self::Denied(pid, why) => write!(f, "Process {pid} could not be stopped: {why}"),
             Self::Changed { expected_pid, current_pid: Some(now) } if *now != *expected_pid => write!(
                 f,
-                "The job now names process {now} instead of {expected_pid}. Nothing was ended; cancel again to confirm the current process."
+                "The job now names process {now} instead of {expected_pid}. Nothing was stopped; choose Stop again to confirm the current process."
             ),
             Self::Changed { expected_pid, .. } => write!(
                 f,
-                "Process {expected_pid} changed after you were asked. Nothing was ended; cancel again to confirm the current process."
+                "Process {expected_pid} changed after you were asked. Nothing was stopped; choose Stop again to confirm the current process."
             ),
             Self::Unreadable(why) => write!(f, "The job's file could not be read: {why}"),
         }

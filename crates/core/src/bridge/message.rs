@@ -1,7 +1,7 @@
 //! A user's message to a running job, given to the bridge the way one of its instances gives it to
 //! another: `<job>.<request>.message` in the job's state folder, `{instance, deadline, text}`. The
 //! instance that runs the job looks for such files every second, hands the text to its worker and
-//! puts `{reply: [text, refused?]}` in the file's place. Whoever asked takes the file away. A job's
+//! puts `{reply: [text, error?]}` in the file's place. Whoever asked takes the file away. A job's
 //! state says `messageRelay` when its instance does this.
 
 use std::collections::hash_map::RandomState;
@@ -20,6 +20,23 @@ const LOOK: Duration = Duration::from_millis(100);
 /// The longest message sent: a request file is read whole by the bridge.
 pub const MAX_TEXT: usize = 64 * 1024;
 
+/// What a bridge answers only before the text went to the worker (the JavaScript bridge 4.5 and the
+/// Rust one). Its error flag alone does not tell: it is also set when a worker did not confirm in
+/// time. Claude Code's "The job or message request has ended." and "… has stopped accepting input"
+/// are missing on purpose: both can come after the text was written.
+const BEFORE: [&str; 10] = [
+    "The message was not sent because its relay deadline was too close.",
+    "input queue is full",
+    "Claude CLI message queue is full",
+    "CLI messages require plain text up to 512 bytes and 6 lines, without control characters",
+    "Antigravity has stopped accepting input for this job.",
+    "Codex has no active turn for this job.",
+    "OpenCode has no running session for this job yet or the run just ended.",
+    "The job's OpenCode service identity is unavailable.",
+    "The job's OpenCode session is no longer active.",
+    "Could not record the OpenCode message for cleanup.",
+];
+
 /// What became of a message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
@@ -27,10 +44,10 @@ pub enum Outcome {
     Sent(String),
     /// It did not reach the worker, and why.
     Refused(String),
-    /// The job had ended, or ended before its bridge answered.
+    /// The job ended before its bridge answered: the worker may have got it or not.
     Ended,
-    /// No answer in time: the worker may have got it or not.
-    Unconfirmed,
+    /// The worker may have got it or not: the bridge's words, or none when it did not answer in time.
+    Unconfirmed(String),
 }
 
 /// Whether the instance that runs the job of this state takes messages for it from outside.
@@ -65,6 +82,17 @@ impl Drop for Request {
     }
 }
 
+fn outcome(id: &str, answer: &[Value]) -> Outcome {
+    let said = answer.first().and_then(Value::as_str).unwrap_or_default().trim();
+    let said = said.strip_prefix(id).and_then(|s| s.strip_prefix(": ")).unwrap_or(said);
+    let shown = protected(said, 300);
+    match answer {
+        [_] | [_, Value::Bool(false), ..] => Outcome::Sent(shown),
+        _ if BEFORE.contains(&said) => Outcome::Refused(shown),
+        _ => Outcome::Unconfirmed(shown),
+    }
+}
+
 /// Sends `text` to the running job `id` of the state folder `dir` and waits for its bridge's
 /// answer. It takes up to 15 seconds: never on a window's thread. Mask known keys in `text` first.
 pub fn send(dir: &Path, id: &str, text: &str) -> Outcome {
@@ -87,7 +115,7 @@ fn send_within(dir: &Path, id: &str, text: &str, time: Duration) -> Outcome {
     match State::parse(str_field(&state, "status").unwrap_or("")) {
         State::Running => {}
         State::Queued => return refused("The job has not started yet."),
-        _ => return Outcome::Ended,
+        _ => return refused("The job has ended."),
     }
     let Some(owner) = instance(&state).filter(|_| relayed(&state)) else {
         return refused("Its bridge takes no messages for this job.");
@@ -104,17 +132,13 @@ fn send_within(dir: &Path, id: &str, text: &str, time: Duration) -> Outcome {
         let runs =
             read(&file).is_none_or(|now| str_field(&now, "status") == Some("running") && instance(&now) == Some(owner));
         if let Some(answer) = read(&request.0).as_ref().and_then(|r| r.get("reply")).and_then(Value::as_array) {
-            let said = answer.first().and_then(Value::as_str).map(|s| protected(s, 300)).unwrap_or_default();
-            return match answer.get(1).and_then(Value::as_bool) {
-                Some(true) => Outcome::Refused(said),
-                _ => Outcome::Sent(said),
-            };
+            return outcome(id, answer);
         }
         if !runs {
             return Outcome::Ended;
         }
         if Instant::now() >= until {
-            return Outcome::Unconfirmed;
+            return Outcome::Unconfirmed(String::new());
         }
         std::thread::sleep(LOOK);
     }
@@ -172,7 +196,10 @@ mod tests {
         state(&dir, "running", json!({}));
         for (answer, want) in [
             (json!(["accepted for turn t1"]), Outcome::Sent("accepted for turn t1".into())),
-            (json!(["the turn is over", true]), Outcome::Refused("the turn is over".into())),
+            (
+                json!([format!("{ID}: Codex has no active turn for this job."), true]),
+                Outcome::Refused("Codex has no active turn for this job.".into()),
+            ),
         ] {
             let owner = bridge(dir.clone(), move |_, path| {
                 let name = path.file_name().unwrap().to_str().unwrap();
@@ -190,15 +217,47 @@ mod tests {
     }
 
     #[test]
+    fn only_an_answer_given_before_the_text_left_the_bridge_is_a_refusal() {
+        let dir = folder("unsure");
+        state(&dir, "running", json!({}));
+        for (said, refused) in [
+            ("The message was not sent because its relay deadline was too close.", true),
+            ("input queue is full", true),
+            ("Claude CLI message queue is full", true),
+            ("Codex has no active turn for this job.", true),
+            ("The job's OpenCode session is no longer active.", true),
+            ("OpenCode has no running session for this job yet or the run just ended.", true),
+            ("Antigravity has stopped accepting input for this job.", true),
+            ("Codex did not confirm turn/steer.", false),
+            ("Codex did not confirm the expected turn.", false),
+            ("Codex app-server closed the connection.", false),
+            ("OpenCode did not confirm admission of the message.", false),
+            ("Worker OpenCode API request timed out.", false),
+            ("Worker OpenCode API returned HTTP 500.", false),
+            // Said before the text went to Claude Code and also after.
+            ("The job or message request has ended.", false),
+            ("Claude Code has stopped accepting input for this job.", false),
+            ("Something a later bridge says.", false),
+        ] {
+            let answer = json!({"reply": [format!("{ID}: {said}"), true]}).to_string();
+            let owner = bridge(dir.clone(), move |_, path| write_atomic(path, answer.as_bytes()).unwrap());
+            let want = if refused { Outcome::Refused(said.into()) } else { Outcome::Unconfirmed(said.into()) };
+            assert_eq!(send(&dir, ID, "hello"), want);
+            owner.join().unwrap();
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_job_that_ends_first_and_one_that_does_not_answer_are_told_apart() {
         let dir = folder("ended");
         state(&dir, "running", json!({}));
         let owner = bridge(dir.clone(), |dir, _| state(dir, "done", json!({})));
         assert_eq!(send(&dir, ID, "hello"), Outcome::Ended);
         owner.join().unwrap();
-        assert_eq!(send(&dir, ID, "hello"), Outcome::Ended, "nothing is written for an ended job");
+        assert_eq!(send(&dir, ID, "hello"), Outcome::Refused("The job has ended.".into()), "nothing is written for it");
         state(&dir, "running", json!({}));
-        assert_eq!(send_within(&dir, ID, "hello", Duration::from_millis(150)), Outcome::Unconfirmed);
+        assert_eq!(send_within(&dir, ID, "hello", Duration::from_millis(150)), Outcome::Unconfirmed(String::new()));
         assert!(requests(&dir).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
