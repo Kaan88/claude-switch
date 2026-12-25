@@ -122,7 +122,13 @@ impl Read {
         let mut reader = BufReader::new(Seen { file, utf8: Utf8::default(), held: crate::undo::Sum::EMPTY });
         let prefix = reader.fill_buf().map_err(read_error)?;
         if !command_log && let Some(mime) = super::read_media::image_mime(prefix) {
-            return super::read_media::image(reader, meta.len(), path, mime, cx.read_images);
+            return super::read_media::image(
+                reader,
+                meta.len(),
+                path,
+                mime,
+                cx.read_images.load(std::sync::atomic::Ordering::Acquire),
+            );
         }
         if !command_log && prefix.starts_with(b"%PDF-") {
             return super::read_media::pdf(reader, meta.len(), path, input.get("pages"), cx)
