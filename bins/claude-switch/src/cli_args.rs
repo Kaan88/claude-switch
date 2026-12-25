@@ -24,8 +24,6 @@ pub struct Options {
     pub demo_compact_long: bool,
     pub demo_search: Option<String>,
     pub demo_offscreen: bool,
-    pub demo_workers: bool,
-    pub demo_jobs: bool,
     pub shell: Option<String>,
     pub typed: Vec<String>,
     /// `--demo-stream ARGS`: the demo tab is a JSON tab over `fake-claude ARGS` (with `--demo`).
@@ -79,8 +77,6 @@ Hidden, for testing (meant to be combined with --demo):
   --demo-compact             Open the handover dialog
   --demo-compact-preview     Open the handover dialog's preview
   --demo-compact-long        The preview with a long transcript
-  --demo-workers             Open Settings -> OpenCode
-  --demo-jobs                Show the Workers tab with made-up bridge jobs
   --demo-offscreen           Start with the window placed off screen
   --demo-stream ARGS         Make the demo tab a JSON tab over fake-claude ARGS, e.g.
                              \"flood 1000 40 5000000\" (fake-claude.exe beside this program)
@@ -135,8 +131,6 @@ pub fn parse(args: impl IntoIterator<Item = String>, debug_build: bool) -> Resul
                 o.demo_compact = Some(true);
                 o.demo_compact_long = true;
             }
-            "--demo-workers" => o.demo_workers = true,
-            "--demo-jobs" => o.demo_jobs = true,
             "--demo-offscreen" => o.demo_offscreen = true,
             "--demo-stream" => o.demo_stream = Some(value("fake-claude's arguments")?),
             // Takes every remaining argument and checks their number itself.
@@ -237,8 +231,8 @@ mod tests {
         assert_eq!(o.forced_dark, Some(true));
         assert!(run(&["--native-agent"]).is_ok(), "still accepted");
         assert_eq!(o.demo_search.as_deref(), Some("width splitter"));
-        let o = run(&["--demo", "--demo-compact-long", "--demo-workers", "--demo-offscreen"]).unwrap();
-        assert!(o.demo_compact == Some(true) && o.demo_compact_long && o.demo_workers && o.demo_offscreen);
+        let o = run(&["--demo", "--demo-compact-long", "--demo-offscreen"]).unwrap();
+        assert!(o.demo_compact == Some(true) && o.demo_compact_long && o.demo_offscreen);
         let o = run(&["--demo-terminal", "bar,80,mica", "--demo-terminal-settings"]).unwrap();
         assert!(o.demo_terminal.is_some() && o.demo_terminal_settings);
         let o = run(&["--usage-shape", "--labels", "work"]).unwrap();
@@ -289,7 +283,6 @@ mod tests {
             "--demo-compact ",
             "--demo-compact-preview",
             "--demo-compact-long",
-            "--demo-workers",
             "--demo-offscreen",
             "--demo-stream",
             "--shell",

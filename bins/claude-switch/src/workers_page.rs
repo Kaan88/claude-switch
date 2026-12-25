@@ -81,7 +81,7 @@ fn read(roots: &claude_switch_core::Roots, show_usage: bool, dirs: &[PathBuf]) -
     let settings: serde_json::Value = json(roots.primary_cli_dir().join("settings.json")).unwrap_or_default();
     let codex_home = std::env::var_os("CODEX_HOME").map_or_else(|| roots.home.join(".codex"), PathBuf::from);
     let codex = std::fs::read_to_string(codex_home.join("config.toml")).unwrap_or_default();
-    let pieces = crate::workers_tab::pieces(roots);
+    let pieces = crate::worker_details::pieces(roots);
     let workers: Vec<_> = workers::list(&file).into_iter().take(MAX).collect();
     let agy = crate::compact_runner::on_path("agy").is_some();
     let unavailable = workers

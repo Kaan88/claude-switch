@@ -34,6 +34,7 @@ pub(super) struct WorkerWatch {
     /// Looks in a row that found only missing files open.
     missing_looks: u32,
     pub(super) wake: Option<crate::opencode_chat_tab::Wake>,
+    project: Vec<PathBuf>,
     dirs: Dirs,
     alive: Alive,
 }
@@ -54,8 +55,18 @@ impl WorkerWatch {
             next: None,
             missing_looks: 0,
             wake: None,
+            project: Vec::new(),
             dirs,
             alive,
+        }
+    }
+
+    pub(super) fn set_dirs(&mut self, approved: &[PathBuf]) {
+        if self.project != approved {
+            self.project = approved.to_vec();
+            self.watch = Arc::default();
+            self.missing_looks = 0;
+            self.next = (!self.ids.is_empty()).then(Instant::now);
         }
     }
 
@@ -76,6 +87,7 @@ impl WorkerWatch {
         }
         self.next = None;
         let (watch, ids, dirs, alive) = (self.watch.clone(), self.ids.clone(), self.dirs.clone(), self.alive.clone());
+        let mut project = self.project.clone();
         let wake = self.wake.clone();
         let started = Job::start(
             move || {
@@ -84,7 +96,8 @@ impl WorkerWatch {
                 }
             },
             move |_, _| {
-                let dirs = dirs();
+                project.extend(dirs());
+                let dirs = project;
                 watch.lock().unwrap_or_else(|e| e.into_inner()).refresh(&ids, &dirs, |pid, at| alive(pid, at));
             },
         );
@@ -120,7 +133,7 @@ impl WorkerWatch {
 
     /// Puts what was read into `runs`. True when anything shown changed.
     pub(super) fn fill(&self, runs: &mut [WorkerRun]) -> bool {
-        let watch = self.watch.lock().unwrap_or_else(|e| e.into_inner());
+        let Ok(watch) = self.watch.try_lock() else { return false };
         let mut changed = false;
         for run in runs {
             let state = watch.get(&run.job);
@@ -183,6 +196,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         w.collect(now)
+    }
+
+    #[test]
+    fn a_project_only_bridge_follows_the_approved_directory() {
+        let scratch = crate::testing::Scratch::created("native-job-folder");
+        let dir = scratch.join("state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let id = "job_gew_1-synthetic-state-fixture-roundtri";
+        std::fs::write(dir.join(format!("{id}.json")), state(id, "running", 7)).unwrap();
+        let mut watch = WorkerWatch::with(Arc::new(Vec::new), Arc::new(|pid, _| pid == 7));
+        let mut runs = vec![run(id, "Synthetic state fixture roundtrip")];
+        watch.set_dirs(std::slice::from_ref(&dir));
+        watch.want(&runs, Instant::now());
+        assert!(settle(&mut watch, Instant::now()));
+        assert!(watch.fill(&mut runs) && runs[0].live());
+        watch.set_dirs(&[]);
+        assert!(watch.fill(&mut runs) && !runs[0].live());
     }
 
     #[test]

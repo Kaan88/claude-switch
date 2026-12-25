@@ -1,8 +1,5 @@
-//! The Workers tab: the jobs of the workers bridge (claude-workers), live from its state folders
-//! (`claude_switch_core::bridge`: the default and those MCP configs set, `bridge_folders`),
-//! beside Sessions while one of them exists. On the left the jobs
-//! (pending first), on the right the selected job's facts, Cancel, and its output streamed from the
-//! tail of its event log. Reads happen off the window's thread, once a second while the tab shows.
+//! Worker details opened from the current chat's Agents list. Scans, usage and
+//! output reads run off the window thread.
 //! Nothing here writes the bridge's files; Cancel ends the worker's process tree after a confirm,
 //! only while the pid its file names is still the job's.
 
@@ -19,7 +16,7 @@ use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
 use mdshared_ui::infobar::{InfoBar, Severity, draw_infobar};
 use mdshared_ui::keys::KeyName;
 use mdshared_ui::overlay::draw_dialog_button;
-use mdshared_ui::splitter::Axis;
+
 use mdshared_ui::theme::Palette;
 
 use crate::dialogs::{Dialog, Pending};
@@ -34,8 +31,6 @@ mod usage_view;
 pub const POLL: Duration = Duration::from_secs(1);
 /// How many ended jobs the list keeps under the pending ones.
 const ENDED: usize = 150;
-const ROW_H: f32 = 62.0;
-const HEAD_H: f32 = 46.0;
 const PAD: f32 = 24.0;
 const LABEL_W: f32 = 104.0;
 
@@ -123,7 +118,7 @@ fn saved_keys(roots: &claude_switch_core::Roots) -> Result<Redactor, String> {
 }
 
 #[derive(Default)]
-pub struct WorkersTab {
+pub struct WorkerDetails {
     /// The state folders read: the default and those the configs set, as last looked up; one
     /// made-up folder in the demo and the tests.
     pub dirs: Vec<PathBuf>,
@@ -150,9 +145,7 @@ pub struct WorkersTab {
     pub selected: Option<String>,
     /// The selected job's folder, when known (a job asked for by id alone has none).
     pub selected_dir: Option<PathBuf>,
-    list_area: Rect,
-    list_scroll: f32,
-    list_max: f32,
+
     /// The details pane scrolls when the window is too short for the facts and the output.
     details_area: Rect,
     details_scroll: f32,
@@ -171,7 +164,7 @@ pub struct WorkersTab {
     asked: Option<String>,
 }
 
-impl WorkersTab {
+impl WorkerDetails {
     pub(crate) fn cancel_pending(&self) -> bool {
         self.cancel.is_some()
     }
@@ -366,7 +359,7 @@ impl Output {
     }
 }
 
-impl WorkersTab {
+impl WorkerDetails {
     /// Reads `dir` alone (the tests).
     #[cfg(test)]
     pub fn new(dir: PathBuf) -> Self {
@@ -379,6 +372,7 @@ impl WorkersTab {
     }
 
     /// The demo's: made-up jobs in a temporary folder of their own, which goes with the tab.
+    #[cfg(test)]
     pub fn demo() -> Self {
         match DemoFolder::write() {
             Ok(demo) => Self { dirs: vec![demo.0.clone()], demo: Some(demo), ..Default::default() },
@@ -387,7 +381,7 @@ impl WorkersTab {
     }
 
     /// A folder existed when last looked at: the tab belongs in the strip. The look happens off
-    /// the window's thread ([`WorkersTab::look`], the scans): a folder may be slow to answer.
+    /// the window's thread ([`WorkerDetails::look`], the scans): a folder may be slow to answer.
     pub fn available(&self) -> bool {
         self.demo.is_some() || self.present
     }
@@ -416,10 +410,17 @@ impl WorkersTab {
         self.wake = Some(Arc::new(wake.clone()));
         if self.scan.is_none() {
             let (dirs, configured) = (self.dirs.clone(), self.configured);
+            let selected_dir = self.selected_dir.clone();
             let (scanners, demo) = (self.scanners.clone(), self.demo.is_some());
             let (masks, keys, roots) = (self.masks.clone(), self.keys.clone(), self.roots.clone());
             self.scan = Job::start(wake.clone(), move |_, _| {
-                let dirs = if configured { crate::bridge_folders::dirs() } else { dirs };
+                let mut dirs = if configured { crate::bridge_folders::dirs() } else { dirs };
+                if let Some(dir) = selected_dir
+                    && bridge::folders::local_dir(&dir)
+                    && !dirs.contains(&dir)
+                {
+                    dirs.push(dir);
+                }
                 let present = dirs.iter().any(|d| d.is_dir());
                 let mut scanners = scanners.lock().unwrap_or_else(|e| e.into_inner());
                 let jobs = if demo {
@@ -561,23 +562,6 @@ impl WorkersTab {
         }
     }
 
-    /// Up and Down move the selection; true when the key was the tab's.
-    fn step(&mut self, forward: bool) -> bool {
-        let at = self.selected.as_deref().and_then(|id| self.jobs.iter().position(|j| j.id == id));
-        let to = match at {
-            Some(i) if forward => (i + 1).min(self.jobs.len().saturating_sub(1)),
-            Some(i) => i.saturating_sub(1),
-            None => 0,
-        };
-        let Some((dir, id)) = self.jobs.get(to).map(key) else { return false };
-        self.select_in(&id, Some(&dir));
-        // Keep it in view.
-        let top = to as f32 * ROW_H;
-        let view = (self.list_area.h - HEAD_H).max(ROW_H);
-        self.list_scroll = self.list_scroll.clamp((top + ROW_H - view).max(0.0), top);
-        true
-    }
-
     /// The wheel: the output scrolls first, and at its end the details around it.
     pub fn wheel(&mut self, x: f32, y: f32, dy: f32) -> bool {
         if let Some(output) = self.output.as_mut().filter(|o| o.area.contains(x, y))
@@ -589,10 +573,6 @@ impl WorkersTab {
             let before = self.details_scroll;
             self.details_scroll = (self.details_scroll - dy).clamp(0.0, self.details_max);
             return self.details_scroll != before;
-        }
-        if self.list_area.contains(x, y) {
-            self.list_scroll = (self.list_scroll - dy).clamp(0.0, self.list_max);
-            return true;
         }
         false
     }
@@ -624,6 +604,7 @@ impl Drop for DemoFolder {
     }
 }
 
+#[cfg(test)]
 impl DemoFolder {
     fn write() -> io::Result<Self> {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -644,6 +625,7 @@ impl DemoFolder {
 }
 
 /// Writes made-up jobs and logs into `dir`, as if the bridge had run them around `now`.
+#[cfg(test)]
 pub(crate) fn demo_jobs(dir: &Path, now: u64) -> io::Result<()> {
     use serde_json::json;
     let me = std::process::id();
@@ -746,38 +728,39 @@ pub(crate) fn pieces(roots: &claude_switch_core::Roots) -> claude_switch_core::h
 }
 
 impl AppState {
-    /// Puts the Workers tab in the strip while one of the bridge's folders exists, and looks up
-    /// the folders again for the next check (the configs may have changed).
     pub fn check_workers_folder(&mut self) -> bool {
         if !self.source.is_demo() {
             self.set_bridge_files();
             let wake = Arc::new(self.wake_fn());
             self.workers.look(move || wake());
         }
-        // Only after the user said yes to claude-workers and it answered (`helpers`).
-        let there = self.workers.available() && (self.source.is_demo() || self.config.helpers.workers_on());
-        let shown = self.tabs.workers_shown();
-        if there == self.tabs.workers_tab {
-            return false;
-        }
-        self.tabs.set_workers_tab(there);
-        if shown && !there {
-            self.rebuild_view();
-        }
-        true
+        self.tabs.workers_shown()
     }
 
-    /// The demo's Workers tab, shown: made-up jobs (`--demo-jobs`).
+    pub(crate) fn open_worker_details(&mut self, tab: u64, job: &str, dir: Option<&Path>) {
+        if self.tabs.active != Some(tab) {
+            return;
+        }
+        self.tab_pointer_lost(Some(tab));
+        self.workers.select_asked(job, dir);
+        self.tabs.worker_details = true;
+        self.poll_workers();
+    }
+
+    #[cfg(test)]
     pub fn start_demo_workers(&mut self) {
-        self.workers = WorkersTab::demo();
-        self.check_workers_folder();
-        self.tabs.activate(crate::tabs::WORKERS);
+        self.workers = WorkerDetails::demo();
+        self.tabs.open(
+            crate::tabs::NewTab { label: "Chat".into(), color: [0; 3], session: None, account: None },
+            crate::term::Term::empty((70, 24)),
+        );
+        self.tabs.worker_details = true;
     }
 
     /// The real bridge's folder, at start (the demo keeps its own or none).
     pub fn start_workers(&mut self) {
         if let Some(roots) = self.source.roots().cloned() {
-            self.workers = WorkersTab::configured();
+            self.workers = WorkerDetails::configured();
             self.workers.usage = usage_view::Reads::kept_in(bridge::ledger::path(&roots));
             self.workers.roots = Some(roots);
             // The plans are read from the folders these files set.
@@ -826,19 +809,7 @@ impl AppState {
     }
 
     pub fn take_workers(&mut self) -> bool {
-        let looked = self.workers.look.as_ref().is_some_and(|j| !j.running());
-        let mut changed = self.goal_jobs.take() | self.workers.take();
-        if looked {
-            let there = self.workers.available() && (self.source.is_demo() || self.config.helpers.workers_on());
-            if there != self.tabs.workers_tab {
-                self.tabs.set_workers_tab(there);
-                if !there {
-                    self.rebuild_view();
-                }
-                changed = true;
-            }
-        }
-        changed
+        self.goal_jobs.take() | self.workers.take()
     }
 
     /// The config files the bridge's folders are read from: OpenCode's, each account's
@@ -867,8 +838,10 @@ impl AppState {
 
     pub fn workers_key(&mut self, name: &KeyName) -> bool {
         match name {
-            KeyName::Up => self.workers.step(false),
-            KeyName::Down => self.workers.step(true),
+            KeyName::Escape => {
+                self.tabs.worker_details = false;
+                true
+            }
             _ => false,
         }
     }
@@ -876,11 +849,7 @@ impl AppState {
     /// A click on a row or on Cancel.
     pub fn workers_activate(&mut self, t: Target) {
         match t {
-            Target::Worker(i) => {
-                if let Some((dir, id)) = self.workers.jobs.get(i).map(key) {
-                    self.workers.select_in(&id, Some(&dir));
-                }
-            }
+            Target::WorkerBack => self.tabs.worker_details = false,
             Target::WorkerCancel => self.ask_cancel_worker(),
             Target::WorkerContinue | Target::WorkerFresh | Target::WorkerReview | Target::WorkerCheck => {
                 let Some(job) = self.workers.selected_job() else { return };
@@ -989,13 +958,11 @@ impl AppState {
 /// Draws the tab: the jobs on the left, the selected one on the right, as Sessions is laid out.
 pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     let pal = *st.pal();
-    let rects = st.splitter.rects(area, Axis::Horizontal);
-    draw_list(st, p, &pal, rects.0);
-    draw_details(st, p, &pal, rects.2);
-    let (x, y) = st.background_pointer();
-    let hot = st.splitter.hit(area, Axis::Horizontal, x, y);
-    mdshared_ui::splitter::draw(p, &pal, rects, Axis::Horizontal, hot);
-    st.hits.push((rects.1, Target::Splitter));
+    let back = Rect::new(area.x + 12., area.y + 6., 130., 30.);
+    let target = Target::WorkerBack;
+    draw_dialog_button(p, &pal, back, "‹ Agents", false, st.hover == Some(target), st.pressed == Some(target));
+    st.hits.push((back, target));
+    draw_details(st, p, &pal, Rect::new(area.x, area.y + 42., area.w, (area.h - 42.).max(0.)));
 }
 
 fn state_color(pal: &Palette, job: &BridgeJob) -> mdshared_ui::gfx::Rgb {
@@ -1006,10 +973,6 @@ fn state_color(pal: &Palette, job: &BridgeJob) -> mdshared_ui::gfx::Rgb {
         State::Failed | State::TimedOut => pal.warn,
         _ => pal.muted,
     }
-}
-
-fn folder_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 fn row_who(job: &BridgeJob) -> String {
@@ -1043,95 +1006,6 @@ fn detail_facts(job: &BridgeJob, now: u64) -> [(&'static str, String); 8] {
     ]
 }
 
-fn draw_list(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
-    p.fill(area, pal.pane);
-    st.workers.list_area = area;
-    let clip = p.clip(area);
-    let w = &st.workers;
-    let selected = w.selected_job().map(key);
-    let live = w.jobs.iter().filter(|j| j.live() && j.state == bridge::State::Running).count();
-    let head = match (w.scanned, live) {
-        (false, _) => "Reading the bridge's jobs\u{2026}".to_owned(),
-        (true, 0) => "Nothing running".to_owned(),
-        (true, 1) => "1 job running".to_owned(),
-        (true, n) => format!("{n} jobs running"),
-    };
-    p.text(Face::Semibold, 14.0, area.x + 18.0, area.y + 24.0, "Jobs", pal.text, 60.0);
-    p.text_right(Face::Ui, 12.0, area.right() - 18.0, area.y + 24.0, &head, pal.muted);
-    p.fill(Rect::new(area.x, area.y + HEAD_H - 1.0, area.w, p.px()), pal.line);
-    let rows = Rect::new(area.x, area.y + HEAD_H, area.w, (area.h - HEAD_H).max(0.0));
-    let content = w.jobs.len() as f32 * ROW_H;
-    st.workers.list_max = (content - rows.h).max(0.0);
-    st.workers.list_scroll = st.workers.list_scroll.clamp(0.0, st.workers.list_max);
-    let offset = st.workers.list_scroll;
-    let rows_clip = p.clip(rows);
-    if let Some(error) = &st.workers.error {
-        p.paragraph_wrapped(Face::Ui, 12.0, rows.x + 18.0, rows.y + 14.0, rows.w - 36.0, error, pal.warn, Wrap::Words);
-    } else if st.workers.scanned && st.workers.jobs.is_empty() {
-        let mut empty = "No jobs yet. Workers are background tasks a session hands to other agents; they appear here when one starts.".to_owned();
-        for note in &st.workers.notes {
-            empty.push_str(
-                "
-
-",
-            );
-            empty.push_str(note);
-        }
-        p.paragraph_wrapped(
-            Face::Ui,
-            13.0,
-            rows.x + 18.0,
-            rows.y + 14.0,
-            rows.w - 36.0,
-            &empty,
-            pal.muted,
-            Wrap::Words,
-        );
-    }
-    let now = now_ms();
-    let first = (offset / ROW_H) as usize;
-    let mut hits = Vec::new();
-    for (i, job) in st.workers.jobs.iter().enumerate().skip(first) {
-        let y = rows.y + i as f32 * ROW_H - offset;
-        if y >= rows.bottom() {
-            break;
-        }
-        let r = Rect::new(rows.x + 6.0, y + 1.0, rows.w - 12.0, ROW_H - 2.0);
-        let target = Target::Worker(i);
-        let selected = selected.as_ref().is_some_and(|(dir, id)| *id == job.id && *dir == job.dir);
-        if selected {
-            p.rbox(r, 5.0, pal.on);
-            p.rbox(Rect::new(r.x, r.y + 7.0, 3.0, r.h - 14.0), 1.5, pal.accent);
-        } else if st.hover == Some(target) {
-            p.rbox(r, 5.0, if st.pressed == Some(target) { pal.press } else { pal.hover });
-        }
-        let (x, right) = (r.x + 18.0, r.right() - 10.0);
-        let state = job.state_word();
-        let sw = p.text_right(Face::Semibold, 11.5, right, r.y + 13.0, state, state_color(pal, job));
-        p.text(Face::Semibold, 13.5, x, r.y + 13.0, job.name(), pal.text, (right - x - sw - 12.0).max(0.0));
-        let who = row_who(job);
-        p.text(Face::Ui, 12.0, x, r.y + 31.0, &who, pal.muted, right - x);
-        let time = log::duration(job.elapsed_ms(now) / 1000);
-        let tool = job.in_flight.as_deref().or(job.last_tool.as_deref()).unwrap_or("");
-        let third = [folder_name(&job.directory), time, tool.to_owned()]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("  ·  ");
-        p.text(Face::Ui, 11.5, x, r.y + 48.0, &third, pal.faint, right - x);
-        hits.push((
-            Rect::new(r.x, r.y.max(rows.y), r.w, (r.bottom().min(rows.bottom()) - r.y.max(rows.y)).max(0.0)),
-            target,
-        ));
-    }
-    p.restore(rows_clip);
-    if let Some((track, thumb)) = mdshared_ui::scroll::scrollbar(rows, content, rows.h, offset) {
-        mdshared_ui::scroll::draw_scrollbar(p, pal, track, thumb, false);
-    }
-    p.restore(clip);
-    st.hits.extend(hits);
-}
-
 fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     p.fill(area, pal.page);
     st.workers.details_area = area;
@@ -1139,10 +1013,11 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
         let text = if st.workers.asked_is_gone() {
             "This job’s output is no longer kept."
         } else if st.workers.scanned {
-            "Select a job on the left."
+            "Job unavailable."
         } else {
             ""
         };
+        let text = if !st.workers.available() { "Waiting for the worker folder…" } else { text };
         p.text_center(Face::Ui, 13.0, Rect::new(area.x, area.y + 40.0, area.w, 24.0), text, pal.muted);
         if let Some(o) = &mut st.workers.output {
             o.area = Rect::default();
@@ -1157,10 +1032,15 @@ fn draw_details(st: &mut AppState, p: &mut Painter, pal: &Palette, area: Rect) {
     let mut y = area.y + 22.0 - offset;
     y += p.paragraph_wrapped(Face::Semibold, 18.0, x, y, w, job.name(), pal.text, Wrap::Words) + 4.0;
     p.text(Face::Mono, 11.5, x, y + 8.0, &job.id, pal.faint, w);
-    y += 30.0;
+    y += 26.0;
+    p.text(Face::Ui, 12., x, y, &row_who(&job), pal.muted, w);
+    y += 20.;
     let now = now_ms();
     let facts = detail_facts(&job, now);
     for (label, value) in facts {
+        if matches!(value.as_str(), "" | "none" | "none yet" | "unknown") {
+            continue;
+        }
         p.text(Face::Ui, 12.0, x, y + 9.0, label, pal.muted, LABEL_W - 8.0);
         let color = if label == "State" { state_color(pal, &job) } else { pal.text };
         p.text(Face::Ui, 13.0, x + LABEL_W, y + 9.0, &value, color, w - LABEL_W);

@@ -353,12 +353,15 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_ends_when_sessions_gives_way_to_workers() {
+    fn a_selection_ends_when_sessions_gives_way_to_a_chat() {
         use crate::actions::{NEXT_TAB, PREV_TAB};
         let mut app = crate::state::AppState::new(crate::source::Source::Demo, Some(false), Default::default());
         app.apply_scan(crate::demo::scan(&app.config));
         app.select_first();
-        app.start_demo_workers();
+        let chat = app.tabs.open(
+            crate::tabs::NewTab { label: "Chat".into(), color: [0; 3], session: None, account: None },
+            crate::term::Term::empty((70, 24)),
+        );
         app.show_tab(crate::tabs::SESSIONS);
         let pal = mdshared_ui::tokens::Tokens::new(false).palette;
         let (mut gfx, mut bmp) = (Gfx::new(), Bitmap::new(420, 260));
@@ -393,11 +396,11 @@ mod tests {
             // There and back the same way: the other way back would let go of it too.
             if stepped {
                 app.command(Instant::now(), NEXT_TAB, None);
-                assert!(app.tabs.workers_shown());
+                assert_eq!(app.tabs.active, Some(chat));
                 app.command(Instant::now(), PREV_TAB, None);
             } else {
-                app.show_tab(crate::tabs::WORKERS);
-                assert!(app.tabs.workers_shown());
+                app.show_tab(chat);
+                assert_eq!(app.tabs.active, Some(chat));
                 app.show_tab(crate::tabs::SESSIONS);
             }
             assert!(!app.tabs.workers_shown());

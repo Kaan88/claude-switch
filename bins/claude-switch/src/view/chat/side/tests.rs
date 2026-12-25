@@ -432,7 +432,7 @@ fn a_worker_link_leaves_the_tab_as_a_tab_switch_does() {
         );
         let hit = Hit::new(&pane.model, tab, Side::Agents, pane.model.agents.len(), Part::Workers);
         app.tabs.get_mut(tab).unwrap().pane = Some(pane);
-        app.tabs.set_workers_tab(true);
+
         app.mouse_presses.push((mdshared_ui::host::Button::Left, PressOwner::Chat(Some(tab))));
         if native {
             let job = crate::opencode_chat_tab::HostAction::ShowWorkerJob("job_4".into(), None);
@@ -441,6 +441,7 @@ fn a_worker_link_leaves_the_tab_as_a_tab_switch_does() {
             assert_eq!(app.detail_control(hit), None);
         }
         assert!(app.tabs.workers_shown(), "native: {native}");
+        assert_eq!(app.tabs.shown_id(), tab);
         assert!(app.mouse_presses.is_empty(), "native: {native}");
     }
 }

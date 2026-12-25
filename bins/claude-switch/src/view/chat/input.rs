@@ -235,13 +235,8 @@ impl AppState {
             super::side::Activated::Stop(id) => self.ask_shell_manager(id),
             super::side::Activated::Command(line) => return Some(line),
             super::side::Activated::Workers(job) => {
-                self.workers.select_asked(&job, None);
-                self.show_tab(crate::tabs::WORKERS);
-                if !self.tabs.workers_shown() {
-                    let off =
-                        "Switch cannot find the worker bridge's job folder, so this job's output cannot be shown.";
-                    self.toast(off.into(), std::time::Instant::now());
-                }
+                let id = tab.id;
+                self.open_worker_details(id, &job, None);
             }
         }
         None

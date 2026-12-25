@@ -195,7 +195,7 @@ impl AppState {
                 self.request_window_close(cx);
             }
             Target::TabClose(id) => self.ask_close_tab(id),
-            Target::Worker(_)
+            Target::WorkerBack
             | Target::WorkerCancel
             | Target::WorkerCopy
             | Target::WorkerContinue

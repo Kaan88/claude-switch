@@ -90,7 +90,7 @@ enum MouseClipboard {
 
 impl AppState {
     pub fn terminal_shown(&self) -> bool {
-        self.tabs.shown().is_some()
+        !self.tabs.workers_shown() && self.tabs.shown().is_some()
     }
 
     /// No popup, menu, palette or dialog is over the window.

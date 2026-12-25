@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 
 use super::*;
-use crate::tabs::{SESSIONS, Tabs, WORKERS};
+use crate::tabs::{SESSIONS, Tabs};
 use crate::term::Term;
 
 fn tab(tabs: &mut Tabs, label: &str) -> u64 {
@@ -11,34 +11,23 @@ fn tab(tabs: &mut Tabs, label: &str) -> u64 {
 }
 
 #[test]
-fn the_workers_tab_sits_beside_sessions_while_the_bridges_folder_exists() {
+fn worker_details_stay_in_the_chat_and_never_add_a_strip_tab() {
     let mut tabs = Tabs::default();
-    assert!(!tabs.strip_shown() && !tabs.activate(WORKERS), "no folder: no tab");
-    tabs.set_workers_tab(true);
-    assert!(tabs.strip_shown(), "the strip shows for it alone");
-    assert_eq!((tabs.numbered(1), tabs.numbered(2), tabs.numbered(3)), (Some(SESSIONS), Some(WORKERS), None));
     let a = tab(&mut tabs, "a");
-    assert_eq!(tabs.numbered(3), Some(a));
-    assert!(tabs.activate(WORKERS) && tabs.workers_shown() && tabs.active.is_none());
-    tabs.step(true);
-    assert_eq!(tabs.active, Some(a));
+    tabs.worker_details = true;
+    assert_eq!(tabs.shown_id(), a);
+    assert_eq!((tabs.numbered(1), tabs.numbered(2), tabs.numbered(3)), (Some(SESSIONS), Some(a), None));
     tabs.step(true);
     assert_eq!(tabs.shown_id(), SESSIONS);
     tabs.step(false);
-    assert_eq!(tabs.active, Some(a));
-    tabs.step(false);
-    assert!(tabs.workers_shown());
-    // Closing the first terminal tab from Workers' neighbour goes back to Workers.
-    tabs.activate(a);
+    assert_eq!(tabs.shown_id(), a);
+    assert!(!tabs.workers_shown());
+    tabs.worker_details = true;
     tabs.close(a);
-    assert!(tabs.workers_shown());
-    // The folder went: Sessions shows.
-    tabs.set_workers_tab(false);
-    assert_eq!(tabs.shown_id(), SESSIONS);
-    assert!(!tabs.strip_shown());
+    assert!(!tabs.workers_shown() && !tabs.strip_shown());
 }
 
-fn settle(w: &mut WorkersTab) {
+fn settle(w: &mut WorkerDetails) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         w.take();
@@ -55,7 +44,7 @@ fn settle(w: &mut WorkersTab) {
 fn the_jobs_list_pending_first_and_the_selected_one_streams_its_output() {
     let scratch = crate::testing::Scratch::created("cs-workers-tab");
     demo_jobs(&scratch, now_ms()).unwrap();
-    let mut w = WorkersTab::new(scratch.to_path_buf());
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
     // The made-up owners: this process is "there", DEMO_GONE is not (as the demo's scan says).
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
     assert!(w.available());
@@ -73,7 +62,7 @@ fn the_jobs_list_pending_first_and_the_selected_one_streams_its_output() {
         ]
     );
     assert_eq!(w.selected.as_deref(), Some("job_k3x_5-lint"), "the first job is selected");
-    assert!(w.step(true));
+    w.select("job_k3x_4-tile-cache");
     assert_eq!(w.selected.as_deref(), Some("job_k3x_4-tile-cache"));
     w.poll(|| {});
     settle(&mut w);
@@ -107,7 +96,7 @@ fn an_empty_read_finishes_and_the_next_poll_can_show_codex_output() {
     demo_jobs(&scratch, now_ms()).unwrap();
     let path = scratch.join("job_k3x_5-lint.jsonl");
     let mut file = std::fs::File::create(path).unwrap();
-    let mut w = WorkersTab::new(scratch.to_path_buf());
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
     w.poll(|| {});
     settle(&mut w);
@@ -156,7 +145,7 @@ fn a_cold_output_with_a_first_large_record_is_read_on_without_waiting_for_the_ne
     let event = serde_json::json!({"type":"item.completed","item":{"type":"command_execution","command":"build",
         "aggregated_output":"x".repeat(log::STEP + 1),"exit_code":0,"status":"completed"}});
     std::fs::write(scratch.join("job_k3x_5-lint.jsonl"), format!("{event}\n")).unwrap();
-    let mut w = WorkersTab::new(scratch.to_path_buf());
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
     w.poll(|| {});
     settle(&mut w);
@@ -187,16 +176,16 @@ fn pending_codex_rows_follow_completions_plan_updates_and_job_state_alone() {
     for item in [short.clone(), long, mcp.clone(), plan(false)] {
         write("item.started", item);
     }
-    let mut w = WorkersTab::new(scratch.to_path_buf());
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
-    let poll = |w: &mut WorkersTab| {
+    let poll = |w: &mut WorkerDetails| {
         w.poll(|| {});
         settle(w);
     };
     poll(&mut w);
     w.select(id);
     poll(&mut w);
-    fn rows(w: &WorkersTab) -> Vec<(Kind, &str, &str)> {
+    fn rows(w: &WorkerDetails) -> Vec<(Kind, &str, &str)> {
         w.output.as_ref().unwrap().entries.iter().map(|e| (e.kind, e.title.as_str(), e.text.as_str())).collect()
     }
     assert_eq!(
@@ -258,7 +247,7 @@ fn polling_recovers_after_a_panicked_read_and_replaces_the_old_rows() {
     let message =
         |s| format!("{}\n", serde_json::json!({"type":"item.completed","item":{"type":"agent_message","text":s}}));
     std::fs::write(&path, message("before")).unwrap();
-    let mut w = WorkersTab::new(scratch.to_path_buf());
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
     w.poll(|| {});
     settle(&mut w);
@@ -376,7 +365,7 @@ fn workers_tab_shots() {
             let bmp = shots::settled_at(&mut st, Instant::now(), Size { w: 760.0, h: 480.0, scale: 1.0 });
             bmp.write_png(&dir.join(format!("10-workers-{name}-narrow-scrolled-{theme}.png"))).unwrap();
         }
-        assert!(st.hits.iter().any(|(_, t)| matches!(t, Target::Worker(_))));
+        assert!(st.hits.iter().any(|(_, t)| matches!(t, Target::WorkerBack)));
     }
 }
 
@@ -386,7 +375,7 @@ fn an_output_asked_for_that_the_scan_does_not_list_is_not_replaced_by_another_jo
     // fell back to the newest job, whose Cancel then acted on the wrong one.
     let scratch = crate::testing::Scratch::created("cs-workers-asked");
     demo_jobs(&scratch, now_ms()).unwrap();
-    let mut w = WorkersTab::new(scratch.to_path_buf());
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
     w.select_asked("job_gone_0-old", None);
     w.poll(|| {});
@@ -404,7 +393,7 @@ fn a_read_that_fails_again_and_again_backs_off_and_one_that_works_ends_it() {
     assert_eq!((1..=8).map(backoff).collect::<Vec<_>>(), [1, 2, 4, 8, 16, 30, 30, 30]);
     let scratch = crate::testing::Scratch::created("cs-workers-backoff");
     demo_jobs(&scratch, now_ms()).unwrap();
-    let mut w = WorkersTab::new(scratch.to_path_buf());
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
     w.poll(|| {});
     settle(&mut w);
@@ -432,7 +421,7 @@ fn a_log_with_more_than_one_step_waiting_is_read_again_without_the_next_tick() {
     use std::io::Write as _;
     let scratch = crate::testing::Scratch::created("cs-workers-behind");
     demo_jobs(&scratch, now_ms()).unwrap();
-    let mut w = WorkersTab::new(scratch.to_path_buf());
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
     w.poll(|| {});
     settle(&mut w);
@@ -459,7 +448,7 @@ fn a_log_with_more_than_one_step_waiting_is_read_again_without_the_next_tick() {
 fn a_failed_read_leaves_no_behind_flag_and_another_jobs_wake_does_not_count_the_back_off_down() {
     let scratch = crate::testing::Scratch::created("cs-workers-behind-failed");
     demo_jobs(&scratch, now_ms()).unwrap();
-    let mut w = WorkersTab::new(scratch.to_path_buf());
+    let mut w = WorkerDetails::new(scratch.to_path_buf());
     w.demo = Some(DemoFolder(crate::testing::unique("cs-workers-none")));
     w.poll(|| {});
     settle(&mut w);
@@ -671,7 +660,7 @@ const REVIEW: &str = "Two faults.\n\nREVIEW chg_u1_1\nCOMMIT 5d1e0aa..81c3f7e\nn
 fn the_builders_job_shows_the_reviews_findings_and_copies_the_two_briefs() {
     let scratch = crate::testing::Scratch::created("cs-workers-reviews");
     let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
-    st.workers = WorkersTab::new(usage_jobs(&scratch));
+    st.workers = WorkerDetails::new(usage_jobs(&scratch));
     st.workers.poll(|| {});
     settle(&mut st.workers);
     for id in ["job_u1_1-build-the-cache", "job_u1_2-review"] {
@@ -696,7 +685,7 @@ fn the_builders_job_shows_the_reviews_findings_and_copies_the_two_briefs() {
 #[test]
 fn a_job_of_a_reused_session_shows_its_own_use_beside_the_sessions_and_the_branchs() {
     let scratch = crate::testing::Scratch::created("cs-workers-usage");
-    let mut w = WorkersTab::new(usage_jobs(&scratch));
+    let mut w = WorkerDetails::new(usage_jobs(&scratch));
     w.poll(|| {});
     settle(&mut w);
     w.select("job_u1_4-fix-the-last-test");
@@ -788,7 +777,7 @@ fn a_reviews_list_waits_for_the_saved_keys_and_stays_hidden_when_a_tab_closes() 
 #[test]
 fn the_review_and_brief_use_the_open_tabs_masks() {
     let scratch = crate::testing::Scratch::created("cs-workers-review-masks");
-    let mut workers = WorkersTab::new(usage_jobs(&scratch));
+    let mut workers = WorkerDetails::new(usage_jobs(&scratch));
     let secret = claude_switch_agent::Secret::new("the same tile");
     workers.masks = Redactor::new(&secret);
     workers.poll(|| {});

@@ -275,6 +275,10 @@ pub trait ChatPane {
     fn tick(&mut self, now: Instant) -> InputOutcome;
 
     /// Next instant the host should wake this pane.
+    fn worker_deadline(&self) -> Option<Instant> {
+        None
+    }
+    fn tick_workers(&mut self, _now: Instant) {}
     fn deadline(&self) -> Option<Instant>;
 
     /// Drains updates from the background worker; called for both shown and hidden tabs.
@@ -695,10 +699,18 @@ impl AppState {
     }
 
     pub fn opencode_chat_deadline(&self) -> Option<Instant> {
-        if !self.terminal_shown() {
-            return None;
-        }
-        self.tabs.shown()?.opencode_chat.as_ref()?.deadline()
+        self.tabs
+            .list
+            .iter()
+            .filter_map(|tab| {
+                let pane = tab.opencode_chat.as_ref()?;
+                if self.terminal_shown() && self.tabs.active == Some(tab.id) {
+                    pane.deadline()
+                } else {
+                    pane.worker_deadline()
+                }
+            })
+            .min()
     }
 
     pub fn opencode_chat_cursor(&self, x: f32, y: f32) -> Option<Cursor> {
@@ -714,6 +726,16 @@ impl AppState {
     }
 
     pub(crate) fn opencode_chat_tick_at(&mut self, now: Instant) -> bool {
+        // Only the worker watch runs while hidden. Interaction timers stay asleep.
+        let visible = self.terminal_shown().then_some(self.tabs.active).flatten();
+        for tab in &mut self.tabs.list {
+            if visible != Some(tab.id)
+                && let Some(pane) = tab.opencode_chat.as_mut()
+                && pane.worker_deadline().is_some_and(|at| at <= now)
+            {
+                pane.tick_workers(now);
+            }
+        }
         if !self.terminal_shown() {
             return false;
         }
@@ -924,16 +946,7 @@ impl AppState {
                     }
                 }
                 HostAction::ShowWorkerJob(job, dir) => {
-                    self.workers.select_asked(&job, dir.as_deref());
-                    self.show_tab(crate::tabs::WORKERS);
-                    if !self.tabs.workers_shown() {
-                        let off = if self.config.helpers.workers_on() {
-                            "The Workers tab shows once one of the workers bridge's job folders exists; none was found yet."
-                        } else {
-                            "The Workers tab is off: turn on \"Use claude-workers\" in Settings › OpenCode to see this job's output there."
-                        };
-                        self.toast(off.into(), now);
-                    }
+                    self.open_worker_details(tab_id, &job, dir.as_deref());
                 }
             }
         }
