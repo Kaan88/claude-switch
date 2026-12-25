@@ -34,12 +34,14 @@ mod autonomy;
 pub(crate) mod command;
 mod foreground;
 mod planning;
+mod undone;
 #[cfg(any(test, feature = "fake"))]
 pub use autonomy::AdmittedCall;
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
 pub use autonomy::{Review, WAITS_FOR_USER};
 pub(crate) use unanswered::UNANSWERED_AGAIN;
 pub use unanswered::{ANSWER_WITHIN, AnswerBy, was_unanswered};
+pub use undone::{Typed, UndonePrompt};
 
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 pub type KeyLoader = Arc<dyn Fn() -> Result<crate::Secret, String> + Send + Sync>;
@@ -301,54 +303,6 @@ fn first_prompt(conversation: &Conversation) -> Option<String> {
     (!text.is_empty()).then(|| text.chars().take(4000).collect())
 }
 
-/// Only use a phrase the user repeated across three prompts, absent from the old
-/// title and at least one preceding prompt. Ignore links, paths, numbers and short words.
-fn changed_subject(messages: &[Message], old: &str) -> Option<String> {
-    const COMMON: &[&str] = &[
-        "please", "could", "should", "would", "this", "that", "with", "from", "about", "again", "more", "what", "have",
-        "make", "your", "these", "those",
-    ];
-    let words = |text: &str| {
-        text.split_whitespace()
-            .take(32)
-            .map(|w| w.trim_matches(['.', ',', ':', '!', '?']).to_owned())
-            .collect::<Vec<_>>()
-    };
-    let recent: Vec<_> = messages
-        .iter()
-        .rev()
-        .filter(|m| crate::news::own(m))
-        .take(11)
-        .map(|m| {
-            m.content
-                .iter()
-                .find_map(|c| match c {
-                    MessageContent::Text(t) => Some(words(&t.text.chars().take(512).collect::<String>())),
-                    _ => None,
-                })
-                .unwrap_or_default()
-        })
-        .collect();
-    let [last, second, third, earlier @ ..] = recent.as_slice() else { return None };
-    let title = words(old);
-    for size in [4, 3, 2] {
-        for phrase in last.windows(size) {
-            if phrase.iter().all(|w| {
-                (4..=18).contains(&w.chars().count())
-                    && w.chars().all(char::is_alphabetic)
-                    && !title.iter().any(|v| v.eq_ignore_ascii_case(w))
-                    && !COMMON.iter().any(|v| v.eq_ignore_ascii_case(w))
-            }) && earlier.iter().any(|prompt| !prompt.windows(size).any(|p| p == phrase))
-                && second.windows(size).any(|p| p == phrase)
-                && third.windows(size).any(|p| p == phrase)
-            {
-                return Some(phrase.join(" "));
-            }
-        }
-    }
-    None
-}
-
 /// The model's answer as one short line: no quotes, no "Title:", at most 80 characters.
 pub(crate) fn clean_title(answer: &str) -> Option<String> {
     let line = answer.lines().map(str::trim).find(|l| !l.is_empty())?;
@@ -503,6 +457,8 @@ struct Inner {
     temp_undo: bool,
     /// A title request is out or done: asked once per session.
     titling: Arc<AtomicBool>,
+    /// The user named the chat in the window ([`Session::set_user_named`]).
+    user_named: AtomicBool,
     /// Conversation version for which a next-prompt suggestion was already requested.
     suggested_version: Mutex<Option<u64>>,
     /// What the tab should say about the instruction files, until it takes them.
@@ -661,7 +617,7 @@ pub(crate) struct Submission {
     pub(crate) own: bool,
     id: String,
     pub(crate) prompt: Prompt,
-    pub(crate) pastes: Vec<std::ops::Range<usize>>,
+    pub(crate) typed: Typed,
     /// The work that a notice of the running program tells of ([`Session::send_notice`]).
     tells: Vec<String>,
     /// May steer a running turn, but cannot take this goal's place at idle.
@@ -697,7 +653,8 @@ impl Submission {
         if !self.tells.is_empty() {
             crate::news::mark_told(&mut message, &self.tells);
         }
-        if !self.pastes.is_empty() {
+        undone::note(&mut message, self.own, &self.typed);
+        if self.typed.command.is_none() && !self.typed.pastes.is_empty() {
             let text_len = message
                 .content
                 .iter()
@@ -706,7 +663,7 @@ impl Submission {
                     _ => None,
                 })
                 .sum();
-            crate::history::set_pastes(&mut message, text_len, &self.pastes);
+            crate::history::set_pastes(&mut message, text_len, &self.typed.pastes);
         }
         message
     }
@@ -1135,7 +1092,7 @@ impl OpeningContext {
 }
 
 impl Observer for Events {
-    fn usage(&self, usage: &ProviderUsage) -> Option<u64> {
+    fn usage(&self, usage: &ProviderUsage) -> Option<(u64, u32)> {
         use std::sync::atomic::Ordering::Relaxed;
         self.parts.answered();
         // An endpoint that sends no usage still gets an empty record from oi-kit: not a count.
@@ -1154,7 +1111,7 @@ impl Observer for Events {
         // these calls (their average when the gateway summed them).
         self.usage.measure(&mut usage);
         self.push([Event::Usage(usage)]);
-        Some(self.usage.used())
+        Some((self.usage.used(), usage.calls))
     }
 
     fn steered(&self, message: &Message) {
@@ -1174,7 +1131,7 @@ impl Session {
     /// A session kept in memory only, with the given history.
     pub fn open(id: impl Into<String>, config: Config, history: Conversation, wake: Wake) -> anyhow::Result<Session> {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
-        Self::with_store(id.into(), config, history, None, wake, false, None, &std::collections::HashSet::new())
+        Self::with_store(id.into(), config, history, None, wake, false, None, &std::collections::HashSet::new(), None)
     }
 
     /// A session kept in a JSONL file: read back if it exists, every change appended to it.
@@ -1270,6 +1227,7 @@ impl Session {
                 true,
                 key_loader,
                 &std::collections::HashSet::new(),
+                None,
             ),
         }
     }
@@ -1299,6 +1257,7 @@ impl Session {
             defer_client,
             key_loader,
             &std::collections::HashSet::new(),
+            None,
         )
     }
 
@@ -1343,10 +1302,11 @@ impl Session {
             turn_done: _,         // dropped: switch_model requires !state.running
             file,                 // carried via file.replace_writer
             undo: _,              // carried: staged undo reloaded from history file
-            subagents: _,         // waited for: window waits for active children before switching
+            subagents,            // waited for before switching; what they cost is carried below
             workflows: _,         // waited for with them; the next session reads their state files
             temp_undo: _,         // dropped: file-backed sessions always have temp_undo == false
             titling: _,           // dropped: derived from file.title().is_some() in with_store
+            user_named,           // carried: the chat keeps its name
             notes: _,             // carried by Meter::inherit_notices -> inherit_instruction_notes
             streamed_saved: _,    // dropped: switch_model requires !state.running
             unsaved,              // carried: copied to replacement session below
@@ -1397,6 +1357,7 @@ impl Session {
                             key_loader.is_some(),
                             key_loader,
                             skip_live,
+                            subagents.as_ref().map(|s| s.costs.clone()),
                         )?;
                         file.replaced_by(next);
                         session.inner.store.count_on(store);
@@ -1407,6 +1368,7 @@ impl Session {
             })
             .map_err(anyhow::Error::msg)?;
         *session.inner.unsaved.lock().unwrap() = unsaved.lock().unwrap().clone();
+        session.set_user_named(user_named.load(Ordering::SeqCst));
         // Section 5: persist explicit endpoint/model selection on switch so reopening after an
         // API error or undo stays on the selected service.
         let endpoint_changed = session.inner.config.model != old_config.model
@@ -1505,6 +1467,15 @@ impl Session {
         if let Some(s) = &self.inner.subagents {
             s.set_limit(file.opening_limit.lock().unwrap().unwrap_or(crate::subagents::DEFAULT_LIMIT));
             let records = std::mem::take(&mut *file.children.lock().unwrap());
+            // Off this thread, which is the window's: it shows what it had until the worker is done.
+            s.costs.lock().unwrap().rereading();
+            let read = file.child_costs_until_now(records.clone(), self.catalogue().to_owned());
+            let (costs, events) = (s.costs.clone(), self.inner.events.clone());
+            crate::runtime::get().spawn_blocking(move || {
+                let read = read();
+                costs.lock().unwrap().reread(read);
+                events.push([Event::Children]);
+            });
             s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref());
             if let Some(w) = &self.inner.workflows {
                 w.restore(&conversation, self.inner.undo.staged_message_id().as_deref());
@@ -1550,6 +1521,8 @@ impl Session {
         }
     }
 
+    /// `child_costs`: what the subagents cost so far, from the session this one replaces. Without
+    /// it their journals are read here.
     #[allow(clippy::too_many_arguments)]
     fn with_store(
         id: String,
@@ -1560,6 +1533,7 @@ impl Session {
         defer_client: bool,
         key_loader: Option<KeyLoader>,
         skip_live: &std::collections::HashSet<String>,
+        child_costs: Option<crate::history::child_cost::Shared>,
     ) -> anyhow::Result<Session> {
         // What the session loads by itself (instructions, skills) is checked against the tools'
         // rules, so the context comes first.
@@ -1708,11 +1682,11 @@ impl Session {
         let subagents = (!config.child).then(|| {
             // Older callers supply only alternatives. A model can also disappear
             // from discovery while its tab remains usable. Keep endpoint order.
-            config.subagent_models.push(config.model.clone());
+            config.subagent_models.push(config.base_model().to_owned());
             let mut seen = std::collections::HashSet::new();
             config.subagent_models.retain(|id| seen.insert(id.clone()));
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
-            Arc::new(crate::subagents::Subagents::new(
+            let mut subagents = crate::subagents::Subagents::new(
                 &id,
                 config.clone(),
                 dir,
@@ -1720,7 +1694,11 @@ impl Session {
                 used.clone(),
                 undo.clone(),
                 tools.context(),
-            ))
+            );
+            if let Some(costs) = &child_costs {
+                subagents.costs = costs.clone();
+            }
+            Arc::new(subagents)
         });
         if let Some(s) = &subagents {
             let saved = file.as_ref().and_then(|f| *f.opening_limit.lock().unwrap());
@@ -1769,6 +1747,9 @@ impl Session {
             s.set_relay(Arc::new(move |e| relayed.push([e])));
             if let Some(file) = &file {
                 let records = std::mem::take(&mut *file.children.lock().unwrap());
+                if child_costs.is_none() {
+                    *s.costs.lock().unwrap() = file.read_child_costs(&records, config.catalogue());
+                }
                 if !records.is_empty() {
                     s.restore(records, &store.snapshot(), undo.staged_message_id().as_deref());
                 }
@@ -1876,6 +1857,7 @@ impl Session {
             undo,
             temp_undo,
             titling,
+            user_named: AtomicBool::new(false),
             suggested_version: Mutex::new(None),
             streamed_saved: AtomicBool::new(true),
             unsaved: Mutex::default(),
@@ -1977,12 +1959,10 @@ impl Session {
 
     /// What to tell the user when the end of the staged undo could not be saved.
     pub fn undo_unsaved(&self) -> Option<String> {
-        self.inner.undo.unsaved().map(|why| {
-            format!(
-                "The end of the undo could not be saved ({why}). Switch tries again; if it closes before that works, \
-                 Redo does not bring back the files that the undo removed."
-            )
-        })
+        self.inner
+            .undo
+            .unsaved()
+            .map(|why| format!("The end of the undo could not be saved ({why}). Switch tries again."))
     }
 
     pub fn undo_boundary(&self) -> Option<UndoBoundary> {
@@ -2066,15 +2046,16 @@ impl Session {
         confirmed(self.staged().as_ref())?;
         let reservation = Reverting::begin(&self.inner, state);
         let left = self.inner.undo.redo(restore_files);
-        if left.is_ok()
-            && let Some(children) = &self.inner.subagents
-        {
-            children.bring_back();
-            if let Some(workflows) = &self.inner.workflows {
-                workflows.bring_back();
+        if left.is_ok() {
+            if let Some(children) = &self.inner.subagents {
+                children.bring_back();
+                if let Some(workflows) = &self.inner.workflows {
+                    workflows.bring_back();
+                }
             }
+            // Else the turns are still undone, and what their agents start late with them.
+            self.inner.tools.context().shells.clear_undone_launches();
         }
-        self.inner.tools.context().shells.clear_undone_launches();
         drop(reservation);
         // News waited while the undo was staged.
         self.inner.wake_soon();
@@ -2329,7 +2310,11 @@ impl Session {
             .and_then(|()| self.inner.save_news().map_err(anyhow::Error::msg));
         drop(gate);
         self.inner.wake_soon();
-        saved.map_err(|e| format!("Could not save the compaction: {e}"))
+        saved.map_err(|e| format!("Could not save the compaction: {e}"))?;
+        if let Some(title) = summary.title.clone() {
+            self.inner.rename_later(title);
+        }
+        Ok(())
     }
 
     /// The conversation as this session has it, for a summary written from it.
@@ -2729,6 +2714,11 @@ impl Session {
         self.inner.config.shared_mcp.as_ref().map(|m| m.list()).unwrap_or_default()
     }
 
+    /// Retry a configured server that failed to start or to reconnect, without waiting for its process.
+    pub fn retry_mcp(&self, name: &str, generation: Option<u64>) -> bool {
+        self.inner.config.shared_mcp.as_ref().is_some_and(|m| m.retry(name, generation))
+    }
+
     /// Updates the session's WebSearch provider from the next request. Returns `false` when the
     /// setting is unchanged so the tool list stays identical (prompt cache).
     pub fn update_search(&self, provider: Option<crate::tools::SearchProvider>) -> bool {
@@ -2883,7 +2873,7 @@ impl Session {
             own: user,
             id: format!("child-message-{}", uuid::Uuid::new_v4()),
             prompt: text.into(),
-            pastes: Vec::new(),
+            typed: Typed::default(),
             // It joins the turn that runs, as any message sent meanwhile.
             queued: true,
             tells: Vec::new(),
@@ -2982,17 +2972,35 @@ impl Session {
         self.inner.file.as_ref().map_or((0, None), |f| f.opening_cost(self.catalogue()))
     }
 
-    /// Adds extra estimated cost (writer, goal reviewer, subagent, side question, suggestions) to
+    /// Already-spent subagent charges, from their own models and histories, never context tokens.
+    pub fn child_cost(&self) -> crate::history::ChildCost {
+        self.inner.subagents.as_ref().map_or_else(Default::default, |s| s.costs.lock().unwrap().total())
+    }
+
+    pub(crate) fn record_child_extra(&self, nanos: Option<u64>) -> bool {
+        self.inner.file.as_ref().is_none_or(|f| f.record_child_extra(nanos).is_ok())
+    }
+
+    /// Adds extra estimated cost (writer, goal reviewer, side question, suggestions) to
     /// the session's journal so it survives model changes and reopens. Written on a worker; when
     /// that fails the session wakes its window, and [`Self::take_lost_cost`] says so.
     pub fn queue_cost_nanos(&self, nanos: u64) {
+        self.queue_model_cost(Some(nanos));
+    }
+
+    pub fn queue_model_cost(&self, price: Option<u64>) {
         if let Some(file) = &self.inner.file {
             let inner = Arc::downgrade(&self.inner);
-            file.queue_cost(nanos, move || {
+            let failed = move || {
                 if let Some(inner) = inner.upgrade() {
                     inner.events.wake();
                 }
-            });
+            };
+            if let Some(nanos) = price {
+                file.queue_cost(nanos, failed);
+            } else {
+                file.queue_model_cost(None, failed);
+            }
         }
     }
 
@@ -3008,34 +3016,15 @@ impl Session {
 
     /// Asks the model, once, for a short title from the first prompt, with no tools, and saves
     /// it in the history (`Event::Title` when it comes). Nothing for a session kept in memory,
-    /// or one with no prompt yet. A failed request leaves it untitled. Later changes
-    /// use only repeated words from the user's prompts, with no further request.
+    /// one with no prompt yet, or one the user named. A failed request leaves it untitled. A later
+    /// name comes only with a summary the model writes anyway (`Inner::rename_later`).
     pub fn name_itself(&self) {
         let Some(file) = self.inner.file.clone() else { return };
-        if file.writer_status().is_err() {
+        if file.writer_status().is_err() || self.inner.user_named.load(Ordering::SeqCst) {
             return;
         }
-        if let Some(old) = file.title() {
+        if file.title().is_some() {
             self.inner.titling.store(true, Ordering::SeqCst);
-            let users = self.inner.store.users();
-            if users >= 8
-                && users.is_multiple_of(8)
-                && let Some(subject) = self.inner.store.with_before(None, |messages| changed_subject(messages, &old))
-            {
-                let title = self.mask_text(&subject);
-                let weak = Arc::downgrade(&self.inner);
-                let version = self.inner.store.version();
-                crate::runtime::get().spawn_blocking(move || {
-                    let Some(inner) = weak.upgrade() else { return };
-                    if inner.store.version() == version
-                        && !inner.close_cancel.is_cancelled()
-                        && file.is_current().unwrap_or(false)
-                        && file.update_title(&old, &title).is_ok()
-                    {
-                        inner.events.push([Event::Title(title)]);
-                    }
-                });
-            }
             return;
         }
         let Some(prompt) = self.inner.store.read(first_prompt) else { return };
@@ -3080,10 +3069,10 @@ impl Session {
                 return;
             }
             panics::point(&inner.id, "title");
-            let Ok(client) = provider::build(&config) else { return };
+            let Ok(client) = provider::build(&config.standard_speed()) else { return };
             let asks = [Message::user().with_text(inner.redactor().text(&prompt).into_owned())];
             drop(inner);
-            let reply = tokio::select! {
+            let (reply, usage) = tokio::select! {
                 biased;
                 _ = close_cancel.cancelled() => return,
                 _ = stop_cancel.cancelled() => {
@@ -3091,24 +3080,28 @@ impl Session {
                     return;
                 }
                 res = client.provider.complete(&client.model, TITLER, &asks, &[]) => match res {
-                    Ok((reply, _)) => reply,
+                    Ok(answer) => answer,
                     Err(_) => return,
                 },
             };
             // Only the session that asked still holds its file: one that was replaced on a model
             // change, or that another program wrote to, stays as it is.
             let Some(inner) = weak.upgrade() else { return };
+            inner.events.push([Event::OtherUsage(Usage::from_provider(&usage, 1))]);
             let Some(title) = clean_title(&inner.redactor().text(&reply.as_concat_text())) else { return };
-            let state = inner.state.lock().unwrap();
-            let file = inner.file.as_ref();
-            if !state.closed
-                && !stop_cancel.is_cancelled()
-                && file.is_some_and(|file| file.is_current().unwrap_or(false) && file.set_title(&title).is_ok())
-            {
-                drop(state);
-                inner.events.push([Event::Title(title)]);
-            }
+            crate::runtime::waiting(|| inner.rename(&title, None, || !stop_cancel.is_cancelled()));
         });
+    }
+
+    /// The window's word on whether the user gave the chat a name there, which the file does not
+    /// have. While they did, no name of the model's is asked for or taken.
+    pub fn set_user_named(&self, named: bool) {
+        self.inner.user_named.store(named, Ordering::SeqCst);
+    }
+
+    /// The name the user gave the chat in its file.
+    pub fn user_title(&self) -> Option<String> {
+        self.inner.file.as_ref()?.user_title()
     }
 
     /// Asks the model, once per idle conversation version, for a short next-prompt suggestion with
@@ -3146,7 +3139,7 @@ impl Session {
         let weak = Arc::downgrade(&inner);
         crate::runtime::get().spawn(async move {
             let Ok(config) = inner.own_config() else { return };
-            let Ok(client) = provider::build(&config) else { return };
+            let Ok(client) = provider::build(&config.standard_speed()) else { return };
             let redactor = inner.redactor();
             let ask = Message::user().with_text(format!(
                 "User: {}\n\nAssistant: {}",
@@ -3207,7 +3200,7 @@ impl Session {
             own: false,
             id: id.clone(),
             prompt: notice.into(),
-            pastes: Vec::new(),
+            typed: Typed::default(),
             queued: false,
             after_goal: None,
             tells,
@@ -3224,7 +3217,7 @@ impl Session {
                 own,
                 id,
                 prompt: prompt.into(),
-                pastes: Vec::new(),
+                typed: Typed::default(),
                 queued: false,
                 after_goal: None,
                 tells: Vec::new(),
@@ -3239,7 +3232,7 @@ impl Session {
             own: self.inner.caller == Caller::Parent,
             id,
             prompt: prompt.into(),
-            pastes: Vec::new(),
+            typed: Typed::default(),
             queued: false,
             after_goal: None,
             tells: Vec::new(),
@@ -3252,7 +3245,7 @@ impl Session {
             own: false,
             id,
             prompt: prompt.into(),
-            pastes: Vec::new(),
+            typed: Typed::default(),
             queued: false,
             after_goal: None,
             tells: Vec::new(),
@@ -3294,15 +3287,16 @@ impl Session {
         prompt: impl Into<Prompt>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
-        self.try_send_with_id_and_pastes(id, prompt, Vec::new(), confirmed)
+        self.try_send_with_id_and_pastes(id, prompt, Typed::default(), confirmed)
     }
 
-    /// Submit with the pane's checkpoint id and pasted-text byte ranges to keep as cards.
+    /// Submit with the pane's checkpoint id and what the user typed: the pasted-text byte ranges
+    /// to keep as cards, and a custom command's line.
     pub fn try_send_with_id_and_pastes(
         &self,
         id: String,
         prompt: impl Into<Prompt>,
-        pastes: Vec<std::ops::Range<usize>>,
+        pastes: impl Into<Typed>,
         confirmed: Option<&UndoBoundary>,
     ) -> Result<bool, ActionError> {
         self.submit(
@@ -3310,7 +3304,7 @@ impl Session {
                 own: self.inner.caller == Caller::Parent,
                 id,
                 prompt: prompt.into(),
-                pastes,
+                typed: pastes.into(),
                 queued: false,
                 after_goal: None,
                 tells: Vec::new(),
@@ -3325,11 +3319,11 @@ impl Session {
         &self,
         id: String,
         prompt: Prompt,
-        pastes: Vec<std::ops::Range<usize>>,
+        typed: Typed,
         goal: u64,
     ) -> Result<Option<bool>, ActionError> {
         let submission =
-            Submission { own: true, id, prompt, pastes, tells: Vec::new(), queued: false, after_goal: Some(goal) };
+            Submission { own: true, id, prompt, typed, tells: Vec::new(), queued: false, after_goal: Some(goal) };
         self.submit_inner(submission, None, When::Always)
     }
 
@@ -3371,7 +3365,7 @@ impl Session {
                 own: false,
                 id,
                 prompt: prompt.into(),
-                pastes,
+                typed: pastes.into(),
                 queued: false,
                 after_goal: None,
                 tells: Vec::new(),
@@ -3400,7 +3394,7 @@ impl Session {
             id,
             prompt,
             own: false,
-            pastes: Vec::new(),
+            typed: Typed::default(),
             queued: false,
             after_goal: None,
             tells: Vec::new(),
@@ -4012,11 +4006,17 @@ impl Session {
     /// Refresh this endpoint's exact route reports for subsequent requests, including children.
     pub fn set_model_images(&self, images: std::collections::HashMap<String, bool>) {
         let config = &self.inner.config;
-        let supported = images.get(&config.model).copied().unwrap_or_else(|| config.catalogue_pictures());
+        let supported = images.get(config.base_model()).copied().unwrap_or_else(|| config.catalogue_pictures());
         self.inner.tools.context().read_images.store(supported, Ordering::Release);
         if let Some(children) = &self.inner.subagents {
             children.set_model_images(images);
         }
+    }
+
+    /// The faster versions the sign-in's list names now, for this session's next request and its
+    /// subagents'.
+    pub fn set_versions(&self, versions: Vec<claude_switch_core::config::ModelVersion>) {
+        self.inner.config.versions.set(versions);
     }
 
     /// The folder its tools run in.
@@ -4402,6 +4402,9 @@ impl Session {
         let cx = self.inner.tools.context();
         cx.resume_on(anchor);
         if let Some((call, launch)) = child_call {
+            if let Some(file) = &self.inner.file {
+                file.set_cost_run(launch.clone(), call.clone());
+            }
             cx.set_child_call(call, launch);
         }
     }
@@ -4814,6 +4817,7 @@ impl Inner {
         // Check after any wait and immediately before the checkpoint becomes
         // a submission. A refusal returns the same id for explicit review.
         let mut verified = None;
+        let title = binding.as_ref().and_then(|binding| binding.summary.title.clone());
         if let Some(binding) = binding {
             if self.state.lock().unwrap().cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 self.refuse_handover(End::Stopped, submission);
@@ -4874,6 +4878,10 @@ impl Inner {
                     routing.clear();
                 }
                 self.events.push([Event::Taken(submission.id)]);
+                // The new session's first name is its handover's.
+                if let Some(title) = title {
+                    self.rename(&title, None, || true);
+                }
                 true
             }
             Err(e) => {
@@ -5181,6 +5189,32 @@ impl Inner {
         let _ = self.store.append(marker);
     }
 
+    /// Gives the chat the model's `title` in place of its `old` one. A name the user gave stays,
+    /// also one that comes meanwhile, and so does any other name than `old`.
+    fn rename(&self, title: &str, old: Option<&str>, wanted: impl FnOnce() -> bool) {
+        let Some(file) = self.file.as_ref().filter(|_| !self.config.child) else { return };
+        let title = self.redactor().text(title).into_owned();
+        if old == Some(title.as_str()) {
+            return;
+        }
+        let wanted = || !self.close_cancel.is_cancelled() && !self.user_named.load(Ordering::SeqCst) && wanted();
+        if file.update_title(old, &title, wanted).is_ok() {
+            self.titling.store(true, Ordering::SeqCst);
+            self.events.push([Event::Title(title)]);
+        }
+    }
+
+    /// The name that came with a summary, in the background: nothing waits for it, and a name that
+    /// cannot be saved is left out.
+    fn rename_later(self: &Arc<Self>, title: String) {
+        let weak = Arc::downgrade(self);
+        crate::runtime::get().spawn_blocking(move || {
+            let Some(inner) = weak.upgrade() else { return };
+            let old = inner.file.as_ref().and_then(|file| file.title());
+            inner.rename(&title, old.as_deref(), || true);
+        });
+    }
+
     async fn turns(self: &Arc<Self>, mut cancel: CancellationToken) {
         loop {
             let Some(end) = self.turn(cancel.clone()).await else {
@@ -5321,6 +5355,10 @@ impl Inner {
                         Some(capture) => inner.current_handover(capture),
                         None => inner.summary_client(),
                     })
+                },
+                named: {
+                    let inner = self.clone();
+                    Arc::new(move |title| inner.rename_later(title))
                 },
                 file: file.path().to_owned(),
                 config: {
@@ -5629,6 +5667,29 @@ mod tests {
         assert!(!inner.has_news());
         assert!(!session.will_wake_for_news());
         assert_eq!(checks.load(Ordering::Relaxed), before + 1);
+    }
+
+    /// What the undone turn's agents list late is refused as long as the turn is undone.
+    #[test]
+    fn a_failed_redo_leaves_the_turn_undone_for_its_late_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(vec![fake::anthropic_turn(&["Done."], &[], Tokens::default())]);
+        let config = config_in(dir.path(), &model);
+        let s = Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap();
+        let id = s.send("Start");
+        assert_eq!(turn_end(&s), End::Done);
+        s.stage_undo(&id, false).unwrap();
+        let undone = || s.inner.tools.context().shells.turn_is_undone(&id);
+        assert!(undone());
+        // A folder in the plan's place: it cannot be removed as a file.
+        let plan = crate::undo::Undo::dir(&s.inner.undo).join("staged.json");
+        std::fs::remove_file(&plan).unwrap();
+        std::fs::create_dir(&plan).unwrap();
+        s.redo(false).unwrap_err();
+        assert!(s.staged().is_some() && undone());
+        std::fs::remove_dir(&plan).unwrap();
+        s.redo(false).unwrap();
+        assert!(s.staged().is_none() && !undone());
     }
 
     #[test]
@@ -6084,6 +6145,8 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod child_costs;
 mod keys;
 mod panel;
 mod reload;

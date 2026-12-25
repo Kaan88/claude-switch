@@ -219,6 +219,8 @@ pub struct Session {
     /// The best title there is: the custom title, else the generated one, else the desktop record's,
     /// else the first prompt cut to 80 characters, else the id's first eight characters.
     pub title: String,
+    /// The title is the custom one: a name somebody gave the session, not one made for it.
+    pub named: bool,
     /// The last recorded prompt, for display and search.
     pub last_prompt: String,
     /// Bounded transcript-head evidence for local grouping.
@@ -429,6 +431,8 @@ pub struct Config {
     pub settings_share: settings_sync::Share,
     /// Terminal colour scheme id; unknown ids are treated as automatic by the window.
     pub terminal_scheme: String,
+    /// Explicit profile for New terminal; empty uses the platform shell.
+    pub terminal_default: String,
     /// Terminal font size in logical pixels.
     pub terminal_font_size: u8,
     /// Window theme: "system", "light" or "dark".

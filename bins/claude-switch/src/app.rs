@@ -195,7 +195,6 @@ impl AppState {
                 self.request_window_close(cx);
             }
             Target::TabClose(id) => self.ask_close_tab(id),
-            Target::OtherJobs => self.open_other_jobs(),
             Target::OtherJob(token) => self.choose_other_job(token),
             Target::OtherJobsPage(next) => self.page_other_jobs(next),
             Target::WorkerBack
@@ -206,7 +205,10 @@ impl AppState {
             | Target::WorkerContinue
             | Target::WorkerFresh
             | Target::WorkerReview
-            | Target::WorkerCheck => self.workers_activate(t),
+            | Target::WorkerCheck
+            | Target::WorkerSend
+            | Target::AgentTranscript
+            | Target::AgentMessage => self.workers_activate(t),
             Target::RestoreTabs => self.begin_tab_restore(now),
             Target::DismissTabs => self.dismiss_tab_restore(),
             Target::IdleHandoverAccept => self.accept_idle_offer(now),
@@ -566,6 +568,9 @@ impl AppState {
             return;
         }
         if self.tabs.workers_shown() {
+            if self.worker_message_key(&name, mods, text, k.repeat) {
+                return;
+            }
             if !self.tabs.worker_details && matches!(name, KeyName::PageUp | KeyName::PageDown) {
                 self.page_other_jobs(name == KeyName::PageDown);
             } else if !self.workers_key(&name)
@@ -847,7 +852,7 @@ impl AppState {
         if matches!(hover, Some(Target::PaneDivider(_))) && self.press_divider(x, y) {
             return MouseAction::Done;
         }
-        if matches!(hover, Some(Target::OtherJobs | Target::OtherJob(_) | Target::OtherJobsPage(_))) {
+        if matches!(hover, Some(Target::OtherJob(_) | Target::OtherJobsPage(_))) {
             self.capture(Button::Left, PressOwner::Content(self.tabs.active));
             self.pressed = hover;
             return MouseAction::Done;
@@ -882,6 +887,14 @@ impl AppState {
             };
             self.capture(Button::Left, owner);
             return MouseAction::Done;
+        }
+        if self.tabs.worker_details {
+            if hover == Some(Target::WorkerMessage) {
+                self.field_press(x, y, cx.mods, cx.now);
+                return MouseAction::Done;
+            }
+            // Its button leaves the keyboard where it is, to write the next one.
+            self.workers.message.focused &= hover == Some(Target::WorkerSend);
         }
         match hover {
             Some(Target::Tab(id)) => {

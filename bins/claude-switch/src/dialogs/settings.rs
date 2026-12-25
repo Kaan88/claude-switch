@@ -112,15 +112,26 @@ pub(crate) fn merge_native_models(
 ) -> bool {
     let endpoint = &cfg.endpoints[index];
     let mut merged = native_providers::read_again(endpoint, read.models);
-    // A failed read says nothing new about what this endpoint accepts.
-    if read.fallback {
-        for model in &mut merged {
-            model.image_input = endpoint.models.iter().find(|old| old.id == model.id).and_then(|old| old.image_input);
+    for model in &mut merged {
+        let old = endpoint.models.iter().find(|old| old.id == model.id);
+        // A failed read says nothing new about what this endpoint accepts.
+        if read.fallback {
+            model.image_input = old.and_then(|old| old.image_input);
+        }
+        // Nor about the backend of a model, as a list says nothing of one it leaves out.
+        if read.fallback || read.kept.contains(&model.id) {
+            model.gateway_provider = old.and_then(|old| old.gateway_provider);
         }
     }
     let mut changed = endpoint.models != merged;
     if changed {
         cfg.replace_models(index, merged);
+    }
+    let endpoint = &mut cfg.endpoints[index];
+    // Also when it names none: the file then says so, unlike one that never had them.
+    if !read.fallback && endpoint.chatgpt && endpoint.speed_tiers.as_ref() != Some(&read.speed_tiers) {
+        endpoint.speed_tiers = Some(read.speed_tiers);
+        changed = true;
     }
     for (name, size) in read.base_windows {
         changed |= cfg.report_window(index, name, size);
@@ -492,7 +503,10 @@ pub(crate) enum SettingsEvent {
 
 pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
     match event {
-        SettingsEvent::Form(outcome) => settings_outcome(st, outcome),
+        SettingsEvent::Form(outcome) => {
+            settings_outcome(st, outcome);
+            st.drop_replaced_session();
+        }
         SettingsEvent::Page(index) => {
             if let Some((name, _)) = pages().get(index)
                 && let Some(Dialog::Settings(mut settings)) = st.dialog.take_if(|d| matches!(d, Dialog::Settings(_)))
@@ -808,18 +822,18 @@ fn handover_rows(st: &AppState, (claude_point, claude_help): (String, String)) -
     let mut writer_labels = vec![claude_switch_core::helpers::CLAUDE_LABEL];
     let writer_names: Vec<_> = model_ids
         .iter()
-        .map(|id| {
-            let label = crate::compact_dialog::writer_label(id);
+        .zip(crate::compact_dialog::writer_labels(st, &model_ids))
+        .map(|(id, label)| {
             if let Some((endpoint, model)) = crate::compact_dialog::native_writer(id)
                 && !crate::native_chat_tab::available_endpoints(&st.config.native_agent.endpoints)
                     .any(|e| e.name == endpoint && e.models.iter().any(|m| m.id == model))
             {
-                return std::borrow::Cow::Owned(format!("{label} (unavailable)"));
+                return format!("{label} (unavailable)");
             }
             label
         })
         .collect();
-    writer_labels.extend(writer_names.iter().map(|label| &**label));
+    writer_labels.extend(writer_names.iter().map(String::as_str));
     let writer_value = if st.config.helpers.handover { model_value + 1 } else { 0 };
     let writer_value = writer_value.min(writer_labels.len() - 1);
     let writer_help = match (st.config.helpers.handover, st.config.helpers.why_claude(&st.config.compact)) {
@@ -972,6 +986,10 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             st.dialog = None;
             st.follow_native_settings();
             st.apply_pending_native_model_refreshes();
+            if let Some(mut picker) = st.session_after_settings.take() {
+                picker.refresh_native_models(st);
+                st.dialog = Some(Dialog::NewSession(picker));
+            }
         }
         Outcome::Changed { id: SET_BUILD_FOLDERS, value: Value::Text(text) } if !st.config_damaged => {
             // Saved as typed; the page is not rebuilt, so the field keeps its caret.
@@ -1355,6 +1373,32 @@ mod tests {
         assert!(matches!(shown, Some(Value::Text(t)) if t == r"D:\cargo-build; E:\cargo-target; /data/out"));
         settings_outcome(&mut st, Outcome::Action(OPEN_HOUSEKEEPING));
         assert!(matches!(st.dialog, Some(Dialog::Housekeeping(_))));
+    }
+
+    /// Finding: "Set up endpoint…" keeps New session for when Settings closes, not past another
+    /// window opened from Settings. A question that leads back to Settings keeps it.
+    #[test]
+    fn a_new_session_waiting_behind_settings_is_dropped_when_another_window_replaces_settings() {
+        use crate::dialogs::newsession::{Kind, NewSession};
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.config.native_agent.endpoints.clear();
+        let now = std::time::Instant::now();
+        let set_up = |st: &mut AppState| {
+            st.dialog = Some(Dialog::NewSession(Box::new(NewSession::for_kind(st, Kind::Native))));
+            crate::dialogs::click(st, now, crate::dialogs::OK, 0.0);
+            assert!(matches!(st.dialog, Some(Dialog::Settings(_))));
+        };
+        set_up(&mut st);
+        settings_event(&mut st, SettingsEvent::Form(Outcome::Closed));
+        assert!(matches!(st.dialog, Some(Dialog::NewSession(_))), "the same draft is back");
+
+        set_up(&mut st);
+        settings_event(&mut st, SettingsEvent::Form(Outcome::Action(OPEN_HOUSEKEEPING)));
+        crate::dialogs::click(&mut st, now, crate::dialogs::CANCEL, 0.0);
+        assert!(st.dialog.is_none());
+        st.dialog = Some(settings_page(&mut st, Some(GENERAL)));
+        settings_event(&mut st, SettingsEvent::Form(Outcome::Closed));
+        assert!(st.dialog.is_none(), "an old New session window came back");
     }
 
     #[test]
@@ -2058,6 +2102,21 @@ mod tests {
         };
         assert!(options[*value].contains("plan-model") && options[*value].contains("unavailable"));
         assert_eq!(st.config.compact.model, saved);
+    }
+
+    /// A floating alias saved as the writer is still named, selected and not called unavailable.
+    #[test]
+    fn a_native_writer_is_named_as_in_the_picker_and_a_saved_alias_stays() {
+        let mut st = AppState::new(Source::Demo, None, WindowFile::default());
+        st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+        st.config.helpers.handover = true;
+        for (model, name) in [("opus", "opus · Claude"), ("gpt-6-luna", "gpt-6-luna · Codex")] {
+            st.config.compact.model = format!("native:Gateway\t{model}");
+            st.dialog = Some(settings_page(&mut st, Some(HANDOVERS)));
+            let row = current(&st).form.rows().iter().find(|r| r.id() == Some(SET_HANDOVER_MODEL)).cloned();
+            let Some(Row::Choice { options, value, .. }) = row else { panic!("missing writer") };
+            assert_eq!(options[value], format!("{name} · Gateway (native agent)"));
+        }
     }
 
     #[test]

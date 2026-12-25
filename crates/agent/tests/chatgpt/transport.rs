@@ -4,7 +4,7 @@ use claude_switch_agent::Prompt;
 const TURN: &str = "x-codex-turn-state";
 const HEADERS: [&str; 3] = ["session-id", "thread-id", "x-client-request-id"];
 
-fn account(model: &FakeModel) -> Arc<Signed> {
+pub(super) fn account(model: &FakeModel) -> Arc<Signed> {
     account_named(model, "fixture")
 }
 
@@ -24,7 +24,7 @@ fn account_named(model: &FakeModel, registration: &str) -> Arc<Signed> {
     )
 }
 
-fn ok() -> Reply {
+pub(super) fn ok() -> Reply {
     fake::responses_turn(&["Done."], &[], Tokens::default())
 }
 
@@ -45,10 +45,10 @@ fn reply(reply: Reply, tag: &str, turn: &str, reasoning: bool) -> Reply {
     Reply::Status { status: 200, headers: vec![(TURN.into(), turn.into())], body }
 }
 
-struct Scratch(std::path::PathBuf);
+pub(super) struct Scratch(pub(super) std::path::PathBuf);
 
 impl Scratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::temp_dir().join(format!("switch-responses-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&path).unwrap();
         Self(path)

@@ -289,11 +289,6 @@ impl Details {
         } else {
             self.hide_scrollbar();
         }
-        if !f.sections && f.side == Side::Agents && area.w >= 172. {
-            let link = Rect::new(area.right() - 114., area.y + 40., 106., 24.);
-            crate::view::other_jobs::link(p, pal, link, f.hover == Some(Target::OtherJobs));
-            hits.push((link, Target::OtherJobs));
-        }
         hits
     }
 

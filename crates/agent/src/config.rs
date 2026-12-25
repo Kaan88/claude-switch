@@ -4,6 +4,8 @@
 use std::fmt;
 use std::path::PathBuf;
 
+use claude_switch_core::config::{ModelVersion, shown_model, split_version};
+
 /// The two wire formats of the owner's gateway (docs/NATIVE-AGENT-PLAN.md, section 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -110,6 +112,11 @@ impl fmt::Debug for Secret {
 pub struct Unattended(pub std::sync::Arc<Why>);
 type Why = dyn Fn(&str, &serde_json::Value) -> String + Send + Sync;
 
+/// A faster version was asked for that the sign-in's list does not name (any more).
+pub(crate) fn not_listed(name: &str) -> String {
+    format!("Your ChatGPT sign-in does not list {name} now, so nothing was sent.")
+}
+
 impl fmt::Debug for Unattended {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Unattended")
@@ -158,6 +165,44 @@ impl fmt::Debug for CallGate {
     }
 }
 
+/// The faster versions a ChatGPT sign-in's list names now, one list for a session and all its
+/// subagents: a list read again while they run holds from their next request on.
+#[derive(Clone, Debug, Default)]
+pub struct Versions(std::sync::Arc<crate::panics::Mutex<Offered>>);
+
+#[derive(Debug, Default)]
+struct Offered {
+    now: Vec<ModelVersion>,
+    /// Every name there was since the session opened, to know one that is gone.
+    names: std::collections::BTreeSet<String>,
+}
+
+impl Versions {
+    pub fn new(list: Vec<ModelVersion>) -> Self {
+        let versions = Self::default();
+        versions.set(list);
+        versions
+    }
+
+    pub fn set(&self, list: Vec<ModelVersion>) {
+        let mut offered = self.0.lock().unwrap();
+        offered.names.extend(list.iter().map(|v| v.name.clone()));
+        offered.now = list;
+    }
+
+    pub fn list(&self) -> Vec<ModelVersion> {
+        self.0.lock().unwrap().now.clone()
+    }
+
+    pub(crate) fn offers(&self, id: &str) -> bool {
+        self.0.lock().unwrap().now.iter().any(|v| v.id == id)
+    }
+
+    fn had(&self, name: &str) -> bool {
+        self.0.lock().unwrap().names.iter().any(|known| known.eq_ignore_ascii_case(name))
+    }
+}
+
 /// The smallest `max_tokens` sent: below 32000 the gateway cuts the visible answer at about four
 /// characters a token (docs/NATIVE-AGENT-PLAN.md, "The owner's gateway").
 pub const MIN_MAX_TOKENS: i32 = 32_000;
@@ -185,7 +230,9 @@ pub struct Config {
     /// reopening detects if an endpoint name was repointed to a different service (B17).
     pub endpoint_id: Option<String>,
     pub api_key: Secret,
-    /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...).
+    /// The model id as the gateway lists it (`sonnet[1m]`, `gpt-6.2-sol`, ...), or the saved id of
+    /// a faster version of one ([`Self::versions`]). What is known of the model goes by
+    /// [`Self::base_model`], and so does a request.
     pub model: String,
     /// Capabilities of the selected endpoint, including models used by subagents.
     pub model_images: std::collections::HashMap<String, bool>,
@@ -235,6 +282,8 @@ pub struct Config {
     /// The effort levels each model of the endpoint takes, this one's too: what the Task tool may
     /// set. A model that names none is left out.
     pub subagent_efforts: std::collections::HashMap<String, Vec<String>>,
+    /// The faster versions that may be asked for, with a ChatGPT sign-in only.
+    pub versions: Versions,
     /// A subagent's session: it has no Task tool of its own.
     pub child: bool,
     /// The model hears of the end of background work: a turn that runs reads it between two steps,
@@ -310,8 +359,78 @@ pub struct Config {
 }
 
 impl Config {
+    /// The model and the tier of `id`, when it is a faster version. Only a sign-in has any: an
+    /// endpoint with a key is asked for the id as it stands.
+    pub(crate) fn split_version<'a>(&self, id: &'a str) -> Option<(&'a str, &'a str)> {
+        let signed = self.signed.is_some() && self.provider.is_none() && self.format == Format::Responses;
+        split_version(id).filter(|_| signed)
+    }
+
+    /// The model `id` is, or is a faster version of.
+    pub(crate) fn base_of<'a>(&self, id: &'a str) -> &'a str {
+        self.split_version(id).map_or(id, |(model, _)| model)
+    }
+
+    /// The model as the endpoint knows it: what a request names, and what windows, efforts,
+    /// pictures and the catalogue go by.
+    pub fn base_model(&self) -> &str {
+        self.base_of(&self.model)
+    }
+
+    /// These settings for a request Switch makes by itself (a summary, a title, a review): on the
+    /// same model, never on a faster version of it.
+    pub fn standard_speed(&self) -> Config {
+        Config { model: self.base_model().to_owned(), ..self.clone() }
+    }
+
+    /// How `id` is written for the model and the user.
+    pub(crate) fn model_name(&self, id: &str) -> String {
+        let listed = self.versions.list().into_iter().find(|v| v.id == id);
+        listed.map_or_else(|| shown_model(id).into_owned(), |v| v.name)
+    }
+
+    /// The faster versions the list names now of the models a subagent may run on. Never kept with
+    /// those models: the list can be read, or change, after the chat was opened.
+    pub(crate) fn versions_offered(&self) -> Vec<ModelVersion> {
+        let ours = |v: &ModelVersion| self.subagent_models.iter().any(|id| id == self.base_of(&v.id));
+        self.versions.list().into_iter().filter(ours).collect()
+    }
+
+    /// The models Task offers, by name, each with its faster versions after it.
+    pub(crate) fn model_names(&self) -> Vec<String> {
+        let versions = self.versions_offered();
+        let of = |id: &str| versions.iter().filter(|v| self.base_of(&v.id) == id).map(|v| v.name.clone()).collect();
+        self.subagent_models.iter().flat_map(|id| [vec![id.clone()], of(id)].concat()).collect()
+    }
+
+    /// The saved id of the faster version called `name`. A model listed under that name is meant
+    /// itself.
+    pub(crate) fn version_named(&self, name: &str) -> Option<String> {
+        if self.subagent_models.iter().any(|id| id.eq_ignore_ascii_case(name)) {
+            return None;
+        }
+        self.versions_offered().into_iter().find(|v| v.id == name || v.name.eq_ignore_ascii_case(name)).map(|v| v.id)
+    }
+
+    /// Why `name` cannot be run when it is a faster version the list does not name now: neither
+    /// another speed nor another model is put in its place.
+    pub(crate) fn version_gone(&self, name: &str) -> Option<String> {
+        let name = name.trim();
+        // After a restart only the usual names are known for what they were.
+        let ends = ["-fast", "-ultrafast", " (fast)", " (ultrafast)"];
+        let model = split_version(name).map(|(model, _)| model);
+        let model = model.or_else(|| ends.iter().find_map(|end| name.strip_suffix(end)));
+        let version = self.versions.had(name)
+            || model.is_some_and(|m| self.subagent_models.iter().any(|id| id.eq_ignore_ascii_case(m)));
+        let gone = self.signed.is_some()
+            && version
+            && !self.subagent_models.iter().any(|id| id.eq_ignore_ascii_case(name))
+            && self.version_named(name).is_none();
+        gone.then(|| format!("{} These are: {}.", not_listed(&shown_model(name)), self.model_names().join(", ")))
+    }
+
     pub fn supports_pictures(&self) -> bool {
-        if let Some(&supported) = self.model_images.get(&self.model) {
+        if let Some(&supported) = self.model_images.get(self.base_model()) {
             return supported;
         }
         self.catalogue_pictures()
@@ -320,7 +439,7 @@ impl Config {
     pub(crate) fn catalogue_pictures(&self) -> bool {
         crate::probe::picture_support(
             self.catalogue_provider.as_deref().unwrap_or_else(|| self.catalogue()),
-            &self.model,
+            self.base_model(),
             self.provider.is_none() && self.catalogue_provider.is_none(),
         )
         .unwrap_or(false)
@@ -357,6 +476,7 @@ impl Config {
             subagent_models: Vec::new(),
             subagent_windows: Default::default(),
             subagent_efforts: Default::default(),
+            versions: Default::default(),
             child: false,
             wake: true,
             tools_only: None,
@@ -420,7 +540,7 @@ impl Config {
         if self.is_claude_model() {
             return None;
         }
-        let mut mc = oi_kit_provider_types::model::ModelConfig::new(&self.model);
+        let mut mc = oi_kit_provider_types::model::ModelConfig::new(self.base_model());
         if let Some(choice) = &self.provider
             && let Some(preset) = crate::providers::find(&choice.id)
         {
@@ -433,7 +553,7 @@ impl Config {
         } else {
             mc = mc.with_canonical_limits(self.catalogue());
         }
-        mc.thinking_effort().and_then(|te| effort_from_thinking(te, &self.model))
+        mc.thinking_effort().and_then(|te| effort_from_thinking(te, self.base_model()))
     }
 
     /// The level Default stands for on a Claude model over an OpenAI format, on an endpoint of the
@@ -441,14 +561,15 @@ impl Config {
     /// and the format has no other way to ask. The advertised one, else `high`.
     fn needed_effort(&self) -> Option<Effort> {
         let needed = self.provider.is_none() && self.format != Format::Anthropic && self.is_claude_model();
-        needed.then(|| self.default_efforts.get(&self.model).copied().unwrap_or(Effort::High))
+        needed.then(|| self.default_efforts.get(self.base_model()).copied().unwrap_or(Effort::High))
     }
 
     /// The level "Default" stands for, to show: the one in the model id, the one that has to be
     /// sent, else the endpoint's advertised default. `None`: nobody says, and only "Default" is
     /// shown.
     pub fn default_effort(&self) -> Option<Effort> {
-        self.named_effort().or_else(|| self.needed_effort()).or_else(|| self.default_efforts.get(&self.model).copied())
+        let listed = || self.default_efforts.get(self.base_model()).copied();
+        self.named_effort().or_else(|| self.needed_effort()).or_else(listed)
     }
 
     /// The level an endpoint of the user's own is sent: the explicit choice, else the one in the

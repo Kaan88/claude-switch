@@ -37,6 +37,8 @@ pub struct TabAttention {
     /// A pending terminal signal; true means the user already saw the tab.
     bell: Option<bool>,
     permission_visible: bool,
+    /// What the last signal of a Claude tab was about; `None` where only a bell rang.
+    pub(crate) happened: Option<Happened>,
     pub(crate) working: bool,
     prompt: Option<u64>,
     consumed: bool,
@@ -52,6 +54,7 @@ impl Default for TabAttention {
             marked: false,
             bell: None,
             permission_visible: false,
+            happened: None,
             working: false,
             prompt: None,
             consumed: false,
@@ -127,7 +130,8 @@ impl TabAttention {
             self.bell = None;
         }
         if alert {
-            self.signal(attended);
+            // The notice reads what happened from the status itself.
+            self.signal(attended, None);
         }
         save
     }
@@ -141,15 +145,26 @@ impl TabAttention {
             self.permission_visible = permission;
         }
         if waiting {
-            self.bell = Some(attended || self.bell == Some(true));
+            self.signal(attended, self.permission_visible.then_some(Happened::Permission));
         }
         bell
     }
 
     /// A stream tab wants the user (a request arrived, a turn ended): the same signal a bell or a
     /// permission prompt on a terminal's screen gives. `attended`: the user sees the tab now.
-    pub fn signal(&mut self, attended: bool) {
+    pub(crate) fn signal(&mut self, attended: bool, happened: Option<Happened>) {
         self.bell = Some(attended || self.bell == Some(true));
+        self.happened = happened;
+    }
+
+    /// One look at the transcript `file` as the watcher takes it, with the tab out of sight. Whether a
+    /// notice goes out.
+    #[cfg(test)]
+    pub(crate) fn poll_file(&mut self, file: &std::path::Path) -> bool {
+        let watch = Watch { id: 0, file: file.to_owned(), stamp: None, need_transcript: false };
+        let sample = watch.sample(turn_activity).unwrap();
+        let sample = Some((sample.stamp.unwrap().millis(), sample.activity));
+        self.observe(sample, false, Attention::ToastAndMark)
     }
 
     pub fn transcript(&self) -> Option<&claude_switch_core::Session> {
@@ -167,6 +182,7 @@ impl TabAttention {
 
     fn observe(&mut self, sample: Option<(u64, TurnActivity)>, visible: bool, mode: Attention) -> bool {
         let mut waiting = false;
+        let failed = sample.is_some_and(|(_, turn)| turn.failed);
         if let Some((stamp, turn)) = sample {
             if turn.prompt.is_some() && turn.prompt != self.prompt {
                 // A bell may have arrived before the first readable record for this tab.
@@ -185,6 +201,10 @@ impl TabAttention {
             self.marked |= std::mem::take(&mut old.restore_mark);
         }
         let bell = self.bell.take();
+        // The transcript says how the turn ended; a bell with it says nothing else.
+        if waiting && (bell.is_none() || self.happened.is_none()) {
+            self.happened = Some(if failed { Happened::Failed } else { Happened::Finished });
+        }
         waiting |= bell.is_some();
         let seen = visible || bell == Some(true);
         if seen && let Some(old) = self.opencode.as_mut().filter(|old| !old.suspended || self.marked) {
@@ -391,7 +411,7 @@ pub struct Notifications {
 pub(crate) fn tab_name(st: &AppState, tab: &Tab) -> String {
     tab.rename
         .as_deref()
-        .or_else(|| tab.session.as_deref().and_then(|id| st.marks.name(id)))
+        .or_else(|| tab.session.as_deref().or_else(|| tab.native_session_id()).and_then(|id| st.marks.name(id)))
         .map_or_else(|| tab.title().into_owned(), str::to_owned)
 }
 
@@ -502,14 +522,13 @@ impl AppState {
             return;
         }
         for (id, why) in ids {
-            // The app's own name is the notice's label: the title names the session.
-            let Some(title) = self.tabs.get(id).map(|tab| tab_name(self, tab)) else { continue };
+            let Some(tab) = self.tabs.get(id) else { continue };
+            let title = head("Handover waiting", self.notice_place(tab).as_deref());
             // What lets it go on: the tab need not be in front for that, unless only its box can.
-            let why = why.map_or("", crate::handover_in_place::Held::remedy);
-            let text = format!("A handover is waiting. {why}");
+            let text = why.map_or(WAITING, crate::handover_in_place::Held::remedy);
             // Where the notice cannot be shown and the taskbar cannot flash (Wayland), an in-app
             // toast says it once the window is in front.
-            self.signal_attention(cx, &title, text.trim_end(), Some(id), true);
+            self.signal_attention(cx, &title, text, Some(id), true);
         }
     }
 
@@ -738,16 +757,7 @@ impl AppState {
         }
         for id in notices {
             let Some(tab) = self.tabs.get(id) else { continue };
-            // The app's own name is the notice's label: the title names the session.
-            let title = tab_name(self, tab);
-            let mut body = "Waiting for you".to_owned();
-            let mut title = title;
-            if let Some(session) = self.native_session(id)
-                && let Some(status) = tab.opencode_chat.as_ref().and_then(|pane| pane.attention_status())
-            {
-                title = session.mask_ended_text(&title);
-                body = native_alert(status, &session, self.config.notifications.native_preview);
-            }
+            let (title, body) = self.notice(tab);
             // Where the notice cannot be shown and the taskbar cannot flash (Wayland), an in-app
             // toast says it once the window is in front, unless the tab was closed or shown by then.
             let toasted = self.signal_attention(cx, &title, &body, Some(id), true);
@@ -768,37 +778,167 @@ impl AppState {
     }
 }
 
-pub(crate) fn native_alert(status: &Status, session: &claude_switch_agent::Session, show: bool) -> String {
-    use claude_switch_agent::subagents::ChildState;
-    if !show {
-        return "Waiting for you".into();
+/// What a notice about a tab says happened, where the tab knows it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Happened {
+    Finished,
+    Stopped,
+    /// The turn ended at the limit of model calls.
+    Paused,
+    Failed,
+    Permission,
+    Question,
+}
+
+impl Happened {
+    fn words(self) -> &'static str {
+        match self {
+            Happened::Finished => "Finished",
+            Happened::Stopped => "Stopped",
+            Happened::Paused => "Paused",
+            Happened::Failed => "Failed",
+            Happened::Permission => "Needs permission",
+            Happened::Question => "Question",
+        }
     }
-    let body = match status.asks.first() {
-        Some(Ask::Form(form)) => form
-            .fields
-            .as_deref()
-            .and_then(|f| f.first())
-            .map_or(&form.title, |field| if field.description.is_empty() { &field.title } else { &field.description })
-            .to_owned(),
-        Some(Ask::Permission(ask)) => format!("Allow {}?", ask.resources.first().unwrap_or(&ask.action)),
-        None => status.native_alert.clone().unwrap_or_default(),
+}
+
+/// The body where there is nothing to say beside the head, or the user wants no chat text in it. Never
+/// empty: Windows shows no notice without a body.
+pub(crate) const WAITING: &str = "Waiting for you";
+
+/// The UTF-16 units Windows shows of a notice's head.
+const HEAD: usize = 63;
+
+/// A notice's head: what happened, then where. The second is cut to fit.
+pub(crate) fn head(what: &str, place: Option<&str>) -> String {
+    let place = place.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = if place.is_empty() || what.is_empty() { what.to_owned() } else { format!("{what} · ") };
+    let mut left = HEAD.saturating_sub(out.encode_utf16().count());
+    if place.encode_utf16().count() <= left {
+        return out + &place;
+    }
+    left = left.saturating_sub(1);
+    out.extend(place.chars().take_while(|c| {
+        let fits = c.len_utf16() <= left;
+        left = left.saturating_sub(c.len_utf16());
+        fits
+    }));
+    out + "…"
+}
+
+/// The name of the project `folder` is in: of a worktree under `.claude/worktrees`, the project it
+/// was made from. By the path alone.
+fn project(folder: &std::path::Path) -> Option<String> {
+    let names: Vec<_> = folder
+        .components()
+        .filter_map(|part| match part {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    let tree = |pair: &[&std::ffi::OsStr]| {
+        pair[1].eq_ignore_ascii_case(".claude") && pair[2].eq_ignore_ascii_case("worktrees")
     };
-    let clean = session.mask_ended_text(&body);
-    let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut preview: String = line.chars().take(160).collect();
-    if preview.len() < line.len() {
-        preview.push('…');
+    let name = names.windows(3).find(|part| tree(part)).map(|part| part[0]).or(names.last().copied());
+    // A drive's root has only its path.
+    let name = name.unwrap_or(folder.as_os_str());
+    (!name.is_empty()).then(|| name.to_string_lossy().into_owned())
+}
+
+impl AppState {
+    /// Where a notice about `tab` comes from: the name the user gave the chat, else its project.
+    /// Never a name made from a title, which says neither and can be out of date.
+    pub(crate) fn notice_place(&self, tab: &Tab) -> Option<String> {
+        let id = tab.session.as_deref().or_else(|| tab.native_session_id());
+        let native = self.native_session(tab.id);
+        // A chat the list has not read yet can be known from the tab's own look at its transcript.
+        let listed = id.and_then(|id| {
+            let read = || tab.attention.transcript().filter(|session| session.id == id);
+            self.by_id.get(id).and_then(|&i| self.sessions.get(i)).or_else(read)
+        });
+        let place = tab
+            .rename
+            .clone()
+            .or_else(|| self.given_name(id?))
+            .or_else(|| project(tab.cwd.as_deref().or(tab.folder.as_deref())?))
+            .or_else(|| project(&listed?.cwd))?;
+        Some(native.map_or(place.clone(), |session| session.mask_ended_text(&place)))
     }
-    if preview.is_empty() {
-        preview = "Waiting for you".into();
+
+    /// The same for a session that may have no tab.
+    pub(crate) fn session_place(&self, id: &str) -> Option<String> {
+        if let Some(tab) = self.tab_of_session(id).and_then(|tab| self.tabs.get(tab)) {
+            return self.notice_place(tab);
+        }
+        let listed = || self.by_id.get(id).and_then(|&i| self.sessions.get(i));
+        self.given_name(id).or_else(|| project(&listed()?.cwd))
     }
+
+    /// The head and the body of a notice about `tab`.
+    pub(crate) fn notice(&self, tab: &Tab) -> (String, String) {
+        let native = self.native_session(tab.id);
+        let status = tab.opencode_chat.as_ref().and_then(|pane| pane.attention_status());
+        let (what, body) = match native.zip(status) {
+            Some((session, status)) => native_notice(status, &session, self.config.notifications.native_preview),
+            None => (tab.attention.happened.map(|what| what.words().to_owned()), WAITING.to_owned()),
+        };
+        // A bell alone says only that something waits: the head is the place. A shell has none, only
+        // the folder it was started in, so its own title says what rang.
+        let shell = tab.session.is_none() && tab.cwd.is_none() && tab.native.is_none() && !tab.codex;
+        let place = self.notice_place(tab).filter(|_| what.is_some() || !shell);
+        let place = place.or_else(|| what.is_none().then(|| tab_name(self, tab)));
+        (head(&what.unwrap_or_default(), place.as_deref()), body)
+    }
+}
+
+/// What happened in a native chat, when it is known, and the notice's body, which does not say it
+/// again. `show`: chat text may be in it.
+pub(crate) fn native_notice(
+    status: &Status,
+    session: &claude_switch_agent::Session,
+    show: bool,
+) -> (Option<String>, String) {
+    use claude_switch_agent::subagents::ChildState;
+    let (what, text) =
+        match status.asks.first() {
+            Some(Ask::Form(form)) => {
+                let field = form.fields.as_deref().and_then(|f| f.first());
+                let text = field.map_or(&form.title, |field| {
+                    if field.description.is_empty() { &field.title } else { &field.description }
+                });
+                (Some(Happened::Question), text.clone())
+            }
+            Some(Ask::Permission(ask)) => {
+                (Some(Happened::Permission), ask.resources.first().unwrap_or(&ask.action).clone())
+            }
+            None => status.native_alert.clone().map_or((None, String::new()), |(what, text)| (Some(what), text)),
+        };
     let running = session.shells().iter().filter(|job| job.ended.is_none()).count()
         + session.children().iter().filter(|c| matches!(c.state, ChildState::Running | ChildState::Waiting)).count()
         + usize::from(session.is_running() && !session.is_asking());
-    if running > 0 {
-        preview.push_str(&format!("\n{running} still running"));
+    // A turn that ended beside work that goes on is not all finished: the head says so.
+    let finished = what == Some(Happened::Finished) && running > 0;
+    let what = what.map(|what| match finished {
+        true => format!("{}, {running} still running", what.words()),
+        false => what.words().to_owned(),
+    });
+    if !show {
+        return (what, WAITING.into());
     }
-    preview
+    let clean = session.mask_ended_text(&text);
+    let line = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut body: String = line.chars().take(160).collect();
+    if body.len() < line.len() {
+        body.push('…');
+    }
+    if body.is_empty() {
+        body = WAITING.into();
+    }
+    if running > 0 && !finished {
+        body.push_str(&format!("\n{running} still running"));
+    }
+    (what, body)
 }
 
 /// What says an attention signal in the app when nothing outside it can.
@@ -827,7 +967,7 @@ mod tests {
     use super::*;
 
     fn waiting(prompt: u64) -> Option<(u64, TurnActivity)> {
-        Some((10, TurnActivity { prompt: Some(prompt), waiting: true, waiting_since: None }))
+        Some((10, TurnActivity { prompt: Some(prompt), waiting: true, ..Default::default() }))
     }
 
     #[test]
@@ -860,6 +1000,168 @@ mod tests {
             st.tray_menu().iter().map(|(c, _)| *c).collect::<Vec<_>>(),
             [Choice::NewSession, Choice::OpenWindow, Choice::Quit]
         );
+    }
+
+    const ROOT: &str = if cfg!(windows) { r"C:\" } else { "/" };
+
+    #[test]
+    fn a_notices_place_is_the_project_also_in_its_worktrees() {
+        let root = std::path::Path::new("projects").join("claude-switch");
+        let tree = root.join(".claude").join("worktrees").join("chat-names");
+        for folder in
+            [root.clone(), tree.clone(), tree.join("crates"), tree.join(".claude").join("worktrees").join("x")]
+        {
+            assert_eq!(project(&folder).as_deref(), Some("claude-switch"), "{}", folder.display());
+        }
+        assert_eq!(project(&root.join(".claude")).as_deref(), Some(".claude"));
+        assert_eq!(project(std::path::Path::new("")), None);
+        // A drive's root has no name of its own.
+        assert_eq!(project(std::path::Path::new(ROOT)).as_deref(), Some(ROOT));
+    }
+
+    #[test]
+    fn a_notices_head_keeps_what_happened_and_cuts_a_long_name() {
+        assert_eq!(head("Finished", Some("claude-switch")), "Finished · claude-switch");
+        assert_eq!(head("Finished", None), "Finished");
+        assert_eq!(head("Question", Some(" two\nlines ")), "Question · two lines");
+        // Windows shows 63 UTF-16 units of a head.
+        for name in ["n".repeat(200), "🌱".repeat(200)] {
+            let text = head("Finished, 12 still running", Some(&name));
+            assert!(text.starts_with("Finished, 12 still running · ") && text.ends_with('…'), "{text}");
+            assert!((62..=63).contains(&text.encode_utf16().count()), "{text}");
+        }
+        let exact = "n".repeat(63 - "Failed · ".len() + 1);
+        assert_eq!(head("Failed", Some(&exact)), format!("Failed · {exact}"));
+    }
+
+    /// A terminal tab: its permission prompt and a turn's end are known, a bell alone is not.
+    #[test]
+    fn a_terminal_tab_knows_a_permission_prompt_and_a_turns_end() {
+        let mode = Attention::ToastAndMark;
+        let mut tab = TabAttention { started: 0, ..Default::default() };
+        let mut screen = mdshared_term::Screen::new(90, 12, 20);
+        screen.feed(b"\x07");
+        tab.terminal(&mut screen, true, false);
+        assert!(tab.observe(None, false, mode));
+        assert_eq!(tab.happened, None);
+        assert!(tab.observe(waiting(1), false, mode) || tab.observe(waiting(2), false, mode));
+        assert_eq!(tab.happened, Some(Happened::Finished));
+        screen.feed(b"Do you want to proceed?\r\n1. Yes\r\n2. No\r\nEsc to cancel");
+        tab.observe(Some((11, TurnActivity { prompt: Some(3), ..Default::default() })), false, mode);
+        tab.terminal(&mut screen, true, false);
+        assert!(tab.observe(None, false, mode));
+        assert_eq!(tab.happened, Some(Happened::Permission));
+        assert!(tab.observe(waiting(4), false, mode));
+        assert_eq!(tab.happened, Some(Happened::Finished), "not the prompt from before");
+    }
+
+    /// A terminal tab's turn that ended in an API error or at a usage limit, from the records Claude
+    /// Code writes, with its bell and without.
+    #[test]
+    fn a_terminal_turn_that_ended_in_an_error_is_announced_as_failed() {
+        use std::io::Write as _;
+        let scratch = crate::testing::Scratch::created("cs-failed-turn");
+        let file = scratch.join("s.jsonl");
+        let add = |record: serde_json::Value| {
+            let mut out = std::fs::OpenOptions::new().create(true).append(true).open(&file).unwrap();
+            writeln!(out, "{record}").unwrap();
+        };
+        let error = |text: &str, stop: Option<&str>| {
+            let mut record = serde_json::json!({"type":"assistant","isApiErrorMessage":true,"message":{
+                "role":"assistant","model":"<synthetic>","content":[{"type":"text","text":text}]}});
+            if let Some(stop) = stop {
+                record["message"]["stop_reason"] = stop.into();
+            }
+            record
+        };
+        let done = serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn",
+            "content":[{"type":"text","text":"Done."}]}});
+        let mut tab = TabAttention { started: 0, ..Default::default() };
+        for (n, (record, bell, what)) in [
+            (error("Prompt is too long", Some("stop_sequence")), false, Happened::Failed),
+            (error("Claude usage limit reached", None), false, Happened::Failed),
+            (error("API Error: 529 overloaded", None), true, Happened::Failed),
+            (done, true, Happened::Finished),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            add(serde_json::json!({"type":"user","message":{"role":"user","content":format!("Prompt {n}")}}));
+            assert!(!tab.poll_file(&file), "the turn runs");
+            add(record);
+            if bell {
+                let mut screen = mdshared_term::Screen::new(90, 12, 20);
+                screen.feed(b"\x07");
+                tab.terminal(&mut screen, true, false);
+            }
+            assert!(tab.poll_file(&file), "{n}");
+            assert_eq!(tab.happened, Some(what), "{n}");
+        }
+    }
+
+    /// A bell alone says nothing: the head is where it rang, and never a title Claude Code gave.
+    #[test]
+    fn after_a_bell_alone_the_head_is_the_place() {
+        let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+        let new = |session: Option<&str>| NewTab {
+            label: "Shell".into(),
+            color: [0; 3],
+            session: session.map(Into::into),
+            account: None,
+        };
+        let claude = st.tabs.open(new(Some("s1")), crate::term::Term::empty(st.grid));
+        let shell = st.tabs.open(new(None), crate::term::Term::empty(st.grid));
+        let folder = std::path::Path::new("projects").join("garden");
+        for id in [claude, shell] {
+            let tab = st.tabs.get_mut(id).unwrap();
+            tab.program_title = "Generated title".into();
+            tab.folder = Some(folder.clone());
+            let mut screen = mdshared_term::Screen::new(90, 12, 20);
+            screen.feed(b"\x07");
+            tab.attention.terminal(&mut screen, true, false);
+        }
+        st.tabs.get_mut(claude).unwrap().cwd = Some(folder);
+        let head = |st: &AppState, id| st.notice(st.tabs.get(id).unwrap()).0;
+        assert_eq!(head(&st, claude), "garden");
+        // A shell has no chat and no project: its own title says what rang.
+        assert_eq!(head(&st, shell), "Generated title");
+        st.tabs.get_mut(claude).unwrap().cwd = Some(ROOT.into());
+        assert_eq!(head(&st, claude), ROOT);
+        st.tabs.get_mut(claude).unwrap().rename = Some("n".repeat(100));
+        assert_eq!(head(&st, claude), format!("{}…", "n".repeat(62)), "cut to what Windows shows");
+    }
+
+    /// A `custom-title` record does not say who gave the name: Switch hands Claude Code names that it
+    /// took from a generated title. Only the marks say it.
+    #[test]
+    fn a_custom_title_alone_is_not_the_place() {
+        let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+        let mut listed = crate::demo::scan(&st.config).sessions.remove(0);
+        listed.id = "s1".into();
+        listed.cwd = std::path::Path::new("projects").join("garden");
+        let new = NewTab { label: "Claude".into(), color: [0; 3], session: Some("s1".into()), account: None };
+        let id = st.tabs.open(new, crate::term::Term::empty(st.grid));
+        st.tabs.get_mut(id).unwrap().attention.signal(false, Some(Happened::Finished));
+        for (named, title, place) in
+            [(false, "Generated title", "garden"), (true, "Handed on title", "garden"), (true, " ", "garden")]
+        {
+            listed.named = named;
+            listed.title = title.into();
+            let untabbed = claude_switch_core::Session { id: "s2".into(), ..listed.clone() };
+            st.sessions = vec![listed.clone(), untabbed];
+            st.by_id = [("s1".to_owned(), 0), ("s2".to_owned(), 1)].into();
+            let head = |st: &AppState| st.notice(st.tabs.get(id).unwrap()).0;
+            assert_eq!(head(&st), format!("Finished · {place}"), "listed");
+            assert_eq!(st.session_place("s2").as_deref(), Some(place), "without a tab");
+            st.sessions.clear();
+            st.by_id.clear();
+            st.tabs.get_mut(id).unwrap().attention.transcript = Some(listed.clone());
+            assert_eq!(head(&st), format!("Finished · {place}"), "not listed yet");
+        }
+        st.marks.rename("s1", &listed.file, "My garden");
+        assert_eq!(st.notice(st.tabs.get(id).unwrap()).0, "Finished · My garden");
+        st.tabs.get_mut(id).unwrap().rename = Some("Mine".into());
+        assert_eq!(st.notice(st.tabs.get(id).unwrap()).0, "Finished · Mine");
     }
 
     #[test]

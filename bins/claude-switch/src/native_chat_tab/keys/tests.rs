@@ -49,6 +49,7 @@ fn model(id: &str) -> NativeModel {
         window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
         efforts: Vec::new(),
         image_input: None,
+        gateway_provider: None,
         default_effort: None,
     }
 }
@@ -63,6 +64,7 @@ fn endpoint(name: &str, url: &str) -> Endpoint {
         chatgpt: false,
         models: vec![model("sonnet"), model("other")],
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     }
 }
@@ -101,7 +103,7 @@ fn fixture_with(
     let b = FakeModel::start(replies_b);
     let origin = |url: &str| claude_switch_agent::providers::origin(url).unwrap();
     let (origin_a, origin_b) = (origin(&a.url), origin(&b.url));
-    // Under names of the guard's own: on Windows and macOS the store is the user's own, where
+    // Under names of the guard's own: on macOS the store is the user's own, where
     // parallel tests under one name would overwrite each other's key, or a real endpoint's.
     let keys = secret::testing::Keys::new(&roots);
     let (a_name, b_name) = (keys.endpoint("Keys fixture A"), keys.endpoint("Keys fixture B"));
@@ -3370,6 +3372,69 @@ fn model_switch_succeeds_during_staged_undo_and_routes_next_prompt_to_picked_end
 }
 
 #[test]
+fn an_undone_message_in_the_box_follows_a_model_switch_and_goes_once() {
+    use super::super::tests::dispatch_send;
+    use mdshared_ui::host::KeyPress;
+    use mdshared_ui::keys::KeyName;
+    let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let mut f = fixture_with(
+        "switch-with-undone-message",
+        vec![say("Reply A1."), say("Title A")],
+        vec![say("Reply B1."), say("Unexpected on B.")],
+        &|_, _| {},
+    );
+    let id = f.id;
+    f.say(id, "First on A");
+    f.turn_ends(id);
+    wait(&mut f, "title settled", |f| f.st.native_session(id).is_some_and(|s| s.title().is_some()));
+    f.st.drain_opencode_chats(Instant::now());
+
+    let key = |name: KeyName| KeyPress { name: Some(name), mods: Default::default(), text: None, repeat: false };
+    fn pane(f: &mut Fixture, id: u64) -> &mut Box<dyn crate::opencode_chat_tab::ChatPane> {
+        f.st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap()
+    }
+    let now = Instant::now();
+    pane(&mut f, id).text(now, "/undo");
+    pane(&mut f, id).key(now, &key(KeyName::Enter));
+    pane(&mut f, id).key(now + Duration::from_secs(1), &key(KeyName::Char('2')));
+    let boxed = |f: &mut Fixture| pane(f, id).draft().map(|d| d.prompt.full).unwrap_or_default();
+    wait(&mut f, "undone", |f| {
+        f.st.drain_opencode_chats(Instant::now());
+        boxed(f) == "First on A"
+    });
+
+    let before = f.st.native_session(id).unwrap();
+    let to_b = ModelRef { provider: f.b_name.clone(), id: "sonnet".into(), variant: None };
+    pane(&mut f, id).pick_native_model(to_b);
+    f.st.switch_native_models();
+    wait(&mut f, "switched to B", |f| {
+        f.st.native_session(id).is_some_and(|s| !std::sync::Arc::ptr_eq(&s, &before) && s.staged().is_some())
+    });
+    f.st.drain_opencode_chats(Instant::now());
+    assert_eq!(boxed(&mut f), "First on A");
+    assert!(pane(&mut f, id).attach().unsent.is_empty(), "in the box only");
+    let on_a = f.a.model_requests().len();
+
+    pane(&mut f, id).text(now, " again");
+    pane(&mut f, id).key(now + Duration::from_secs(2), &key(KeyName::Enter));
+    pane(&mut f, id).key(now + Duration::from_secs(4), &key(KeyName::Char('1')));
+    pane(&mut f, id).tag_staged_ops(1);
+    dispatch_send(&mut f.st, id);
+    wait(&mut f, "sent on B", |f| !f.b.model_requests().is_empty());
+    f.turn_ends(id);
+    f.st.drain_opencode_chats(Instant::now());
+    let sent = f.b.model_requests();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].json()["messages"].to_string().contains("First on A again"));
+    assert_eq!(f.a.model_requests().len(), on_a, "the old model gets nothing after the switch");
+    assert_eq!(boxed(&mut f), "");
+    assert!(pane(&mut f, id).attach().unsent.is_empty());
+    let shown = f.st.native_session(id).unwrap().shown();
+    let prompts = shown.iter().filter(|s| matches!(s.kind, claude_switch_agent::shown::ShownKind::Prompt(_)));
+    assert_eq!(prompts.count(), 1);
+}
+
+#[test]
 fn a_pick_refused_during_a_handover_is_not_made_once_it_ends() {
     let (release_summary, summary_gate) = std::sync::mpsc::channel();
     let say = |text: &str| fake::anthropic_turn(&[text], &[], Tokens::default());
@@ -3635,6 +3700,7 @@ fn cancel_native_handover_stops_in_flight_handover_summary() {
     f.st.drain_opencode_chats(Instant::now());
     let shown = f.st.tabs.get(id).unwrap().opencode_chat.as_ref().unwrap().attention_status().unwrap();
     assert!(shown.native_handover_writing && shown.native_writing, "the tab says so");
+    assert!(f.st.native_tab_tip(id).unwrap().contains("Writing the handover"));
 
     // Cancel while the handover summary is actively writing. Its worker holds the session: it ends
     // although the model still has not answered.

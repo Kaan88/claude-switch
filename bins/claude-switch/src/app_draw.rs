@@ -83,6 +83,9 @@ pub fn draw(st: &mut AppState, cx: &mut Cx<'_, Msg>, p: &mut Painter) {
         }
     } else if st.tabs.workers_shown() {
         if st.tabs.worker_details {
+            let focused = st.worker_message_focused() && st.nothing_over();
+            let message = &mut st.workers.message;
+            message.caret = message.field.blink_caret(cx.anim(), "worker-message", st.blink, focused);
             crate::worker_details::draw(st, p, area);
         } else {
             crate::view::other_jobs::draw(st, p, area);

@@ -12,14 +12,14 @@ use super::*;
 
 const LIST: &str = "Intro line\n\n- **First:** one\n- Second: two\n- Third: three\n\nOutro line";
 
-fn say(sec: u8, role: &str, content: Value) -> Value {
+pub(super) fn say(sec: u8, role: &str, content: Value) -> Value {
     json!({
         "timestamp": format!("2026-11-27T10:02:{sec:02}Z"), "type": role,
         "message": {"role": role, "content": content}
     })
 }
 
-fn type_query(ui: &mut Ui, query: &str, now: Instant) {
+pub(super) fn type_query(ui: &mut Ui, query: &str, now: Instant) {
     let find = ui.find_mut().unwrap();
     find.field.select_all();
     find.field.insert(query);

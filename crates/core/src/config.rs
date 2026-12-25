@@ -13,6 +13,7 @@
 //!   "showArchived": false,
 //!   "showWorkers": false,
 //!   "terminalScheme": "auto",
+//!   "terminalDefault": "",
 //!   "terminalFontSize": 13,
 //!   "windowTheme": "system",
 //!   "showUsage": true,
@@ -29,6 +30,7 @@
 mod chat;
 mod coordination;
 mod idle_tabs;
+mod model_speed;
 mod native_agent;
 mod native_instructions;
 mod native_providers;
@@ -43,12 +45,14 @@ pub use chat::{
 };
 pub use coordination::{sync_workers, usage_enabled, usage_permit, usage_permit_until};
 pub use idle_tabs::{IdleTabs, SLEEP_CHOICES};
+pub use model_speed::{ModelVersion, SpeedTier, SpeedTiers, shown_model, split_version};
 pub use native_agent::{
     AllowedMcp, BROWSE_READING, COLD_CHOICES, CommandMatch as NativeCommandMatch, EFFORTS as NATIVE_EFFORTS, Endpoint,
-    Format as NativeFormat, MAX_PATTERN as MAX_NATIVE_PATTERN, McpServer as NativeMcpServer, Model as NativeModel,
-    ModelWindow, NativeAgent, OutsideRule as NativeOutsideRule, Rule as NativeRule, RuleKind as NativeRuleKind,
-    SearchKind, SearchProvider, UnlistedWindow, browse_plain, browse_reads, browse_server, chatgpt_secret, effort_base,
-    find_browse, is_browse, native_history, opencode_mcp, permission_folder_key, project_mcp, search_secret, valid_env,
+    Format as NativeFormat, GatewayProvider, MAX_PATTERN as MAX_NATIVE_PATTERN, McpServer as NativeMcpServer,
+    Model as NativeModel, ModelWindow, NativeAgent, OutsideRule as NativeOutsideRule, Rule as NativeRule,
+    RuleKind as NativeRuleKind, SearchKind, SearchProvider, UnlistedWindow, browse_plain, browse_reads, browse_server,
+    chatgpt_secret, effort_base, find_browse, is_browse, native_history, opencode_mcp, permission_folder_key,
+    project_mcp, search_secret, valid_env,
 };
 pub use native_instructions::{
     NativeInstructions, UseInstructions, create_instructions, create_skills_folder, native_folder,
@@ -369,6 +373,7 @@ fn parse(roots: &Roots, file: Value, damaged: bool) -> Config {
         suggest_topics: flag("suggestTopics", false),
         settings_share: crate::settings_sync::Share::read(&file["settingsShare"]),
         terminal_scheme,
+        terminal_default: str_field(&file, "terminalDefault").unwrap_or_default().to_owned(),
         terminal_font_size,
         window_theme,
         appearance: AppearancePrefs::read(&file["appearance"]),
@@ -413,7 +418,10 @@ pub fn save_changes(roots: &Roots, baseline: &Config, edited: &Config) -> Result
     let _lock = lock_beside(&path)?;
     let mut disk = read_settings(&path)?;
     pin_migrated(&mut disk);
-    let current = config_value(&parse(roots, disk.clone(), false));
+    let mut current = parse(roots, disk.clone(), false);
+    // What an older Switch left out of the file is no change of its own.
+    current.native_agent.keep_speed_tiers(&baseline.native_agent);
+    let current = config_value(&current);
     let before = config_value(baseline);
     let after = config_value(edited);
     let mut merged = disk.as_object().cloned().unwrap_or_default();
@@ -655,6 +663,7 @@ fn config_value(config: &Config) -> Value {
         "suggestTopics": config.suggest_topics,
         "settingsShare": config.settings_share.json(),
         "terminalScheme": config.terminal_scheme,
+        "terminalDefault": config.terminal_default,
         "terminalFontSize": config.terminal_font_size,
         "windowTheme": config.window_theme,
         "appearance": config.appearance.json(),
@@ -724,6 +733,42 @@ mod tests {
         assert!(refused.unwrap().to_string().contains("nativeAgent › endpoints"));
         assert!(kept.native_agent.mcp_imported);
         assert!(kept.native_agent.endpoints.is_empty());
+    }
+
+    /// An older Switch writes `nativeAgent` whole and does not know `speedTiers`: a file without
+    /// them says nothing of them, and an empty list says that there are none.
+    #[test]
+    fn a_file_an_older_window_saved_without_speed_tiers_does_not_take_them_away() {
+        let t = TempDir::new("speed-tiers-older");
+        let roots = t.roots();
+        let path = roots.config_file();
+        let tiers = json!({"gpt-6.2-sol": [{"id": "priority", "note": "2x speed"}]});
+        let endpoint = json!({"name": "ChatGPT", "baseUrl": "https://api.example", "format": "responses",
+            "chatgpt": true, "models": [{"id": "gpt-6.2-sol"}], "speedTiers": tiers});
+        put(&path, &json!({"nativeAgent": {"endpoints": [endpoint]}}).to_string());
+        let here = load(&roots);
+        assert_eq!(here.native_agent.endpoints[0].versions().len(), 1);
+
+        let mut older = read_json(&path).unwrap();
+        older["nativeAgent"]["endpoints"][0].as_object_mut().unwrap().remove("speedTiers");
+        older["nativeAgent"]["mcpImported"] = json!(true);
+        write_json(&path, &older).unwrap();
+        // Not a change of the endpoints that this one would meet.
+        let mut edited = here.clone();
+        edited.native_agent.endpoints[0].cold_minutes = Some(12);
+        let saved = save_changes(&roots, &here, &edited).unwrap();
+        assert_eq!(saved.native_agent.endpoints[0].versions().len(), 1);
+        assert!(saved.native_agent.mcp_imported, "the older window's own change is kept");
+        let file = read_json(&path).unwrap();
+        assert_eq!(file["nativeAgent"]["endpoints"][0]["speedTiers"], tiers, "and they are in the file again");
+
+        let mut none = file.clone();
+        none["nativeAgent"]["endpoints"][0]["speedTiers"] = json!({});
+        write_json(&path, &none).unwrap();
+        let mut edited = saved.clone();
+        edited.show_hidden = !saved.show_hidden;
+        assert!(save_changes(&roots, &saved, &edited).unwrap().native_agent.endpoints[0].versions().is_empty());
+        assert_eq!(read_json(&path).unwrap()["nativeAgent"]["endpoints"][0]["speedTiers"], json!({}));
     }
 
     #[test]
@@ -882,6 +927,7 @@ mod tests {
         c.show_sittings = true;
         c.suggest_topics = true;
         c.terminal_scheme = "campbell".into();
+        c.terminal_default = "wsl:Debian".into();
         c.terminal_font_size = 21;
         c.window_theme = "light".into();
         save(&roots, &c).unwrap();

@@ -21,6 +21,8 @@ use serde_json::json;
 #[path = "../examples/chatgpt_signin.rs"]
 mod signin;
 
+#[path = "chatgpt/speed.rs"]
+mod speed;
 #[path = "chatgpt/transport.rs"]
 mod transport;
 

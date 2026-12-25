@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use claude_switch_core::transcript::{BackgroundShell, ItemId, McpStatus, McpTask, ShellStatus};
+use claude_switch_core::transcript::{BackgroundShell, ItemId, McpStatus, McpTask, ShellKind, ShellStatus};
 
 use mdshared_ui::gfx::Painter;
 
@@ -48,6 +48,9 @@ impl Details {
         let key = Key::Shell(shell.tool);
         match part {
             Part::Expand => return Some(Action::Expand(key)),
+            Part::Open if shell.kind == ShellKind::McpCall => {
+                return model.items.contains_key(&shell.tool).then_some(Action::Jump(shell.tool));
+            }
             Part::Open => return model.shell_log(shell).is_some().then_some(Action::ShellFull(shell.tool)),
             _ => {}
         }
@@ -121,9 +124,14 @@ impl Details {
             let key = Key::Shell(shell.tool);
             let expanded = self.expanded.contains(&key);
             let command = shell.command.split_whitespace().collect::<Vec<_>>().join(" ");
-            let label = if shell.is_monitor() { format!("Monitor · {command}") } else { command };
+            let label = match shell.kind {
+                ShellKind::Command => command,
+                ShellKind::McpCall => format!("{} · {command}", crate::view::agent_card::MCP_TASK),
+                ShellKind::Monitor { .. } => format!("Monitor · {command}"),
+            };
             let log = f.model.shell_log(shell).is_some();
-            out.push(ROW, Line::Header { label, index, expanded, active: running, split: log, opens: log });
+            let opens = if shell.kind == ShellKind::McpCall { f.model.items.contains_key(&shell.tool) } else { log };
+            out.push(ROW, Line::Header { label, index, expanded, active: running, split: opens, opens });
             let state = if gone && shell.is_monitor() && f.model.shell_parent_ended(shell) {
                 "Ended".to_owned()
             } else if gone {
@@ -189,25 +197,16 @@ impl Details {
 
 pub(super) fn mcp_text(task: &McpTask, running: bool) -> String {
     let mut text = format!("Server task {}", task.job);
-    if let Some(call) = &task.worker_call {
-        let effort = crate::effort_label::worker_job(Some(call), None);
-        for (label, value) in
-            [("Label", &call.label), ("Worker", &call.worker), ("Effort", &effort), ("Directory", &call.directory)]
-        {
-            if let Some(value) = value {
-                text.push_str(&format!("\n{label} · {value}"));
-            }
-        }
-    }
+    let call = task.worker_call.as_deref();
+    let known = [
+        ("Label", call.and_then(|c| c.label.clone())),
+        ("Worker", call.and_then(|c| c.worker.clone())),
+        ("Effort", call.and_then(|c| crate::effort_label::worker_job(Some(c), None))),
+        ("Directory", call.and_then(|c| c.directory.clone())),
+    ];
     let status = crate::view::agent_card::mcp_status(task, running);
-    text.push_str(&format!("\nStatus · {}", status.word));
-    for (label, time) in [("Started", task.start_ms), ("Ended", task.end_ms)] {
-        if let Some(ms) = time {
-            text.push_str(&format!("\n{label} · {}", crate::local_clock::date_time(ms.div_euclid(1000))));
-        }
-    }
-    if let Some(ms) = task.start_ms.zip(task.end_ms).and_then(|(a, b)| b.checked_sub(a)).filter(|&ms| ms >= 0) {
-        text.push_str(&format!("\nDuration · {}", mdshared_app::fmt::duration(ms as u64 / 1000)));
+    for (label, value) in crate::view::agent_card::facts(known, status.word, task.start_ms, task.end_ms) {
+        text.push_str(&format!("\n{label} · {value}"));
     }
     if running && worker_job(task) {
         text.push_str("\nChoose Output to follow this job.");

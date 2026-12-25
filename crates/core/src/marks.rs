@@ -53,6 +53,7 @@ impl LinkUndo {
             (new, "parentSessionId"),
             (new, "handoverFrom"),
             (new, "name"),
+            (new, "givenName"),
             (new, "file"),
         ];
         Self(
@@ -95,9 +96,9 @@ const DEPTH: usize = 3;
 /// Only the continuation fields an early handover link can write. Other marks (including
 /// the transcript path, which unrelated marks use too) belong to the session.
 #[derive(Debug)]
-pub struct ContinuationMarks([Option<Value>; 3]);
+pub struct ContinuationMarks([Option<Value>; 4]);
 
-const LINK_FIELDS: [&str; 3] = ["name", "parentSessionId", "handoverFrom"];
+const LINK_FIELDS: [&str; 4] = ["name", "givenName", "parentSessionId", "handoverFrom"];
 
 fn decode(path: &Path, bytes: &[u8]) -> Result<Value, Refusal> {
     let mut data: Value = serde_json::from_slice(bytes).map_err(|e| io_refusal("decode", path, &e))?;
@@ -143,6 +144,7 @@ fn describe(path: &[String]) -> String {
         [group, key, field, ..] => {
             let what = if group == "folders" { "folder" } else { "session" };
             let key = if group == "folders" { key.clone() } else { short(key) };
+            let field = if field == "givenName" { "name" } else { field };
             format!("the {field} of {what} {key}")
         }
         [group, key] => format!("{group} entry {}", short(key)),
@@ -283,6 +285,20 @@ impl Marks {
 
     pub fn name(&self, id: &str) -> Option<&str> {
         self.data["sessions"][id]["name"].as_str().filter(|name| !name.is_empty())
+    }
+
+    /// The name the user gave the session. A name saved with a handover or copy can be one Switch
+    /// suggested from a generated title: `givenName` says whose it is (empty: nobody's), and is the
+    /// name itself where only Claude Code was told it. An earlier version's handover left no such
+    /// record, so the name of a session it linked counts as nobody's until it is renamed.
+    pub fn given_name(&self, id: &str) -> Option<&str> {
+        let entry = &self.data["sessions"][id];
+        let linked = || self.parent(id).is_some() || self.handover_from(id).is_some();
+        match (self.name(id), entry["givenName"].as_str()) {
+            (_, Some("")) => None,
+            (Some(_), None) if linked() => None,
+            (name, given) => name.or(given),
+        }
     }
 
     /// Early links can belong to interrupted handovers. Only a confirmed cut has this mark.
@@ -749,8 +765,23 @@ impl Marks {
         self.data["sessions"][id]["openedInTab"] == true
     }
 
+    /// The user names the session (blank: takes the name back).
     pub fn rename(&mut self, id: &str, file: &Path, name: &str) -> bool {
-        self.session(id, file, "name", json!(name.trim()))
+        let entry = &self.data["sessions"][id];
+        let linked = ["givenName", "parentSessionId", "handoverFrom"].iter().any(|key| entry.get(key).is_some());
+        let given = linked && self.set_given_name(id, name);
+        self.session(id, file, "name", json!(name.trim())) | given
+    }
+
+    /// The name a handover or copy brings along; `given`: the user gave it ([`Self::given_name`]).
+    pub fn carry_name(&mut self, id: &str, file: &Path, name: &str, given: bool) -> bool {
+        let given = self.set_given_name(id, if given { name } else { "" });
+        self.session(id, file, "name", json!(name.trim())) | given
+    }
+
+    /// Whose name the session has, where Switch keeps no name of its own for it.
+    pub fn set_given_name(&mut self, id: &str, name: &str) -> bool {
+        self.set("sessions", id, "givenName", json!(name.trim()))
     }
 
     pub fn pin(&mut self, id: &str, file: &Path, pinned: bool) -> bool {
@@ -1146,6 +1177,35 @@ mod tests {
         one.save(&roots).unwrap();
         assert!(two.refresh(&roots).is_err());
         assert_eq!((two.name("a"), two.pinned("a")), (Some("Theirs"), false));
+    }
+
+    #[test]
+    fn a_name_saved_with_a_handover_is_the_users_only_when_he_gave_it() {
+        let file = Path::new("a.jsonl");
+        let (old, new) = ("aaaaaaaa-0000-4000-8000-000000000001", "bbbbbbbb-0000-4000-8000-000000000002");
+        let mut m = Marks::default();
+        assert!(m.rename(old, file, "Mine"));
+        assert_eq!((m.given_name(old), m.given_name(new)), (Some("Mine"), None));
+        assert!(m.data["sessions"][old].get("givenName").is_none(), "a plain name needs no record");
+        // As an earlier version left a handover: nobody knows whose name it is, until it is renamed.
+        let before = m.continuation_marks(new);
+        m.set_parent(new, old);
+        m.data["sessions"][new]["name"] = json!("Suggested");
+        assert_eq!((m.name(new), m.given_name(new)), (Some("Suggested"), None));
+        assert!(m.rename(new, file, "Suggested"), "the same name, now given");
+        assert_eq!(m.given_name(new), Some("Suggested"));
+        for (given, whose) in [(false, None), (true, Some("Carried"))] {
+            m.carry_name(new, file, "Carried", given);
+            assert_eq!((m.name(new), m.given_name(new)), (Some("Carried"), whose));
+        }
+        m.rename(new, file, " ");
+        assert_eq!((m.name(new), m.given_name(new)), (None, None), "taken back");
+        // Only Claude Code was told the name.
+        m.set_given_name(new, "Typed");
+        assert_eq!((m.name(new), m.given_name(new)), (None, Some("Typed")));
+        let after = m.continuation_marks(new);
+        m.undo_continuation(new, &before, &after);
+        assert_eq!((m.name(new), m.given_name(new), m.parent(new)), (None, None, None));
     }
 
     #[test]

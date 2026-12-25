@@ -86,6 +86,9 @@ impl App for AppState {
 
     fn timer_fired(&mut self, cx: &mut Cx<'_, Msg>, name: &str) {
         self.tabs.activity_timer(cx, name);
+        if let Some(crate::dialogs::Dialog::Compact(dialog)) = &mut self.dialog {
+            dialog.summary_timer(cx, name);
+        }
     }
 
     fn draw(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, damage: Rect) {
@@ -198,6 +201,12 @@ impl AppState {
             }
             PeekInput::Pass => {}
         }
+        if (self.menu.is_none() && self.palette.is_none() || mdshared_ui::press::is_lost(&event))
+            && let Some(crate::dialogs::Dialog::Compact(dialog)) = &mut self.dialog
+            && dialog.summary_event(cx, &event)
+        {
+            return;
+        }
         let checkpoint = matches!(event, Event::Key(_) | Event::Text(_) | Event::Press { .. } | Event::Release { .. });
         // A typed key does its input work and draws first; the rest waits (`typing`).
         let typed = matches!(event, Event::Key(_) | Event::Text(_));
@@ -303,6 +312,8 @@ impl AppState {
                     dialogs::text_input(self, &t);
                 } else if self.find_focused() {
                     self.find_text(&t);
+                } else if self.worker_message_focused() && self.nothing_over() {
+                    self.workers.message.field.insert(&t);
                 } else if self.terminal_shown() && self.nothing_over() && !self.picture_overlay() {
                     if self.opencode_chat_active() {
                         self.opencode_chat_text(cx.now(), &t);
@@ -576,6 +587,7 @@ impl AppState {
                     | time("take_helper_probe", || self.take_helper_probe())
                     | time("take_worker_tests", || self.take_worker_tests())
                     | time("take_compact_jobs", || self.take_compact_jobs())
+                    | time("take_review_launch", || self.take_review_launch(cx.now()))
                     | time("take_background_handovers", || self.take_background_handovers())
                     | time("autosave_collect", || self.autosave_collect(cx.now()))
                     | time("collect_marks", || self.collect_marks())
@@ -786,6 +798,12 @@ impl AppState {
         }
         self.keep_finished_auto_on_exit();
         if let crate::source::Source::Real(roots) = &self.source {
+            if let Some(crate::dialogs::Dialog::Compact(dialog)) = &mut self.dialog {
+                dialog.keep_review_at_exit(roots).map_err(ExitStop::Handover)?;
+            }
+            for job in &mut self.compact.jobs.list {
+                job.dialog.keep_review_at_exit(roots).map_err(ExitStop::Handover)?;
+            }
             while let Some((id, text)) = self.compact.unsaved.last() {
                 claude_switch_core::compact::save_unopened(roots, id, text)
                     .map_err(|e| ExitStop::Handover(e.to_string()))?;
@@ -833,7 +851,7 @@ impl AppState {
     fn say_why_open(&mut self, stop: ExitStop, restarting: bool) {
         let (title, text) = match stop {
             ExitStop::NativeHistory(error) | ExitStop::Key(error) => ("The window was not closed", error),
-            ExitStop::Handover(error) => ("Could not keep the automatic handover", error),
+            ExitStop::Handover(error) => ("Could not keep the handover", error),
             ExitStop::Window(error) | ExitStop::Tabs(error) if restarting => {
                 ("Could not save before restarting", error.to_string())
             }

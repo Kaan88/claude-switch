@@ -314,9 +314,9 @@ fn remove_pieces(roots: &crate::Roots, name: &str) -> io::Result<()> {
 #[cfg(all(unix, not(target_os = "macos")))]
 use file as imp;
 
-/// The store in a file of the user's own: Linux's, and on macOS that of a test whose home has no
-/// login keychain.
-#[cfg(any(all(unix, not(target_os = "macos")), all(target_os = "macos", any(test, feature = "test-support"))))]
+/// The store in a file of the user's own: Linux's, on macOS that of a test whose home has no login
+/// keychain, and on Windows that of every test.
+#[cfg(any(all(unix, not(target_os = "macos")), test, feature = "test-support"))]
 mod file {
     use std::collections::BTreeMap;
     use std::io;
@@ -349,12 +349,42 @@ mod file {
         crate::util::write_private(&file(roots), &bytes).map_err(|e| io::Error::other(e.to_string()))
     }
 
+    /// Dated as Credential Manager does, and each later than all before it: its clock can stand
+    /// still between two saves.
+    #[cfg(windows)]
+    pub fn save_dated(roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
+        if key.len() > 2560 {
+            return Err(io::Error::other("Credential Manager takes no entry as long as this."));
+        }
+        let mut keys = load(roots)?;
+        let last = keys.values().filter_map(|kept| dated(kept)).map(|(date, _)| date).max().unwrap_or(0);
+        keys.insert(target.to_owned(), format!("{} {key}", super::entry::clock().max(last + 1)));
+        store(roots, &keys)
+    }
+
+    #[cfg(windows)]
+    pub fn read_dated(roots: &crate::Roots, target: &str) -> io::Result<Option<super::entry::Shown>> {
+        let kept = load(roots)?.remove(target);
+        Ok(kept
+            .as_deref()
+            .and_then(dated)
+            .map(|(date, value)| super::entry::Shown { value: value.to_owned(), written: Some(date) }))
+    }
+
+    #[cfg(windows)]
+    fn dated(kept: &str) -> Option<(u64, &str)> {
+        let (date, value) = kept.split_once(' ')?;
+        Some((date.parse().ok()?, value))
+    }
+
+    #[cfg(not(windows))]
     pub fn save(roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
         let mut keys = load(roots)?;
         keys.insert(target.to_owned(), key.to_owned());
         store(roots, &keys)
     }
 
+    #[cfg(not(windows))]
     pub fn read(roots: &crate::Roots, target: &str) -> io::Result<Option<String>> {
         Ok(load(roots)?.remove(target))
     }
@@ -462,7 +492,25 @@ mod imp {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
+    /// Whether `target` is one a test's [`super::testing::Keys`] made. Those are kept in the file
+    /// store: Credential Manager is the user's, holds a limited number of entries, and keeps the
+    /// ones of a test that was killed until it takes no new key, a real one neither.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn of_a_test(target: &str) -> bool {
+        let Some(name) = target.strip_prefix("Claude Switch native agent/") else { return false };
+        // A sign-in's, a search provider's and a known provider's names have a word in front.
+        let kinds = ["chatgpt/", "search/", "provider/"];
+        let name = kinds.iter().find_map(|kind| name.strip_prefix(kind)).unwrap_or(name);
+        let mut words = name.splitn(4, ' ');
+        let number = |word: Option<&str>| word.is_some_and(|w| w.parse::<u64>().is_ok());
+        words.next() == Some("test") && number(words.next()) && number(words.next()) && words.next().is_some()
+    }
+
     pub fn save(_roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if of_a_test(target) {
+            return super::file::save_dated(_roots, &super::entry::id(target), key);
+        }
         let target = wide(target);
         let user = wide("claude-switch");
         let blob = key.as_bytes();
@@ -494,6 +542,10 @@ mod imp {
     }
 
     pub fn read(_roots: &crate::Roots, target: &str) -> io::Result<Option<super::entry::Shown>> {
+        #[cfg(any(test, feature = "test-support"))]
+        if of_a_test(target) {
+            return super::file::read_dated(_roots, &super::entry::id(target));
+        }
         credential(&wide(target), |cred| {
             let date = cred.LastWritten;
             let written = Some((u64::from(date.dwHighDateTime) << 32) | u64::from(date.dwLowDateTime));
@@ -513,6 +565,15 @@ mod imp {
     }
 
     pub fn remove(_roots: &crate::Roots, target: &str) -> io::Result<()> {
+        #[cfg(any(test, feature = "test-support"))]
+        if of_a_test(target) {
+            super::file::remove(_roots, &super::entry::id(target))?;
+            #[cfg(test)]
+            if FAIL_REMOVAL.with(std::cell::Cell::get) {
+                return confirm_removal(|| Ok(true), std::time::Duration::ZERO);
+            }
+            return Ok(());
+        }
         let target = wide(target);
         // SAFETY: a plain call with a live, NUL-ended buffer.
         unsafe {
@@ -520,13 +581,15 @@ mod imp {
                 return Err(io::Error::last_os_error());
             }
         }
-        #[cfg(test)]
-        if FAIL_REMOVAL.with(std::cell::Cell::get) {
-            return confirm_removal(|| Ok(true), std::time::Duration::ZERO);
-        }
         // The same target and generic type identify one credential. Confirm absence before
         // clearing the caller's pending removal, without reading the credential blob.
         confirm_removal(|| Ok(credential(&target, |_| ())?.is_some()), std::time::Duration::from_millis(300))
+    }
+
+    /// Whether Credential Manager has the entry, also one of a test.
+    #[cfg(test)]
+    pub(super) fn in_credential_manager(target: &str) -> io::Result<bool> {
+        Ok(credential(&wide(target), |_| ())?.is_some())
     }
 
     pub(super) fn confirm_removal(
@@ -547,11 +610,12 @@ mod imp {
 
 /// For the tests of every crate that reach the credential store.
 ///
-/// On Windows and macOS the store is the user's own (Credential Manager, the login Keychain),
-/// whatever `Roots` says. So a test saves through a [`testing::Keys`]: under names made by the
-/// guard, which no other test and no user has (a name of the test's own could be a real
-/// endpoint's, and parallel tests under one name overwrite each other's key), and the guard
-/// removes every entry it made when it drops, also after a panic.
+/// On macOS the store is the user's own login Keychain, whatever `Roots` says; on Windows the
+/// names made here go to a file in the test's own folders instead of Credential Manager. A test
+/// saves through a [`testing::Keys`]: under names made by the guard, which no other test and no
+/// user has (a name of the test's own could be a real endpoint's, and parallel tests under one name
+/// overwrite each other's key), and the guard removes every entry it made when it drops, also after
+/// a panic.
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing {
     use std::collections::BTreeSet;
@@ -566,6 +630,8 @@ pub mod testing {
         roots: crate::Roots,
         own: String,
         made: Mutex<BTreeSet<String>>,
+        /// Every name given out: a ChatGPT sign-in is saved under it without this guard.
+        named: Mutex<BTreeSet<String>>,
     }
 
     /// The store reads an entry wrongly for as long as this is kept ([`Keys::unreliable_reads`]).
@@ -590,12 +656,14 @@ pub mod testing {
     impl Keys {
         pub fn new(roots: &crate::Roots) -> Self {
             let own = format!("test {} {}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed));
-            Self { roots: roots.clone(), own, made: Mutex::new(BTreeSet::new()) }
+            Self { roots: roots.clone(), own, made: Mutex::default(), named: Mutex::default() }
         }
 
         /// The name of the endpoint `short` stands for in this test.
         pub fn endpoint(&self, short: &str) -> String {
-            format!("{} {short}", self.own)
+            let name = format!("{} {short}", self.own);
+            self.named.lock().unwrap_or_else(|e| e.into_inner()).insert(name.clone());
+            name
         }
 
         fn mark(&self, short: &str) -> String {
@@ -671,12 +739,43 @@ pub mod testing {
                 let _ = super::remove_queued(&self.roots, &name);
                 let _ = super::remove_long(&self.roots, &name);
             }
+            for name in std::mem::take(&mut *self.named.lock().unwrap_or_else(|e| e.into_inner())) {
+                let sign_in = crate::config::chatgpt_secret(&name);
+                if !matches!(super::entry::read(&self.roots, &super::count(&sign_in)), Ok(None)) {
+                    let _ = super::remove_long(&self.roots, &sign_in);
+                }
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    /// Asked of Credential Manager itself: a test's key never gets there, and is still found.
+    #[cfg(windows)]
+    #[test]
+    fn a_tests_key_is_not_in_credential_manager() {
+        let t = crate::util::testing::TempDir::new("native-keys-apart");
+        let roots = t.roots();
+        let keys = super::testing::Keys::new(&roots);
+        let sign_in = crate::config::chatgpt_secret(&keys.endpoint("A"));
+        keys.save("A", "sk-one").unwrap();
+        super::save_long(&roots, &sign_in, "tokens").unwrap();
+        assert_eq!(keys.read("A").unwrap().as_deref(), Some("sk-one"));
+        assert_eq!(super::read_long(&roots, &sign_in).unwrap().as_deref(), Some("tokens"));
+        let search = super::target(&crate::config::search_secret(&keys.endpoint("A")));
+        let provider = super::target(&format!("provider/{}", keys.endpoint("A")));
+        for target in [super::target(&keys.endpoint("A")), super::count(&sign_in), search, provider] {
+            assert!(super::imp::of_a_test(&target), "{target}");
+            assert!(!super::imp::in_credential_manager(&target).unwrap(), "{target}");
+        }
+        drop(keys);
+        assert!(super::read_long(&roots, &sign_in).unwrap().is_none(), "the guard removes a sign-in too");
+        for real in ["gateway", "chatgpt/ChatGPT", "test", "test 1", "test 1 2", "test one 2 A", "my test 1 2 A"] {
+            assert!(!super::imp::of_a_test(&super::target(real)), "{real}");
+        }
+    }
+
     thread_local! {
         /// What another process does before a long value is looked at again.
         pub(super) static BEFORE_ANOTHER_LOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
@@ -731,18 +830,62 @@ mod tests {
         assert_eq!(super::read(&roots, "GPT").unwrap().as_deref(), Some("sk-two"));
     }
 
-    /// The runner has Credential Manager: a real save, read and remove under a test's name.
+    /// The one test on Credential Manager itself: what a [`testing::Keys`] saves goes to a file.
+    /// Its names are fixed and cleared first too, so a killed run leaves a few entries, not more
+    /// each time. The turn among processes is held throughout: another run uses the same names.
     #[cfg(windows)]
     #[test]
     fn a_key_is_saved_read_and_removed_in_credential_manager() {
+        use std::time::{Duration, Instant};
+
+        use super::entry;
+        const NAME: &str = "fixture of the tests of Switch";
+        struct Clear<'a>(&'a crate::Roots);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                let _ = entry::remove(self.0, &super::target(NAME));
+                let _ = super::remove_pieces(self.0, NAME);
+            }
+        }
         let t = crate::util::testing::TempDir::new("native-keys");
         let roots = t.roots();
-        let keys = super::testing::Keys::new(&roots);
-        keys.save("A", "sk-win").unwrap();
-        assert_eq!(keys.read("A").unwrap().as_deref(), Some("sk-win"));
-        keys.queue_remove("A").unwrap();
-        keys.remove_queued("A").unwrap();
-        assert_eq!(keys.read("A").unwrap(), None);
+        let turn = super::writing(&roots);
+        assert!(turn._across.is_some(), "another process kept the store");
+        drop(Clear(&roots));
+        let _clear = Clear(&roots);
+        let target = super::target(NAME);
+        assert!(!super::imp::of_a_test(&target));
+        // Until the store itself shows it, without what this process remembers of its changes. Not
+        // for long: the other processes of the user wait meanwhile.
+        let shows = |value: Option<&str>| {
+            let until = Instant::now() + Duration::from_secs(2);
+            loop {
+                let shown = entry::shown(&roots, &target).unwrap();
+                if shown.as_ref().map(|shown| shown.value.as_str()) == value {
+                    return shown;
+                }
+                assert!(Instant::now() < until, "the store does not show {value:?}");
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        let began = entry::clock();
+        entry::save(&roots, &target, "sk-one").unwrap();
+        let one = shows(Some("sk-one")).unwrap().written.unwrap();
+        entry::save(&roots, &target, "sk-two").unwrap();
+        let two = shows(Some("sk-two")).unwrap().written.unwrap();
+        // The clocks may differ by a step.
+        assert!(one + 1_000_000 > began && two >= one, "{began} {one} {two}");
+        assert!(super::imp::in_credential_manager(&target).unwrap());
+        assert!(entry::save(&roots, &target, &"k".repeat(2561)).is_err(), "the file store refuses it too");
+        entry::remove(&roots, &target).unwrap();
+        shows(None);
+
+        let long: String = ('a'..='z').cycle().take(super::PIECE * 2 + 100).collect();
+        super::save_pieces(&roots, NAME, &long).unwrap();
+        assert!(super::read_long(&roots, NAME).unwrap().as_deref() == Some(long.as_str()));
+        super::remove_pieces(&roots, NAME).unwrap();
+        assert!(super::read_long(&roots, NAME).unwrap().is_none());
     }
 
     /// A test's keys are under names of its guard's own, never one another's, and are gone when

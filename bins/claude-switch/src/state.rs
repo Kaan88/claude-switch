@@ -204,7 +204,6 @@ pub enum Target {
     /// and the texts for going on after it: in its session, in a fresh one, a full review and a
     /// check of the fixes.
     WorkerBack,
-    OtherJobs,
     OtherJob(u64),
     OtherJobsPage(bool),
     WorkerCall,
@@ -215,6 +214,12 @@ pub enum Target {
     WorkerFresh,
     WorkerReview,
     WorkerCheck,
+    /// The message box of the running job shown, and its button.
+    WorkerMessage,
+    WorkerSend,
+    /// From a subagent's page to its conversation, and there to its message box.
+    AgentTranscript,
+    AgentMessage,
     TabClose(u64),
     /// The terminal of the tab shown.
     Terminal,
@@ -468,6 +473,7 @@ pub struct AppState {
     /// The `info` that says why the window did not close: it is seen over an open dialog.
     pub(crate) info_over_dialog: crate::topbar::InfoOverDialog,
     pub dialog: Option<Dialog>,
+    pub(crate) session_after_settings: Option<Box<crate::dialogs::newsession::NewSession>>,
     /// Generation counter for housekeeping scans so stale results are dropped.
     pub housekeeping_gen: u64,
     /// Rows of Housekeeping on their way to the Recycle Bin.
@@ -484,6 +490,8 @@ pub struct AppState {
     pub native_page: crate::dialogs::NativeRead,
     /// The open native agent tabs' meters and handovers (`native_chat_tab`).
     pub(crate) native_lives: crate::native_chat_tab::Lives,
+    /// Rows whose native chat got a new name since the last scan: the name before, and the new one.
+    pub(crate) native_names: std::collections::HashMap<String, (String, String)>,
     /// Per-endpoint background model refresh timestamps and in-flight jobs.
     pub(crate) native_model_refresh: crate::native_chat_tab::model_refresh::State,
     /// Search credentials read on the opener or changed by Settings.
@@ -715,6 +723,7 @@ impl AppState {
             info: None,
             info_over_dialog: Default::default(),
             dialog: None,
+            session_after_settings: None,
             housekeeping_gen: 0,
             housekeeping_work: None,
             housekeeping_clipboard: None,
@@ -724,6 +733,7 @@ impl AppState {
             mcp_servers: Default::default(),
             native_page: Default::default(),
             native_lives: Default::default(),
+            native_names: Default::default(),
             remote: Default::default(),
             native_model_refresh: Default::default(),
             search_key_job: None,
@@ -1019,6 +1029,7 @@ impl AppState {
         self.known_logins = scan.known_logins;
         self.install_launch_profiles(scan.launch_profiles);
         self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+        self.keep_native_names();
         self.follow_started_owners();
         self.all_groups = claude_switch_core::sessions::group_by_folder(&self.sessions);
         if !self.scanned && self.source.is_demo() {

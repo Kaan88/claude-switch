@@ -50,6 +50,17 @@ OpenAI's own sign-in in your browser, with no key (see `NATIVE-CHATGPT-SIGNIN.md
 are kept in the credential store and renewed on their own. **Sign out** also ends the sign-in at
 OpenAI.
 
+Where the sign-in's model list names faster versions of a model, the picker, `/model` and Task offer
+them after it, such as `gpt-6.2-sol-fast`, with the list's own words on speed and usage. The request
+names the real model and the list's tier. Switch never picks one itself, and its own requests (titles,
+summaries, reviews) stay at the usual speed; a `/btw` question runs at the chat's. Subagents and workflow
+agents of a fast chat run at normal speed unless the Task call, an agent file or a workflow step names a
+version, which the model is told to do only when you or an agent file asks. A resumed subagent keeps its
+version, or is refused if the list dropped it. `/model`
+takes the full name; a part of a name that also fits the model means the model. If the list stops naming
+the version you chose, nothing is sent until you choose another. OpenAI's real list names the versions;
+a request at that speed has not been tried with a real account (see "Fast and Ultrafast" in `NATIVE-CHATGPT-SIGNIN.md`).
+
 Signed-in requests send a stable cache ID and place the system prompt first. The endpoint's
 routing token stays in memory for one turn. If the endpoint refuses the routing additions,
 Switch retries without them. A refusal of the developer role triggers a retry with `instructions`.
@@ -104,6 +115,11 @@ goes before you type it. Some entries carry headers oi-kit's makers agreed with 
   **Read models** refreshes discovered context windows, including the windows of Azure and Databricks
   deployment aliases and exact OpenRouter variants. Switch checks models added by name first and
   keeps a previously read window if it gets only a fallback.
+- **Gateway models.** The native model picker shows **Claude**, **Codex**, or **Antigravity**
+  beside each route that the gateway identifies. Its floating Claude aliases (`default`, `opus`,
+  `sonnet`, `haiku`, `fable`) are hidden unless already selected in the tab. Saved choices still
+  work. `/model haiku` skips a hidden alias; `/model <endpoint>/haiku` still picks it. Other endpoints keep their names and lists. Older model lists still show without backend
+  labels; use **Settings › Native tabs › Models › Read models** on that endpoint to refresh them.
 - **Context windows.** Settings shows the size in use. A size you type takes precedence. Switch
   remembers the last size the endpoint reported for that exact name even while you have an override.
   Clearing a typed size restores that report. Clearing a reported size lets Switch use the catalogue
@@ -262,9 +278,23 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   Running commands show elapsed time, even when no text arrives.
 - **Panels.** Agents combines subagents and worker jobs, and Shells has the background commands.
   Both put active entries first and sort by recency. New entries above the visible cards
-  keep the reader’s place. Choose **Other jobs** to see scanned jobs without a row in the chat,
-  pending jobs first. With no chat open, choose **Agents › Other jobs** from the main menu.
-  Open a job by folder and ID to inspect its output or request cancellation.
+  keep the reader’s place. Click a subagent, worker job or workflow to open its box in place, and
+  click its head to close it. The box stays open when the agent ends. It shows what is known of the
+  model, effort, folder, status, times, last tool and ID, and the start of the latest or final text.
+  Its buttons are **Open** (the conversation or the job’s page), **Details** or **Full result**,
+  **Show call** while the call is loaded, and **Message** and **Stop…** while it runs. Stop… asks in
+  the box first. A workflow’s agents have neither: use the workflow’s own buttons.
+- **A subagent’s page** (**Details** or **Full result**) has the same layout as a worker job’s: facts,
+  usage and result, with **Open transcript**, **Message** and **Stop agent…**. Usage covers the calls
+  since its latest start in this window. A subagent from an earlier opening of the chat shows none.
+  While it runs, the page shows the end of its latest text.
+- **Message a worker job.** A running job’s page has a message box when its bridge accepts messages.
+  The text goes through the job’s own bridge, whichever chat started it. Switch says **Sent**, **Not
+  sent** (it did not reach the worker; **Retry** is safe) or **Not confirmed** (the worker may have got
+  it, so check its output before you send it again), and keeps the draft unless it was sent. A
+  queued job, and a job whose bridge does not offer it, has no box.
+- **Other jobs.** Choose **Agents › Other jobs** in the main menu to see and stop jobs without a row in
+  the chat, such as those of a closed or deleted one. The side panel has no button for it.
 - **Links and running work.** Paths in answers, sent messages and tool rows are links by the rules
   of Claude Code chats (`docs/DESIGN.md`), relative ones from the tab's folder. A thread of the
   conversation's own checks the disk (`view/model/memory_files.rs`). A file outside the folder opens
@@ -406,7 +436,9 @@ on, or ends its turn, and is told when the work ends.
 - **Commands:** started in the background, or moved there when they reach their time limit (2
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.
-- **MCP calls** move there after 2 minutes, and are ended after 12 hours.
+- **MCP calls** move there after 2 minutes, and are ended after 12 hours. They appear as **MCP task**
+  rows in **Shells**. Click the name to jump to the call when it is in the loaded conversation;
+  expand the row for output and controls.
 - **Workers' jobs:** for each job that `run` starts, the tab waits in the background. The agent can
   list, message and cancel jobs meanwhile.
 
@@ -543,8 +575,8 @@ what was measured and what was rejected is in [NATIVE-WORKFLOWS.md](NATIVE-WORKF
   is not started, and a run that reaches a limit ends with what it has. The agent cannot lift a
   limit; **Resume** on the run's card gives the run its limits again.
 - **In the Agents tab** a workflow is one card with its state, its tokens and agents against the
-  limits, and its ID. Click it for the steps, each agent (a click opens its conversation) and
-  **Pause**, **Resume** and **Stop**. Pause lets running agents finish and starts no new one.
+  limits, and its ID. Click it to open its box in place: the steps, each agent (a click opens its
+  conversation) and **Pause**, **Resume** and **Stop**. Pause lets running agents finish and starts no new one.
 - **When it ends.** A run that takes under 30 seconds answers in the call that started it. A longer
   one goes on in the background and the chat is told when it ends, like any background work. Stop
   ends every workflow, and none is told of.
@@ -612,7 +644,7 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 
 - The chat key route uses the window keymap for the palette and New session. With the keyboard in a terminal or its drawer, Ctrl+K and Ctrl+N go to the program.
 
-- Notifications use the first waiting question or permission, a failure or the start of a plain-text answer. Switch masks the text before display. Turn off ‘Show native chat text in notifications’ for a generic notice.
+- A notification's head says what happened, then where. What happened is "Needs permission", "Question", "Finished", "Finished, 2 still running" (commands and subagents that go on after the turn), "Stopped", "Paused" (the limit of model calls) or "Failed". Where is the name you gave the chat, else its project's folder. The name can also come from a chat you named and then handed over or copied. A name that Switch suggested for a handover or copy is not used. A worktree under `.claude/worktrees` counts as its project. The automatic name is never in it. A long name is cut to what Windows shows. The body has the first waiting question or permission, the failure or the start of a plain-text answer. Switch masks both before display. Turn off ‘Show native chat text in notifications’ to get "Waiting for you" as the body.
 
 - After the writer answers, Switch adds live command and subagent IDs and recent worktree, branch and commit names found in successful Git tool exchanges. Switch reads plain commands using the Bash or PowerShell parser for the platform. It records a worktree creation only when the command’s success follows from the exit status. For example, a later successful git status on a separate line proves nothing about the creation. Switch skips ambiguous combined output and accepts a starred branch only from git branch. This is a masked, bounded list of observations. It does not query Git or add those records to an outside writer’s request.
 
@@ -651,8 +683,21 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   rotated credential and retries against the last saved version. After sign-in, idle tabs
   reconnect automatically only for the same known user and workspace. For a different or
   unknown identity the draft stays in place until you choose a model in that tab.
-- An automatic chat title can change without an extra model request. Every eight user
-  prompts Switch looks for a new phrase shared by the last three. A name you chose wins.
+- The chat's model names it once, in a small request after the first turn, which counts in the chat's
+  cost. No other request is made for a name. When that model writes a compaction or handover summary,
+  the same request asks it for a `title` of the present work: at most eight words, in your language.
+  Switch takes it off the answer, so the summary is the same with or without it, and it becomes the
+  chat's automatic name, or the new session's after **Hand over to a new session**. In a summary in
+  parts, only the last part's request asks for it. A missing or unusable title changes nothing.
+  If the whole answer cannot be read, the usual second try no longer asks for a title. The tab
+  and the sessions list show the new name at once.
+  - Summaries by the handover writer in Settings (OpenCode or Claude) bring no name, and neither do
+    those the tab's model writes from the outside evidence only, after its key or endpoint changed.
+    The name then stays as it is.
+  - A name you gave, in Switch or as a `custom-title` record, is never replaced, also when it comes
+    while a request runs, and the model is not asked to name such a chat. A handover in the same tab
+    gives it to the new session. A name that Switch saved for a copy or a handover to a new tab is
+    not replaced either.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
   A worker reads the conversation while the old tab keeps the draft and file lock.
   Switch checks the file and the selected endpoint again before handing the writer over.
@@ -668,6 +713,17 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   This includes Write and Edit calls made by a subagent in that turn. Bash changes are outside undo.
   The tab asks before a send makes a staged undo final. A headless job reports that the undo
   needs confirmation and leaves it staged. Changes made by Bash commands are not undone.
+  Undo lists every file it leaves alone because you changed it, and Redo does the same for files
+  changed since the undo. This also holds after Switch closed in the middle of either. If you saved a
+  file while the undo ran and Switch closed before it could save the undo's end, Redo names that file too.
+- Undo and **Rewind** put the first undone message back in the message box, with its pictures and
+  pasted text as cards. A custom command comes back as the line you typed. If the box has a draft,
+  that stays, and the message waits below the conversation as **Undone message**. Undo again
+  to go further back: the earlier message takes the place of the first unless you changed it. Redo
+  takes the message out unless you changed it. Goal prompts, handover summaries, plan decisions
+  and messages from other tabs do not come back. The history does not keep keys, so one shows as
+  `[key removed]`. The box says when a key or a picture did not come back. In a conversation from an
+  older version, its first message does not come back either: it could be a handover summary.
 - Recovered drafts fill an empty message box. Extra drafts stay below the conversation with
   **Put in the message box** and **Discard**. They stay out of the send queue.
 - `/subagents N` saves a limit of 1–16 in this chat, in a `native-subagent-limit` history record.
@@ -692,7 +748,9 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   In Sandbox mode it stays in the sandbox, so a command that must leave it, such as `!git commit`, fails:
   switch the tab to Ask first.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
-  `.mcp.json` servers run.
+  `.mcp.json` servers run. If an allowed server fails to start, or stops and cannot reconnect, choose
+  **Retry** in Details → MCP or type `/mcp retry NAME`. This starts it in the background without sending
+  a message to the model.
 - `/compact` writes a summary and goes on from it in the same session (below).
 - An answer streams into the tab as the model writes it. If the turn then fails before the answer is saved (the disk
   full, the gateway gone), the text stays on screen and the notice says it was not saved: copy it if you need it, as it
@@ -722,7 +780,7 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   If the diff changes while you write, select the lines again before adding the comment.
 - `/btw QUESTION` opens a temporary answer card. It can run during a turn and has no tools.
   It uses the current model context, including any compaction summary, and sends a separate
-  request with the tab's model settings and without the conversation's gateway session ID.
+  request with the tab's model settings, its speed included, and without the conversation's gateway session ID.
   The card shows its input and output tokens. The tab counts the call toward its cost, and its
   context meter still follows the main conversation. The card says when earlier turns were
   omitted or tool results shortened to fit. Changing the model keeps the card. Closing the tab
@@ -895,8 +953,14 @@ fails, cannot be started, or twice gives a part without a usable field, is not t
 again. One that was ended or found the saved parts in use tries again in the next turn. A summary waits for the
 saved parts for up to three minutes, and Stop, closing and a cancel end that wait.
 Stop also clears any compaction waiting for the end of this turn.
-The context panel includes reported outside writer tokens and costs in the totals. It shows
+The Context panel splits out thinking tokens when the provider reports them. They are already
+part of the output used for pricing and context size. The panel includes reported outside writer
+tokens and costs in the totals. It shows
 **not counted** when a writer gives no counts. Summary requests do not fill the tab's window.
+The total includes what each subagent spent at its own model's price, separately listed under
+**Subagents**. Their tokens do not fill the parent tab's window. Unknown prices keep the total
+incomplete. Undo does not refund calls already made; a branch keeps charges from the copied part.
+Older chats can recover charges from their saved child journals, but not costs that were never saved.
 
 When the context passes the handover point in Settings › Handovers, the tab is compacted (hand over
 automatically), asked (ask) or left alone (off). **Where it continues** there is for Claude tabs only:

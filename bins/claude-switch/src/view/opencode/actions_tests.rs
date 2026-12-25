@@ -68,6 +68,8 @@ fn ready_status_with_commands() -> Status {
             id: "stub-alpha".into(),
             name: "Stub Alpha".into(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
         }],
         commands: vec![
@@ -703,7 +705,7 @@ fn native_held_send_now_confirms_the_same_prompt_without_clearing_the_composer()
     assert_eq!(pane.draft(), "Other draft");
     assert!(matches!(port.take_commands().as_slice(),
         [Command::SendCommitRevert { id, text, expected: actual, .. }]
-        if id == "restored" && text.full == "Held prompt" && actual == &expected
+        if id == "restored" && text.full == "Held prompt" && **actual == expected
     ));
 }
 

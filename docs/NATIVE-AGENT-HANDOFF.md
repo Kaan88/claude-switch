@@ -1,7 +1,7 @@
 # Native agent: carrying on from the desktop
 
 Written 2026-12-19 for the owner, to pick the native agent up on his own PC; brought up to date
-2026-12-22. Where each roadmap item stands, and what is left, is in
+2026-12-25. Where each roadmap item stands, and what is left, is in
 [NATIVE-AGENT-ROADMAP.md](NATIVE-AGENT-ROADMAP.md), section 1. How the tab works for a user is in
 [NATIVE-AGENT.md](NATIVE-AGENT.md). No released version has native tabs: 0.1.29, the last one, came
 before them.
@@ -13,16 +13,13 @@ Continue the native Rust agent in Claude Switch (this repository). Read, in orde
 docs/NATIVE-AGENT-HANDOFF.md, docs/NATIVE-AGENT-ROADMAP.md (section 1 says where each item
 stands), docs/NATIVE-AGENT-PLAN.md, docs/TODO.md (its working rules), CLAUDE.md and AGENTS.md.
 
-Rules: one item per branch; short plain commit messages; merge only when CI is green on Windows,
-Ubuntu and macOS; a bug found on the way goes into docs/TODO.md, not into the branch; new git
-dependencies are audited in tools/write-third-party-notices.ps1; commit and push often. No release,
-no tag, no version bump: releases are my call. The API key and any tokens never go into config.json,
-logs, error text or saved tab rows. OpenCode tabs stay as they are, and in the code, until I say
-native tabs work as well or better. Windows auto mode stays locked until I approve it.
+Rules: follow AGENTS.md and docs/TODO.md for branches, review and checks. New git dependencies
+are audited in tools/write-third-party-notices.ps1. No release, tag or version bump without my word.
+Never put API keys or tokens in config.json, logs, error text or saved tab rows. Windows Sandbox stays
+locked until the disposable VM suite passes and I approve rollout. Ask me before making a VM copy.
 
-This machine is my PC, so start with the checks in the handoff's "Needs this PC" list, one at a
-time, and tell me what each shows. Then take the next item of "What is left" in the roadmap, after
-checking that no open branch has it. Ask me before any decision the roadmap leaves open, with your suggested pick.
+Follow the owner's order in docs/TODO.md and check which branch owns the next item. Save the
+memory work for just before release. Ask before a decision the owner has not made.
 ```
 
 ## Where it stands
@@ -38,8 +35,8 @@ checking that no open branch has it. Ask me before any decision the roadmap leav
 - **Built, not shipped:** M6's headless binary, `claude-switch-headless`
   ([NATIVE-AGENT-HEADLESS.md](NATIVE-AGENT-HEADLESS.md)). Left: a run against a real model, the
   bridge's side in claude-workers, and the owner's word on putting it in a release.
-- **Waits on the owner:** a release with native tabs, making them the default, and removing the
-  OpenCode chat backend (E7).
+- **OpenCode tabs:** both kinds are gone (#232); the shared pane remains for native tabs.
+- **Waits on the owner:** a release with native tabs.
 
 ## Needs this PC
 
@@ -47,7 +44,7 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
 
 1. **Memory numbers (N9, then L8):** the steps are in `NATIVE-AGENT-PLAN.md`, section 7:
    `./tools/agent-mem.ps1 -Name claude-switch -Label baseline -Seconds 120`, then a native tab and
-   an OpenCode tab on `tools/agent-mem/task.md`. Targets: +60 MB for a native tab, +25 MB idle.
+   OpenCode on the same `tools/agent-mem/task.md`. Targets: +60 MB for the first native tab, +25 MB for each further tab.
    Fill the table in section 7. L8 repeats it with subagents and an MCP server running.
 2. **ChatGPT sign-in (A9):** Settings › Native agent › "Sign in with ChatGPT".
    It listens on `127.0.0.1` on a free port and asks OpenAI to come back to
@@ -66,7 +63,7 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
 6. **Sandbox mode, or auto mode (M6):** on Linux and macOS, the tab menu's "Sandbox: commands run
    sandboxed without asking", and "Allow network access". On Linux it needs kernel 6.2 or later.
    On Windows only the availability probe is approved on the owner's PC. Run MXC tests on a
-   disposable VM or a hosted Windows runner. No elevated setup is needed.
+   disposable VM clone only after the owner approves making it.
 
 ## Settings to set
 
@@ -80,8 +77,8 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
   single wait saved before was taken over by every endpoint and leaves the file at the first save:
   one that shows 55 or 60 minutes on an OpenAI-compatible endpoint keeps that until you choose
   Default.
-- **Settings › Handovers:** the handover point (400K for the owner) is also the native compaction cap. "Where it
-  continues" is for Claude tabs only: a native tab always compacts in the same session, quietly, whatever it says.
+- **Settings › Handovers:** the handover point is the default native compaction cap. A native tab can override it
+  with **Hand over at…**. "Where it continues" is for Claude tabs only: native tabs compact in the same session.
 - **SearXNG:** its `settings.yml` must list `json` under `search.formats`, or WebSearch is refused
   with 403. Add it under Settings › Native agent › Web search.
 - **Gateway:** run it with the session header honoured (claude-workers #53, merged). After #55, the

@@ -38,7 +38,27 @@ pub struct ModelInfo {
     pub variants: Vec<String>,
     /// Resolved effort level used when the user selects "Default" (`ModelRef.variant == None`).
     pub default_variant: Option<String>,
+    /// Floating gateway aliases stay usable but are offered only when already selected.
+    pub hidden_alias: bool,
+    /// What the list says of a faster version ("2x speed, increased usage"), shown where it is chosen.
+    pub note: Option<String>,
     pub images: Option<bool>,
+}
+
+impl ModelInfo {
+    pub fn is(&self, model: &ModelRef) -> bool {
+        self.provider == model.provider && self.id == model.id
+    }
+
+    /// Whether a list of models has it, `current` being the one chosen: a floating alias is there
+    /// only then.
+    pub fn offered(&self, current: Option<&ModelRef>) -> bool {
+        !self.hidden_alias || current.is_some_and(|model| self.is(model))
+    }
+
+    pub fn shown_name(&self) -> &str {
+        if self.name.is_empty() { &self.id } else { &self.name }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -161,6 +181,9 @@ pub struct PromptText {
     pub pastes: Vec<Range<usize>>,
     pub pictures: std::sync::Arc<Vec<Picture>>,
     pub unavailable: bool,
+    /// The line the user typed, when `full` is the text of the custom command it names. An undo
+    /// gives this line back.
+    pub typed: Option<Box<PromptText>>,
 }
 
 pub fn image_support(model: Option<&ModelRef>, models: &[ModelInfo]) -> Option<bool> {
@@ -378,6 +401,11 @@ impl Unsent {
         Self::new(format!("draft_{}", super::new_session_id()), text)
     }
 
+    /// What an undo to `message` gives back, as the draft it is when the box has another one.
+    pub(crate) fn undone(message: &str, text: PromptText) -> Self {
+        Self::new(format!("{UNDONE_ID}{message}"), text)
+    }
+
     /// Older saved windows used this prefix for a draft they moved out of the composer.
     pub(crate) fn is_draft(&self) -> bool {
         let mut id = self.id.as_str();
@@ -392,6 +420,9 @@ impl Unsent {
         Some(DraftText { prompt: unsent.remove(at).text, shown: Vec::new() })
     }
 }
+
+/// The id of a draft that an undo gave back, before the id of its message.
+pub(crate) const UNDONE_ID: &str = "draft_undone_";
 
 /// Why a native tab sends no older message again yet.
 pub(crate) const EARLIER_SAVING: &str = "Wait until the message you sent before it has gone.";
@@ -751,7 +782,8 @@ pub struct Status {
     /// A pending model switch is waiting for an in-flight summary to finish.
     pub(crate) native_switch_waiting: bool,
     pub(crate) native_reports: Option<(usize, &'static str)>,
-    pub(crate) native_alert: Option<String>,
+    /// How the last turn ended, and the text for a notice about it.
+    pub(crate) native_alert: Option<(crate::attention::Happened, String)>,
     /// The held messages that go by themselves once the pending model change is done.
     pub(crate) native_sends_waiting: Vec<String>,
     /// The held messages that go once a staged undo is redone. Send now makes the undo final instead.
@@ -886,6 +918,15 @@ pub enum Update {
         remove: Vec<ItemId>,
     },
     Status(Box<Status>),
+    /// An undo was staged, or Redo took one back: once each, never for one that a reopened chat
+    /// comes with. `taken` is what the undo before had given back, which goes unless the user
+    /// changed it. `given` goes into the message box, or beside a draft that is in it.
+    Undone {
+        taken: Option<Unsent>,
+        given: Option<Unsent>,
+        /// What of `given` did not come back.
+        note: Option<String>,
+    },
     /// The text of a message taken back or refused: it goes into the message box.
     PutBack {
         id: String,
@@ -939,7 +980,7 @@ pub enum Command {
         operation: u64,
         id: String,
         text: PromptText,
-        expected: RevertInfo,
+        expected: Box<RevertInfo>,
     },
     /// Saved messages from another row of the same session. They enter the outbox under their own
     /// ids and go through server reconciliation before anything is offered; never sent by

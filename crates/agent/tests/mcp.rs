@@ -180,6 +180,8 @@ fn a_disconnected_server_does_not_restart_after_its_working_folder_is_removed() 
         fake::anthropic_turn(&["Lost the server."], &[], Tokens::default()),
         fake::anthropic_turn(&[], &[Call("again", "mcp__fake__echo", json!({"text": "hello"}))], Tokens::default()),
         fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+        fake::anthropic_turn(&[], &[Call("back", "mcp__fake__echo", json!({"text": "back"}))], Tokens::default()),
+        fake::anthropic_turn(&["Done again."], &[], Tokens::default()),
     ]);
     let server = ServerSpec {
         env: vec![("FAKE_RECONNECT".into(), record.to_string_lossy().into_owned())],
@@ -192,7 +194,7 @@ fn a_disconnected_server_does_not_restart_after_its_working_folder_is_removed() 
     assert!(events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true, .. }
         if id == "drop" && output.contains("disconnected during the call"))));
 
-    std::fs::remove_dir(cwd).unwrap();
+    std::fs::remove_dir(&cwd).unwrap();
     s.send("Try again");
     let events = settle(&s, &wake);
     assert!(
@@ -202,8 +204,253 @@ fn a_disconnected_server_does_not_restart_after_its_working_folder_is_removed() 
     );
     assert!(matches!(&s.mcp()[0].state, ServerState::Failed(why) if why.contains("working folder is unavailable")));
     assert_eq!(std::fs::read_to_string(&record).unwrap(), "called\n");
-    std::fs::remove_file(record).unwrap();
-    std::fs::remove_dir(dir).unwrap();
+
+    // The connection that ended must not stand in the way of the one Retry makes.
+    std::fs::create_dir(&cwd).unwrap();
+    assert!(s.retry_mcp("fake", Some(s.mcp()[0].generation)));
+    until_ready(&s, &wake);
+    s.send("Once more");
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "back" && output.contains("echo: back"))),
+        "{events:?}"
+    );
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+fn until_ready(s: &Session, wake: &mpsc::Receiver<()>) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !matches!(s.mcp()[0].state, ServerState::Ready { .. }) {
+        assert!(Instant::now() < deadline, "{:?}", s.mcp());
+        let _ = wake.recv_timeout(Duration::from_millis(50));
+    }
+}
+
+/// Retry starts the same approved server again: a card that already asks for it stays valid.
+#[test]
+fn a_card_open_while_its_server_is_retried_can_still_be_allowed() {
+    let dir = std::env::temp_dir().join(format!("cs-mcp-retry-card-{}", uuid::Uuid::new_v4()));
+    let cwd = dir.join("project");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let echo =
+        |id, text| fake::anthropic_turn(&[], &[Call(id, "mcp__fake__echo", json!({"text": text}))], Tokens::default());
+    let done = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
+    let model =
+        FakeModel::start(vec![echo("drop", "drop"), done(), echo("again", "hi"), done(), echo("card", "kept"), done()]);
+    let server = ServerSpec {
+        env: vec![("FAKE_RECONNECT".into(), dir.join("calls").to_string_lossy().into_owned())],
+        ..fake_server("fake")
+    };
+    let (s, wake) = open_in(&model, vec![server], cwd.clone());
+    let ask = |id: &str| {
+        s.send("Echo it");
+        let events = settle(&s, &wake);
+        assert!(events.iter().any(|e| matches!(e, Event::Ask { id: call, .. } if call == id)), "{events:?}");
+    };
+    ask("drop");
+    s.answer("drop", Answer::Once);
+    settle(&s, &wake);
+    ask("again");
+    std::fs::remove_dir(&cwd).unwrap();
+    s.answer("again", Answer::Once);
+    settle(&s, &wake);
+    assert!(matches!(s.mcp()[0].state, ServerState::Failed(_)), "{:?}", s.mcp());
+    std::fs::create_dir(&cwd).unwrap();
+    ask("card");
+    assert!(s.retry_mcp("fake", Some(s.mcp()[0].generation)));
+    assert_eq!(s.pending_mcp_is_current("card"), Some(true), "the same server, started again");
+    until_ready(&s, &wake);
+    s.answer("card", Answer::Once);
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "card" && output.contains("echo: kept"))),
+        "{events:?}"
+    );
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A server that worked, ended and could not reconnect; it could start again now, `slow`ly. The
+/// next turn makes `calls`; without any, the test says what the model answers.
+fn a_failed_server(slow: Duration, calls: &[Call]) -> (std::path::PathBuf, FakeModel, Session, mpsc::Receiver<()>) {
+    let dir = std::env::temp_dir().join(format!("cs-mcp-retry-turn-{}", uuid::Uuid::new_v4()));
+    let jobs = dir.join("jobs");
+    std::fs::create_dir_all(&jobs).unwrap();
+    let echo = |id, text| Call(id, "mcp__fake__echo", json!({"text": text}));
+    let turn = |calls: &[Call]| fake::anthropic_turn(&[], calls, Tokens::default());
+    let done = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
+    let mut script = vec![turn(&[echo("drop", "drop")]), done(), turn(&[echo("again", "hi")]), done()];
+    if !calls.is_empty() {
+        script.extend([turn(calls), done()]);
+    }
+    let model = FakeModel::start(script);
+    let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+    let env = [
+        ("FAKE_RECONNECT", at("calls")),
+        ("FAKE_MCP_BROKEN", at("broken")),
+        ("FAKE_MCP_STARTS", at("starts")),
+        ("FAKE_MCP_DELAY_MS", slow.as_millis().to_string()),
+    ];
+    let server = ServerSpec { env: env.map(|(k, v)| (k.to_owned(), v)).into(), ..fake_server("fake") };
+    let other = ServerSpec { env: vec![("FAKE_JOBS".into(), at("jobs"))], ..fake_server("jobs") };
+    let (s, wake) = open_in(&model, vec![server, other], dir.clone());
+    for id in ["drop", "again"] {
+        s.send("Echo it");
+        settle(&s, &wake);
+        if id == "again" {
+            std::fs::write(dir.join("broken"), "").unwrap();
+        }
+        s.answer(id, Answer::Once);
+        settle(&s, &wake);
+    }
+    assert!(matches!(s.mcp()[0].state, ServerState::Failed(_)), "{:?}", s.mcp());
+    std::fs::remove_file(dir.join("broken")).unwrap();
+    (dir, model, s, wake)
+}
+
+/// The calls of a turn run one after another, with the tool list of its start. Here Retry is
+/// clicked while the first runs, so the server of the second is still starting when that comes.
+fn retry_while_an_earlier_call_runs(slow: Duration) -> (std::path::PathBuf, FakeModel, Session, mpsc::Receiver<()>) {
+    let first = Call("first", "mcp__jobs__slow", json!({"file": "watch-cancel"}));
+    let second = Call("second", "mcp__fake__echo", json!({"text": "kept"}));
+    let (dir, model, s, wake) = a_failed_server(slow, &[first, second]);
+    let jobs = dir.join("jobs");
+    s.send("Do both");
+    settle(&s, &wake);
+    s.answer("first", Answer::Once);
+    s.answer("second", Answer::Once);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !jobs.join("waiting").exists() {
+        assert!(Instant::now() < deadline, "the first call did not run");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(s.retry_mcp("fake", Some(s.mcp()[0].generation)));
+    std::fs::write(jobs.join("watch-cancel"), "").unwrap();
+    (dir, model, s, wake)
+}
+
+#[test]
+fn a_call_to_a_server_that_starts_again_waits_for_that_start() {
+    let (dir, _model, s, wake) = retry_while_an_earlier_call_runs(Duration::from_millis(1500));
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "second" && output.contains("echo: kept"))),
+        "{events:?}"
+    );
+    let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
+    assert_eq!(starts.lines().count(), 2, "at first, and once by Retry");
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The other order: the call already starts the server when Retry is clicked.
+#[test]
+fn retry_waits_for_a_call_that_already_starts_the_server() {
+    let call = Call("late", "mcp__fake__echo", json!({"text": "kept"}));
+    let (dir, _model, s, wake) = a_failed_server(Duration::from_millis(1500), &[call]);
+    let starts = || std::fs::read_to_string(dir.join("starts")).unwrap().lines().count();
+    assert_eq!(starts(), 1);
+    s.send("Echo it");
+    settle(&s, &wake);
+    s.answer("late", Answer::Once);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while starts() < 2 {
+        assert!(Instant::now() < deadline, "the call did not start the server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(s.retry_mcp("fake", Some(s.mcp()[0].generation)));
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "late" && output.contains("echo: kept"))),
+        "{events:?}"
+    );
+    until_ready(&s, &wake);
+    assert_eq!(starts(), 2, "at first, and once by the call");
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Finding: a call was starting a failed server again and Retry waited for it, which left the server
+/// pending. A request of the tab's subagent then started it a second time.
+#[test]
+fn a_subagents_request_waits_for_a_call_that_already_starts_the_server() {
+    let (dir, model, s, wake) = a_failed_server(Duration::from_secs(4), &[]);
+    let from_child = |body: &serde_json::Value| body["system"].to_string().contains("You are a subagent");
+    let last = |body: &serde_json::Value| body["messages"].as_array().unwrap().last().unwrap().to_string();
+    model.set_handler(move |request| {
+        let (body, turn) = (request.json(), |call| fake::anthropic_turn(&[], &[call], Tokens::default()));
+        let last = last(&body);
+        match () {
+            () if from_child(&body) && !last.contains("tool_result") => {
+                turn(Call("hold", "mcp__jobs__slow", json!({"file": "watch-cancel"})))
+            }
+            () if last.contains("Do both") => {
+                turn(Call("task", "Task", json!({"description": "t", "prompt": "work", "run_in_background": true})))
+            }
+            () if last.contains(r#""tool_use_id":"task""#) => {
+                turn(Call("late", "mcp__fake__echo", json!({"text": "kept"})))
+            }
+            () => fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+        }
+    });
+    let jobs = dir.join("jobs");
+    let starts = || std::fs::read_to_string(dir.join("starts")).unwrap().lines().count();
+    let until = |what: &str, there: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !there() {
+            assert!(Instant::now() < deadline, "{what}: {:?}", s.children());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    s.send("Do both");
+    until("the subagent's call asks", &|| s.children().iter().any(|c| !c.asks.is_empty()));
+    s.answer_child(&s.children()[0].id, "hold", Answer::Once);
+    until("the subagent's call runs", &|| jobs.join("waiting").exists());
+    until("the tab's own call asks", &|| s.is_asking());
+    assert_eq!(starts(), 1);
+    s.answer("late", Answer::Once);
+    until("that call starts the server", &|| starts() == 2);
+    assert!(s.retry_mcp("fake", Some(s.mcp()[0].generation)));
+    assert_eq!(s.mcp()[0].state, ServerState::Pending, "Retry waits for the call");
+    // The subagent's call ends, and its next request comes while the server still starts.
+    std::fs::write(jobs.join("watch-cancel"), "").unwrap();
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "late" && output.contains("echo: kept"))),
+        "{events:?}"
+    );
+    until("the subagent's next request", &|| {
+        model.model_requests().iter().map(|r| r.json()).any(|b| from_child(&b) && last(&b).contains("tool_result"))
+    });
+    until_ready(&s, &wake);
+    assert_eq!(starts(), 2, "at first, and once by the call");
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Stop does not wait for the server, and what Retry started goes on without the call.
+#[test]
+fn stop_ends_a_call_that_waits_for_its_server_to_start_again() {
+    let (dir, _model, s, wake) = retry_while_an_earlier_call_runs(Duration::from_secs(4));
+    std::thread::sleep(Duration::from_millis(500));
+    s.stop();
+    settle(&s, &wake);
+    assert_eq!(s.mcp()[0].state, ServerState::Pending, "stopped before the server was up");
+    until_ready(&s, &wake);
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

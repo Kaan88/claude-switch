@@ -113,7 +113,7 @@ impl Shown {
                     self.ids = (*message_ids).clone();
                 }
                 Update::Status(_) => self.seen[1] += 1,
-                Update::PutBack { .. } => {}
+                Update::PutBack { .. } | Update::Undone { .. } => {}
             }
         }
     }
@@ -322,7 +322,7 @@ fn streamed_pieces_update_as_a_whole_rebuild_would_over_a_random_sequence() {
                     operation,
                     id: format!("msg-{sends}"),
                     text: message(&mut rng),
-                    expected,
+                    expected: Box::new(expected),
                 }));
             }
             84..=90 => assert!(port.send(Command::ViewChild(if rng.maybe(60) {
@@ -668,7 +668,7 @@ fn the_pieces_of_a_failed_turn_stay_on_screen_and_the_notice_says_so() {
         operation: 0,
         id: "four".into(),
         text: PromptText { full: "After the undo".into(), ..Default::default() },
-        expected,
+        expected: Box::new(expected),
     }));
     settle(&port, &woke, &mut shown);
     assert_eq!(screen(&shown), ["First", "First answer.", "After", "After the undo."], "gone with its anchor");
@@ -981,7 +981,7 @@ fn pieces_and_ends_in_random_orders_keep_what_was_not_saved_where_it_belongs() {
                         operation: 0,
                         id: format!("c{n}"),
                         text: PromptText { full: format!("After the undo {n}"), ..Default::default() },
-                        expected,
+                        expected: Box::new(expected),
                     }));
                     settle(&port, &woke, &mut shown);
                     step += 1;

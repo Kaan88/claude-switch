@@ -24,13 +24,15 @@ async fn final_stream_usage(lines: Vec<String>) -> Usage {
 async fn stream_completed_reports_cache_write_tokens() {
     let usage = final_stream_usage(vec![
         r#"data: {"type":"response.created","sequence_number":1,"response":{"id":"resp_1","object":"response","created_at":1737368310,"status":"in_progress","model":"gpt-6-luna","output":[]}}"#.to_string(),
-        r#"data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","object":"response","created_at":1737368310,"status":"completed","model":"gpt-6-luna","output":[],"usage":{"input_tokens":5457,"input_tokens_details":{"cache_write_tokens":5454,"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":5462}}}"#.to_string(),
+        r#"data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp_1","object":"response","created_at":1737368310,"status":"completed","model":"gpt-6-luna","output":[],"usage":{"input_tokens":5457,"input_tokens_details":{"cache_write_tokens":5454,"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":3},"total_tokens":5462}}}"#.to_string(),
         "data: [DONE]".to_string(),
     ])
     .await;
 
     assert_eq!(usage.input_tokens, Some(5457));
     assert_eq!(usage.total_tokens, Some(5462));
+    assert_eq!(usage.output_tokens, Some(5));
+    assert_eq!(usage.reasoning_tokens, Some(3));
     assert_eq!(usage.cache_read_input_tokens, Some(0));
     assert_eq!(usage.cache_write_input_tokens, Some(5454));
 }

@@ -167,12 +167,12 @@ pub fn draw_details(st: &mut AppState, p: &mut Painter, x: f32, y: f32, w: f32, 
 /// CLI and Desktop; Desktop greyed out, and not pressable, when `desktop_missing`.
 pub fn draw_app(d: &mut Draw<'_>, p: &mut Painter, r: Rect, app: App, desktop_missing: bool) {
     let half = (r.w - 8.0) / 2.0;
-    d.button(p, Rect::new(r.x, r.y, half, r.h), "CLI", app == App::Cli, CLI);
+    d.choice(p, Rect::new(r.x, r.y, half, r.h), "CLI", app == App::Cli, CLI);
     let desktop = Rect::new(r.x + half + 8.0, r.y, half, r.h);
     if desktop_missing {
         mdshared_ui::overlay::draw_dialog_button_disabled(p, &d.pal, desktop, "Desktop · not installed", false);
     } else {
-        d.button(p, desktop, "Desktop", app == App::Desktop, DESKTOP);
+        d.choice(p, desktop, "Desktop", app == App::Desktop, DESKTOP);
     }
 }
 

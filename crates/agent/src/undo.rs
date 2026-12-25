@@ -6,7 +6,8 @@
 //!
 //! Everything lives in a folder beside the session's history: `log.jsonl` (one line per first
 //! touch and per later write), `staged.json` (a staged undo, so Redo works after a restart) and
-//! `blobs/` (file contents). Nothing here reads or writes the history itself.
+//! `blobs/` (file contents, and a mark `<copy>.removed` while the undo that removed that file is not
+//! saved to its end). Nothing here reads or writes the history itself.
 
 use crate::panics::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -125,6 +126,12 @@ pub struct StagedFile {
     left: Option<Sum>,
     /// Where the path led then ([`leads`]); `None` when kept, or staged by an earlier version.
     leads: Option<String>,
+    /// The prompt whose turn it was put back to before; `None` when kept, or staged by an earlier
+    /// version.
+    to: Option<String>,
+    /// Read from a plan that was not saved again after its files were put back: what happened to
+    /// this one is not known.
+    unfinished: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +166,28 @@ impl FileChange {
     }
 }
 
+impl StagedFile {
+    /// The file it is of ([`Entry::file`]).
+    fn file(&self) -> String {
+        self.leads.clone().unwrap_or_else(|| leads(&self.path))
+    }
+
+    fn changed(&self) -> bool {
+        self.change != FileChange::Kept
+    }
+
+    /// Whether `now` is as the undo left it. A file that is gone, in an undo whose end was not saved
+    /// and that did not remove it, is not: the user removed it.
+    fn as_left(&self, now: &There) -> bool {
+        now.is(self.left) && !(self.unfinished && *now == There::Nothing)
+    }
+
+    /// Whether `now` is what the undo replaced.
+    fn replaced(&self, now: &There) -> bool {
+        (self.redo.is_none() || self.redo_sum.is_some()) && now.is(self.redo_sum)
+    }
+}
+
 /// An undo waiting for Redo or for the next prompt, which makes it final.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Staged {
@@ -166,10 +195,9 @@ pub struct Staged {
     anchors: Vec<String>,
     /// The prompt undone to: it and everything after it are hidden.
     pub message_id: String,
+    /// The last undo's first: one that went on to an earlier prompt can name a file again. Earlier
+    /// versions redo them in this order.
     pub files: Vec<StagedFile>,
-    /// Read from a plan that was not saved again after its files were put back: what happened to
-    /// each is not known.
-    unfinished: bool,
 }
 
 pub struct Undo {
@@ -179,6 +207,9 @@ pub struct Undo {
     /// Tests: runs before each file is put back, and before and after a tool writes one.
     #[cfg(test)]
     pub(crate) meanwhile: Mutex<Option<Meanwhile>>,
+    /// Tests: the plan cannot be saved, as on a full disk.
+    #[cfg(test)]
+    disk_full: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(test)]
@@ -317,7 +348,10 @@ impl Undo {
             && let Ok(v) = serde_json::from_str::<Value>(&text)
             && let Some(message_id) = v["message_id"].as_str()
         {
-            let files = v["files"]
+            // Of the plan, in one of an earlier version.
+            let unfinished = v["unfinished"].as_bool().unwrap_or(false);
+            let removed = |f: &Value| f["redo"].as_str().is_some_and(|name| mark(&dir, name).exists());
+            let mut files: Vec<StagedFile> = v["files"]
                 .as_array()
                 .into_iter()
                 .flatten()
@@ -332,12 +366,16 @@ impl Undo {
                         left: Sum::from_json(&f["left"]),
                         leads: f["leads"].as_str().map(str::to_owned),
                         intervening_edit: f["intervening_edit"].as_bool().unwrap_or(false),
+                        to: f["to"].as_str().map(str::to_owned),
+                        unfinished: f["unfinished"].as_bool().unwrap_or(unfinished) && !removed(f),
                     })
                 })
                 .collect();
-            let unfinished = v["unfinished"].as_bool().unwrap_or(false);
+            if v["last_first"] != true {
+                files.reverse();
+            }
             let anchors = serde_json::from_value(v["anchors"].clone()).unwrap_or_else(|_| vec![message_id.to_owned()]);
-            state.staged = Some(Staged { anchors, message_id: message_id.to_owned(), files, unfinished });
+            state.staged = Some(Staged { anchors, message_id: message_id.to_owned(), files });
         }
         // Above the names in use too: a copy that was lost must not come back as another file's.
         let there = std::fs::read_dir(dir.join("blobs")).into_iter().flatten().flatten();
@@ -353,6 +391,8 @@ impl Undo {
             edits: Mutex::default(),
             #[cfg(test)]
             meanwhile: Mutex::default(),
+            #[cfg(test)]
+            disk_full: Default::default(),
         }
     }
 
@@ -410,11 +450,64 @@ impl Undo {
             state.next_blob += 1;
             // Never over a copy that is there: the folder may not have been listed whole.
             match std::fs::File::create_new(self.blob_path(&name)) {
-                Ok(mut f) => return f.write_all(bytes).and_then(|()| f.sync_all()).map(|()| name).map_err(io),
+                Ok(mut f) => {
+                    let _ = std::fs::remove_file(mark(&self.dir, &name));
+                    return f.write_all(bytes).and_then(|()| f.sync_all()).map(|()| name).map_err(io);
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(io(e)),
             }
         }
+    }
+
+    fn drop_copy(&self, name: &str) {
+        let _ = std::fs::remove_file(self.blob_path(name));
+        let _ = std::fs::remove_file(mark(&self.dir, name));
+    }
+
+    /// Puts one file of a plan back. `false`: not put back, or changed since the plan was made.
+    fn put_back(&self, f: &StagedFile, (now, target): &Change) -> bool {
+        #[cfg(test)]
+        self.run_meanwhile(&f.path);
+        let place = Place::plain(f.leads.clone().unwrap_or_default());
+        let Some(copy) = f.redo.as_ref().filter(|_| f.change == FileChange::Removed) else {
+            return matches!(put(&f.path, &place, *now, Some(target)), Ok(true));
+        };
+        // Known before the file goes: if the end of the undo is not saved, a file that is not there
+        // could else be one the user removed.
+        let mark = mark(&self.dir, copy);
+        let gone = std::fs::File::create(&mark).and_then(|f| f.sync_all()).is_ok()
+            && matches!(put(&f.path, &place, *now, None), Ok(true));
+        if !gone {
+            let _ = std::fs::remove_file(&mark);
+        }
+        gone
+    }
+
+    /// Takes out of `done` what is not undone, since that undo or a Redo stopped part way. The copies
+    /// nothing needs then come back.
+    fn take_redone(&self, done: &mut Vec<StagedFile>) -> Vec<String> {
+        let mut unused = Vec::new();
+        let files: HashSet<String> = done.iter().filter(|f| f.changed()).map(StagedFile::file).collect();
+        for file in files {
+            let of_file = |f: &StagedFile| f.changed() && f.file() == file;
+            let Some(last) = done.iter().find(|f| of_file(f)) else { continue };
+            let Ok(now) = there(&last.path, &Place::plain(file.clone())) else { continue };
+            if now.is(last.left) {
+                continue;
+            }
+            let Some(at) = done.iter().rposition(|f| of_file(f) && f.replaced(&now)) else { continue };
+            let mut i = 0;
+            done.retain_mut(|f| {
+                i += 1;
+                let gone = i <= at + 1 && of_file(f);
+                if gone {
+                    unused.extend(f.redo.take());
+                }
+                !gone
+            });
+        }
+        unused
     }
 
     fn log(&self, record: &Value) -> Result<(), String> {
@@ -504,44 +597,79 @@ impl Undo {
     /// The plan, with a copy of every file it will replace, is saved before the first file is
     /// touched, so a failure or a crash part way leaves a staged undo that Redo can take back. A
     /// file that cannot be put back is left as it is and listed as kept.
+    ///
+    /// A staged undo goes on to an earlier prompt: each file goes on from the turn it was put back to,
+    /// with a copy of its own for this undo, and Redo takes both back.
     pub fn stage(&self, message_id: &str, anchors: &[String], files: bool) -> Result<Staged, String> {
         let _edit = self.edits.lock().unwrap();
         // The edits lock excludes writers. Readers can still see the previous
         // boundary while the file work runs, until we publish the new one.
         let mut state = self.state.lock().unwrap().clone();
-        if state.staged.is_some() {
-            return Err("An undo is already staged: redo it or send a new prompt first.".into());
-        }
+        let before = state.staged.take();
+        // The turns this undo is the first to take back.
+        let earlier = match &before {
+            None => anchors.len(),
+            Some(staged) => match anchors.iter().position(|a| *a == staged.message_id) {
+                Some(at) if at > 0 => at,
+                _ => return Err("That message is undone already.".into()),
+            },
+        };
+        let mut done = before.map_or_else(Vec::new, |staged| staged.files);
+        // The copies only the plan before named, if its end could not be saved.
+        let mut unused = state.owed.take().map(|owed| owed.unused).unwrap_or_default();
         let mut plan: Vec<(StagedFile, Option<Change>)> = Vec::new();
         if files {
+            unused.extend(self.take_redone(&mut done));
+            // The last undo that put the file back.
+            let undone = |file: &str| done.iter().find(|f| f.changed() && f.file() == file);
             // Each file once: back to before the earliest undone turn that touched it, if it is as
-            // the latest left it and nobody changed it between the undone turns either.
-            let mut files: Vec<Vec<Touched>> = Vec::new();
-            for t in anchors.iter().flat_map(|a| state.turn(a)) {
-                match files.iter_mut().find(|f| f[0].file == t.file) {
-                    Some(f) => f.push(t),
-                    None => files.push(vec![t]),
+            // the latest left it and nobody changed it between the undone turns either. With an undo
+            // before, that is the latest before the turn it was put back to.
+            let mut files: Vec<(&String, Vec<Touched>)> = Vec::new();
+            for (i, anchor) in anchors.iter().enumerate() {
+                for t in state.turn(anchor) {
+                    let to = |f: &StagedFile| anchors.iter().position(|a| Some(a) == f.to.as_ref()).unwrap_or(earlier);
+                    if undone(&t.file).is_some_and(|f| i >= to(f)) {
+                        continue;
+                    }
+                    match files.iter_mut().find(|(_, f)| f[0].file == t.file) {
+                        Some((_, f)) => f.push(t),
+                        None => files.push((anchor, vec![t])),
+                    }
                 }
             }
-            for touched in files {
+            let kept = |path: PathBuf, intervening_edit| StagedFile {
+                path,
+                change: FileChange::Kept,
+                additions: 0,
+                deletions: 0,
+                redo: None,
+                redo_sum: None,
+                left: None,
+                leads: None,
+                intervening_edit,
+                to: None,
+                unfinished: false,
+            };
+            // Changed since an undo before put it back, and in no turn that this one adds.
+            let mut seen: HashSet<String> = files.iter().map(|(_, t)| t[0].file.clone()).collect();
+            for f in done.iter().filter(|f| f.changed()) {
+                let file = f.file();
+                if seen.insert(file.clone()) && !there(&f.path, &Place::plain(file)).is_ok_and(|now| f.as_left(&now)) {
+                    plan.push((kept(f.path.clone(), false), None));
+                }
+            }
+            for (to, touched) in &files {
                 let path = touched[0].path.clone();
-                let kept = |path: PathBuf, intervening_edit| StagedFile {
-                    path,
-                    change: FileChange::Kept,
-                    additions: 0,
-                    deletions: 0,
-                    redo: None,
-                    redo_sum: None,
-                    left: None,
-                    leads: None,
-                    intervening_edit,
-                };
                 if touched.iter().any(|e| e.intervening_edit) {
                     plan.push((kept(path, true), None));
                     continue;
                 }
                 let (first, last) = (&touched[0], &touched[touched.len() - 1]);
-                let now = match there(&path, &Place::plain(first.file.clone())) {
+                let now = there(&path, &Place::plain(first.file.clone()));
+                // Changed by hand since the undo before, though perhaps to what the turn had left.
+                let by_hand = undone(&first.file).is_some_and(|f| !now.as_ref().is_ok_and(|now| f.as_left(now)));
+                let now = match now {
                     Ok(There::File(bytes)) => Some(bytes),
                     Ok(There::Nothing) => None,
                     // Another file, which no turn wrote, or one that cannot be read: not "no file",
@@ -567,7 +695,7 @@ impl Undo {
                     Before::Unknown => None,
                 };
                 let sum = now.as_deref().map(Sum::of_bytes);
-                let Some(target) = target.filter(|_| unbroken && last.after.contains(&sum)) else {
+                let Some(target) = target.filter(|_| unbroken && !by_hand && last.after.contains(&sum)) else {
                     plan.push((kept(path, false), None));
                     continue;
                 };
@@ -598,34 +726,38 @@ impl Undo {
                         left,
                         leads: Some(first.file.clone()),
                         intervening_edit: false,
+                        to: Some((*to).clone()),
+                        unfinished: true,
                     },
                     Some((sum, target.unwrap_or_default())),
                 ));
             }
+            // What the undo before left alone was looked at again, over all the undone turns.
+            done.retain(StagedFile::changed);
         }
+        let changes = plan.iter().any(|(_, change)| change.is_some()) || !unused.is_empty();
         let mut staged = Staged {
             anchors: anchors.to_vec(),
             message_id: message_id.to_owned(),
-            files: plan.iter().map(|(f, _)| f.clone()).collect(),
-            unfinished: plan.iter().any(|(_, change)| change.is_some()),
+            files: plan.iter().map(|(f, _)| f.clone()).chain(done).collect(),
         };
-        self.save_staged(Some(&staged))?;
-        let changes = std::mem::take(&mut staged.unfinished);
-        let mut unused = Vec::new();
-        for (i, (f, target)) in plan.iter().enumerate() {
-            let Some((now, target)) = target else { continue };
-            #[cfg(test)]
-            self.run_meanwhile(&f.path);
-            let bytes = (f.change != FileChange::Removed).then_some(target.as_slice());
-            let place = Place::plain(f.leads.clone().unwrap_or_default());
-            if !matches!(put(&f.path, &place, *now, bytes), Ok(true)) {
-                // Not put back, or changed since the plan was made: Redo has nothing to do.
-                let file = &mut staged.files[i];
+        {
+            let mut shared = self.state.lock().unwrap();
+            self.save_staged(Some(&staged))?;
+            // A chat that closes now must not save the plan before over this one.
+            shared.owed = None;
+        }
+        for (file, (f, change)) in staged.files.iter_mut().zip(&plan) {
+            let Some(change) = change else { continue };
+            file.unfinished = false;
+            if !self.put_back(f, change) {
+                // Redo has nothing to do.
                 unused.extend(file.redo.take());
                 file.redo_sum = None;
                 file.change = FileChange::Kept;
                 file.left = None;
                 file.leads = None;
+                file.to = None;
             }
         }
         // Files were changed, so the undo stands also when this save fails. The plan saved first is
@@ -673,8 +805,10 @@ impl Undo {
             owed.why.clone_from(&e);
             return Err(e);
         }
-        for name in &owed.unused {
-            let _ = std::fs::remove_file(self.blob_path(name));
+        owed.unused.iter().for_each(|name| self.drop_copy(name));
+        // The plan says now that the undo removed them.
+        for copy in staged.files.iter().filter(|f| f.change == FileChange::Removed).filter_map(|f| f.redo.as_ref()) {
+            let _ = std::fs::remove_file(mark(&self.dir, copy));
         }
         state.owed = None;
         Ok(())
@@ -697,6 +831,10 @@ impl Undo {
     }
 
     fn save_staged(&self, staged: Option<&Staged>) -> Result<(), String> {
+        #[cfg(test)]
+        if self.disk_full.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err("The disk is full.".into());
+        }
         let path = self.dir.join("staged.json");
         let Some(s) = staged else {
             return match std::fs::remove_file(&path) {
@@ -711,12 +849,18 @@ impl Undo {
                 json!({
                     "path": f.path, "change": f.change.word(), "additions": f.additions,
                     "deletions": f.deletions, "redo": f.redo, "redo_sum":Sum::to_json(f.redo_sum), "left": Sum::to_json(f.left), "leads": f.leads,
-                    "intervening_edit": f.intervening_edit,
+                    "intervening_edit": f.intervening_edit, "to": f.to, "unfinished": f.unfinished,
                 })
             })
             .collect();
-        let plan =
-            json!({"message_id": s.message_id, "anchors": s.anchors, "files": files, "unfinished": s.unfinished});
+        // For earlier versions, which give up the copy of a file that is not there: not after an undo
+        // that ended.
+        let mut changed = s.files.iter().filter(|f| f.changed()).peekable();
+        let unfinished = changed.peek().is_some() && changed.all(|f| f.unfinished);
+        let plan = json!({
+            "message_id": s.message_id, "anchors": s.anchors, "files": files, "unfinished": unfinished,
+            "last_first": true,
+        });
         crate::tools::write_atomic(&path, plan.to_string().as_bytes())
     }
 
@@ -726,43 +870,17 @@ impl Undo {
     pub fn redo(&self, restore_files: bool) -> Result<Vec<PathBuf>, String> {
         let _edit = self.edits.lock().unwrap();
         let Some(staged) = self.staged() else { return Ok(Vec::new()) };
-        let mut kept = Vec::new();
+        let mut kept: Vec<PathBuf> = Vec::new();
         let mut failed = None;
         if restore_files {
-            for f in staged.files.iter().filter(|f| f.change != FileChange::Kept) {
-                let bytes = match f.redo.as_ref().map(|name| self.copy_bytes(name, f.redo_sum)).transpose() {
-                    Ok(bytes) => bytes,
-                    // Its copy is gone for good: trying again would not help.
-                    Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => {
-                        kept.push(f.path.clone());
-                        continue;
-                    }
-                    Err(e) => {
-                        failed.get_or_insert(io(e));
-                        continue;
-                    }
-                };
-                let place = Place::plain(f.leads.clone().unwrap_or_else(|| leads(&f.path)));
-                let now = match there(&f.path, &place) {
-                    Ok(now) => now,
-                    Err(e) => {
-                        failed.get_or_insert(format!("Redo could not read {}: {e}", f.path.display()));
-                        continue;
-                    }
-                };
-                if now.is(bytes.as_deref().map(Sum::of_bytes)) {
-                    // Done by a Redo that stopped part way.
+            let mut seen = HashSet::new();
+            for (i, f) in staged.files.iter().enumerate().filter(|(_, f)| f.changed()) {
+                let file = f.file();
+                if !seen.insert(file.clone()) {
                     continue;
                 }
-                // Gone in an undo whose end was not saved: perhaps the user removed it.
-                let unclear = staged.unfinished && now == There::Nothing;
-                if unclear || !now.is(f.left) {
-                    kept.push(f.path.clone());
-                    continue;
-                }
-                #[cfg(test)]
-                self.run_meanwhile(&f.path);
-                match put(&f.path, &place, f.left, bytes.as_deref()) {
+                let undos: Vec<_> = staged.files[i..].iter().filter(|u| u.changed() && u.file() == file).collect();
+                match self.redo_file(file, &undos) {
                     Ok(true) => {}
                     Ok(false) => kept.push(f.path.clone()),
                     Err(e) => {
@@ -774,15 +892,59 @@ impl Undo {
         if let Some(e) = failed {
             return Err(e);
         }
-        self.save_staged(None)?;
+        // Under the lock, so that a chat that closes does not save the plan again.
         let mut state = self.state.lock().unwrap();
+        self.save_staged(None)?;
         state.staged = None;
         let unused = state.owed.take().map(|owed| owed.unused).unwrap_or_default();
         drop(state);
-        for name in staged.files.iter().filter_map(|f| f.redo.as_ref()).chain(&unused) {
-            let _ = std::fs::remove_file(self.blob_path(name));
-        }
+        staged.files.iter().filter_map(|f| f.redo.as_ref()).chain(&unused).for_each(|name| self.drop_copy(name));
         Ok(kept)
+    }
+
+    /// A file that Redo put back is out of the plan at once: if Redo stops before its end, what the
+    /// user then does to the file is not taken for the undo's work. Its copies go once that is saved.
+    fn redone(&self, file: &str) {
+        let mut state = self.state.lock().unwrap();
+        let Some(staged) = &mut state.staged else { return };
+        let mut unused = Vec::new();
+        staged.files.retain_mut(|f| {
+            let gone = f.changed() && f.file() == file;
+            if gone {
+                unused.extend(f.redo.take());
+            }
+            !gone
+        });
+        state.owed.get_or_insert_with(|| Owed { why: String::new(), unused: Vec::new() }).unused.extend(unused);
+        let _ = self.save_owed(&mut state);
+    }
+
+    /// Puts back what the first of `undos` of a file (the last of them first) replaced. `false`: the
+    /// file was changed since, or that copy is gone for good, so trying again would not help.
+    fn redo_file(&self, file: String, undos: &[&StagedFile]) -> Result<bool, String> {
+        let (Some(last), Some(first)) = (undos.first(), undos.last()) else { return Ok(true) };
+        let bytes = match first.redo.as_ref().map(|name| self.copy_bytes(name, first.redo_sum)).transpose() {
+            Ok(bytes) => bytes,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData) => {
+                return Ok(false);
+            }
+            Err(e) => return Err(io(e)),
+        };
+        let place = Place::plain(file);
+        let now = there(&last.path, &place).map_err(|e| format!("Redo could not read {}: {e}", last.path.display()))?;
+        if now.is(bytes.as_deref().map(Sum::of_bytes)) {
+            // Done by a Redo that stopped part way.
+            return Ok(true);
+        }
+        // As the last undo left it, or one before if the last did not come to it.
+        let Some(left) = undos.iter().find(|u| u.as_left(&now)) else { return Ok(false) };
+        #[cfg(test)]
+        self.run_meanwhile(&last.path);
+        let done = put(&last.path, &place, left.left, bytes.as_deref())?;
+        if done {
+            self.redone(&place.leads);
+        }
+        Ok(done)
     }
 
     /// The next prompt makes the staged undo final: the undone turns' records go, and with them
@@ -822,6 +984,11 @@ fn written_before(entries: &[Entry], later: &Entry) -> Option<usize> {
     same.next().is_none().then_some(at)
 }
 
+/// The mark that an undo removed the file that `copy` is of.
+fn mark(dir: &Path, copy: &str) -> PathBuf {
+    dir.join("blobs").join(format!("{copy}.removed"))
+}
+
 fn prune_blobs(dir: &Path, state: &State) {
     if !state.whole {
         return;
@@ -829,7 +996,8 @@ fn prune_blobs(dir: &Path, state: &State) {
     let used: HashSet<&str> = state.named().collect();
     for entry in std::fs::read_dir(dir.join("blobs")).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        if name.to_str().is_some_and(|s| s.parse::<u64>().is_ok() && !used.contains(s)) {
+        let copy = name.to_str().map(|s| s.strip_suffix(".removed").unwrap_or(s));
+        if copy.is_some_and(|s| s.parse::<u64>().is_ok() && !used.contains(s)) {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1015,6 +1183,9 @@ fn lines_changed(from: &[u8], to: &[u8]) -> (u32, u32) {
 }
 
 #[cfg(test)]
+mod random_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
 
@@ -1083,6 +1254,276 @@ pub(crate) mod tests {
         }
     }
 
+    /// Turn A makes `made` and changes `file`, turn B changes `file` again and makes `late`.
+    fn two_turns(dir: &Path) -> (Undo, [PathBuf; 3]) {
+        let [file, made, late] = ["file", "made", "late"].map(|name| dir.join(name));
+        std::fs::write(&file, "zero").unwrap();
+        let undo = Undo::open(dir.join("u"));
+        agent(&undo, "A", &file, "one");
+        agent(&undo, "A", &made, "made");
+        agent(&undo, "B", &file, "two");
+        agent(&undo, "B", &late, "late");
+        (undo, [file, made, late])
+    }
+
+    #[test]
+    fn an_undo_that_goes_on_to_an_earlier_prompt_is_taken_back_whole() {
+        let both = ["A".to_owned(), "B".to_owned()];
+        // The files with neither undo, with one of them, with both.
+        for (first, second, left) in [
+            (true, true, [Some("zero"), None, None]),
+            (false, true, [Some("zero"), None, None]),
+            (true, false, [Some("one"), Some("made"), None]),
+            (false, false, [Some("two"), Some("made"), Some("late")]),
+        ] {
+            for reopened in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut undo, files) = two_turns(dir.path());
+                let now = || files.each_ref().map(|f| read(f));
+                let is = |texts: [Option<&str>; 3]| texts.map(|t| t.map(str::to_owned));
+                undo.stage("B", &both[1..], first).unwrap();
+                assert!(undo.stage("B", &both[1..], first).is_err(), "undone already");
+                let staged = undo.stage("A", &both, second).unwrap();
+                assert_eq!(staged.message_id, "A");
+                assert_eq!(now(), is(left), "{first} {second}");
+                if reopened {
+                    drop(undo);
+                    undo = Undo::open(dir.path().join("u"));
+                }
+                assert_eq!(undo.redo(true).unwrap(), Vec::<PathBuf>::new());
+                assert_eq!(now(), is([Some("two"), Some("made"), Some("late")]), "{first} {second}");
+                assert!(undo.staged().is_none());
+                // Nothing is left of either undo.
+                undo.stage("A", &both, true).unwrap();
+                assert_eq!(now(), is([Some("zero"), None, None]));
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_changed_after_the_first_of_two_undos_is_kept_by_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let (undo, [file, made, _]) = two_turns(dir.path());
+        let both = ["A".to_owned(), "B".to_owned()];
+        undo.stage("B", &both[1..], true).unwrap();
+        std::fs::write(&file, "mine").unwrap();
+        let staged = undo.stage("A", &both, true).unwrap();
+        assert!(staged.files.iter().any(|f| f.path == file && f.change == FileChange::Kept));
+        assert_eq!((read(&file).as_deref(), read(&made)), (Some("mine"), None));
+        assert_eq!(undo.redo(true).unwrap(), std::slice::from_ref(&file));
+        assert_eq!((read(&file).as_deref(), read(&made).as_deref()), (Some("mine"), Some("made")));
+    }
+
+    fn left_alone(staged: &Staged) -> Vec<&PathBuf> {
+        staged.files.iter().filter(|f| !f.changed()).map(|f| &f.path).collect()
+    }
+
+    #[test]
+    fn a_file_changed_after_an_undo_is_named_by_the_next_and_by_redo() {
+        // One that both turns wrote, and one that only the later did.
+        for (which, saved) in [(0, true), (0, false), (2, true), (2, false)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut undo, files) = two_turns(dir.path());
+            let both = ["A".to_owned(), "B".to_owned()];
+            if !saved {
+                fill_disk(&undo);
+            }
+            undo.stage("B", &both[1..], true).unwrap();
+            assert_eq!(undo.unsaved().is_none(), saved);
+            drop(undo);
+            undo = Undo::open(dir.path().join("u"));
+            std::fs::write(&files[which], "mine").unwrap();
+            assert_eq!(left_alone(&undo.stage("A", &both, true).unwrap()), [&files[which]], "{which} {saved}");
+            assert_eq!(undo.redo(true).unwrap(), std::slice::from_ref(&files[which]), "{which} {saved}");
+            let mut whole = [Some("two"), Some("made"), Some("late")];
+            whole[which] = Some("mine");
+            assert_eq!(files.each_ref().map(|f| read(f)).each_ref().map(Option::as_deref), whole);
+        }
+    }
+
+    #[test]
+    fn a_file_the_user_deleted_before_an_undo_that_stopped_came_to_it_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let (undo, [file, made, late]) = two_turns(dir.path());
+        let both = ["A".to_owned(), "B".to_owned()];
+        stop_before(&undo, 0);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo.stage("B", &both[1..], true))).unwrap_err();
+        drop(undo);
+        std::fs::remove_file(&late).unwrap();
+        let undo = Undo::open(dir.path().join("u"));
+        assert_eq!(left_alone(&undo.stage("A", &both, true).unwrap()), [&late]);
+        assert_eq!((read(&file).as_deref(), read(&made)), (Some("zero"), None));
+        assert_eq!(undo.redo(true).unwrap(), std::slice::from_ref(&late));
+        assert_eq!((read(&file).as_deref(), read(&made).as_deref()), (Some("two"), Some("made")));
+        assert_eq!(read(&late), None);
+    }
+
+    /// The app stops just before file `at` of an undo is put back.
+    pub(super) fn stop_before(undo: &Undo, at: usize) {
+        let mut n = 0;
+        *undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| {
+            if n == at {
+                std::panic::resume_unwind(Box::new("the app stopped"));
+            }
+            n += 1;
+        }));
+    }
+
+    /// No later save of the plan succeeds once the first file is put back.
+    pub(super) fn fill_disk(undo: &Undo) {
+        let full = undo.disk_full.clone();
+        let fill = move |_: &Path| full.store(true, std::sync::atomic::Ordering::Relaxed);
+        *undo.meanwhile.lock().unwrap() = Some(Box::new(fill));
+    }
+
+    #[test]
+    fn a_crash_in_the_second_undo_leaves_a_plan_that_redo_takes_back() {
+        // Before each of the two files, and with all put back and the end not saved.
+        for stop in [Some(0), Some(1), None] {
+            let dir = tempfile::tempdir().unwrap();
+            let (undo, files) = two_turns(dir.path());
+            let both = ["A".to_owned(), "B".to_owned()];
+            undo.stage("B", &both[1..], true).unwrap();
+            match stop {
+                Some(at) => stop_before(&undo, at),
+                None => fill_disk(&undo),
+            }
+            let staged = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo.stage("A", &both, true)));
+            assert_eq!(staged.is_err(), stop.is_some(), "{stop:?}");
+            drop(undo);
+            let undo = Undo::open(dir.path().join("u"));
+            assert_eq!(undo.staged().unwrap().message_id, "A");
+            assert_eq!(undo.redo(true).unwrap(), Vec::<PathBuf>::new(), "{stop:?}");
+            let now = files.each_ref().map(|f| read(f));
+            assert_eq!(now.each_ref().map(Option::as_deref), [Some("two"), Some("made"), Some("late")], "{stop:?}");
+        }
+    }
+
+    /// The save of the first undo's end failed; the chat closes and the app ends when the second has
+    /// put one file back.
+    #[test]
+    fn a_chat_that_closes_during_a_second_undo_keeps_its_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let (undo, files) = two_turns(dir.path());
+        let undo = std::sync::Arc::new(undo);
+        let both = ["A".to_owned(), "B".to_owned()];
+        fill_disk(&undo);
+        undo.stage("B", &both[1..], true).unwrap();
+        assert!(undo.unsaved().is_some());
+        undo.disk_full.store(false, std::sync::atomic::Ordering::Relaxed);
+        let (closes, mut first) = (undo.clone(), true);
+        *undo.meanwhile.lock().unwrap() = Some(Box::new(move |_| {
+            if !std::mem::take(&mut first) {
+                closes.save_at_close();
+                std::panic::resume_unwind(Box::new("the app stopped"));
+            }
+        }));
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo.stage("A", &both, true))).unwrap_err();
+        *undo.meanwhile.lock().unwrap() = None;
+        drop(undo);
+        let undo = Undo::open(dir.path().join("u"));
+        assert_eq!(undo.staged().unwrap().message_id, "A");
+        assert_eq!(undo.redo(true).unwrap(), Vec::<PathBuf>::new());
+        let now = files.each_ref().map(|f| read(f));
+        assert_eq!(now.each_ref().map(Option::as_deref), [Some("two"), Some("made"), Some("late")]);
+    }
+
+    #[test]
+    fn a_file_deleted_after_a_redo_that_stopped_put_it_back_stays_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (undo, _) = two_turns(dir.path());
+        let both = ["A".to_owned(), "B".to_owned()];
+        let staged = undo.stage("A", &both, true).unwrap();
+        stop_before(&undo, staged.files.len() - 1);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| undo.redo(true))).unwrap_err();
+        drop(undo);
+        let made = |f: &&StagedFile| f.change == FileChange::Removed && f.path.exists();
+        let back = staged.files.iter().find(made).unwrap().path.clone();
+        std::fs::remove_file(&back).unwrap();
+        let undo = Undo::open(dir.path().join("u"));
+        assert_eq!(undo.redo(true).unwrap(), Vec::<PathBuf>::new());
+        assert_eq!(read(&back), None);
+        assert!(staged.files.iter().all(|f| f.path == back || f.path.exists()));
+    }
+    #[test]
+    fn a_file_goes_back_whole_after_an_undo_of_the_conversation_only_in_between() {
+        for first_turn_too in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (x, y) = (dir.path().join("x"), dir.path().join("y"));
+            std::fs::write(&x, "x0").unwrap();
+            std::fs::write(&y, "y0").unwrap();
+            let undo = Undo::open(dir.path().join("u"));
+            agent(&undo, "A", if first_turn_too { &x } else { &y }, "a");
+            agent(&undo, "B", &x, "xb");
+            agent(&undo, "B", &y, "yb");
+            agent(&undo, "C", &x, "xc");
+            let turns = ["A", "B", "C"].map(str::to_owned);
+            undo.stage("C", &turns[2..], true).unwrap();
+            undo.stage("B", &turns[1..], false).unwrap();
+            let staged = undo.stage("A", &turns, true).unwrap();
+            assert_eq!((read(&x).as_deref(), read(&y).as_deref()), (Some("x0"), Some("y0")), "{first_turn_too}");
+            assert!(staged.files.iter().all(|f| f.change != FileChange::Kept), "{staged:?}");
+            assert_eq!(undo.redo(true).unwrap(), Vec::<PathBuf>::new());
+            assert_eq!((read(&x).as_deref(), read(&y).as_deref()), (Some("xc"), Some("yb")));
+        }
+    }
+
+    /// Redo as builds before this change do it: each file of the plan in the order it stands there.
+    fn older_redo(u: &Path) {
+        let plan: Value = serde_json::from_slice(&std::fs::read(u.join("staged.json")).unwrap()).unwrap();
+        for f in plan["files"].as_array().unwrap().iter().filter(|f| f["change"] != "kept") {
+            let path = Path::new(f["path"].as_str().unwrap());
+            let copy = f["redo"].as_str().map(|name| std::fs::read(u.join("blobs").join(name)).unwrap());
+            let now = std::fs::read(path).ok().as_deref().map(Sum::of_bytes);
+            let unclear = plan["unfinished"] == true && now.is_none();
+            if now == copy.as_deref().map(Sum::of_bytes) || unclear || now != Sum::from_json(&f["left"]) {
+                continue;
+            }
+            copy.map_or_else(|| std::fs::remove_file(path).unwrap(), |copy| std::fs::write(path, copy).unwrap());
+        }
+    }
+
+    #[test]
+    fn an_older_version_redoes_a_file_undone_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let (undo, files) = two_turns(dir.path());
+        let both = ["A".to_owned(), "B".to_owned()];
+        undo.stage("B", &both[1..], true).unwrap();
+        undo.stage("A", &both, true).unwrap();
+        drop(undo);
+        older_redo(&dir.path().join("u"));
+        let now = files.each_ref().map(|f| read(f));
+        assert_eq!(now.each_ref().map(Option::as_deref), [Some("two"), Some("made"), Some("late")]);
+    }
+
+    /// A plan of a build before this change, and one of a build that kept the first of two undos first.
+    #[test]
+    fn plans_of_earlier_versions_are_redone() {
+        for twice in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (undo, files) = two_turns(dir.path());
+            let both = ["A".to_owned(), "B".to_owned()];
+            if twice {
+                undo.stage("B", &both[1..], true).unwrap();
+            }
+            undo.stage("A", &both, true).unwrap();
+            drop(undo);
+            let plan = dir.path().join("u/staged.json");
+            let mut old: Value = serde_json::from_slice(&std::fs::read(&plan).unwrap()).unwrap();
+            let first_undo_first = old.as_object_mut().unwrap().remove("last_first").is_none();
+            let rows = old["files"].as_array_mut().unwrap();
+            if !first_undo_first {
+                rows.reverse();
+            }
+            for row in rows {
+                row.as_object_mut().unwrap().retain(|name, _| !matches!(name.as_str(), "to" | "unfinished"));
+            }
+            std::fs::write(&plan, old.to_string()).unwrap();
+            assert_eq!(Undo::open(dir.path().join("u")).redo(true).unwrap(), Vec::<PathBuf>::new());
+            let now = files.each_ref().map(|f| read(f));
+            assert_eq!(now.each_ref().map(Option::as_deref), [Some("two"), Some("made"), Some("late")], "{twice}");
+        }
+    }
     /// The user saves `mine` once the plan is made, just before that file is put back.
     fn save_meanwhile(undo: &Undo, mine: &Path) {
         let mine = mine.to_path_buf();
@@ -1313,7 +1754,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[cfg(unix)]
+    // A Mac's disk refuses names that are not UTF-8.
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn undo_distinguishes_folders_whose_names_look_the_same_after_lossy_conversion() {
         use std::os::unix::ffi::OsStrExt as _;

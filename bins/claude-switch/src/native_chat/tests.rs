@@ -81,6 +81,8 @@ fn a_native_tab_receives_picture_support_from_its_model_lookup() {
             id: "claude-sonnet-4-5".into(),
             name: "Claude Sonnet".into(),
             variants: vec![],
+            hidden_alias: false,
+            note: None,
             default_variant: None,
             images: None,
         },
@@ -108,6 +110,7 @@ impl Pane {
                 }
                 Update::Status(s) => self.status = *s,
                 Update::PutBack { text, .. } => self.put_back.push(text.full),
+                Update::Undone { .. } => {}
             }
         }
     }
@@ -363,7 +366,7 @@ fn takeover_returns_the_prompt_to_the_box_if_the_transcript_or_staged_undo_chang
                 operation: 3,
                 id: "msg-3".into(),
                 text: "Go on.".into(),
-                expected,
+                expected: Box::new(expected),
             }));
         }
         let deadline = Instant::now() + Duration::from_secs(20);
@@ -416,7 +419,7 @@ fn the_context_counts_cached_tokens_once_and_one_call_at_a_time() {
     let mut pane = open(&model, &dir);
     let meter = pane.port.inner.lock().unwrap().meter.clone();
     let total = |b: crate::opencode_chat::panels::TokenBreakdown| {
-        b.input + b.output + b.reasoning + b.cache_read + b.cache_write
+        b.input + b.output + b.reasoning.unwrap_or(0) + b.cache_read + b.cache_write
     };
     let tokens =
         |pane: &Pane| (pane.status.panels.context.tokens, meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
@@ -499,7 +502,7 @@ fn after_an_undo_the_context_is_measured_again_and_not_held_at_the_old_size() {
         operation: 3,
         id: "msg-3".into(),
         text: "Start over".into(),
-        expected
+        expected: Box::new(expected)
     }));
     pane.until("third", |p| {
         p.status.run == RunState::Idle
@@ -742,7 +745,7 @@ fn undo_hides_the_turn_and_puts_its_file_back_redo_and_a_new_prompt_follow() {
         operation: 3,
         id: "msg-3".into(),
         text: "Start over".into(),
-        expected,
+        expected: Box::new(expected),
     }));
     pane.until("third", |p| {
         p.status.run == RunState::Idle
@@ -1200,7 +1203,12 @@ fn native_send_routes_keep_a_staged_undo_until_the_user_confirms() {
         assert_eq!(pane.status.outgoing[0].state, SendState::Held);
     }
     assert!(pane.put_back.iter().any(|text| text == "Composer prompt"));
-    assert!(pane.port.send(Command::SendCommitRevert { operation: 5, id: saved.id, text: saved.text, expected }));
+    assert!(pane.port.send(Command::SendCommitRevert {
+        operation: 5,
+        id: saved.id,
+        text: saved.text,
+        expected: Box::new(expected)
+    }));
     pane.until("confirmed turn", |p| p.status.run == RunState::Idle && p.status.outgoing.is_empty());
     assert!(pane.status.revert.is_none());
     let request = model.model_requests()[1].json()["messages"].to_string();
@@ -2408,7 +2416,7 @@ fn undo_reusing_a_prompt_position_cannot_reuse_its_fork_picture() {
         operation: 2,
         id: "new-picture".into(),
         text: prompt(2),
-        expected: pane.status.revert.clone().unwrap(),
+        expected: Box::new(pane.status.revert.clone().unwrap()),
     }));
     pane.until("replacement answered", |p| {
         p.status.revert.is_none() && p.status.run == RunState::Idle && p.items.len() >= 2
@@ -2460,6 +2468,56 @@ fn a_priced_model_adds_up_its_estimated_cost() {
     pane.send(2, "msg-2", "Two");
     pane.until("second", |p| p.status.run == RunState::Idle && p.items.len() >= 4);
     assert_eq!(pane.status.panels.context.total_cost_nanos, 2 * first, "the session's sum");
+}
+
+#[test]
+fn native_subagent_spend_counts_its_own_model_without_changing_context() {
+    let dir = crate::testing::Scratch::created("native-child-cost");
+    let root = "claude-sonnet-4-5";
+    let child = "claude-haiku-4-5";
+    let task = |id, input| fake::anthropic_turn(&[], &[Call(id, "Task", input)], Tokens::default());
+    let spent = Tokens { input: 2_000, output: 20, ..Tokens::default() };
+    let parent_spent = Tokens { input: 350, output: 10, ..Tokens::default() };
+    let model = FakeModel::start(vec![
+        task("one", json!({"description":"Read","prompt":"first","model":child})),
+        fake::anthropic_turn(&["first result"], &[], spent),
+        fake::anthropic_turn(&["done"], &[], parent_spent),
+    ]);
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::new(Format::Anthropic, format!("{}/v1", model.url), Secret::new("k"), root);
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    config.subagent_models = vec![child.into()];
+    let session = Session::open("native-child-cost", config, Default::default(), wake.clone()).unwrap();
+    let model_ref = ModelRef { provider: "Claude".into(), id: root.into(), variant: None };
+    let port = NativePort::new(session, model_ref, Some(200_000), Default::default(), wake);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    let price = |model, n: Tokens, calls| {
+        let u = claude_switch_agent::Usage { input: n.input, output: n.output, calls, ..Default::default() };
+        (claude_switch_agent::probe::estimate_cost("anthropic", model, &u).unwrap() * 1e9).round() as u64
+    };
+    let parent_price = price(root, parent_spent, 2);
+    let child_price = price(child, spent, 1);
+    for turn in 1..=2 {
+        pane.send(turn, &format!("turn-{turn}"), "Go on");
+        pane.until("answered", |p| p.status.run == RunState::Idle && p.status.turn_number >= turn);
+        let c = &pane.status.panels.context;
+        assert_eq!(c.descendant_count, 1, "the same Task is only one child");
+        assert_eq!(c.descendant_cost_nanos, turn * child_price);
+        assert_eq!(c.root_cost_nanos, turn * parent_price);
+        assert_eq!(c.total_cost_nanos, turn * (parent_price + child_price));
+        assert_eq!(c.tokens, Some(180), "child tokens do not fill the parent's context");
+        if turn == 1 {
+            let id = &pane.status.panels.children[0].id;
+            model.push(task("two", json!({"description":"Check","prompt":"again","resume":id})));
+            model.push(fake::anthropic_turn(&["second result"], &[], spent));
+            model.push(fake::anthropic_turn(&["done"], &[], parent_spent));
+        }
+    }
 }
 
 #[test]
@@ -4485,9 +4543,94 @@ fn send_now_cannot_stop_a_turn_that_already_took_the_message() {
 }
 
 impl Pane {
-    fn alert(&self, show: bool) -> String {
-        crate::attention::native_alert(&self.status, &self.port.inner.lock().unwrap().session, show)
+    /// What the head of a notice says happened, and its body.
+    fn notice(&self, show: bool) -> (Option<String>, String) {
+        crate::attention::native_notice(&self.status, &self.port.inner.lock().unwrap().session, show)
     }
+
+    fn alert(&self, show: bool) -> String {
+        self.notice(show).1
+    }
+}
+
+fn said(what: &str, body: &str) -> (Option<String>, String) {
+    (Some(what.into()), body.into())
+}
+
+#[test]
+fn a_notice_says_what_happened_and_the_body_does_not_repeat_it() {
+    let bash =
+        || fake::anthropic_turn(&[], &[Call("shell", "Bash", json!({"command":"echo Hello"}))], Tokens::default());
+    let question = json!({"questions": [{"question": "Which database?", "header": "Database", "multiSelect": false,
+        "options": [{"label": "SQLite", "description": ""}, {"label": "Postgres", "description": ""}]}]});
+    let (_keep, gate) = mpsc::channel();
+    for (state, reply) in [
+        ("asks", bash()),
+        ("question", fake::anthropic_turn(&[], &[Call("q1", "AskUserQuestion", question)], Tokens::default())),
+        ("done", answer("**Done** with it.")),
+        ("fails", Reply::status(401, json!({"error": "no"}))),
+        ("stops", Reply::Gate(gate, Box::new(answer("late")))),
+    ] {
+        let model = FakeModel::start(vec![reply]);
+        let mut pane = open(&model, &tempfile_dir(&format!("notice-{state}")));
+        pane.send(1, "msg-1", "Run");
+        if state == "stops" {
+            pane.until("asked the model", |_| model.model_requests().len() == 1);
+            assert!(pane.port.send(Command::Stop));
+        }
+        pane.until(state, |p| !p.status.asks.is_empty() || p.status.run == RunState::Idle);
+        let hidden = pane.notice(false);
+        match state {
+            "asks" => {
+                assert_eq!(pane.notice(true), said("Needs permission", "echo Hello"));
+                assert_eq!(hidden, said("Needs permission", "Waiting for you"));
+            }
+            "question" => {
+                assert_eq!(pane.notice(true), said("Question", "Which database?"));
+                assert_eq!(hidden, said("Question", "Waiting for you"));
+            }
+            "done" => {
+                assert_eq!(pane.notice(true), said("Finished", "Done with it."));
+                assert_eq!(hidden, said("Finished", "Waiting for you"));
+            }
+            "fails" => {
+                let (what, body) = pane.notice(true);
+                assert_eq!(what.as_deref(), Some("Failed"));
+                assert!(body.starts_with("The gateway refused the key."), "{body}");
+                assert_eq!(hidden, said("Failed", "Waiting for you"));
+            }
+            _ => assert_eq!(pane.notice(true), said("Stopped", "Waiting for you")),
+        }
+    }
+}
+
+#[test]
+fn a_notice_tells_of_background_work_and_of_the_call_limit() {
+    let bash = fake::anthropic_turn(&[], &[Call("shell", "Bash", json!({"command":"echo Hello"}))], Tokens::default());
+    let model = FakeModel::start(vec![answer("Started it."), bash]);
+    let mut pane = open(&model, &tempfile_dir("notice-running"));
+    pane.send(1, "msg-1", "Run");
+    pane.until("finished", |p| p.status.run == RunState::Idle);
+    let session = pane.port.inner.lock().unwrap().session.clone();
+    let _first = session.fake_worker("first");
+    let _second = session.fake_worker("second");
+    assert_eq!(pane.notice(true), said("Finished, 2 still running", "Started it."));
+    assert_eq!(pane.notice(false), said("Finished, 2 still running", "Waiting for you"));
+    pane.send(2, "msg-2", "Again");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    assert_eq!(pane.notice(true), said("Needs permission", "echo Hello\n2 still running"));
+
+    let glob =
+        |id: &str| fake::anthropic_turn(&[], &[Call(id, "Glob", json!({"pattern":"*.none"}))], Tokens::default());
+    let model = FakeModel::start(vec![glob("one"), glob("two")]);
+    let (port, woke) = open_budget(&model, &tempfile_dir("notice-limit"), 1);
+    let mut pane =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: Vec::new(), resets: 0 };
+    pane.send(1, "msg-1", "Run");
+    pane.until("the limit", |p| p.status.run == RunState::Idle && p.status.turn_number == 1);
+    let (what, body) = pane.notice(true);
+    assert_eq!(what.as_deref(), Some("Paused"));
+    assert!(body.starts_with("Model call limit reached"), "{body}");
 }
 
 #[test]
@@ -4500,7 +4643,7 @@ fn native_alerts_show_the_command_and_plain_answer_unless_hidden() {
     let mut pane = open(&model, &dir);
     pane.send(1, "msg-1", "Run");
     pane.until("asked", |p| !p.status.asks.is_empty());
-    assert!(pane.alert(true).contains("echo Hello"));
+    assert_eq!(pane.alert(true), "echo Hello");
     assert_eq!(pane.alert(false), "Waiting for you");
     let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
     assert!(pane.port.send(Command::Permission { key: ask.key.clone(), decision: Decision::Once, message: None }));
@@ -4782,7 +4925,7 @@ fn restored_context_follows_fork_and_both_undo_boundaries() {
         operation: 3,
         id: "msg-3".into(),
         text: "Again".into(),
-        expected
+        expected: Box::new(expected)
     }));
     pane.until("committed", |p| {
         p.status.revert.is_none() && p.status.run == RunState::Idle && p.status.outgoing.is_empty()

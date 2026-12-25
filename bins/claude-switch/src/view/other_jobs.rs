@@ -6,7 +6,6 @@ use std::path::Path;
 use claude_switch_core::bridge::{Job, folders::same_dir};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::overlay::draw_dialog_button;
-use mdshared_ui::theme::Palette;
 
 use crate::state::{AppState, Target};
 use crate::tabs::Tab;
@@ -104,10 +103,6 @@ fn other_jobs<'a>(jobs: &'a [Job], chat: Option<&Tab>, reachable: impl Fn(&Path)
             Some((None, count)) => *count != 1 || !reachable(&job.dir),
         })
         .collect()
-}
-
-pub(super) fn link(p: &mut Painter, pal: &Palette, r: Rect, hot: bool) {
-    draw_dialog_button(p, pal, r, "Other jobs ›", false, hot, false);
 }
 
 pub(crate) fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {

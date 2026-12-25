@@ -578,6 +578,7 @@ impl Chat {
     }
 
     pub(super) fn submitted(&mut self) {
+        self.just_sent = true;
         self.shell_mode = false;
         self.error = None;
         self.retry = None;

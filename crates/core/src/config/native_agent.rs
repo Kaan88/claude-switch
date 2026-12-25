@@ -119,9 +119,38 @@ impl ModelWindow {
     }
 }
 
+/// The backend that serves a route in the model gateway.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatewayProvider {
+    Claude,
+    Codex,
+    Antigravity,
+}
+
+impl GatewayProvider {
+    pub fn from_wire(provider: &str) -> Option<Self> {
+        match provider {
+            "Claude" => Some(Self::Claude),
+            "Codex" => Some(Self::Codex),
+            "Antigravity" => Some(Self::Antigravity),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct Model {
-    /// The id as the gateway lists it.
+    /// None for other endpoints and lists saved before Switch read gateway metadata.
+    pub gateway_provider: Option<GatewayProvider>,
+    /// The id as the endpoint lists it.
     pub id: String,
     pub window: ModelWindow,
     /// The effort levels the endpoint lists for it (`low` ... `max`), in its order; empty: the
@@ -150,6 +179,9 @@ pub struct Endpoint {
     /// [`chatgpt_secret`], in place of a key, and the format is Responses.
     pub chatgpt: bool,
     pub models: Vec<Model>,
+    /// The faster versions its list names for a model, with a ChatGPT sign-in only
+    /// ([`super::model_speed`]). `None` until a list was read.
+    pub speed_tiers: Option<super::SpeedTiers>,
     /// How long a tab on this endpoint waits after its last turn before an early compaction may
     /// land, in minutes (roadmap M5 L1): see [`Format::cold_minutes`]. `None`: the format's default.
     pub cold_minutes: Option<u32>,
@@ -839,6 +871,7 @@ pub(super) fn read_models(v: &Value) -> Vec<Model> {
         // Absent in old files; only a level the agent knows is kept.
         let default_effort = m["defaultEffort"].as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned);
         models.push(Model {
+            gateway_provider: m["gatewayProvider"].as_str().and_then(GatewayProvider::from_wire),
             id: id.to_owned(),
             window,
             efforts,
@@ -853,11 +886,15 @@ pub(super) fn models_json(models: &[Model]) -> Value {
     models
         .iter()
         .map(|m| {
-            json!({
+            let mut row = json!({
                 "id": m.id, "contextWindow": m.window.legacy(), "manualWindow": m.window.typed.is_some(),
                 "reportedWindow": m.window.reported, "clearedWindow": m.window.cleared, "efforts": m.efforts,
                 "defaultEffort": m.default_effort, "imageInput": m.image_input
-            })
+            });
+            if let Some(provider) = m.gateway_provider {
+                row["gatewayProvider"] = json!(provider.label());
+            }
+            row
         })
         .collect()
 }
@@ -899,6 +936,7 @@ impl NativeAgent {
                 env_origin_unverified,
                 chatgpt,
                 models: read_models(&e["models"]),
+                speed_tiers: Endpoint::read_speed_tiers(&e["speedTiers"]).filter(|_| chatgpt),
                 cold_minutes,
                 provider: None,
             });
@@ -1374,6 +1412,9 @@ impl NativeAgent {
                 if e.env_origin_unverified && e.key_env.is_some() {
                     row["envOriginUnverified"] = json!(true);
                 }
+                if let Some(tiers) = e.speed_tiers_json() {
+                    row["speedTiers"] = tiers;
+                }
                 row
             })
             .collect();
@@ -1691,9 +1732,11 @@ mod tests {
                         window: crate::config::ModelWindow { typed: Some(1_000_000), ..Default::default() },
                         efforts: vec!["low".into(), "max".into()],
                         image_input: Some(false),
+                        gateway_provider: Some(GatewayProvider::Claude),
                         default_effort: Some("high".into()),
                     }],
                     cold_minutes: Some(55),
+                    speed_tiers: Default::default(),
                     provider: None,
                 },
                 Endpoint {
@@ -1708,9 +1751,11 @@ mod tests {
                         window: Default::default(),
                         efforts: Vec::new(),
                         image_input: None,
+                        gateway_provider: None,
                         default_effort: None,
                     }],
                     cold_minutes: None,
+                    speed_tiers: Default::default(),
                     provider: None,
                 },
                 Endpoint {
@@ -1722,6 +1767,7 @@ mod tests {
                     chatgpt: true,
                     models: Vec::new(),
                     cold_minutes: Some(12),
+                    speed_tiers: Default::default(),
                     provider: None,
                 },
             ],
@@ -1755,6 +1801,7 @@ mod tests {
                 window: Default::default(),
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None
             }]
         );

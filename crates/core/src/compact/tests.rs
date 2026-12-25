@@ -453,6 +453,108 @@ fn extracts_wrapped_fields_but_never_mistakes_reasoning_or_placeholders_for_a_su
     assert!(unknown.iter().all(|field| field == "unknown"));
 }
 
+/// A title is no part of a summary: with one of any kind, first or last in any object of an answer,
+/// the answer reads as it does without.
+#[test]
+fn a_title_never_changes_how_an_answer_is_read() {
+    let full = r#"{"goal":"Ship 0.1.9","stands":"Tests pass","in_flight":"none","decisions":"Keep the gate","instructions":"Use spaces","errors":"None left","open":"Docs","not_verified":"Clippy","findings":"bed 4"}"#;
+    let read = [
+        r#"Prose {not JSON}: {"goal":"Keep {braces} and \"quotes\"","stands":4} Done."#.to_owned(),
+        "```\n{\"goal\":\"Keep {braces} and \\\"quotes\\\"\"}\n```".into(),
+        "<think>{\"goal\":\"private\"}</think>\n```json\n{\n  \"goal\": \"Keep it\"\n}\n```".into(),
+        r#"Example: {"goal":"example","stands":"example"} Actual: {"result":{"goal":"Keep {braces} and \"quotes\"","stands":"Unknown.","in_flight":" N/A ","open":"Not applicable."}}"#.into(),
+        r#"Example: {"goal":"wrong"} Actual: {"goal":" Unknown. ","stands":"\u0000 ","open":[]}"#.into(),
+        r#"{"goal":"example","stands":"example"} then {"goal":"real","stands":"real"}"#.into(),
+        r#"{"open":["Write the docs", " ", "Run clippy"],"decisions":[],"stands":[{"not":"text"}]}"#.into(),
+        r#"{"note":"kept apart","goal":"Keep it"}"#.into(),
+        full.into(),
+        format!(r#"{{"result":{full}}}"#),
+        format!(r#"{{"result":{full}}} and {{"goal":"x","stands":"y"}}"#),
+        format!(r#"{full} Note: the config {{"instructions": "use tabs"}} was left unchanged."#),
+    ];
+    let unread = [
+        r#"{"nested":{"nested":{"goal":"more than one wrapper"}}}"#.to_owned(),
+        r#"{"other":"no handover keys"}"#.into(),
+        r#"{"note":"two members","result":{"goal":"not the only one"}}"#.into(),
+    ];
+    let titles = [
+        json!("Garden plan"),
+        json!("} {braces} \"quotes\" {"),
+        json!(full),
+        json!("word ".repeat(2_000)),
+        json!(""),
+        json!(null),
+        json!(true),
+        json!(7),
+        json!(-1.5e300),
+        json!(["Garden", {"goal": "not this"}]),
+        json!({}),
+        json!({"goal": "not this", "stands": "nor this", "result": {"goal": "nor this"}}),
+    ];
+    for (answer, is_read) in read.iter().map(|a| (a, true)).chain(unread.iter().map(|a| (a, false))) {
+        let parsed = |answer: &str| (fields(answer), own_summary(answer).map(|(text, _)| text));
+        let plain = parsed(answer);
+        assert_eq!(plain.0.is_some(), is_read, "{answer}");
+        let objects = answer.match_indices('{').filter_map(|(start, _)| {
+            let mut json = serde_json::Deserializer::from_str(&answer[start..]).into_iter::<Value>();
+            json.next()?.ok()?;
+            Some((start + 1, start + json.byte_offset() - 1))
+        });
+        let objects: Vec<_> = objects.collect();
+        assert!(!objects.is_empty());
+        for title in &titles {
+            let mut everywhere = answer.clone();
+            for &(first, last) in objects.iter().rev() {
+                let with = |at: usize, member: String| format!("{}{member}{}", &answer[..at], &answer[at..]);
+                everywhere.insert_str(first, &format!("\"title\":{title},"));
+                for titled in [
+                    with(first, format!("\"title\":{title},")),
+                    with(last, format!(",\"title\":{title}")),
+                    everywhere.clone(),
+                ] {
+                    assert!(
+                        parsed(&titled) == plain,
+                        "{titled}\nis read as {:?}\nand without as {plain:?}",
+                        parsed(&titled)
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn the_title_is_taken_from_the_answer_or_from_its_wrapper() {
+    for (answer, title) in [
+        (r#"{"title":"Garden plan","goal":"g"}"#, Some("Garden plan")),
+        (r#"{"title":"Garden plan","result":{"goal":"g"}}"#, Some("Garden plan")),
+        (r#"{"result":{"goal":"g","title":"Garden plan"}}"#, Some("Garden plan")),
+        (r#"{"title":"Outside","result":{"goal":"g","title":"Garden plan"}}"#, Some("Garden plan")),
+        (r#"{"title":"Garden plan","result":{"goal":"g","title":7}}"#, Some("Garden plan")),
+        (r#"{"title":["Garden plan"],"result":{"goal":"g"}}"#, None),
+        (r#"{"title":"Example","goal":"e"} {"goal":"g","stands":"s"}"#, None),
+    ] {
+        assert_eq!(own_summary(answer).map(|(_, title)| title), Some(title.map(str::to_owned)), "{answer}");
+    }
+}
+
+#[test]
+fn an_answer_is_broken_by_its_title_only_where_no_readable_object_holds_it() {
+    for (answer, broken) in [
+        (r#"{"goal":"fix fn a() { x","title":"unknown"}"#, false),
+        (r#"{"result":{"goal":"a { b { c","title":7}}"#, false),
+        (r#"{"title":"Garden plan","goal":"g"}"#, false),
+        (r#"{"goal":"g"} with no "title" of its own"#, false),
+        (r#"The "title" is missing: {"goal":"g"}"#, false),
+        (r#"{"goal":"g"}"#, false),
+        (r#"{"goal":"e"} {"title":"The "dry" bed","goal":"g"}"#, true),
+        // An empty object in a string can be read, but does not hold the title.
+        (r#"{"goal":"e"} {"goal":"fix {} here","title":"The "dry" bed"}"#, true),
+    ] {
+        assert_eq!(broken_by_title(answer), broken, "{answer}");
+    }
+}
+
 #[test]
 fn a_trailing_partial_object_never_replaces_a_more_complete_answer() {
     let full = r#"{"goal":"Ship 0.1.9","stands":"Tests pass","in_flight":"none","decisions":"Keep the gate","instructions":"Use spaces","errors":"None left","open":"Docs","not_verified":"Clippy"}"#;

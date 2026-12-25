@@ -92,6 +92,8 @@ pub enum ServerState {
 pub struct ServerInfo {
     pub name: String,
     pub state: ServerState,
+    /// Identifies the exact failed attempt when retrying from a displayed row.
+    pub generation: u64,
 }
 
 /// Owns an MCP server's [`Tree`] and guarantees non-blocking background reaping on every
@@ -155,7 +157,12 @@ fn ended(error: &rmcp::ServiceError) -> bool {
 #[derive(Clone)]
 struct Server {
     generation: u64,
+    /// Changes with every Retry, unlike the generation: that names the approved server, and a call
+    /// or a card bound to it stays good when the same server is started again.
+    attempt: u64,
     spec: ServerSpec,
+    /// Held by whoever starts its process, for the first time or again. Everything that needs it
+    /// started waits here, so it is never started twice. Nobody waits for another lock meanwhile.
     reconnect: Arc<tokio::sync::Mutex<()>>,
     client: Option<Arc<Connection>>,
     /// Its tools under their own names.
@@ -163,6 +170,12 @@ struct Server {
     /// What the server says about using it (`initialize`), cut to `MAX_INSTRUCTIONS`.
     instructions: Option<String>,
     state: ServerState,
+}
+
+impl Server {
+    fn live(&self) -> Option<&Arc<Connection>> {
+        self.client.as_ref().filter(|c| c.alive())
+    }
 }
 
 /// One server as offered to the model for a single inference request: approval and execution bind
@@ -220,7 +233,6 @@ pub struct Mcp {
     /// Variables the servers start without (keys, Claude Code's own), as Bash's commands.
     env_remove: Vec<String>,
     session: String,
-    start_lock: tokio::sync::Mutex<()>,
     servers: Mutex<Vec<Server>>,
     notify: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
@@ -241,6 +253,7 @@ impl Mcp {
             .iter()
             .map(|s| Server {
                 generation: SERVER_GENERATIONS.fetch_add(1, Ordering::Relaxed),
+                attempt: SERVER_GENERATIONS.fetch_add(1, Ordering::Relaxed),
                 spec: s.clone(),
                 client: None,
                 reconnect: Arc::default(),
@@ -249,14 +262,7 @@ impl Mcp {
                 state: ServerState::Pending,
             })
             .collect();
-        Mcp {
-            env_remove,
-            cwd,
-            session: session.to_owned(),
-            start_lock: tokio::sync::Mutex::new(()),
-            servers: Mutex::new(servers),
-            notify: Mutex::default(),
-        }
+        Mcp { env_remove, cwd, session: session.to_owned(), servers: Mutex::new(servers), notify: Mutex::default() }
     }
 
     pub(crate) fn set_notify(&self, notify: Arc<dyn Fn() + Send + Sync>) {
@@ -287,7 +293,7 @@ impl Mcp {
             .lock()
             .unwrap()
             .iter()
-            .map(|s| ServerInfo { name: s.spec.name.clone(), state: s.state.clone() })
+            .map(|s| ServerInfo { name: s.spec.name.clone(), state: s.state.clone(), generation: s.attempt })
             .collect()
     }
 
@@ -308,6 +314,7 @@ impl Mcp {
             } else {
                 next.push(Server {
                     generation: SERVER_GENERATIONS.fetch_add(1, Ordering::Relaxed),
+                    attempt: SERVER_GENERATIONS.fetch_add(1, Ordering::Relaxed),
                     spec,
                     client: None,
                     reconnect: Arc::default(),
@@ -341,61 +348,52 @@ impl Mcp {
         }
     }
 
-    /// Starts every pending server together; concurrent calls wait and already-started (ready or
-    /// failed) servers stay untouched so the tool list stays stable between turns.
-    pub(crate) async fn start(&self) {
-        let has_pending =
-            self.servers.lock().unwrap().iter().any(|s| matches!(s.state, ServerState::Pending) && s.client.is_none());
-        if !has_pending {
-            return;
+    /// Claims one failed attempt before starting any work. A second click on the same row is
+    /// stale even if the retry also fails before that click reaches us.
+    pub(crate) fn retry(self: &Arc<Self>, name: &str, generation: Option<u64>) -> bool {
+        let Some((generation, spec, reconnect)) = self.claim_retry(name, generation) else { return false };
+        self.changed();
+        let mcp = self.clone();
+        crate::runtime::get().spawn(async move {
+            // A call may be starting it already: that start counts when it succeeds.
+            let _restart = reconnect.lock().await;
+            let _ = mcp.discover_held(generation, &spec).await;
+        });
+        true
+    }
+
+    fn claim_retry(
+        &self,
+        name: &str,
+        generation: Option<u64>,
+    ) -> Option<(u64, ServerSpec, Arc<tokio::sync::Mutex<()>>)> {
+        let mut servers = self.servers.lock().unwrap();
+        let s = servers.iter_mut().find(|s| s.spec.name == name)?;
+        if !matches!(s.state, ServerState::Failed(_)) || generation.is_some_and(|g| g != s.attempt) {
+            return None;
         }
-        let _guard = self.start_lock.lock().await;
+        s.attempt = SERVER_GENERATIONS.fetch_add(1, Ordering::Relaxed);
+        s.state = ServerState::Pending;
+        // The connection that ended. Background calls still on it keep their own.
+        s.client = None;
+        Some((s.generation, s.spec.clone(), s.reconnect.clone()))
+    }
+
+    /// Starts every pending server together, each by itself: one that a call or Retry already
+    /// starts, or that is slow, holds up no other. Returns when all of them are ready or failed,
+    /// also those that something else starts; servers that already were stay untouched, so the
+    /// tool list stays stable between turns.
+    pub(crate) async fn start(&self) {
         let pending: Vec<_> = self
             .servers
             .lock()
             .unwrap()
             .iter()
             .filter(|s| matches!(s.state, ServerState::Pending) && s.client.is_none())
-            .map(|s| s.spec.clone())
+            .map(|s| (s.generation, s.spec.clone()))
             .collect();
-        if pending.is_empty() {
-            return;
-        }
-        let starts = pending.into_iter().map(|spec| async move {
-            let result =
-                tokio::time::timeout(START_LIMIT, connect(&spec, &self.cwd, &self.session, &self.env_remove)).await;
-            let result = match result {
-                Ok(r) => r,
-                Err(_) => Err(format!("did not start in {} seconds", START_LIMIT.as_secs())),
-            };
-            (spec, result)
-        });
-        let results = futures::future::join_all(starts).await;
-        {
-            let mut servers = self.servers.lock().unwrap();
-            for (spec, result) in results {
-                let Some(s) = servers.iter_mut().find(|s| s.spec == spec) else {
-                    // Dropping the unused Connection reaps its ReapedTree asynchronously.
-                    drop(result);
-                    continue;
-                };
-                if s.client.is_some() {
-                    // Another connection already won; dropping reaps this ReapedTree asynchronously.
-                    drop(result);
-                    continue;
-                }
-                match result {
-                    Ok((client, tools, instructions)) => {
-                        s.state = ServerState::Ready { tools: tools.len() };
-                        s.instructions = instructions;
-                        s.client = Some(client);
-                        s.tools = tools;
-                    }
-                    Err(why) => s.state = ServerState::Failed(why),
-                }
-            }
-        }
-        self.changed();
+        futures::future::join_all(pending.iter().map(|(generation, spec)| self.discover_generation(*generation, spec)))
+            .await;
     }
 
     fn changed(&self) {
@@ -416,12 +414,22 @@ impl Mcp {
             s.reconnect.clone()
         };
         let _restart = reconnect.lock().await;
+        // Retry was clicked and has not started it yet: started here, it counts for Retry too.
+        let pending = self
+            .servers
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|s| s.generation == generation && s.spec == *spec && matches!(s.state, ServerState::Pending));
+        if pending {
+            self.discover_held(generation, spec).await?;
+        }
         let old = {
             let servers = self.servers.lock().unwrap();
             let Some(s) = servers.iter().find(|s| s.generation == generation && s.spec == *spec) else {
                 return Err(format!("The MCP server {} was changed since this call was requested.", spec.name));
             };
-            if let Some(connection) = s.client.as_ref().filter(|c| c.alive()) {
+            if let Some(connection) = s.live() {
                 return Ok(connection.clone());
             }
             s.client.clone()
@@ -442,6 +450,10 @@ impl Mcp {
                 drop(result);
                 return Err(format!("The MCP server {} was changed while reconnecting.", spec.name));
             };
+            // A Retry may have connected meanwhile; what became of this attempt no longer counts.
+            if let Some(connection) = s.live() {
+                return Ok(connection.clone());
+            }
             match result {
                 Ok(connection) => {
                     s.client = Some(connection.clone());
@@ -449,7 +461,10 @@ impl Mcp {
                     Ok(connection)
                 }
                 Err(why) => {
-                    s.state = ServerState::Failed(format!("Could not reconnect: {why}"));
+                    // A Retry clicked meanwhile waits to start it: it is not given up yet.
+                    if !matches!(s.state, ServerState::Pending) {
+                        s.state = ServerState::Failed(format!("Could not reconnect: {why}"));
+                    }
                     Err(format!("The MCP server could not reconnect: {why}"))
                 }
             }
@@ -477,8 +492,21 @@ impl Mcp {
 
     /// Discovers tools for one exact `(generation, spec)` bound before the first inference (e.g.
     /// a restored permission card). Never starts or falls back to a newly configured replacement.
+    /// Waits for a start of it that is under way, and starts it only if it is still pending then.
     async fn discover_generation(&self, generation: u64, spec: &ServerSpec) -> Result<OfferedServer, String> {
-        let _guard = self.start_lock.lock().await;
+        let reconnect = {
+            let servers = self.servers.lock().unwrap();
+            let Some(s) = servers.iter().find(|s| s.generation == generation && s.spec == *spec) else {
+                return Err(format!("The MCP server {} was changed since this call was requested.", spec.name));
+            };
+            s.reconnect.clone()
+        };
+        let _start = reconnect.lock().await;
+        self.discover_held(generation, spec).await
+    }
+
+    /// [`Self::discover_generation`] for a caller that holds the server's `reconnect`.
+    async fn discover_held(&self, generation: u64, spec: &ServerSpec) -> Result<OfferedServer, String> {
         {
             let servers = self.servers.lock().unwrap();
             let Some(s) = servers.iter().find(|s| s.generation == generation && s.spec == *spec) else {
@@ -503,7 +531,7 @@ impl Mcp {
                 drop(result);
                 return Err(format!("The MCP server {} was changed while starting.", spec.name));
             };
-            if s.client.is_some() {
+            if s.live().is_some() {
                 drop(result);
                 Ok(OfferedServer::from_server(s))
             } else {
@@ -1026,6 +1054,66 @@ mod tests {
             assert!(other.expect("held up by the first").is_ok());
         });
         drop(release);
+    }
+
+    #[test]
+    fn mcp_retry_claims_only_the_current_allowed_failed_attempt() {
+        let spec = ServerSpec { name: "test".into(), ..Default::default() };
+        let mcp = Mcp::new("test", PathBuf::new(), vec![spec.clone()], vec![]);
+        assert!(mcp.claim_retry("test", None).is_none(), "not failed");
+        assert!(mcp.claim_retry("unallowed", None).is_none());
+        mcp.servers.lock().unwrap()[0].state = ServerState::Failed("not found".into());
+        let old = mcp.list()[0].generation;
+        let (bound, retried, _) = mcp.claim_retry("test", Some(old)).unwrap();
+        assert_eq!(retried, spec);
+        assert!(mcp.is_current(bound, &spec), "calls bound to the server stay good");
+        let next = mcp.list()[0].generation;
+        assert_ne!(old, next);
+        assert_eq!(mcp.list()[0].state, ServerState::Pending);
+        assert!(mcp.claim_retry("test", None).is_none(), "retry under way");
+        mcp.servers.lock().unwrap()[0].state = ServerState::Failed("not found".into());
+        assert!(mcp.claim_retry("test", Some(old)).is_none(), "second click on the old row");
+        mcp.reconfigure(vec![]);
+        assert!(mcp.claim_retry("test", Some(next)).is_none(), "permission withdrawn");
+    }
+
+    /// While something starts a server, a request and a call offered when it was still pending wait
+    /// for that start. The request starts the other servers meanwhile.
+    #[test]
+    fn a_server_being_started_is_not_started_again_and_holds_up_no_other() {
+        let spec =
+            |name: &str| ServerSpec { name: name.into(), command: "no-such-mcp-server".into(), ..Default::default() };
+        let mut twice = Vec::new();
+        for way in ["request", "call"] {
+            let mcp = Arc::new(Mcp::new("test", std::env::temp_dir(), vec![spec("busy"), spec("other")], vec![]));
+            let state = |i: usize| mcp.list()[i].state.clone();
+            let lock = mcp.servers.lock().unwrap()[0].reconnect.clone();
+            let offered = mcp.snapshot().into_iter().find(|s| s.spec.name == "busy").unwrap();
+            assert!(offered.is_pending());
+            crate::runtime::get().block_on(async {
+                let held = lock.lock().await;
+                let own = mcp.clone();
+                let waits = tokio::spawn(async move {
+                    match way {
+                        "request" => own.start().await,
+                        _ => drop(own.discover_generation(offered.generation, &offered.spec).await),
+                    }
+                });
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+                while way == "request" && state(1) == ServerState::Pending {
+                    assert!(tokio::time::Instant::now() < deadline, "the other server is held up");
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if state(0) != ServerState::Pending || waits.is_finished() {
+                    twice.push(way);
+                }
+                drop(held);
+                tokio::time::timeout(Duration::from_secs(20), waits).await.expect("it goes on").unwrap();
+            });
+            assert!(matches!(state(0), ServerState::Failed(_)), "{way}: started once it was free");
+        }
+        assert!(twice.is_empty(), "started beside the start under way: {twice:?}");
     }
 
     /// Every object's keys come in order of name, at every level; an array keeps its own order.

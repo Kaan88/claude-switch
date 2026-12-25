@@ -18,7 +18,8 @@
 use std::collections::HashMap;
 
 use super::{AppState, Dialog, Row, native_instructions, native_providers};
-use crate::native_chat_tab::{NativeMode, RulesFrom};
+use crate::native_chat_tab::{NativeMode, RulesFrom, choices};
+use crate::opencode_chat::types::ModelInfo;
 use claude_switch_core::config::{
     COLD_CHOICES, Endpoint, NativeAgent, NativeFormat, NativeMcpServer, NativeRuleKind, SearchKind, SearchProvider,
     valid_env,
@@ -351,15 +352,31 @@ pub(super) fn key_storage_help() -> &'static str {
     }
 }
 
-fn reviewers(st: &AppState) -> Vec<(String, String)> {
-    crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None)
+fn goal_reviewers(st: &AppState) -> Vec<ModelInfo> {
+    let saved = st.config.native_agent.goal_reviewer.as_ref().map(|(endpoint, model)| (&**endpoint, &**model));
+    choices::for_requests(&st.config.native_agent.endpoints, saved)
 }
 
-fn reviewer_choices(st: &AppState, models: &[(String, String)]) -> Vec<String> {
+fn card_reviewers(st: &AppState) -> Vec<ModelInfo> {
+    let saved = st.config.native_agent.card_reviewer.as_ref().map(|(endpoint, _, model)| (&**endpoint, &**model));
+    choices::for_requests(&st.config.native_agent.endpoints, saved)
+}
+
+fn reviewer_label(model: &ModelInfo) -> String {
+    format!("{} · {}", model.provider, model.shown_name())
+}
+
+/// Where the goal reviewer stands in `models`.
+fn goal_reviewer_at(st: &AppState, models: &[ModelInfo]) -> Option<usize> {
+    let (endpoint, model) = st.config.native_agent.goal_reviewer.as_ref()?;
+    models.iter().position(|m| m.provider == *endpoint && m.id == *model)
+}
+
+fn reviewer_choices(st: &AppState, models: &[ModelInfo]) -> Vec<String> {
     let mut labels = vec!["Tab’s model".to_owned()];
-    labels.extend(models.iter().map(|(e, m)| format!("{e} · {m}")));
+    labels.extend(models.iter().map(reviewer_label));
     if let Some(saved) = &st.config.native_agent.goal_reviewer
-        && !models.contains(saved)
+        && goal_reviewer_at(st, models).is_none()
     {
         labels.push(format!("{} · {} (unavailable)", saved.0, saved.1));
     }
@@ -368,12 +385,12 @@ fn reviewer_choices(st: &AppState, models: &[(String, String)]) -> Vec<String> {
 
 /// The permission reviewer's options and the one that is picked: "Off", the models, and a saved
 /// choice that is gone.
-fn card_choices(st: &AppState, models: &[(String, String)]) -> (Vec<String>, usize) {
+fn card_choices(st: &AppState, models: &[ModelInfo]) -> (Vec<String>, usize) {
     let mut options = vec!["Off".to_owned()];
-    options.extend(models.iter().map(|(e, m)| format!("{e} · {m}")));
+    options.extend(models.iter().map(reviewer_label));
     let agent = &st.config.native_agent;
     let picked = agent.card_reviewer.as_ref().map_or(0, |(_, _, model)| {
-        models.iter().position(|(name, id)| id == model && agent.card_reviewer_for(name).is_some()).map_or_else(
+        models.iter().position(|m| m.id == *model && agent.card_reviewer_for(&m.provider).is_some()).map_or_else(
             || {
                 options.push("Unavailable".to_owned());
                 options.len() - 1
@@ -398,17 +415,12 @@ pub(super) fn auto_mode_offered() -> bool {
 }
 
 fn reviewer_row(st: &AppState) -> Row {
-    let models = reviewers(st);
+    let models = goal_reviewers(st);
     let labels = reviewer_choices(st, &models);
     let names: Vec<_> = labels.iter().map(String::as_str).collect();
-    let selected = st.config.native_agent.goal_reviewer.as_ref().map_or(0, |r| {
-        models.iter().position(|x| x == r).map_or_else(
-            || {
-                // A saved reviewer absent from the list is shown last, as unavailable.
-                names.len() - 1
-            },
-            |i| i + 1,
-        )
+    let selected = st.config.native_agent.goal_reviewer.as_ref().map_or(0, |_| {
+        // A saved reviewer absent from the list is shown last, as unavailable.
+        goal_reviewer_at(st, &models).map_or(names.len() - 1, |i| i + 1)
     });
     Row::choice(GOAL_REVIEWER, "Goal reviewer", &names, selected)
         .help("Use the tab’s model unless a reviewer is selected.")
@@ -423,7 +435,7 @@ fn subagent_row(st: &AppState) -> Row {
 
 /// The permission reviewer, what it sees and costs, and its record on this computer.
 fn review_rows(st: &AppState) -> Vec<Row> {
-    let (options, selected) = card_choices(st, &reviewers(st));
+    let (options, selected) = card_choices(st, &card_reviewers(st));
     let options: Vec<_> = options.iter().map(String::as_str).collect();
     let mut rows = vec![
         Row::header("Reviewed mode · Compare decisions on this PC"),
@@ -1102,6 +1114,7 @@ fn add_chatgpt(st: &mut AppState) {
         chatgpt: true,
         models: Vec::new(),
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     });
     st.bump_native_endpoint_generation(&name);
@@ -1507,7 +1520,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
                 st.sync_card_reviewers();
                 return;
             }
-            let models = reviewers(st);
+            let models = card_reviewers(st);
             // Off stands first in every list, so it is taken whatever has changed since.
             if c != 0 && super::choices_changed(st, CARD_REVIEWER, &card_choices(st, &models).0) {
                 refresh(st);
@@ -1516,7 +1529,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             st.config.native_agent.card_reviewer = if c == 0 {
                 None
             } else {
-                let Some((name, model)) = models.get(c - 1).cloned() else { return };
+                let Some(ModelInfo { provider: name, id: model, .. }) = models.get(c - 1).cloned() else { return };
                 let Some(endpoint) = st.config.native_agent.endpoints.iter().find(|e| e.name == name) else { return };
                 Some((name, endpoint.identity_fingerprint(), model))
             };
@@ -1528,7 +1541,7 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             save(st);
         }
         (GOAL_REVIEWER, Some(Value::Choice(c))) => {
-            let models = reviewers(st);
+            let models = goal_reviewers(st);
             if super::choices_changed(st, GOAL_REVIEWER, &reviewer_choices(st, &models)) {
                 refresh(st);
                 return;
@@ -1536,8 +1549,8 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
             st.config.native_agent.goal_reviewer = if c == 0 {
                 None
             } else {
-                let Some(r) = models.get(c - 1).cloned() else { return };
-                Some(r)
+                let Some(model) = models.get(c - 1) else { return };
+                Some((model.provider.clone(), model.id.clone()))
             };
             save(st);
         }
@@ -1669,6 +1682,7 @@ pub(super) fn reset_changed_windows(st: &mut AppState, i: usize, old: &str) {
         for model in &mut endpoint.models {
             model.window = Default::default();
             model.image_input = None;
+            model.gateway_provider = None;
         }
         let slot = st.native_page.endpoint_slots[&endpoint.name];
         st.native_page.window_edits.retain(|(index, _), _| *index != slot);
@@ -1956,6 +1970,7 @@ fn add(st: &mut AppState) {
         chatgpt: false,
         models: Vec::new(),
         cold_minutes: None,
+        speed_tiers: Default::default(),
         provider: None,
     });
     st.bump_native_endpoint_generation(&name);
@@ -2468,13 +2483,16 @@ mod tests {
         st.native_page.model_job_endpoint = Some((snapshot.clone(), slot, generation));
         let job = Job::start(st.wake_fn(), |_, _| {
             Done::Models(Ok(claude_switch_agent::probe::ModelRead {
+                kept: Vec::new(),
                 base_windows: Default::default(),
+                speed_tiers: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "old-model".into(),
                     window: Some(8192),
                     live_window: true,
                     efforts: Vec::new(),
                     image_input: None,
+                    gateway_provider: None,
                     default_effort: None,
                 }],
                 fallback: false,
@@ -2686,9 +2704,11 @@ mod tests {
                 window: claude_switch_core::config::ModelWindow { typed: Some(200_000), ..Default::default() },
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             }],
             cold_minutes: None,
+            speed_tiers: Default::default(),
             provider: None,
         }];
         claude_switch_core::config::save(&roots, &file).unwrap();
@@ -3223,7 +3243,7 @@ mod tests {
         let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
         st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
         let name = st.config.native_agent.endpoints[0].name.clone();
-        assert_eq!(reviewers(&st), [("gateway".into(), "local".into())]);
+        assert_eq!(goal_reviewers(&st).iter().map(reviewer_label).collect::<Vec<_>>(), ["gateway · local"]);
         st.config.native_agent.goal_reviewer = Some((name.clone(), "plan-model".into()));
         let Some(Row::Choice { options, value, .. }) =
             rows(&st).into_iter().find(|row| row.id() == Some(GOAL_REVIEWER))
@@ -3235,6 +3255,44 @@ mod tests {
                 && options[value].contains("plan-model")
                 && options[value].contains("unavailable")
         );
+    }
+
+    /// Finding: both reviewer lists named gateway models without their backend and offered floating
+    /// aliases. One that is saved stays selected and in use until another is picked.
+    #[test]
+    fn the_reviewers_are_the_models_of_the_picker_and_a_saved_alias_stays() {
+        let mut st = demo();
+        st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+        let shown = |st: &AppState, id: u32| match rows(st).into_iter().find(|row| row.id() == Some(id)) {
+            Some(Row::Choice { options, value, .. }) => (options, value),
+            _ => panic!("missing reviewer"),
+        };
+        let models =
+            ["Gateway · claude-opus-4-8 · Claude", "Gateway · gpt-6-luna · Codex", "ChatGPT plan · gpt-6.2-sol"];
+        let list = |first: &str, alias: bool| {
+            let alias = alias.then_some("Gateway · opus · Claude");
+            [first].into_iter().chain(alias).chain(models).map(str::to_owned).collect::<Vec<_>>()
+        };
+        assert_eq!(shown(&st, GOAL_REVIEWER), (list("Tab’s model", false), 0), "and no faster version");
+        assert_eq!(shown(&st, CARD_REVIEWER), (list("Off", false), 0));
+
+        let alias = ("Gateway".to_owned(), "opus".to_owned());
+        let identity = st.config.native_agent.endpoints[0].identity_fingerprint();
+        st.config.native_agent.goal_reviewer = Some(alias.clone());
+        st.config.native_agent.card_reviewer = Some((alias.0.clone(), identity.clone(), alias.1.clone()));
+        assert_eq!(shown(&st, GOAL_REVIEWER), (list("Tab’s model", true), 1));
+        assert_eq!(shown(&st, CARD_REVIEWER), (list("Off", true), 1));
+        assert_eq!(st.config.native_agent.card_reviewer_for("Gateway"), Some((identity.clone(), "opus".into())));
+
+        // The rows of the list that has the alias, clicked: the one below it.
+        for id in [GOAL_REVIEWER, CARD_REVIEWER] {
+            apply(&mut st, id, Some(Value::Choice(2)));
+        }
+        let opus = "claude-opus-4-8".to_owned();
+        assert_eq!(st.config.native_agent.goal_reviewer, Some((alias.0.clone(), opus.clone())));
+        assert_eq!(st.config.native_agent.card_reviewer, Some((alias.0, identity, opus)));
+        assert_eq!(shown(&st, GOAL_REVIEWER), (list("Tab’s model", false), 1), "nobody uses the alias any more");
+        assert_eq!(shown(&st, CARD_REVIEWER), (list("Off", false), 1));
     }
 
     #[test]
@@ -3258,6 +3316,7 @@ mod tests {
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }];
         assert!(owns(GOAL_REVIEWER));
@@ -3540,7 +3599,9 @@ mod tests {
         let before = st.config.native_agent.endpoints[0].models.clone();
         let fallback = Job::start(st.wake_fn(), |_, _| {
             Done::Models(Ok(claude_switch_agent::probe::ModelRead {
+                kept: Vec::new(),
                 base_windows: Default::default(),
+                speed_tiers: Default::default(),
                 fallback: true,
                 models: vec![claude_switch_agent::providers::listed("openai", "gpt-5")],
             }))
@@ -3632,6 +3693,22 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_address_or_format_forgets_the_gateway_backend() {
+        let model = claude_switch_agent::fake::FakeModel::start(vec![]);
+        let (mut st, _) = real_state("address-backend", &model);
+        let changes = [(URL, Value::Text("http://localhost:7123/v1".into())), (FORMAT, Value::Choice(0))];
+        for (part, value) in changes {
+            st.config.native_agent.endpoints[0].models[0].gateway_provider =
+                Some(claude_switch_core::config::GatewayProvider::Claude);
+            assert!(st.native_models()[0].2.hidden_alias);
+            apply(&mut st, id(0, part), Some(value));
+            let shown = st.native_models()[0].2.clone();
+            assert_eq!((shown.name.as_str(), shown.hidden_alias), ("sonnet", false), "another server's own model");
+            assert_eq!(st.config.native_agent.endpoints[0].models[0].gateway_provider, None);
+        }
+    }
+
+    #[test]
     fn context_windows_take_numbers_and_empty() {
         let mut st = demo();
         add_one(&mut st, "Claude", "http://gw", 1);
@@ -3640,6 +3717,7 @@ mod tests {
             window: Default::default(),
             efforts: Vec::new(),
             image_input: None,
+            gateway_provider: None,
             default_effort: None,
         }];
         apply(&mut st, id(0, MODEL), Some(Value::Text("1,000,000".into())));
@@ -3714,6 +3792,7 @@ mod tests {
                 },
                 efforts: Vec::new(),
                 image_input: None,
+                gateway_provider: None,
                 default_effort: None,
             }],
             "typed wins"

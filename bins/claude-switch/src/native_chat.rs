@@ -17,6 +17,7 @@ use claude_switch_agent::shown::{Shown, ShownKind};
 use claude_switch_agent::{Answer, End, Event, Failure, Session};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState};
 
+use crate::attention::Happened;
 use crate::opencode_chat::panels::{
     Child, ChildState, DiffLoadState, FileDiffItem, FileDiffStatus, MAX_DIFF_FILES, MAX_PATCH_BYTES, McpLoadState,
     McpServer, McpStatus, Shell, TodoItem, TodoStatus,
@@ -28,12 +29,12 @@ use crate::opencode_chat::types::{
     SessionTarget, Status, Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
-use claude_switch_agent::session::OpeningContext;
+use claude_switch_agent::session::{OpeningContext, Typed};
 use claude_switch_agent::subagents::ChildState as SubState;
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
 use claude_switch_agent::undo::{FileChange, Staged};
-use claude_switch_core::config::{NativeCommandMatch, NativeRuleKind};
+use claude_switch_core::config::{NativeCommandMatch, NativeRuleKind, shown_model, split_version};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -236,6 +237,8 @@ pub struct Meter {
     pub(crate) search_loading: std::sync::atomic::AtomicBool,
     pending_search: Mutex<Option<crate::native_chat_tab::SearchProviders>>,
     pending_images: Mutex<Option<std::collections::HashMap<String, bool>>>,
+    /// The sign-in's list was read again while the tab was still opening.
+    pending_versions: Mutex<Option<Vec<claude_switch_core::config::ModelVersion>>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -320,6 +323,7 @@ impl Meter {
             opening_keys: _, // dropped: already protected on old session and merged into file redactor
             pending_mcp: _, // rebuilt from current settings for destination folder on next
             pending_images: _, // rebuilt for the destination endpoint
+            pending_versions: _, // rebuilt for the destination endpoint
             search_loading: _,
             pending_search: _,     // rebuilt from current settings on next
             idle_since,            // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
@@ -578,6 +582,17 @@ impl Meter {
         };
         drop(pending);
         session.set_model_images(images);
+    }
+
+    /// The faster versions the endpoint's list names now, for the session's next request.
+    pub(crate) fn update_versions(&self, versions: Vec<claude_switch_core::config::ModelVersion>) {
+        let mut pending = self.pending_versions.lock().unwrap();
+        let Some(session) = self.session() else {
+            *pending = Some(versions);
+            return;
+        };
+        drop(pending);
+        session.set_versions(versions);
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
@@ -886,8 +901,10 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
         next.push(ModelInfo {
             provider: cur.provider.clone(),
             id: cur.id.clone(),
-            name: cur.id.clone(),
+            name: shown_model(&cur.id).into_owned(),
             variants: Vec::new(),
+            hidden_alias: false,
+            note: None,
             default_variant: None,
             images,
         });
@@ -927,7 +944,9 @@ impl NativePort {
                     lookup
                         .into_iter()
                         .map(|(catalogue, custom, mut model)| {
-                            model.images = claude_switch_agent::probe::picture_support(&catalogue, &model.id, custom);
+                            // A faster version takes what its model takes.
+                            let id = split_version(&model.id).map_or(&*model.id, |(base, _)| base);
+                            model.images = claude_switch_agent::probe::picture_support(&catalogue, id, custom);
                             model
                         })
                         .collect()
@@ -1013,9 +1032,7 @@ impl NativePort {
                 ctx.descendant_cost_nanos = cost.descendant_cost_nanos;
                 ctx.descendant_count = cost.descendant_count;
             }
-            if ctx.estimated.is_none() || cost.estimated == Some(true) {
-                ctx.estimated = cost.estimated;
-            }
+            ctx.estimated = merge_cost_estimates(ctx.estimated, cost.estimated);
             if cost.writer != Default::default() {
                 ctx.writer = cost.writer;
             }
@@ -1040,6 +1057,10 @@ impl NativePort {
             let mut pending_mcp = meter.pending_mcp.lock().unwrap();
             let mut pending_search = meter.pending_search.lock().unwrap();
             let mut pending_images = meter.pending_images.lock().unwrap();
+            let mut pending_versions = meter.pending_versions.lock().unwrap();
+            if let Some(versions) = pending_versions.take() {
+                session.set_versions(versions);
+            }
             if let Some(images) = pending_images.take() {
                 session.set_model_images(images);
             }
@@ -1075,8 +1096,10 @@ impl NativePort {
             models: vec![ModelInfo {
                 provider: model.provider.clone(),
                 id: model.id.clone(),
-                name: model.id.clone(),
+                name: shown_model(&model.id).into_owned(),
                 variants: Vec::new(),
+                hidden_alias: false,
+                note: None,
                 default_variant: session.default_effort().map(|e| e.wire().to_owned()),
                 images: None,
             }],
@@ -1094,12 +1117,14 @@ impl NativePort {
         status.panels.context.tokens = opened.tokens;
         status.panels.context.tokens_estimated = opened.estimated;
         status.panels.context.compacted_waiting = opened.compacted;
-        let (recorded_cost_nanos, recorded_estimated) = session.opening_cost();
-        if recorded_cost_nanos > 0 || recorded_estimated.is_some() {
-            status.panels.context.total_cost_nanos = recorded_cost_nanos;
-            status.panels.context.root_cost_nanos = recorded_cost_nanos;
-            status.panels.context.estimated = recorded_estimated;
-        }
+        let (root, estimate) = session.opening_cost();
+        let children = session.child_cost();
+        let context = &mut status.panels.context;
+        context.root_cost_nanos = root;
+        context.descendant_cost_nanos = children.nanos;
+        context.descendant_count = children.count;
+        context.total_cost_nanos = root.saturating_add(children.nanos);
+        context.estimated = merge_cost_estimates(estimate, children.estimated);
         let home = session.claude_home().map(Path::to_path_buf);
         let rules_version = session.rules().version();
         let mut inner = Inner {
@@ -1317,6 +1342,10 @@ impl Port for NativePort {
             .iter()
             .any(|o| o.id == id && matches!(o.state, SendState::Held | SendState::Draft | SendState::Failed(_)))
     }
+}
+
+fn merge_cost_estimates(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    if a == Some(false) || b == Some(false) { Some(false) } else { a.or(b) }
 }
 
 impl Inner {
@@ -1694,20 +1723,21 @@ impl Inner {
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let (masked_text, pastes) = match self.session.masked(&text.full) {
-            std::borrow::Cow::Borrowed(_) => (text.full.clone(), text.pastes.clone()),
-            std::borrow::Cow::Owned(clean) => (clean, Vec::new()),
+        let masked = masked_prompt(&self.session, text.clone());
+        let typed = match masked.typed {
+            Some(line) => Typed { pastes: line.pastes, command: Some(line.full) },
+            None => masked.pastes.into(),
         };
-        let prompt = claude_switch_agent::Prompt { text: masked_text, pictures };
+        let prompt = claude_switch_agent::Prompt { text: masked.full, pictures };
         let submission = if let Some(expected) = expected {
             self.session.prepare_action().and_then(|_| {
                 let boundary = self.session.undo_boundary();
                 confirmed_undo(boundary.as_ref().map(|b| &b.staged), expected, &self.session)
                     .map_err(ActionError::Undo)?;
-                self.send_as(&id, prompt, pastes, boundary.as_ref(), text.handover)
+                self.send_as(&id, prompt, typed, boundary.as_ref(), text.handover)
             })
         } else if let Some(goal) = message.behind.filter(|g| Some(*g) == self.goal_first() && !text.handover) {
-            match self.session.steer_before_idle(id.clone(), prompt, pastes, goal) {
+            match self.session.steer_before_idle(id.clone(), prompt, typed, goal) {
                 Ok(None) => {
                     self.set_outgoing(&id, text, SendState::Held);
                     self.line.insert(0, message);
@@ -1718,7 +1748,7 @@ impl Inner {
                 Err(e) => Err(e),
             }
         } else {
-            self.send_as(&id, prompt, pastes, None, text.handover)
+            self.send_as(&id, prompt, typed, None, text.handover)
         };
         // A preflight for undo can reload the file before the send is attempted.
         if matches!(submission, Ok(false)) || (submission.is_err() && self.session.has_submission(&id)) {
@@ -1741,6 +1771,7 @@ impl Inner {
                     self.early.push(Update::PutBack { id, text });
                 }
             }
+            self.show_staged();
             self.notice(&why.to_string());
             return false;
         }
@@ -1786,11 +1817,7 @@ impl Inner {
     }
 
     fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
-        let mut text = text;
-        if let std::borrow::Cow::Owned(clean) = self.session.masked(&text.full) {
-            text.full = clean;
-            text.pastes.clear();
-        }
+        let text = masked_prompt(&self.session, text);
         match self.status.outgoing.iter_mut().find(|o| o.id == id) {
             Some(o) => o.state = state,
             None => self.status.outgoing.push(Outgoing { id: id.to_owned(), text, state }),
@@ -2211,6 +2238,19 @@ impl Inner {
 
     /// The Agents panel and the subagents' asks, as the session has them now.
     fn children(&mut self) {
+        let spend = self.session.child_cost();
+        let context = &mut self.status.panels.context;
+        let estimate = merge_cost_estimates(context.estimated, spend.estimated);
+        if spend.nanos > context.descendant_cost_nanos
+            || spend.count > context.descendant_count
+            || estimate != context.estimated
+        {
+            context.descendant_cost_nanos = context.descendant_cost_nanos.max(spend.nanos);
+            context.descendant_count = context.descendant_count.max(spend.count);
+            context.total_cost_nanos = context.root_cost_nanos.saturating_add(context.descendant_cost_nanos);
+            context.estimated = estimate;
+            self.status_changed = true;
+        }
         let list = self.session.children();
         let endpoint = self.status.model.as_ref().map(|m| m.provider.clone()).unwrap_or_default();
         let rows: Vec<Child> = list
@@ -2218,7 +2258,7 @@ impl Inner {
             .map(|c| Child {
                 model: Some(ModelRef {
                     provider: endpoint.clone(),
-                    id: c.model.clone(),
+                    id: shown_model(&c.model).into_owned(),
                     variant: c.effort.map(|e| e.wire().to_owned()),
                 }),
                 id: c.id.clone(),
@@ -2235,6 +2275,15 @@ impl Inner {
                 },
                 started: c.started_ms,
                 ended: c.ended_ms,
+                call: c.call.clone(),
+                work: crate::opencode_chat::panels::ChildWork {
+                    last_tool: c.work.last_tool.clone(),
+                    start: c.work.start.clone(),
+                    text: c.work.text.clone(),
+                    result: c.work.result.clone(),
+                    usage: c.work.usage,
+                    cost_nanos: c.work.cost_nanos,
+                },
             })
             .collect();
         if self.viewing.as_ref().is_some_and(|id| !rows.iter().any(|c| &c.id == id)) {
@@ -2743,8 +2792,9 @@ impl Inner {
     /// submission gate so custom commands and skills share admission, checkpoints and attachments.
     fn dispatch_slash(&mut self, operation: u64, id: String, name: &str, text: &str, mut prompt: PromptText) {
         if let Some(command) = self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+            let (full, pastes) = (std::mem::take(&mut prompt.full), std::mem::take(&mut prompt.pastes));
+            prompt.typed = Some(Box::new(PromptText { full, pastes, ..Default::default() }));
             prompt.full = claude_switch_agent::commands::expand(command, text);
-            prompt.pastes.clear();
             self.ack(operation);
             if !self.status.outgoing.iter().any(|o| o.id == id) {
                 self.send_text(id, prompt, None);
@@ -2765,14 +2815,14 @@ impl Inner {
         &self,
         id: &str,
         prompt: claude_switch_agent::Prompt,
-        pastes: Vec<std::ops::Range<usize>>,
+        typed: Typed,
         confirmed: Option<&claude_switch_agent::session::UndoBoundary>,
         handover: bool,
     ) -> Result<bool, claude_switch_agent::session::ActionError> {
         if handover {
-            self.session.try_send_handover_with_id_and_pastes(id.to_owned(), prompt, pastes, confirmed)
+            self.session.try_send_handover_with_id_and_pastes(id.to_owned(), prompt, typed.pastes, confirmed)
         } else {
-            self.session.try_send_with_id_and_pastes(id.to_owned(), prompt, pastes, confirmed)
+            self.session.try_send_with_id_and_pastes(id.to_owned(), prompt, typed, confirmed)
         }
     }
 
@@ -3007,8 +3057,8 @@ impl Inner {
                     let one = u.per_call();
                     context.step_breakdown = Some(crate::opencode_chat::panels::TokenBreakdown {
                         input: one.uncached(),
-                        output: one.output,
-                        reasoning: 0,
+                        output: one.output.saturating_sub(one.reasoning.unwrap_or(0)),
+                        reasoning: one.reasoning,
                         cache_read: one.cache_read.unwrap_or(0),
                         cache_write: one.cache_write.unwrap_or(0),
                     });
@@ -3017,26 +3067,21 @@ impl Inner {
                 // An estimate from the catalogue's prices; unpriced calls or failed persistence
                 // mark the displayed total incomplete (`Some(false)`).
                 let model = self.status.model.as_ref().map(|m| m.id.as_str()).unwrap_or_default();
-                let mut extra_cost = None;
-                match claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u) {
+                let quote = claude_switch_agent::probe::estimate_cost(self.session.catalogue(), model, &u);
+                match quote {
                     Some(usd) => {
                         let nanos = (usd * 1e9).round() as u64;
                         context.total_cost_nanos = context.total_cost_nanos.saturating_add(nanos);
-                        context.root_cost_nanos = context.total_cost_nanos;
+                        context.root_cost_nanos = context.root_cost_nanos.saturating_add(nanos);
                         if context.estimated.is_none() {
                             context.estimated = Some(true);
-                        }
-                        // Ordinary assistant turns already write their cost with the assistant
-                        // record; non-assistant usage (summaries, suggestions, rejected calls)
-                        // records its own.
-                        if matches!(e, Event::OtherUsage(_)) {
-                            extra_cost = Some(nanos);
                         }
                     }
                     None => context.estimated = Some(false),
                 }
-                if let Some(nanos) = extra_cost {
-                    self.record_extra_cost(nanos);
+                // Ordinary usage is priced and saved with its assistant record.
+                if matches!(e, Event::OtherUsage(_)) {
+                    self.session.queue_model_cost(quote.map(|usd| (usd * 1e9).round() as u64));
                 }
                 self.status_changed = true;
             }
@@ -3208,13 +3253,16 @@ impl Inner {
                     Vec::new()
                 };
                 self.status.native_alert = match &end {
-                    End::Done => self.session.conversation().last().map(|m| {
-                        let answer = self.session.mask_ended_text(&m.as_concat_text());
-                        let plain = crate::remote::plain_markdown(&answer.chars().take(4096).collect::<String>());
-                        self.session.mask_ended_text(&plain).chars().take(300).collect()
-                    }),
-                    End::Stopped => Some("Stopped".into()),
-                    End::TurnLimit => Some(self.session.budget_notice().to_string()),
+                    End::Done => {
+                        let text = self.session.conversation().last().map(|m| {
+                            let answer = self.session.mask_ended_text(&m.as_concat_text());
+                            let plain = crate::remote::plain_markdown(&answer.chars().take(4096).collect::<String>());
+                            self.session.mask_ended_text(&plain).chars().take(300).collect()
+                        });
+                        Some((Happened::Finished, text.unwrap_or_default()))
+                    }
+                    End::Stopped => Some((Happened::Stopped, String::new())),
+                    End::TurnLimit => Some((Happened::Paused, self.session.budget_notice())),
                     End::Failed { .. } => None,
                 };
                 let reason = match end {
@@ -3261,7 +3309,7 @@ impl Inner {
                     }
                 };
                 if let Some(reason) = &reason {
-                    self.status.native_alert = Some(reason.clone());
+                    self.status.native_alert = Some((Happened::Failed, reason.clone()));
                     self.notice(reason);
                     // A full conversation stays full until it is compacted.
                     self.failure_notice = self.status.notice.clone().filter(|_| reason != CONTEXT_FULL);
@@ -3543,10 +3591,7 @@ impl Inner {
             self.built = self.built.map(|_| u64::MAX);
             self.status.notice = self.status.notice.as_deref().map(|text| self.session.mask_text(text));
             for entry in &mut self.status.outgoing {
-                if let std::borrow::Cow::Owned(clean) = self.session.masked(&entry.text.full) {
-                    entry.text.full = clean;
-                    entry.text.pastes.clear();
-                }
+                entry.text = masked_prompt(&self.session, std::mem::take(&mut entry.text));
             }
             for ask in &mut self.status.asks {
                 let label = match ask {
@@ -3987,6 +4032,7 @@ impl Inner {
         self.release_revert(!matches!(result, Some(Ok(Reverted::Redone(..)))));
         match result.unwrap_or_else(|| Err("Undo or Redo was interrupted.".into())) {
             Ok(Reverted::Redone(left, context)) => {
+                self.give_back(None);
                 self.status.revert = None;
                 // A reading still under way may be of the conversation without them.
                 self.context_read = None;
@@ -4005,6 +4051,7 @@ impl Inner {
             }
             Ok(Reverted::Staged(staged, files)) => {
                 let cwd = self.session.cwd().to_path_buf();
+                self.give_back(Some(&staged.message_id));
                 self.status.revert = Some(revert_info(&staged, &cwd, self.session.version()));
                 self.built = self.built.map(|_| u64::MAX);
                 self.turn_diff();
@@ -4039,8 +4086,59 @@ impl Inner {
                     self.notice(&notice.join(" "));
                 }
             }
-            Err(e) => self.notice(&e),
+            Err(e) => {
+                self.show_staged();
+                self.notice(&e);
+            }
         }
+    }
+
+    /// The staged undo as the session has it. A Redo that fails has put some files back all the same,
+    /// and the undo is confirmed only as it is shown.
+    fn show_staged(&mut self) {
+        let staged = self.session.staged().map(|s| revert_info(&s, self.session.cwd(), self.session.version()));
+        let same = match (&self.status.revert, &staged) {
+            (Some(old), Some(new)) => old.same_boundary(new),
+            (old, new) => old.is_none() && new.is_none(),
+        };
+        if !same {
+            self.status.revert = staged;
+            self.status_changed = true;
+            // What it hides is counted, and hidden, anew.
+            self.built = self.built.map(|_| u64::MAX);
+        }
+    }
+
+    /// The message box follows an undo to `undone`, or Redo: what the undo that is still shown
+    /// gave back goes for it.
+    fn give_back(&mut self, undone: Option<&str>) {
+        let taken = self.status.revert.as_ref().and_then(|r| self.undone_message(&r.message_id)).map(|(m, _)| m);
+        let (given, note) = undone.and_then(|id| self.undone_message(id)).unzip();
+        if let Some(taken) = &taken {
+            self.status.outgoing.retain(|o| o.id != taken.id);
+        }
+        self.early.push(Update::Undone { taken, given, note: note.flatten() });
+    }
+
+    /// What the user wrote in the undone prompt `id`, and what of it is lost.
+    fn undone_message(&self, id: &str) -> Option<(Unsent, Option<String>)> {
+        let undone = self.session.undone_prompt(id)?;
+        let mut text = PromptText::from(undone.text);
+        if PromptText::valid_pastes(&text.full, &undone.pastes) {
+            text.pastes = undone.pastes;
+        }
+        let mut pictures = Vec::new();
+        for (media, data) in &undone.pictures {
+            match STANDARD.decode(data) {
+                Ok(data) if !data.is_empty() => {
+                    pictures.push(claude_switch_core::transcript::Picture::inline(media, data));
+                }
+                _ => text.unavailable = true,
+            }
+        }
+        text.pictures = pictures.into();
+        let lost = undone_lost(undone.masked, text.unavailable).map(str::to_owned);
+        (!text.is_empty()).then(|| (Unsent::undone(id, text), lost))
     }
 
     /// The Agents panel's worker jobs: each workers bridge job a `run` call of an MCP server
@@ -4079,7 +4177,7 @@ impl Inner {
                 status: match s.state {
                     ServerState::Pending => McpStatus::Pending,
                     ServerState::Ready { .. } => McpStatus::Connected,
-                    ServerState::Failed(why) => McpStatus::Failed(why),
+                    ServerState::Failed(why) => McpStatus::Failed(why, s.generation),
                 },
             })
             .collect();
@@ -4095,7 +4193,7 @@ impl Inner {
         }
     }
 
-    /// `/mcp`: lists the servers; `/mcp allow NAME` lets one of the folder's `.mcp.json` run.
+    /// `/mcp` lists servers; `allow NAME` grants access and `retry NAME` retries one that failed.
     fn mcp_command(&mut self, text: &str) {
         use claude_switch_agent::mcp::ServerState;
         if let Some(name) = text.strip_prefix("allow").filter(|_| text.split_whitespace().next() == Some("allow")) {
@@ -4114,14 +4212,26 @@ impl Inner {
             }
             return;
         }
+        if let Some(name) = text.strip_prefix("retry").filter(|_| text.split_whitespace().next() == Some("retry")) {
+            let name = name.trim();
+            if self.session.retry_mcp(name, None) {
+                self.notice(&format!("Retrying MCP server {name}."));
+            } else {
+                self.notice(&format!("No allowed MCP server named \"{name}\" has failed."));
+            }
+            self.mcp_panel();
+            return;
+        }
         let mut lines: Vec<String> = self
             .session
             .mcp()
             .into_iter()
             .map(|s| match s.state {
-                ServerState::Pending => format!("{}: starts with the next message.", s.name),
+                ServerState::Pending => format!("{}: waiting to start.", s.name),
                 ServerState::Ready { tools } => format!("{}: running, {tools} tools.", s.name),
-                ServerState::Failed(why) => format!("{}: did not start. {why}", s.name),
+                ServerState::Failed(why) => {
+                    format!("{}: did not start. {why} Type /{MCP} retry {} to retry.", s.name, s.name)
+                }
             })
             .collect();
         for (name, shown, _) in &self.mcp_waiting {
@@ -4360,15 +4470,7 @@ impl Inner {
         }
         let first = self.built.is_none();
         if self.built != Some(version) {
-            let staged = self.session.staged().map(|staged| revert_info(&staged, self.session.cwd(), version));
-            let same = match (&self.status.revert, &staged) {
-                (Some(old), Some(new)) => old.same_boundary(new),
-                _ => self.status.revert.is_none() && staged.is_none(),
-            };
-            if !same {
-                self.status.revert = staged;
-                self.status_changed = true;
-            }
+            self.show_staged();
             let title = self.session.title();
             if self.status.title != title {
                 self.status.title = title;
@@ -4524,6 +4626,31 @@ impl Inner {
     }
 }
 
+/// What of an undone message did not come back: the history keeps no key. One line of a narrow box.
+pub(crate) fn undone_lost(key: bool, picture: bool) -> Option<&'static str> {
+    match (key, picture) {
+        (true, true) => Some("The undone message lost a key and a picture. Add them."),
+        (true, false) => Some("The undone message lost its key. Type it again."),
+        (false, true) => Some("A picture of the undone message is gone. Add it again."),
+        (false, false) => None,
+    }
+}
+
+/// `text` with the session's keys hidden, as it is sent and shown.
+fn masked_prompt(session: &Session, mut text: PromptText) -> PromptText {
+    let hide = |text: &mut PromptText| {
+        if let std::borrow::Cow::Owned(clean) = session.masked(&text.full) {
+            text.full = clean;
+            text.pastes.clear();
+        }
+    };
+    hide(&mut text);
+    if let Some(typed) = &mut text.typed {
+        hide(typed);
+    }
+    text
+}
+
 /// The pane's view of a staged undo: its prompt and what it did to each file.
 fn confirmed_undo(staged: Option<&Staged>, expected: &RevertInfo, session: &Session) -> Result<(), String> {
     if staged.is_some_and(|staged| revert_info(staged, session.cwd(), session.version()).same_boundary(expected)) {
@@ -4534,20 +4661,25 @@ fn confirmed_undo(staged: Option<&Staged>, expected: &RevertInfo, session: &Sess
 }
 
 fn revert_info(staged: &Staged, cwd: &Path, version: u64) -> RevertInfo {
+    let mut files: Vec<RevertFile> = Vec::new();
+    for f in &staged.files {
+        let file = f.path.strip_prefix(cwd).unwrap_or(&f.path).display().to_string();
+        let status = f.change.word().to_owned();
+        // An undo that went on to an earlier prompt may have put the same file back again. The last
+        // undo's comes first, and says what became of it.
+        match files.iter_mut().find(|shown| shown.file == file && shown.status != "kept" && status != "kept") {
+            Some(shown) => {
+                shown.additions += f.additions;
+                shown.deletions += f.deletions;
+            }
+            None => files.push(RevertFile { file, additions: f.additions, deletions: f.deletions, status }),
+        }
+    }
     RevertInfo {
         message_id: staged.message_id.clone(),
         part_id: None,
         snapshot: Some(version.to_string()),
-        files: staged
-            .files
-            .iter()
-            .map(|f| RevertFile {
-                file: f.path.strip_prefix(cwd).unwrap_or(&f.path).display().to_string(),
-                additions: f.additions,
-                deletions: f.deletions,
-                status: f.change.word().to_owned(),
-            })
-            .collect(),
+        files,
         hidden_messages: 0,
     }
 }
@@ -4655,3 +4787,5 @@ mod mem;
 mod order_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_text_tests;

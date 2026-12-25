@@ -2,6 +2,7 @@
 //! experimental), opening one in a folder on an endpoint of Settings › Native agent, and the
 //! row it is saved as. The chat is the OpenCode chat pane over [`crate::native_chat::NativePort`].
 
+pub(crate) mod choices;
 pub(crate) mod composer;
 pub(crate) mod fork;
 mod keys;
@@ -12,6 +13,7 @@ pub(crate) mod worktree;
 mod goals;
 mod limits;
 pub(crate) mod mode;
+mod names;
 pub use mode::NativeMode;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -21,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_agent::compaction::Written;
 use claude_switch_core::compact::{AutoHandover, HardPoint};
-use claude_switch_core::config::{Endpoint, NativeCommandMatch, NativeFormat, NativeRule, NativeRuleKind};
+use claude_switch_core::config::{Endpoint, NativeCommandMatch, NativeFormat, NativeRule, NativeRuleKind, shown_model};
 use mdshared_app::job::Job;
 
 use crate::native_chat::CompactionOutcome;
@@ -469,6 +471,7 @@ pub(crate) fn agent_config_at(
     // A subagent may run on another model of the same endpoint (E10).
     c.model_images = model_images(e);
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).collect();
+    c.versions = claude_switch_agent::config::Versions::new(e.versions());
     c.subagent_windows = claude_switch_agent::providers::other_model_windows(None, e, model);
     c.subagent_efforts = e.efforts();
     c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
@@ -495,26 +498,49 @@ pub(crate) fn available_endpoints(endpoints: &[Endpoint]) -> impl Iterator<Item 
     endpoints.iter().filter(|e| !model_refresh::signed_out(e))
 }
 
-/// Prefer the old chat's model where it is still available, otherwise offer every usable model.
-pub(crate) fn endpoint_choices(endpoints: &[Endpoint], preferred_model: Option<&str>) -> Vec<(String, String)> {
-    let mut matching: Vec<(String, String)> = Vec::new();
-    if let Some(m) = preferred_model {
-        for e in available_endpoints(endpoints) {
-            if e.models.iter().any(|x| x.id == m) {
-                matching.push((e.name.clone(), m.to_owned()));
-            }
-        }
-    }
-    if !matching.is_empty() {
-        return matching;
-    }
-    available_endpoints(endpoints).flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone()))).collect()
-}
-
 /// The endpoint and model a new tab uses: the first endpoint that has a model read.
 fn default_model(st: &AppState) -> Option<(String, String)> {
-    available_endpoints(&st.config.native_agent.endpoints)
-        .find_map(|e| Some((e.name.clone(), e.models.first()?.id.clone())))
+    choices::NativeChoices::new(&st.config.native_agent.endpoints).target()
+}
+
+/// Every model of every endpoint, as the model pickers list them: the endpoint is the provider,
+/// effort levels are the variants.
+pub(crate) fn endpoint_models(endpoints: &[Endpoint]) -> Vec<crate::native_chat::ModelLookupEntry> {
+    let mut out = Vec::new();
+    for e in available_endpoints(endpoints) {
+        let mut plain = agent_config_at(e, String::new(), "", None);
+        let catalogue = plain.catalogue().to_owned();
+        let custom = plain.provider.is_none();
+        for m in &e.models {
+            plain.model.clone_from(&m.id);
+            let default_variant = plain.default_effort().map(|effort| effort.wire().to_owned());
+            out.push((
+                catalogue.clone(),
+                custom,
+                crate::opencode_chat::types::ModelInfo {
+                    provider: e.name.clone(),
+                    id: m.id.clone(),
+                    name: match m.gateway_provider {
+                        Some(provider) => format!("{} · {}", m.id, provider.label()),
+                        None => m.id.clone(),
+                    },
+                    variants: m.efforts.clone(),
+                    default_variant,
+                    hidden_alias: m.gateway_provider == Some(claude_switch_core::config::GatewayProvider::Claude)
+                        && matches!(m.id.as_str(), "default" | "opus" | "sonnet" | "haiku" | "fable"),
+                    images: m.image_input,
+                    note: None,
+                },
+            ));
+            // Each faster version the list names is a choice of its own, right after its model.
+            let model = out.last().unwrap().clone();
+            out.extend(e.versions_of(&m.id).into_iter().map(|version| {
+                let (id, name, note) = (version.id, version.name, version.note);
+                (model.0.clone(), model.1, crate::opencode_chat::types::ModelInfo { id, name, note, ..model.2.clone() })
+            }));
+        }
+    }
+    out
 }
 
 impl AppState {
@@ -1207,32 +1233,9 @@ impl AppState {
         }
     }
 
-    /// Every model of every endpoint, as the model picker lists them: the endpoint is the
-    /// provider, effort levels are the variants.
+    /// [`endpoint_models`] of the settings.
     pub(crate) fn native_models(&self) -> Vec<crate::native_chat::ModelLookupEntry> {
-        let mut out = Vec::new();
-        for e in available_endpoints(&self.config.native_agent.endpoints) {
-            let mut plain = agent_config_at(e, String::new(), "", None);
-            let catalogue = plain.catalogue().to_owned();
-            let custom = plain.provider.is_none();
-            for m in &e.models {
-                plain.model.clone_from(&m.id);
-                let default_variant = plain.default_effort().map(|effort| effort.wire().to_owned());
-                out.push((
-                    catalogue.clone(),
-                    custom,
-                    crate::opencode_chat::types::ModelInfo {
-                        provider: e.name.clone(),
-                        id: m.id.clone(),
-                        name: m.id.clone(),
-                        variants: m.efforts.clone(),
-                        default_variant,
-                        images: m.image_input,
-                    },
-                ));
-            }
-        }
-        out
+        endpoint_models(&self.config.native_agent.endpoints)
     }
 
     /// Moves the native tabs whose picker chose another model or effort to it, once their turn
@@ -1359,8 +1362,8 @@ impl AppState {
                 .get(id)
                 .and_then(|t| t.native.as_ref())
                 .is_some_and(|n| n.endpoint == m.provider && n.model == m.id && n.effort == m.variant);
-        if !mcp_only && !rebind && !endpoint.models.iter().any(|x| x.id == m.id) {
-            return Err(format!("{} has no model {} now.", endpoint.name, m.id));
+        if !mcp_only && !rebind && !endpoint.offers(&m.id) {
+            return Err(format!("{} has no model {} now.", endpoint.name, shown_model(&m.id)));
         }
         // Leave the writer and pane in place until the new endpoint passes
         // validation. Re-enter through the normal idle and checkpoint gates.
@@ -1923,17 +1926,8 @@ impl AppState {
         self.sync_native_rules(RulesFrom::Tab(id));
     }
 
-    /// "New native agent tab…": the folder picker, or Settings › Native agent when no endpoint
-    /// has a model yet.
+    /// "New native agent tab…": New session with Native selected.
     pub(crate) fn ask_new_native_tab(&mut self) {
-        if default_model(self).is_none() {
-            self.dialog = Some(crate::dialogs::settings_page(self, Some(crate::dialogs::NATIVE_AGENT)));
-            self.note(
-                "Set up the native agent first",
-                "Add your gateway's endpoint and read its models, then open the tab again.".into(),
-            );
-            return;
-        }
         self.check_folders();
         self.dialog = Some(crate::dialogs::new_native_dialog(self));
     }
@@ -2153,7 +2147,8 @@ impl AppState {
                 return Err("Could not record the new session's handover provenance.".into());
             }
             if let Some(name) = new_name.filter(|n| !n.trim().is_empty()) {
-                self.marks.rename(&new_id, &file, name);
+                let given = self.hands_on_given_name(&session.id, &from, name);
+                self.marks.carry_name(&new_id, &file, name, given);
             }
             if let Err(e) = self.marks.save(&roots) {
                 self.marks = old;
@@ -2259,7 +2254,8 @@ impl AppState {
                         kind: claude_switch_core::SessionKind::Native,
                         file: PathBuf::new(),
                         cwd: effective_folder,
-                        title: t.rename.clone().unwrap_or_else(|| native.model.clone()),
+                        title: t.rename.clone().unwrap_or_else(|| shown_model(&native.model).into_owned()),
+                        named: false,
                         last_prompt: String::new(),
                         grouping: Default::default(),
                         turn_ended: true,
@@ -2407,7 +2403,7 @@ pub(crate) struct PendingNativeEndpoint {
     pub(crate) folder: PathBuf,
     pub(crate) file: Option<PathBuf>,
     pub(crate) session: String,
-    pub(crate) candidates: Vec<(String, String)>,
+    pub(crate) candidates: Vec<crate::opencode_chat::types::ModelInfo>,
     pub(crate) allow_unwritten: bool,
     pub(crate) require_writer: bool,
     /// When `Some`, choosing an endpoint completes a closed-session move into this folder.
@@ -2491,7 +2487,7 @@ pub(crate) enum NativeOpenIssue {
         file: Option<PathBuf>,
         folder: PathBuf,
         keep_folder_grants: bool,
-        candidates: Vec<(String, String)>,
+        candidates: Vec<crate::opencode_chat::types::ModelInfo>,
     },
 }
 
@@ -2516,7 +2512,7 @@ enum NativeOpenWorkerResult {
         file: Option<PathBuf>,
         folder: PathBuf,
         keep_folder_grants: bool,
-        candidates: Vec<(String, String)>,
+        candidates: Vec<crate::opencode_chat::types::ModelInfo>,
     },
     Refused(String),
 }
@@ -2812,7 +2808,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     // A model the endpoint lists, or its first without one. The service can stop listing the model
     // of a written conversation: that one stays, on the endpoint the history proves (`written`).
     let chosen_model = |e: &Endpoint, written: bool| match model.as_deref().filter(|m| !m.is_empty()) {
-        Some(m) if written || e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
+        Some(m) if written || e.offers(m) => Some(m.to_owned()),
         Some(_) => None,
         None => e.models.first().map(|x| x.id.clone()),
     };
@@ -2835,7 +2831,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     }
 
     let ask = |reason: String, preferred: Option<&str>| -> NativeOpenIssue {
-        let candidates = endpoint_choices(endpoints, preferred);
+        let candidates = choices::for_chat(endpoints, preferred);
         if candidates.is_empty() {
             NativeOpenIssue::Refused("No endpoint of Settings › Native tabs › Models has a model read.".into())
         } else {
@@ -2936,7 +2932,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     }
 
     if let Some(m) = model.as_deref() {
-        let matching: Vec<_> = endpoints.iter().filter(|e| e.models.iter().any(|x| x.id == m)).collect();
+        let matching: Vec<_> = endpoints.iter().filter(|e| e.offers(m)).collect();
         if matching.len() == 1 && !model_refresh::signed_out(matching[0]) {
             return Ok(ResolvedNativeOpen {
                 file: exact_file,
@@ -2950,10 +2946,11 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
         }
         let reason = if matching.len() > 1 {
             format!(
-                "Multiple endpoints offer \u{201c}{m}\u{201d} and this history has no recorded endpoint. Choose one:"
+                "Multiple endpoints offer \u{201c}{}\u{201d} and this history has no recorded endpoint. Choose one:",
+                shown_model(m)
             )
         } else {
-            format!("No available endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
+            format!("No available endpoint lists \u{201c}{}\u{201d}. Choose an endpoint:", shown_model(m))
         };
         return Err(ask(reason, Some(m)));
     }
@@ -3022,8 +3019,10 @@ impl AppState {
             None => format!("{folder_name} · {} — {}", front.session, front.reason),
         };
         let mut items = vec![mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_HEADER, header).enabled(false)];
-        for (i, (ep, m)) in front.candidates.iter().enumerate() {
-            items.push(mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_BASE + i as u32, format!("{ep} · {m}")));
+        for (i, model) in front.candidates.iter().enumerate() {
+            let speed = model.note.as_deref().map_or_else(String::new, |note| format!(" · {note}"));
+            let label = format!("{} · {}{speed}", model.provider, model.shown_name());
+            items.push(mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_BASE + i as u32, label));
         }
         let anchor = mdshared_ui::gfx::Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0);
         self.menu = Some((
@@ -3104,8 +3103,10 @@ impl AppState {
     /// (`start_native_open_job` with `verify_recorded_endpoint: false`) (Item 4).
     pub(crate) fn choose_native_endpoint(&mut self, item_id: u32) {
         let Some(pending) = self.pending_native_endpoints.pop_front() else { return };
-        let Some((endpoint, model)) =
-            item_id.checked_sub(NATIVE_ENDPOINT_BASE).and_then(|i| pending.candidates.get(i as usize)).cloned()
+        let Some((endpoint, model)) = item_id
+            .checked_sub(NATIVE_ENDPOINT_BASE)
+            .and_then(|i| pending.candidates.get(i as usize))
+            .map(|m| (m.provider.clone(), m.id.clone()))
         else {
             self.keep_failed_native_open(
                 pending.restore_entry,
@@ -3981,7 +3982,8 @@ impl AppState {
                     .map(|s| self.title_of(s).to_owned())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| {
-                        let who = if native.model.is_empty() { "Native agent" } else { native.model.as_str() };
+                        let who =
+                            if native.model.is_empty() { "Native agent".into() } else { shown_model(&native.model) };
                         format!("{who} · {}", claude_switch_core::sessions::folder_name(&resolved.folder))
                     });
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
@@ -4294,6 +4296,7 @@ impl AppState {
         }
         let title = self.title_of(&source).to_owned();
         let copy_title = format!("{title} · copy");
+        let given = self.is_given_name(id, &title);
         let new_id = crate::opencode_chat::new_session_id();
         if self.source.is_demo() {
             let mut copy = source.clone();
@@ -4301,7 +4304,7 @@ impl AppState {
             copy.title = copy_title.clone();
             copy.grouping.parent = Some(source.id.clone());
             self.marks.set_parent(&new_id, &source.id);
-            self.marks.rename(&new_id, &copy.file, &copy_title);
+            self.marks.carry_name(&new_id, &copy.file, &copy_title, given);
             self.sessions.insert(0, copy);
             self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
             self.rebuild_view();
@@ -4378,7 +4381,8 @@ impl AppState {
                 if let Some(mode) = self.marks.native_mode(&done.source.id).cloned() {
                     self.marks.set_native_mode(&done.new_id, mode);
                 }
-                self.marks.rename(&done.new_id, &done.target, &done.copy_title);
+                let given = self.is_given_name(&done.source.id, &done.title);
+                self.marks.carry_name(&done.new_id, &done.target, &done.copy_title, given);
                 self.save_marks();
                 self.sessions.insert(0, copy_session);
                 self.by_id = self.sessions.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
@@ -5745,7 +5749,7 @@ impl AppState {
 
     /// Native tab `id` goes on in a new session with the handover `summary` as its first message,
     /// written from the conversation as it was at `basis`.
-    fn continue_native_here(&mut self, id: u64, summary: Written, basis: u64) -> Result<(), String> {
+    fn continue_native_here(&mut self, id: u64, mut summary: Written, basis: u64) -> Result<(), String> {
         let old_live = self.native_lives.get(&id).ok_or("The native tab was closed.")?;
         if old_live.meter.is_selection_invalid() || self.bound_endpoint(old_live).is_err() {
             if let Some(pane) = self.tabs.get_mut(id).and_then(|t| t.opencode_chat.as_mut()) {
@@ -5765,6 +5769,17 @@ impl AppState {
             .map(|s| self.title_of(s).to_owned())
             .or_else(|| tab.rename.clone())
             .unwrap_or_else(|| tab.label.clone());
+        // A name the user gave the chat goes on with it; else the summary's own is the new one's.
+        let named = tab
+            .rename
+            .clone()
+            .or_else(|| self.marks.name(&old_session_id).map(str::to_owned))
+            .or_else(|| self.native_session(id)?.user_title())
+            .map(|name| crate::compact_open::names::suggest(&name));
+        if named.is_some() {
+            summary.title = None;
+        }
+        let given = tab.rename.is_some() || self.given_name(&old_session_id).is_some();
         let same_tab_active_goal =
             self.native_goal_active(id).then(|| self.native_goal(id)).flatten().filter(|g| !g.is_empty());
         let native = NativeTab { scheduled: None, session: crate::opencode_chat::new_session_id(), ..old };
@@ -5832,12 +5847,17 @@ impl AppState {
             return Err(why);
         }
         let dest_id = native.session.clone();
+        next.set_user_named(named.is_some());
+        let file = next.history_path();
         let submission_id = pane.handover_id();
         self.replace_native_tab(id, native, pane, live, crate::native_chat::ReplaceKind::Handover)?;
         if !self.marks_read_only {
             let _ = self.marks.set_handover_from(&dest_id, &old_title);
             let _ = self.marks.set_parent(&dest_id, &old_session_id);
             let _ = self.marks.set_handed_over_to(&old_session_id, &dest_id);
+            if let (Some(name), Some(file)) = (&named, &file) {
+                self.marks.carry_name(&dest_id, file, name, given);
+            }
             self.marks_retries = crate::session_marks::MARKS_RETRIES + 1;
             self.save_marks();
         }
@@ -6196,6 +6216,7 @@ impl AppState {
         let Some(opened) = live.endpoint.as_ref() else { return };
         if let Some(current) = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)) {
             live.meter.update_model_images(model_images(current));
+            live.meter.update_versions(current.versions());
         }
     }
 
@@ -6293,6 +6314,7 @@ impl AppState {
         let current_ep = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)).cloned();
         if let Some(current) = &current_ep {
             meter.update_model_images(model_images(current));
+            meter.update_versions(current.versions());
         }
         if current_ep.is_none() && !self.source.is_demo() {
             meter.endpoint_changed.store(true, std::sync::atomic::Ordering::Release);
@@ -6340,7 +6362,7 @@ impl AppState {
         let target_id = endpoint.window_identity();
         for (id, live) in &self.native_lives {
             let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
-            if native.model != model {
+            if endpoint.base_of(&native.model) != endpoint.base_of(model) {
                 continue;
             }
             let same_dest = live
@@ -6384,7 +6406,9 @@ impl AppState {
                 .clone()
                 .or_else(|| self.config.native_agent.endpoints.iter().find(|e| e.name == native.endpoint).cloned());
             let Some(opened) = opened else { continue };
-            lowered.push((opened, native.model.clone(), window));
+            // The limit is the model's, at every speed.
+            let model = opened.base_of(&native.model).to_owned();
+            lowered.push((opened, model, window));
         }
         if lowered.is_empty() {
             return;
@@ -6413,7 +6437,7 @@ impl AppState {
             let target_id = endpoint.window_identity();
             for (id, live) in &self.native_lives {
                 let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
-                if native.model != model_id {
+                if endpoint.base_of(&native.model) != model_id {
                     continue;
                 }
                 let same_dest = live.endpoint.as_ref().is_some_and(|e| e.window_identity() == target_id);
@@ -6461,7 +6485,7 @@ impl AppState {
             .map(|s| self.title_of(s).to_owned())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
-                let who = if native.model.is_empty() { "Native agent" } else { native.model.as_str() };
+                let who = if native.model.is_empty() { "Native agent".into() } else { shown_model(&native.model) };
                 format!("{who} · {}", claude_switch_core::sessions::folder_name(&folder))
             });
         let color = self.pal().muted;
@@ -6621,6 +6645,51 @@ pub(crate) fn signed_out_first() -> Vec<Endpoint> {
     ]
 }
 
+/// A gateway whose list names the backends, a floating alias first, and a ChatGPT sign-in whose
+/// list has a faster version.
+#[cfg(test)]
+pub(crate) fn listed_endpoints() -> Vec<Endpoint> {
+    use claude_switch_core::config::{GatewayProvider, NativeModel, SpeedTier};
+    let model = |id: &str, gateway_provider| NativeModel { id: id.into(), gateway_provider, ..Default::default() };
+    let tier = SpeedTier::new("priority", Some("2x speed, increased usage")).unwrap();
+    vec![
+        Endpoint {
+            name: "Gateway".into(),
+            base_url: "http://localhost:9".into(),
+            models: vec![
+                model("opus", Some(GatewayProvider::Claude)),
+                model("claude-opus-4-8", Some(GatewayProvider::Claude)),
+                model("gpt-6-luna", Some(GatewayProvider::Codex)),
+            ],
+            ..Default::default()
+        },
+        Endpoint {
+            name: "ChatGPT plan".into(),
+            base_url: "http://localhost:9".into(),
+            format: NativeFormat::Responses,
+            chatgpt: true,
+            models: vec![model("gpt-6.2-sol", None)],
+            speed_tiers: Some([("gpt-6.2-sol".to_owned(), vec![tier])].into()),
+            ..Default::default()
+        },
+    ]
+}
+
+#[cfg(test)]
+pub(crate) const LISTED_FAST: &str = "gpt-6.2-sol?service_tier=priority";
+
+/// Finding: what a new session starts with was the floating alias a gateway lists first.
+#[test]
+fn a_floating_alias_is_the_new_tab_default_only_when_there_is_nothing_else() {
+    let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = listed_endpoints();
+    assert_eq!(default_model(&st), Some(("Gateway".into(), "claude-opus-4-8".into())));
+    st.config.native_agent.endpoints[0].models.truncate(1);
+    assert_eq!(default_model(&st), Some(("ChatGPT plan".into(), "gpt-6.2-sol".into())));
+    st.config.native_agent.endpoints.truncate(1);
+    assert_eq!(default_model(&st), Some(("Gateway".into(), "opus".into())));
+}
+
 #[test]
 fn signed_out_plan_cannot_be_the_new_tab_default() {
     let mut st = AppState::new(crate::source::Source::Demo, None, Default::default());
@@ -6634,7 +6703,8 @@ fn signed_out_plan_cannot_be_the_new_tab_default() {
 fn signed_out_plan_is_not_offered_for_an_old_chat() {
     let endpoints = signed_out_first();
     for preferred in [Some("plan-model"), None] {
-        assert_eq!(endpoint_choices(&endpoints, preferred), [("gateway".into(), "local".into())]);
+        let offered = choices::for_chat(&endpoints, preferred);
+        assert_eq!(offered.iter().map(|m| (&*m.provider, &*m.id)).collect::<Vec<_>>(), [("gateway", "local")]);
     }
 }
 

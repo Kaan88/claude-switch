@@ -426,6 +426,8 @@ pub struct Chat {
     editor_words: Option<std::ops::Range<usize>>,
     chips: Vec<Chip>,
     chip_page: usize,
+    /// The draft was sent since the last frame (`Ui::sent`).
+    just_sent: bool,
     /// The box is over a subagent's conversation, and sends to that agent: a long paste stays
     /// text there (no cards; `question::agent_send`).
     pub(super) agent_box: bool,

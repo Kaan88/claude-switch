@@ -343,6 +343,7 @@ impl AppState {
             } else if let Some(tab) = self.tabs.get_mut(id) {
                 tab.rename = (!name.is_empty()).then(|| name.to_owned());
             }
+            self.tell_native_names();
             return;
         }
         let session = tab.pane.as_ref().and(tab.resume_id.clone().or_else(|| tab.session.clone()));
@@ -421,8 +422,11 @@ impl AppState {
             }
         };
         let window_label = crate::auto_handover::tokens_label(window);
-        let model_name =
-            if is_native { model.map(str::to_owned) } else { model.map(crate::auto_handover::model_label) };
+        let model_name = if is_native {
+            model.map(|m| claude_switch_core::config::shown_model(m).into_owned())
+        } else {
+            model.map(crate::auto_handover::model_label)
+        };
         let model_possessive = model_name.as_deref().map_or_else(|| "the model's".to_owned(), |m| format!("{m}'s"));
         let used_label = used.map(|n| {
             claude_switch_core::rollover::size_label(
