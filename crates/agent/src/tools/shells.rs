@@ -507,7 +507,12 @@ impl Background {
 
     // The same IDs survive restoration, when there is no live child or tree.
     pub(crate) fn is_agent(&self) -> bool {
-        self.id().starts_with("agent_")
+        self.id().starts_with("agent_") || self.is_flow()
+    }
+
+    /// A workflow's run ([`Shells::flow`]): answered like a subagent's, and told of as a workflow.
+    pub(crate) fn is_flow(&self) -> bool {
+        self.id().starts_with("flow_")
     }
 
     pub(crate) fn is_call(&self) -> bool {
@@ -1963,6 +1968,46 @@ impl Shells {
         work
     }
 
+    /// Lists a workflow's run ([`crate::workflows`]) under `id`, which starts with `flow_`: it is
+    /// answered through [`Shells::answered`] like a subagent's. `None` where the ledger takes no
+    /// more work (the session closes).
+    pub(crate) fn flow(
+        self: &Arc<Self>,
+        id: String,
+        title: String,
+        call: &str,
+        launch: Option<String>,
+    ) -> Option<Arc<Background>> {
+        let mut bg = Background::new(title, call, self.session_id(), Work::Agent, None);
+        bg.spawn_epoch = self.stop_epoch.load(Ordering::Acquire);
+        let work = Arc::new(bg);
+        self.register(&work, id, launch, None).then_some(work)
+    }
+
+    /// The workflow `flow` goes on in a new run: the runs of it that a session's end cut off are
+    /// told of no more, here and after the next restart, since the new run's end tells of the whole.
+    pub(crate) fn flow_goes_on(&self, flow: &str) {
+        let sealed = self.sealed.held();
+        if *sealed {
+            return;
+        }
+        let cut_off: Vec<Arc<Background>> = self
+            .list
+            .held()
+            .iter()
+            .filter(|b| b.id() == flow || b.id().strip_prefix(flow).is_some_and(|run| run.starts_with('_')))
+            .filter(|b| matches!(b.ending(), Some(Ending::Lost | Ending::Unread)))
+            .cloned()
+            .collect();
+        for b in cut_off {
+            b.killed.store(true, Ordering::SeqCst);
+            if let Some(end) = b.end.held().as_mut() {
+                end.0 = Ending::Killed;
+            }
+            self.save(&b);
+        }
+    }
+
     /// The subagent's run `work` ended with `answer`: its end goes into the ledger like any other.
     pub(crate) fn answered(self: &Arc<Self>, work: &Background, answer: &Result<String, String>, stopped: bool) {
         let text = match answer {
@@ -2332,6 +2377,28 @@ impl Shells {
         if doomed.is_empty() {
             return;
         }
+        for b in &doomed {
+            b.killed.store(true, Ordering::SeqCst);
+        }
+        close_items(doomed, true);
+    }
+
+    /// Ends the running background work that the subagent sessions `owners` started, whose turn
+    /// is being undone. For the agents of a workflow that went on in an undone turn: they are of
+    /// their run's call, which is of an earlier turn and stands, so
+    /// [`Self::kill_undone_child_shells`] does not find what they started by its launch.
+    pub(crate) fn kill_undone_owners(&self, owners: &[String]) {
+        let doomed: Vec<Arc<Background>> = self
+            .list
+            .held()
+            .iter()
+            .filter(|b| {
+                !b.imported.load(Ordering::Acquire)
+                    && b.ending().is_none()
+                    && owners.iter().any(|owner| b.visible_to(Some(owner)))
+            })
+            .cloned()
+            .collect();
         for b in &doomed {
             b.killed.store(true, Ordering::SeqCst);
         }
