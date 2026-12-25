@@ -3240,7 +3240,7 @@ fn resume_and_theme_open_switchs_own_list_and_setting_and_send_nothing() {
     assert_eq!((chat.editor.text.as_str(), chat.error), ("/theme", Some(THEME_IN_SETTINGS)));
     app.dialog = None;
     assert!(app.json_instead("/resume", true));
-    assert!(app.tabs.active.is_none() && !app.tabs.workers, "the Sessions list is shown");
+    assert!(app.tabs.active.is_none() && !app.tabs.workers_shown(), "the Sessions list is shown");
     let chat = &app.tabs.get(id).unwrap().pane.as_ref().unwrap().chat;
     assert_eq!((chat.editor.text.as_str(), chat.error), ("/resume", Some(RESUME_FROM_LIST)));
     app.tabs.active = Some(id);

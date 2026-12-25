@@ -5,7 +5,7 @@ use claude_switch_core::transcript::{BackgroundShell, ItemId, ItemKind, ShellKin
 use std::time::{Duration, Instant};
 
 impl SidePanel {
-    pub(super) fn sync_shells(&mut self, model: &mut Model, panels: &PanelSnapshot) {
+    pub(in crate::view::opencode) fn sync_shells(&mut self, model: &mut Model, panels: &PanelSnapshot) {
         self.has_outputs = !model.output_list.is_empty();
         let shells: Vec<_> = panels
             .shells
@@ -51,7 +51,12 @@ impl SidePanel {
             model.shell_tails.insert(shell.tool, Some(lines));
         }
     }
-    pub(super) fn read_shell(&mut self, model: &Model, panels: &PanelSnapshot, now: Instant) -> Option<PanelRequest> {
+    pub(in crate::view::opencode) fn read_shell(
+        &mut self,
+        model: &Model,
+        panels: &PanelSnapshot,
+        now: Instant,
+    ) -> Option<PanelRequest> {
         let visible = &self.shared.visible_shells;
         for _ in 0..visible.len() {
             let tool = visible[self.read_index % visible.len()];
@@ -68,7 +73,12 @@ impl SidePanel {
         }
         None
     }
-    pub(super) fn stop_shell(&self, tool: ItemId, model: &Model, panels: &PanelSnapshot) -> Option<PanelRequest> {
+    pub(in crate::view::opencode) fn stop_shell(
+        &self,
+        tool: ItemId,
+        model: &Model,
+        panels: &PanelSnapshot,
+    ) -> Option<PanelRequest> {
         let shell = model.shells.iter().find(|s| s.tool == tool && model.shell_running(s))?;
         let call = panels.work.calls.get(&shell.id)?;
         if !matches!(&model.items.get(&tool)?.kind,ItemKind::Tool{id,..} if id==call) {
