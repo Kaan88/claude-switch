@@ -207,11 +207,18 @@ pub(crate) struct Read {
     pub(crate) auto_check: Option<AutoCheckJob>,
     pub(crate) auto_check_generation: u64,
     caches: Vec<claude_switch_agent::sandbox::caches::Cache>,
-    cache_job: Option<Job<Vec<claude_switch_agent::sandbox::caches::Cache>>>,
+    unused_folders: HashMap<String, String>,
+    cache_job: Option<Job<CacheScan>>,
     signing_in: Option<String>,
     revoking: Vec<(String, Job<Result<bool, String>>)>,
     model_job_endpoint: Option<(Endpoint, usize, u64)>,
     credentials: key_jobs::Queue,
+}
+
+#[derive(Default)]
+struct CacheScan {
+    caches: Vec<claude_switch_agent::sandbox::caches::Cache>,
+    unused: HashMap<String, String>,
 }
 
 impl std::fmt::Debug for Read {
@@ -265,6 +272,7 @@ pub(super) fn owns(id: u32) -> bool {
         || (native_providers::PICK..native_providers::ADD_ROWS_END).contains(&id)
         || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
+        || (OUTSIDE_RULE..OUTSIDE_RULE + SHOWN_OUTSIDE_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
         || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB | AUTO_EXTRA_SITE_INPUT | AUTO_EXTRA_SITE_ADD)
         || (AUTO_WRITABLE_ADD..AUTO_WRITABLE_CACHE + SHOWN_CACHES as u32).contains(&id)
@@ -1048,7 +1056,11 @@ fn auto_mode_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
         st.native_page.auto_check.is_some(),
         active,
     );
-    rows.extend(auto_writable_rows_for(&st.config.native_agent.auto_writable, auto_offered));
+    rows.extend(auto_writable_rows_for(
+        &st.config.native_agent.auto_writable,
+        auto_offered,
+        &st.native_page.unused_folders,
+    ));
     if auto_offered {
         rows.extend(cache_rows(&st.native_page.caches, &st.config.native_agent.auto_writable));
     }
@@ -1081,18 +1093,26 @@ fn extra_site_rows(sites: &[String], typed: &str, offered: bool) -> Vec<Row> {
     rows
 }
 
-fn auto_writable_rows_for(folders: &[String], offered: bool) -> Vec<Row> {
+fn auto_writable_rows_for(folders: &[String], offered: bool, unused: &HashMap<String, String>) -> Vec<Row> {
     if !offered && folders.is_empty() {
         return Vec::new();
     }
-    let mut rows = vec![Row::header("Folders that commands may also write to in auto mode")];
+    let mut rows = vec![Row::header("Saved extra folders for auto mode")];
     if folders.is_empty() {
         rows.push(Row::header(
             "None yet — add build-cache folders (such as Cargo, npm, or pip caches) outside the project.",
         ));
     } else {
         for (i, folder) in folders.iter().enumerate().take(SHOWN_AUTO_WRITABLE) {
-            rows.push(Row::action(AUTO_WRITABLE_REMOVE + i as u32, folder.clone(), "Remove"));
+            let id = AUTO_WRITABLE_REMOVE + i as u32;
+            if let Some(reason) = unused.get(folder) {
+                rows.push(Row::action(id, format!("Unused · {folder}"), "Remove"));
+                for sentence in reason.split_inclusive(". ") {
+                    rows.push(Row::header(sentence.trim()));
+                }
+            } else {
+                rows.push(Row::action(id, folder.clone(), "Remove"));
+            }
         }
     }
     if offered {
@@ -1279,10 +1299,27 @@ pub(super) fn load(st: &mut AppState) {
     st.native_page.instructions_file = None;
     native_instructions::load(st);
     st.native_page.caches.clear();
+    st.native_page.unused_folders.clear();
+    let folders = st.config.native_agent.auto_writable.clone();
+    let offered = auto_mode_offered();
     st.native_page.cache_job = match st.source {
-        crate::source::Source::Real(_) if auto_mode_offered() => {
-            Job::start(st.wake_fn(), |_, _| claude_switch_agent::sandbox::caches::build_caches()).ok()
-        }
+        crate::source::Source::Real(_) if offered || !folders.is_empty() => Job::start(st.wake_fn(), move |_, _| {
+            let mut scan = CacheScan::default();
+            for folder in folders {
+                if let Err(why) = crate::native_chat::check_saved_folder(std::path::Path::new(&folder)) {
+                    let reason = match why.strip_prefix(&format!("\"{folder}\" ")) {
+                        Some(detail) => format!("This folder {detail}"),
+                        None => why,
+                    };
+                    scan.unused.insert(folder, reason);
+                }
+            }
+            if offered {
+                scan.caches = claude_switch_agent::sandbox::caches::build_caches();
+            }
+            scan
+        })
+        .ok(),
         _ => None,
     };
 }
@@ -1834,7 +1871,9 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
     let loaded = caches.is_some();
     if let Some(caches) = caches {
         st.native_page.cache_job = None;
-        st.native_page.caches = caches.unwrap_or_default();
+        let scan = caches.unwrap_or_default();
+        st.native_page.caches = scan.caches;
+        st.native_page.unused_folders = scan.unused;
         refresh(st);
     }
     let changed = loaded | revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st);
@@ -3316,13 +3355,13 @@ mod tests {
     #[test]
     fn auto_writable_and_outside_rules_hide_when_locked_unless_entries_are_saved() {
         // Locked (not offered) with no saved entries: neither section is shown.
-        assert!(auto_writable_rows_for(&[], false).is_empty());
+        assert!(auto_writable_rows_for(&[], false, &HashMap::new()).is_empty());
         assert!(outside_rule_rows_for(&[], false).is_empty());
 
         // Locked (not offered) with saved entries: still shows Remove rows so the user can clean
         // them up, without offering Add folder.
         let saved_folders = vec!["C:\\cache\\cargo".to_owned()];
-        let locked_saved = auto_writable_rows_for(&saved_folders, false);
+        let locked_saved = auto_writable_rows_for(&saved_folders, false, &HashMap::new());
         assert!(locked_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_REMOVE)));
         assert!(!locked_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
 
@@ -3332,9 +3371,9 @@ mod tests {
         assert!(locked_outside.iter().any(|r| r.id() == Some(OUTSIDE_RULE)));
 
         // Offered (unlocked build): shows Add folder and headers even with no saved entries.
-        let offered_empty = auto_writable_rows_for(&[], true);
+        let offered_empty = auto_writable_rows_for(&[], true, &HashMap::new());
         assert!(offered_empty.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
-        let offered_saved = auto_writable_rows_for(&saved_folders, true);
+        let offered_saved = auto_writable_rows_for(&saved_folders, true, &HashMap::new());
         assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_REMOVE)));
         assert!(offered_saved.iter().any(|r| r.id() == Some(AUTO_WRITABLE_ADD)));
         assert!(!outside_rule_rows_for(&[], true).is_empty());

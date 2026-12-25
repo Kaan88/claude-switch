@@ -4480,8 +4480,15 @@ fn comma_u64(n: u64) -> String {
 
 /// A saved or displayed cache path was already resolved. A replacement link does not grant its target.
 pub(crate) fn approved_cache(path: &Path) -> Option<std::path::PathBuf> {
-    let valid = claude_switch_agent::sandbox::validate_extra_writable_folder(path).ok()?;
-    (valid == path && path.to_str().is_some()).then_some(valid)
+    check_saved_folder(path).ok()
+}
+
+pub(crate) fn check_saved_folder(path: &Path) -> Result<std::path::PathBuf, String> {
+    let valid = claude_switch_agent::sandbox::validate_extra_writable_folder(path)?;
+    if valid != path || path.to_str().is_none() {
+        return Err("The saved path changed. Choose the folder again.".into());
+    }
+    Ok(valid)
 }
 
 #[cfg(test)]

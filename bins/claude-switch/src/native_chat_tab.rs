@@ -6215,6 +6215,7 @@ const NATIVE_NOTE_AUTO_3: u32 = 100_054;
 const NATIVE_NOTE_AUTO_4: u32 = 100_055;
 const NATIVE_NOTE_LINKS: u32 = 100_059;
 const NATIVE_NOTE_NETWORK_ON: u32 = 100_060;
+const NATIVE_NOTE_UPLOAD: u32 = 100_061;
 const NATIVE_NOTE_NETWORK: u32 = 100_056;
 const NATIVE_NOTE_OPEN_1: u32 = 100_057;
 const NATIVE_NOTE_OPEN_2: u32 = 100_058;
@@ -6272,7 +6273,8 @@ fn auto_menu(
     items.extend([
         Item::new(NATIVE_NETWORK, all).checked(network).enabled(auto).sep(),
         Item::new(NATIVE_NOTE_NETWORK, off).enabled(false),
-        Item::new(NATIVE_NOTE_NETWORK_ON, "On: commands can send files and accept connections.").enabled(false),
+        Item::new(NATIVE_NOTE_UPLOAD, "Files can be sent to any reachable site.").enabled(false),
+        Item::new(NATIVE_NOTE_NETWORK_ON, "On: unrestricted network and incoming connections.").enabled(false),
     ]);
     items
 }
