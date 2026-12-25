@@ -386,7 +386,9 @@ pub(crate) mod tests {
     fn review_missing_login_points_to_models() {
         let scratch = crate::testing::Scratch::created("cs-login-path");
         let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
-        let why = make_signed(&roots, "example", Accounts::default()).err().unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let e = Endpoint { name: keys.endpoint("missing"), chatgpt: true, ..Default::default() };
+        let why = signed(&crate::source::Source::Real(roots), &e).err().unwrap();
         assert!(why.contains("Settings › Native tabs › Models"));
     }
 

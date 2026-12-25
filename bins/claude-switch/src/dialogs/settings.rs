@@ -449,6 +449,17 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
     }
 }
 
+fn editor_form(st: &AppState, id: u32) -> Form {
+    let (title, rows, parent) = if id == EDIT_CHIPS {
+        ("Quick commands in Claude tabs", chat_page::chips(st), CHAT)
+    } else {
+        ("Summary texts for Claude and native tabs", focus_texts(st), HANDOVERS)
+    };
+    let mut form = Form::new(title, rows).single_page().undo(true);
+    form.set_footer_action(Some((BACK, format!("‹ {parent}"))));
+    form
+}
+
 fn page_form(st: &AppState, index: usize) -> Form {
     let (name, rows) = pages()[index];
     let title = match name {
@@ -847,17 +858,6 @@ fn notifications(st: &AppState) -> Vec<Row> {
         Row::toggle(SET_CLOSE_TO_TRAY, "Close to tray", st.config.notifications.close_to_tray)
             .help("Requires the tray icon. Use Quit from its menu to exit."),
     ]
-}
-
-fn editor_form(st: &AppState, id: u32) -> Form {
-    let (title, rows, parent) = if id == EDIT_CHIPS {
-        ("Quick commands in Claude tabs", chat_page::chips(st), CHAT)
-    } else {
-        ("Summary texts for Claude and native tabs", focus_texts(st), HANDOVERS)
-    };
-    let mut form = Form::new(title, rows).single_page().undo(true);
-    form.set_footer_action(Some((BACK, format!("‹ {parent}"))));
-    form
 }
 
 /// What a settings form's event gave.

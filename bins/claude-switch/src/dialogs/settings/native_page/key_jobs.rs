@@ -275,6 +275,7 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         return false;
     };
     let name = st.native_page.credentials.job.take().and_then(|(name, _)| name);
+    let accounts_loaded = matches!(&result, Some(Update::Loaded {signed_in, ..}) if !signed_in.is_empty());
     match result {
         Some(Update::Recovered(keys)) => {
             for (name, origin) in keys {
@@ -283,20 +284,12 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         }
         Some(Update::Loaded { saved, signed_in }) => {
             st.native_page.saved.extend(saved);
-            let accounts_loaded = !signed_in.is_empty();
             for (name, email) in signed_in {
                 if let Some(email) = email {
                     st.native_page.signed_in.insert(name, email);
                 } else {
                     st.native_page.signed_in.remove(&name);
                 }
-            }
-            if accounts_loaded
-                && let Some(crate::dialogs::Dialog::Settings(mut page)) =
-                    st.dialog.take_if(|d| matches!(d, crate::dialogs::Dialog::Settings(_)))
-            {
-                page.refresh_search(st);
-                st.dialog = Some(crate::dialogs::Dialog::Settings(page));
             }
         }
         Some(Update::Changed { name, typed, then, origin, result: Ok(()) }) => {
@@ -350,6 +343,13 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         }
     }
     next(st);
+    if accounts_loaded
+        && let Some(crate::dialogs::Dialog::Settings(mut page)) =
+            st.dialog.take_if(|d| matches!(d, crate::dialogs::Dialog::Settings(_)))
+    {
+        page.refresh_search(st);
+        st.dialog = Some(crate::dialogs::Dialog::Settings(page));
+    }
     // Also when a close waits: it may stop, with Settings still open.
     refresh(st);
     true
