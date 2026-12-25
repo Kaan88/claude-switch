@@ -42,7 +42,15 @@ pub fn questions(input: &Value) -> Result<Vec<Question>, String> {
             .flatten()
             .map(|o| {
                 let s = |k: &str| o[k].as_str().map(str::trim).unwrap_or_default().to_owned();
-                (s("label"), s("description"))
+                let mut description = s("description");
+                if let Some(preview) = o["preview"].as_str().filter(|p| !p.trim().is_empty()) {
+                    if !description.is_empty() {
+                        description.push('\n');
+                    }
+                    description.push_str("Preview\n");
+                    description.push_str(preview);
+                }
+                (s("label"), description)
             })
             .filter(|(label, _)| !label.is_empty())
             .collect();
@@ -101,7 +109,8 @@ impl Handler for AskUserQuestion {
                                     "type": "object",
                                     "properties": {
                                         "label": {"type": "string", "description": "The choice, in 1 to 5 words"},
-                                        "description": {"type": "string", "description": "What it means or costs"}
+                                        "description": {"type": "string", "description": "What it means or costs"},
+                                        "preview": {"type":"string", "description":"Optional example shown below the choice"}
                                     },
                                     "required": ["label", "description"],
                                     "additionalProperties": false
