@@ -65,6 +65,25 @@ fn ended_duration(detail: &mut String, start: Option<i64>, end: Option<i64>) {
     }
 }
 
+/// What an open box says, one fact a line: `known`, then the state and the times. What is not
+/// known is left out.
+pub(super) fn facts(
+    known: impl IntoIterator<Item = (&'static str, Option<String>)>,
+    status: &str,
+    start: Option<i64>,
+    end: Option<i64>,
+) -> Vec<(&'static str, String)> {
+    let mut out: Vec<_> = known.into_iter().filter_map(|(label, value)| Some((label, value?))).collect();
+    out.push(("Status", status.to_owned()));
+    for (label, time) in [("Started", start), ("Ended", end)] {
+        out.extend(time.map(|ms| (label, crate::local_clock::date_time(ms.div_euclid(1000)))));
+    }
+    if let Some(ms) = start.zip(end).and_then(|(a, b)| b.checked_sub(a)).filter(|&ms| ms >= 0) {
+        out.push(("Duration", mdshared_app::fmt::duration(ms as u64 / 1000)));
+    }
+    out
+}
+
 pub(super) fn mcp_status(task: &McpTask, running: bool) -> Status {
     let ended = "From the task outcome recorded in the transcript.";
     let (state, word, why) = match task.status {
@@ -223,6 +242,12 @@ impl Card {
         }
         Self { kind: Kind::Agent, title, detail, parts: None, status, start }
     }
+
+    /// A card with the arrow of one that opens in place.
+    pub(super) fn expandable(self) -> Self {
+        Self { kind: Kind::Mcp, ..self }
+    }
+
     pub fn has_timer(&self) -> bool {
         self.active() && self.start.is_some()
     }
@@ -234,6 +259,11 @@ impl Card {
 
     pub fn paint_heading(&self, p: &mut Painter, pal: &Palette, frame: Rect, hot: bool, opens: bool, expanded: bool) {
         p.frame(frame, 7.0, if hot { pal.hover } else { pal.pane }, pal.line);
+        self.paint_title(p, pal, frame, opens, expanded);
+    }
+
+    /// The heading's line without the card's frame: an open box frames its body too.
+    pub(super) fn paint_title(&self, p: &mut Painter, pal: &Palette, frame: Rect, opens: bool, expanded: bool) {
         let mut label = format!("{}  {}", self.status.mark(), self.status.word);
         if let Some(start) = self.start.filter(|_| self.status.active())
             && let Ok(since_epoch) = SystemTime::now().duration_since(UNIX_EPOCH)

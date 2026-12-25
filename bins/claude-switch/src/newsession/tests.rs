@@ -65,17 +65,26 @@ fn press(st: &mut AppState, key: KeyName) {
 
 /// Draws the open dialog as the window does and gives the bitmap and its hits.
 fn paint(st: &mut AppState, (w, h): (f32, f32), scale: f32) -> (Bitmap, Vec<(Rect, Target)>) {
+    paint_theme(st, (w, h), scale, theme::DARK)
+}
+
+fn paint_theme(
+    st: &mut AppState,
+    (w, h): (f32, f32),
+    scale: f32,
+    pal: theme::Palette,
+) -> (Bitmap, Vec<(Rect, Target)>) {
     let mut bitmap = Bitmap::new((w * scale) as u32, (h * scale) as u32);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut bitmap, &mut gfx, scale);
-    p.fill(Rect::new(0.0, 0.0, w, h), theme::DARK.page);
+    p.fill(Rect::new(0.0, 0.0, w, h), pal.page);
     let mut hits = Vec::new();
     let (hover, tip) = (st.hover, st.tip.shown().cloned());
     let mut d = super::super::Draw {
         hits: &mut hits,
         hover,
         pressed: None,
-        pal: theme::DARK,
+        pal,
         radius: 9.0,
         shadow: 0.0,
         scout_phase: None,
@@ -87,10 +96,157 @@ fn paint(st: &mut AppState, (w, h): (f32, f32), scale: f32) -> (Bitmap, Vec<(Rec
     }
     if let Some(tip) = tip {
         let bubble = mdshared_ui::overlay::Bubble::tip(&mut p, &tip.text, tip.anchor, w, h);
-        bubble.draw(&mut p, &theme::DARK);
+        bubble.draw(&mut p, &pal);
     }
     st.hits = hits.clone();
     (bitmap, hits)
+}
+
+#[test]
+fn redesigned_session_fits_both_themes_and_widths() {
+    let mut st = state_with(&numbered(16));
+    let shots = std::env::var_os("CS_DIALOG_TEST_SHOTS").map(PathBuf::from);
+    for (theme, pal) in [("light", theme::LIGHT), ("dark", theme::DARK)] {
+        for (width, size) in [
+            ("normal", (680.0, 480.0)),
+            ("wide-short", (760.0, 480.0)),
+            ("narrow", (368.0, 560.0)),
+            ("tall-narrow", (368.0, 700.0)),
+            ("short", (368.0, 480.0)),
+        ] {
+            for scale in [1.0, 1.5, 2.0] {
+                if let Some(Dialog::NewSession(picker)) = &mut st.dialog {
+                    picker.worktree = theme == "dark";
+                    picker.launch_error = (width == "wide-short")
+                        .then(|| "This folder is not a Git repository, so it cannot have a worktree.".into());
+                }
+                let (bitmap, hits) = paint_theme(&mut st, size, scale, pal);
+                let field = hit(&hits, FIELD).unwrap();
+                let kind = hit(&hits, Kind::Claude.id()).unwrap();
+                let start = hit(&hits, OK).unwrap();
+                assert!(if size.0 >= 600.0 { kind.x >= field.right() } else { kind.y >= field.bottom() });
+                // Its line stays clear of the footer, which starts 20 above the buttons.
+                let below = hit(&hits, WORKTREE_BOX).unwrap().bottom() + WORKTREE_NOTE_H;
+                assert!(below + 4.0 <= start.y - 20.0, "{width}: {below} {start:?}");
+                if size.0 < 600.0 {
+                    let rows = row_hits(&hits);
+                    assert!(!rows.is_empty() && rows.iter().all(|(r, _)| r.bottom() + 16.0 <= kind.y), "{width}");
+                }
+                if scale == 1.0
+                    && let Some(folder) = &shots
+                {
+                    bitmap.write_png(&folder.join(format!("new-session-{theme}-{width}.png"))).unwrap();
+                }
+            }
+        }
+    }
+}
+
+/// The other kinds, and a reason that needs two lines, in the smallest window.
+#[test]
+fn every_kind_and_a_long_reason_fit_the_smallest_window() {
+    let mut st = state_with(&numbered(16));
+    let shots = std::env::var_os("CS_DIALOG_TEST_SHOTS").map(PathBuf::from);
+    for (theme, pal) in [("light", theme::LIGHT), ("dark", theme::DARK)] {
+        for (name, kind, size) in [
+            ("native", Kind::Native, (368.0, 480.0)),
+            ("codex", Kind::Codex, (368.0, 480.0)),
+            ("codex-wide", Kind::Codex, (680.0, 480.0)),
+            ("reason", Kind::Claude, (368.0, 480.0)),
+        ] {
+            st.dialog = Some(Dialog::NewSession(Box::new(NewSession::for_kind(&st, kind))));
+            if let Some(Dialog::NewSession(picker)) = &mut st.dialog
+                && name == "reason"
+            {
+                picker.launch_error = Some("This folder is not a Git repository, so it cannot have a worktree.".into());
+            }
+            let (bitmap, hits) = paint_theme(&mut st, size, 1.0, pal);
+            let (field, start) = (hit(&hits, FIELD).unwrap(), hit(&hits, OK).unwrap());
+            assert!(crate::fieldmouse::text_area(field).h >= 19.0, "the path is cut off");
+            assert!(start.bottom() <= size.1 && hit(&hits, kind.id()).unwrap().bottom() < start.y);
+            if let Some(folder) = &shots {
+                bitmap.write_png(&folder.join(format!("new-session-{theme}-{name}.png"))).unwrap();
+            }
+        }
+    }
+}
+
+/// Finding: New session's Native list named gateway models without their backend, offered (and
+/// began with) floating aliases, and had no faster versions, unlike a native tab's own picker.
+#[test]
+fn the_native_list_is_the_one_of_a_native_tabs_picker() {
+    let mut st = state_with(&numbered(16));
+    st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+    st.dialog = Some(super::super::new_native_dialog(&st));
+    let own = |v: (&str, &str, Option<&str>)| (v.0.to_owned(), v.1.to_owned(), v.2.map(str::to_owned));
+    let mut shown = Vec::new();
+    for _ in 0..4 {
+        shown.push(own(picker(&st).native_shown().unwrap()));
+        dialogs::click(&mut st, Instant::now(), NEXT, 0.0);
+    }
+    let row = |name: &str, endpoint: &str, note: Option<&str>| {
+        (name.to_owned(), endpoint.to_owned(), note.map(str::to_owned))
+    };
+    let want = [
+        row("claude-opus-4-8 · Claude", "Gateway", None),
+        row("gpt-6-luna · Codex", "Gateway", None),
+        row("gpt-6.2-sol", "ChatGPT plan", None),
+        row("gpt-6.2-sol-fast", "ChatGPT plan", Some("2x speed, increased usage")),
+    ];
+    assert_eq!(shown, want);
+    assert_eq!(own(picker(&st).native_shown().unwrap()), want[0], "then the first again");
+    let tabs = st.native_models().into_iter().map(|m| m.2).filter(|m| !m.hidden_alias);
+    assert_eq!(tabs.map(|m| (m.name, m.provider, m.note)).collect::<Vec<_>>(), want);
+
+    // The faster version, in both themes, with room and without, and the session it starts.
+    dialogs::click(&mut st, Instant::now(), PREVIOUS, 0.0);
+    let shots = std::env::var_os("CS_DIALOG_TEST_SHOTS").map(PathBuf::from);
+    for (theme, pal) in [("light", theme::LIGHT), ("dark", theme::DARK)] {
+        for (width, size) in [("", (680.0, 480.0)), ("-narrow", (368.0, 480.0))] {
+            let (bitmap, hits) = paint_theme(&mut st, size, 1.0, pal);
+            let (model, start) = (hit(&hits, NEXT).unwrap(), hit(&hits, OK).unwrap());
+            assert!(model.bottom() + 20.0 <= start.y - 20.0, "{theme}{width}: no room for the note");
+            if let Some(folder) = &shots {
+                bitmap.write_png(&folder.join(format!("new-session-{theme}-native-models{width}.png"))).unwrap();
+            }
+        }
+    }
+    let scratch = crate::testing::Scratch::created("cs-new-native-fast");
+    // No sign-in in a test: the same endpoint without one, with the model already chosen.
+    st.config.native_agent.endpoints[1].chatgpt = false;
+    let Some(Dialog::NewSession(mut open)) = st.dialog.take() else { panic!() };
+    assert!(!open.launch(&mut st, Instant::now(), &scratch), "{:?}", open.launch_error);
+    let native = st.tabs.shown().unwrap().native.as_ref().unwrap();
+    assert_eq!(
+        (native.endpoint.as_str(), native.model.as_str()),
+        ("ChatGPT plan", crate::native_chat_tab::LISTED_FAST)
+    );
+}
+
+/// "Read models" says which backend a model has: an alias that was only the first of the old list
+/// is not preselected any more, one the user picked stays.
+#[test]
+fn reading_the_models_keeps_an_alias_only_when_it_was_picked() {
+    for picked in [false, true] {
+        let mut st = state_with(&numbered(3));
+        st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+        let read = st.config.native_agent.endpoints.clone();
+        st.config.native_agent.endpoints.truncate(1);
+        for model in &mut st.config.native_agent.endpoints[0].models {
+            model.gateway_provider = None;
+        }
+        st.dialog = Some(super::super::new_native_dialog(&st));
+        if picked {
+            dialogs::click(&mut st, Instant::now(), NEXT, 0.0);
+            dialogs::click(&mut st, Instant::now(), PREVIOUS, 0.0);
+        }
+        assert_eq!(picker(&st).native_shown().unwrap().0, "opus");
+        st.config.native_agent.endpoints = read;
+        let Some(Dialog::NewSession(mut open)) = st.dialog.take() else { panic!() };
+        open.refresh_native_models(&st);
+        let want = if picked { "opus · Claude" } else { "claude-opus-4-8 · Claude" };
+        assert_eq!(open.native_shown().unwrap().0, want);
+    }
 }
 
 fn row_hits(hits: &[(Rect, Target)]) -> Vec<(Rect, usize)> {
@@ -170,7 +326,9 @@ fn enter_refuses_an_invalid_folder_then_starts_with_the_chosen_folder_and_accoun
     let chosen = listed(&st)[1].clone();
     dialogs::click(&mut st, now, ROW + 1, 0.0);
     assert_eq!(picker(&st).field.text(), chosen.to_string_lossy());
-    press(&mut st, KeyName::Tab);
+    for _ in 0..3 {
+        press(&mut st, KeyName::Tab);
+    }
     press(&mut st, KeyName::Right);
     assert_eq!(picker(&st).accounts[picker(&st).account].0, "work");
     press(&mut st, KeyName::Enter);
@@ -233,7 +391,7 @@ fn the_arrows_enter_the_list_and_move_through_it_and_enter_picks_before_it_start
 #[test]
 fn tab_keeps_its_stops_and_home_and_end_stay_the_field_s_until_the_list_has_the_keyboard() {
     let mut st = state_with(&numbered(5));
-    for want in [ACCOUNT, APP, JSON, FOLDER] {
+    for want in [BROWSE_FOCUS, KIND, ACCOUNT, APP, JSON, WORKTREE, CLOSE, START, FOLDER] {
         press(&mut st, KeyName::Tab);
         assert_eq!(picker(&st).focus, want);
     }
@@ -242,9 +400,9 @@ fn tab_keeps_its_stops_and_home_and_end_stay_the_field_s_until_the_list_has_the_
     assert_eq!((highlighted(&st), picker(&st).focus), (None, FOLDER));
     press(&mut st, KeyName::Down);
     press(&mut st, KeyName::Tab);
-    assert_eq!(picker(&st).focus, ACCOUNT);
+    assert_eq!(picker(&st).focus, BROWSE_FOCUS);
     press(&mut st, KeyName::Down);
-    assert_eq!(highlighted(&st), Some(0), "arrows on the account do not move the list");
+    assert_eq!(highlighted(&st), Some(0), "arrows on Browse do not move the list");
 }
 
 #[test]
@@ -524,16 +682,16 @@ fn open_in_json_mode_is_offered_off_with_the_setting_on_the_terminal_only() {
     assert!(!picker(&st).json_offered);
     let (_, hits) = paint(&mut st, (900.0, 700.0), 1.0);
     assert!(hit(&hits, JSON_BOX).is_none(), "with the setting on JSON a new session opens in JSON mode anyway");
-    for want in [ACCOUNT, APP, FOLDER] {
+    for want in [BROWSE_FOCUS, KIND, ACCOUNT, APP, WORKTREE, CLOSE, START, FOLDER] {
         press(&mut st, KeyName::Tab);
-        assert_eq!(picker(&st).focus, want, "three stops, as before");
+        assert_eq!(picker(&st).focus, want);
     }
     dialogs::click(&mut st, Instant::now(), JSON_BOX, 0.0);
     assert!(!picker(&st).json);
 
     st.config.chat.engine = None;
     st.dialog = Some(super::super::new_native_dialog(&st));
-    assert!(!picker(&st).json_offered);
+    assert!(!picker(&st).json_enabled());
     let (_, hits) = paint(&mut st, (900.0, 700.0), 1.0);
     assert!(hit(&hits, JSON_BOX).is_none());
 }
@@ -553,11 +711,12 @@ fn open_in_json_mode_is_ticked_by_a_click_or_space_and_is_for_the_cli_only() {
     assert!(picker(&st).json);
     shift_tab(&mut st);
     assert_eq!(picker(&st).focus, APP);
-    press(&mut st, KeyName::Tab);
-    press(&mut st, KeyName::Tab);
-    assert_eq!(picker(&st).focus, FOLDER);
+    for want in [JSON, WORKTREE, CLOSE, START, FOLDER] {
+        press(&mut st, KeyName::Tab);
+        assert_eq!(picker(&st).focus, want);
+    }
     shift_tab(&mut st);
-    assert_eq!(picker(&st).focus, JSON, "Shift+Tab from the folder comes back to it");
+    assert_eq!(picker(&st).focus, START);
 
     // Desktop: quiet, out of the Tab order and the hits, and Start ignores it.
     dialogs::click(&mut st, now, DESKTOP, 0.0);
@@ -567,7 +726,7 @@ fn open_in_json_mode_is_ticked_by_a_click_or_space_and_is_for_the_cli_only() {
     dialogs::click(&mut st, now, JSON_BOX, 0.0);
     assert!(picker(&st).json, "a click on the quiet box changes nothing");
     press(&mut st, KeyName::Tab);
-    assert_eq!(picker(&st).focus, FOLDER, "from the app to the folder");
+    assert_eq!(picker(&st).focus, CLOSE, "Desktop skips JSON and worktree");
     shift_tab(&mut st);
     assert_eq!(picker(&st).focus, APP);
     dialogs::click(&mut st, now, CLI, 0.0);
@@ -698,18 +857,8 @@ fn the_json_box_fits_at_the_minimum_window_size() {
         let app = hit(&hits, CLI).unwrap();
         let field = hit(&hits, FIELD).unwrap();
         assert!(app.bottom() <= ok.y && ok.bottom() <= size.1, "{size:?}");
-        assert!((json.cy() - ok.cy()).abs() < 1.0 && json.x == field.x, "{size:?}: on the footer's left");
-        let mut gfx = Gfx::new();
-        let mut bmp = Bitmap::new(10, 10);
-        // Measured as the dialog measures it, at its scale: a size changes a font's fitting.
-        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-        let text = mdshared_ui::check::TICK + 8.0 + p.measure(Face::Ui, 13.0, "Open in JSON mode");
-        let note = 10.0 + p.measure(Face::Ui, 12.0, "for this opening only");
-        assert!(
-            json.w >= text,
-            "{size:?}: the label is whole ({json:?} for {text}; field {field:?}, ok {ok:?}, cancel {cancel:?})"
-        );
-        assert!(json.x + text + note + 24.0 <= cancel.x.min(ok.x), "{size:?}: the note ends before the buttons");
+        assert!(json.x > field.right() && json.y >= app.bottom());
+        assert!(json.bottom() <= cancel.y, "JSON is with the Claude options, above the footer");
         if let Some(folder) = &shots {
             bitmap.write_png(&folder.join(format!("new-session-json-{}x{}-{scale}.png", size.0, size.1))).unwrap();
         }
@@ -773,7 +922,7 @@ fn real_start_validates_probes_and_creates_folders_off_the_window_thread() {
     if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
         picker.start_check_with(
             &mut st,
-            FolderAsk { path: target.clone(), creating: false, explicit_full: true },
+            FolderAsk { path: target.clone(), creating: false, explicit_full: true, worktree: None },
             |_| unreachable!(),
             move |_| {
                 worker_tx.send(std::thread::current().id()).unwrap();
@@ -810,7 +959,7 @@ fn real_start_validates_probes_and_creates_folders_off_the_window_thread() {
 
     // Confirm creation: Start runs create_dir_all on the worker, then launches.
     dialogs::click(&mut st, now, OK, 0.0);
-    assert!(picker(&st).checking.as_ref().is_some_and(|c| c.creating));
+    assert!(picker(&st).checking.as_ref().is_some_and(|c| c.note.contains("Creating")));
     settle_new_session(&mut st, now);
     assert!(created.is_dir(), "the worker created the folder");
     assert!(st.dialog.is_none() && st.info.is_none(), "dialog closed after creating and launching");
@@ -820,7 +969,7 @@ fn real_start_validates_probes_and_creates_folders_off_the_window_thread() {
     if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
         picker.start_check_with(
             &mut st,
-            FolderAsk { path: scratch.join("cant-make"), creating: true, explicit_full: true },
+            FolderAsk { path: scratch.join("cant-make"), creating: true, explicit_full: true, worktree: None },
             |_| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")),
             |_| false,
             |_| false,
@@ -829,7 +978,8 @@ fn real_start_validates_probes_and_creates_folders_off_the_window_thread() {
     }
     settle_new_session(&mut st, now);
     assert!(st.dialog.is_some(), "dialog stays open on creation failure");
-    assert_eq!(st.info.as_ref().map(|i| i.title()), Some("Could not create the folder"));
+    assert!(picker(&st).launch_error.as_deref().is_some_and(|e| e.contains("denied")));
+    assert!(st.info.is_none(), "creation errors stay in the dialog");
 }
 
 #[test]
@@ -867,7 +1017,7 @@ fn changing_controls_or_browsing_cancels_pending_check_and_browse_probes_off_thr
         if let Some(Dialog::NewSession(mut picker)) = st.dialog.take() {
             picker.start_check_with(
                 st,
-                FolderAsk { path: target, creating: false, explicit_full: true },
+                FolderAsk { path: target, creating: false, explicit_full: true, worktree: None },
                 |_| Ok(()),
                 move |_| {
                     let _ = wait.recv();
@@ -988,7 +1138,7 @@ fn a_cancelled_creation_worker_does_not_call_create_dir_all() {
             entered_tx.send(()).unwrap();
             let _ = release_rx.recv();
             check_folder_with(
-                FolderAsk { path: target_for_worker, creating: true, explicit_full: true },
+                FolderAsk { path: target_for_worker, creating: true, explicit_full: true, worktree: None },
                 cancel,
                 move |p| {
                     called_flag.store(true, Ordering::SeqCst);
@@ -1014,4 +1164,306 @@ fn a_cancelled_creation_worker_does_not_call_create_dir_all() {
     assert!(matches!(outcome, FolderOutcome::Cancelled));
     assert!(!called.load(Ordering::SeqCst), "create_dir_all was never invoked after cancel");
     assert!(!target.exists(), "directory was not created on disk");
+}
+
+/// Finding: a folder without a saved default must not change the app the command or user chose.
+#[test]
+fn a_folder_without_a_saved_default_keeps_the_app_that_was_chosen() {
+    let mut st = state_with(&numbered(4));
+    let now = Instant::now();
+    st.dialog = Some(Dialog::NewSession(Box::new(NewSession::desktop(&st))));
+    assert_eq!(picker(&st).app, App::Desktop, "New session in the desktop app");
+    dialogs::click(&mut st, now, ROW + 1, 0.0);
+    assert_eq!(picker(&st).app, App::Desktop, "a recent folder with nothing saved changes nothing");
+    let saved = PathBuf::from(&numbered(4)[2]);
+    st.remember_folder_open(&saved, "work", App::Cli);
+    dialogs::click(&mut st, now, ROW + 2, 0.0);
+    assert_eq!(picker(&st).app, App::Cli, "a saved default still applies");
+}
+
+/// Git in `dir`, untouched by this machine's settings. Its output.
+#[cfg(windows)]
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let mut command = std::process::Command::new("git");
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("GIT_") {
+            command.env_remove(name);
+        }
+    }
+    let out = command
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "NUL")
+        .args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "core.hooksPath=NUL"])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// A repository with one commit at `root`/project.
+#[cfg(windows)]
+fn project_repo(root: &Path) -> PathBuf {
+    let project = root.join("project");
+    std::fs::create_dir_all(&project).unwrap();
+    git_in(&project, &["init", "--quiet"]);
+    git_in(&project, &["commit", "--quiet", "--allow-empty", "-m", "first"]);
+    project
+}
+
+/// Ticks "Use a new worktree" and presses Start. A stand-in runs where Claude Code would.
+#[cfg(windows)]
+fn start_in_worktree(st: &mut AppState, folder: &Path, json: bool) {
+    press_start_in_worktree(st, folder, json);
+    settle_new_session(st, Instant::now());
+}
+
+/// As [`start_in_worktree`], with Git still at work.
+#[cfg(windows)]
+fn press_start_in_worktree(st: &mut AppState, folder: &Path, json: bool) {
+    let now = Instant::now();
+    st.config.embedded_terminal = true;
+    st.new_session_folder_picked(folder);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    if json {
+        dialogs::click(st, now, JSON_BOX, 0.0);
+    }
+    dialogs::click(st, now, WORKTREE_BOX, 0.0);
+    dialogs::click(st, now, OK, 0.0);
+}
+
+/// The window after a restart with `st`'s saved tabs.
+#[cfg(windows)]
+fn restarted(st: &AppState, scratch: &Path) -> AppState {
+    use crate::resume_tabs;
+    let text = resume_tabs::saved_text(&st.tabs);
+    let mut next = real_dialog(scratch);
+    next.dialog = None;
+    next.config.embedded_terminal = true;
+    let file = resume_tabs::saved_tabs_path_for_test(&next.source).unwrap();
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, text).unwrap();
+    next.scanned = true;
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(true));
+    resume_tabs::restore_from_saved_file(&mut next);
+    next.settle_profile_jobs(Instant::now());
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    next
+}
+
+#[cfg(windows)]
+fn assert_new_worktree(tree: &Path, project: &Path) {
+    let place = project.join(".claude").join("worktrees").canonicalize().expect("the project's worktree folder");
+    assert_eq!(tree.canonicalize().unwrap().parent(), Some(place.as_path()), "{}", tree.display());
+    assert!(tree.join(".git").is_file(), "a linked worktree");
+}
+
+#[test]
+#[cfg(windows)]
+fn a_new_worktree_opens_an_ordinary_claude_tab_that_comes_back_after_a_restart() {
+    let scratch = crate::testing::Scratch::created("cs-new-worktree-cli");
+    let project = project_repo(&scratch);
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &project, false);
+    assert!(st.dialog.is_none() && st.info.is_none(), "started without an error");
+    let tab = st.tabs.shown_mut().expect("the new tab");
+    assert!(tab.pane.is_some(), "a Claude tab with its Chat layout, not a bare terminal");
+    let tree = tab.cwd.clone().expect("the session's folder");
+    assert_new_worktree(&tree, &project);
+    assert_eq!(crate::termapp::RESTORE_TEST_CWD.with(|cwd| cwd.take()).as_deref(), Some(tree.as_path()));
+    let draft = crate::view::chat::Draft { text: "Not sent yet".into(), ..Default::default() };
+    assert!(tab.pane.as_mut().unwrap().chat.restore_draft(draft.clone()));
+    assert_eq!(st.marks.folder_default(&folder_key(&project)), Some(("main", App::Cli)), "the project's default");
+    assert_eq!(st.marks.folder_default(&folder_key(&tree)), None);
+
+    // A restart: the saved tab comes back in the same worktree, and no second one is made.
+    let next = restarted(&st, &scratch);
+    let tab = next.tabs.shown().expect("the tab is back");
+    assert_eq!(tab.cwd.as_deref(), Some(tree.as_path()));
+    assert_eq!(tab.pane.as_ref().unwrap().chat.draft(), Some(draft));
+    assert_eq!(std::fs::read_dir(tree.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+#[cfg(windows)]
+fn a_new_worktree_opens_in_json_mode() {
+    let scratch = crate::testing::Scratch::created("cs-new-worktree-json");
+    let project = project_repo(&scratch);
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &project, true);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    assert!(st.dialog.is_none() && st.info.is_none(), "started without an error");
+    let tab = st.tabs.shown().expect("the new tab");
+    assert!(tab.stream.as_ref().is_some_and(|s| s.once), "JSON mode, for this opening");
+    assert_new_worktree(tab.cwd.as_deref().unwrap(), &project);
+    assert!(st.streams.spawned.as_ref().is_some_and(|l| l.args.iter().all(|a| a != "--worktree")));
+}
+
+/// The window closed, or its choices changed, while Git made the worktree: nobody will use it.
+#[test]
+#[cfg(windows)]
+fn a_worktree_made_for_a_start_that_was_given_up_is_taken_back() {
+    let scratch = crate::testing::Scratch::created("cs-new-worktree-undo");
+    let project = project_repo(&scratch);
+    let tree = NewWorktree::make(&project, "claude-unused".into()).unwrap();
+    let path = tree.made.as_ref().unwrap().path.clone();
+    assert!(path.is_dir());
+    drop(tree);
+    let end = Instant::now() + Duration::from_secs(10);
+    while path.exists() {
+        assert!(Instant::now() < end, "the unused worktree was left behind");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn a_worktree_that_cannot_be_made_keeps_the_window_with_its_choices_and_says_why() {
+    let scratch = crate::testing::Scratch::created("cs-new-worktree-none");
+    let plain = scratch.join("plain");
+    std::fs::create_dir_all(&plain).unwrap();
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &plain, true);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    assert!(st.tabs.list.is_empty(), "nothing started");
+    let picker = picker(&st);
+    assert!(picker.worktree && picker.json, "the choices are kept");
+    assert_eq!(picker.field.text(), plain.to_string_lossy());
+    assert!(
+        picker.launch_error.as_deref().is_some_and(|e| e.contains("not a Git repository")),
+        "{:?}",
+        picker.launch_error
+    );
+}
+
+/// Finding: a reason said for one folder stayed after another one, or no worktree, was chosen.
+#[test]
+fn a_reason_goes_when_the_folder_or_the_worktree_box_changes() {
+    let now = Instant::now();
+    for how in ["a listed folder", "a browsed folder", "the worktree box"] {
+        let mut st = state_with(&numbered(4));
+        let Some(Dialog::NewSession(picker_)) = &mut st.dialog else { panic!() };
+        picker_.launch_error = Some("This folder is not a Git repository.".into());
+        match how {
+            "a listed folder" => dialogs::click(&mut st, now, ROW + 1, 0.0),
+            "a browsed folder" => st.new_session_folder_picked(Path::new(&numbered(4)[2])),
+            _ => dialogs::click(&mut st, now, WORKTREE_BOX, 0.0),
+        }
+        assert_eq!(picker(&st).launch_error, None, "{how}");
+    }
+}
+
+/// Finding: a subfolder of a repository, here with spaces in its name, became the worktree's top.
+#[test]
+#[cfg(windows)]
+fn a_new_worktree_of_a_subfolder_starts_in_the_same_folder_and_comes_back_there() {
+    let scratch = crate::testing::Scratch::created("cs-new worktree sub");
+    let project = project_repo(&scratch);
+    let inner = Path::new("docs").join("my notes");
+    std::fs::create_dir_all(project.join(&inner)).unwrap();
+    std::fs::write(project.join(&inner).join("a.txt"), "a").unwrap();
+    git_in(&project, &["add", "."]);
+    git_in(&project, &["commit", "--quiet", "-m", "notes"]);
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &project.join(&inner), false);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    let cwd = st.tabs.shown().expect("the new tab").cwd.clone().expect("the session's folder");
+    assert!(cwd.ends_with(&inner), "started in {}", cwd.display());
+    assert_new_worktree(cwd.ancestors().nth(2).unwrap(), &project);
+    assert_eq!(crate::termapp::RESTORE_TEST_CWD.with(|cwd| cwd.take()).as_deref(), Some(cwd.as_path()));
+    assert_eq!(st.marks.folder_default(&folder_key(&project.join(&inner))), Some(("main", App::Cli)));
+    // An unused tab is saved for its draft.
+    let draft = crate::view::chat::Draft { text: "Not sent yet".into(), ..Default::default() };
+    assert!(st.tabs.shown_mut().unwrap().pane.as_mut().unwrap().chat.restore_draft(draft));
+    let next = restarted(&st, &scratch);
+    assert_eq!(next.tabs.shown().expect("the tab is back").cwd.as_deref(), Some(cwd.as_path()));
+
+    // One that no commit has: the worktree's top, and it is said.
+    let drafts = project.join("new drafts");
+    std::fs::create_dir_all(&drafts).unwrap();
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &drafts, false);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    assert_new_worktree(st.tabs.shown().unwrap().cwd.as_deref().unwrap(), &project);
+    assert!(st.toasts.find(|t| t.contains("“new drafts” is not in the last commit")).is_some());
+}
+
+#[test]
+#[cfg(windows)]
+fn a_new_worktree_can_start_from_another_worktree() {
+    let scratch = crate::testing::Scratch::created("cs-new-worktree-from-worktree");
+    let project = project_repo(&scratch);
+    let first = NewWorktree::make(&project, "claude-first".into()).unwrap().made.take().unwrap().path;
+    git_in(&first, &["commit", "--quiet", "--allow-empty", "-m", "only here"]);
+    let mut st = real_dialog(&scratch);
+    start_in_worktree(&mut st, &first, false);
+    crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+    let tree = st.tabs.shown().expect("the new tab").cwd.clone().unwrap();
+    assert_ne!(tree, first);
+    assert_new_worktree(&tree, &project);
+    assert_eq!(git_in(&tree, &["rev-parse", "HEAD"]), git_in(&first, &["rev-parse", "HEAD"]), "from its commit");
+    assert_ne!(git_in(&tree, &["rev-parse", "HEAD"]), git_in(&project, &["rev-parse", "HEAD"]));
+}
+
+/// Git is held in the middle of making the worktree (its post-checkout hook waits) while the
+/// start is given up: nothing starts, and the worktree is taken back once Git is done.
+#[test]
+#[cfg(windows)]
+fn giving_up_while_git_works_starts_nothing_and_leaves_no_worktree() {
+    for how in ["cancel", "another choice", "close"] {
+        let scratch = crate::testing::Scratch::created("cs-new-worktree-giving-up");
+        let project = project_repo(&scratch);
+        let (started, release) = (scratch.join("started"), scratch.join("release"));
+        let shell = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let hooks = project.join(".git").join("test-hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        std::fs::write(
+            hooks.join("post-checkout"),
+            format!(
+                "#!/bin/sh\n: > '{}'\nn=0\nwhile [ ! -f '{}' ] && [ $n -lt 40 ]; do sleep 0.25; n=$((n+1)); done\n",
+                shell(&started),
+                shell(&release)
+            ),
+        )
+        .unwrap();
+        git_in(&project, &["config", "core.hooksPath", &shell(&hooks)]);
+        let mut st = real_dialog(&scratch);
+        press_start_in_worktree(&mut st, &project, false);
+        crate::termapp::RESTORE_TEST_PROCESS.with(|flag| flag.set(false));
+        let until = |what: &str, done: &dyn Fn() -> bool| {
+            let end = Instant::now() + Duration::from_secs(20);
+            while !done() {
+                assert!(Instant::now() < end, "{how}: {what}");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        until("Git did not reach its hook", &|| started.exists());
+        let trees = project.join(".claude").join("worktrees");
+        assert_eq!(std::fs::read_dir(&trees).unwrap().count(), 1, "{how}: Git is making it");
+        assert!(!st.take_new_session_job(Instant::now()), "{how}: still at work");
+        match how {
+            "cancel" => {
+                dialogs::key(&mut st, Instant::now(), &KeyName::Escape, Mods::default(), None);
+                assert!(st.dialog.is_none());
+            }
+            "another choice" => {
+                dialogs::click(&mut st, Instant::now(), JSON_BOX, 0.0);
+                assert!(picker(&st).checking.is_none() && picker(&st).worktree);
+            }
+            _ => {}
+        }
+        assert!(st.tabs.list.is_empty());
+        let st = (how != "close").then_some(st);
+        std::fs::write(&release, "").unwrap();
+        let branches = project.join(".git").join("refs").join("heads");
+        until("the unused worktree was left behind", &|| {
+            std::fs::read_dir(&trees).unwrap().count() == 0
+                && !std::fs::read_dir(&branches)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_name().to_string_lossy().starts_with("worktree-"))
+        });
+        assert!(st.is_none_or(|st| st.tabs.list.is_empty()), "{how}: nothing started");
+    }
 }

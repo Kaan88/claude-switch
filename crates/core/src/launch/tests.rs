@@ -8,6 +8,7 @@ fn session(cwd: &Path) -> Session {
         id: ID.into(),
         kind: crate::SessionKind::Claude,
         title: "T".into(),
+        named: false,
         last_prompt: String::new(),
         grouping: Default::default(),
         turn_ended: false,

@@ -479,9 +479,10 @@ session's folder (or home when none is selected) and the current account. Start 
 worker that the folder exists; for a missing one typed as a full path under an existing folder it
 offers to create it, and the next Start does. A relative path resolves against the folder the picker
 shows. Cancel or Escape closes the dialog without starting anything. New Codex and native
-agent tabs use the same dialog with the folder only. While Settings ›
-Chat talks to Claude Code through the terminal, the footer's left holds **Open in JSON mode** (for
-this opening only), a tick box off each time the dialog opens; see "Open in JSON mode, once".
+agent tabs use the same dialog with that kind selected: Codex needs only the folder, Native also a
+model. While Settings › Chat talks to Claude Code through the terminal, the Claude options hold
+**Open in JSON mode** (for this opening only), a tick box under CLI and Desktop, off each time the
+dialog opens; see "Open in JSON mode, once".
 
 **Recent folders.** A scrolling list under the folder field (8 rows, fewer in a low window) whose rows
 fill the field: the folder's last component, the path above it muted, and its last activity; the
@@ -513,7 +514,8 @@ tooltip is the full path.
 - *Keys:* ↑, ↓, Page Up and Page Down in the field move into the list, where Home and End work too
   (in the field they move the caret). Enter picks the highlighted folder; the next Enter starts. Text
   with no `\`, `/` or `:` highlights its first match as it is typed; a typed path highlights nothing,
-  so Enter starts there. Tab keeps its three stops: folder, account, app.
+  so Enter starts there. Tab goes through what is shown: folder, Browse, session kind, account (or
+  Native's model), CLI or Desktop, the two tick boxes, Cancel, Start.
 
 ## Workers
 
@@ -524,11 +526,33 @@ the folders). The bridge reads them.
 
 ### Worker details in a chat
 
-Open Agents in a Claude or native chat and select a worker. The chat stays selected while the
+Open Agents in a Claude or native chat, open a worker's box and choose its page (**Output** or **Open**). The chat stays selected while the
 output and job facts are open. Back or Escape returns to the conversation. On a wide window
 the facts and usage sit beside the output. Narrow windows stack them. A hidden native chat
 continues checking running jobs so a finished job stops blocking restart. While a read is in
-flight, a new status uses the last completed snapshot.
+flight, a new status uses the last completed snapshot. **Agents › Other jobs** in the main menu lists
+the jobs without a row in the chat; the side panels have no button for it (owner, 2026-12-25).
+
+A native subagent has its page here too (`worker_details/agent_view.rs`): the same facts, buttons and
+usage table, from what the chat knows of it. Its usage is the sum of its own model calls since its latest
+start in this window (`subagents::ChildWork`), with a cost only when every call has a price. Nothing is
+read from disk for it, and there are no session or branch columns. While it runs the page shows the end of its
+latest text (1,200 characters), with "…" where it is cut; the transcript has all of it. The text reaches the
+window at most four times a second, and its last piece always does (`subagents/live.rs`).
+
+**A message to a running job** (`bridge::message`, `worker_details/message.rs`) takes the route one bridge
+instance uses to reach a job of another. Switch writes `<job>.<uuid>.message` in the job's state folder with
+`{instance, deadline, text}`. The instance that runs the job looks for such files every second, hands
+the text to its worker and replaces the file with `{reply: [text, error?]}`. Switch waits up to 15 seconds
+on a worker thread and removes the file. Only a job whose state says `messageRelay: true`, names its
+instance and is not `standalone` gets a message box. The folder is checked again before the write, as for
+Stop. The bridge sets its error flag also when a worker did not confirm in time, so the flag alone does
+not mean that nothing arrived. Only the answers it gives before the text goes to the worker (the list
+`BEFORE`, checked in the JavaScript and the Rust bridge) are **Not sent** with **Retry**. Every other error,
+an ended job and no answer in time are **Not confirmed**: the line says that the worker may have got it, and the
+button stays **Send**. Both keep the draft. After a sent one, what was typed meanwhile stays without the
+text that went out, in a field of its own, so an undo does not bring it back. This is the bridge's own
+protocol, not a published one: if the bridge changes it, messages end as not confirmed.
 
 The bridge's server instances share a state folder, `%TEMP%\claude-workers` (Node's `os.tmpdir()`:
 `TEMP`, then `TMP`), unless the MCP entry that starts one sets `WORKERS_STATE_DIR` in its
@@ -547,10 +571,10 @@ folder on a local drive (`bridge::folders::local_dir`: `C:\…`, never `\\host\s
 `${NAME}` in it are expanded from Switch's environment (one that is not set drops the folder). The
 configs are looked at at most once a second, read again only when a file's size or time changed
 (read and parsed outside the shared lock; JSONC only for OpenCode's), and only read; a config that
-exists but does not parse keeps its last folders. Cancel acts only in a folder that passed these
+exists but does not parse keeps its last folders. Stop acts only in a folder that passed these
 rules and is still named. Native project servers approved in the active session can supply local state
 folders too. The link to a job never grants access to a folder. Switch checks the folder again
-before Cancel and uses the bridge's process and owner checks. A job is identified by folder
+before Stop and uses the bridge's process and owner checks. A job is identified by folder
 and id. A link with only an id cannot select between two matching jobs.
 
 - **The jobs.** Each job is `<id>.json` (`job_<base36>_<n>[-label]`, the bridge's own name check),
@@ -658,7 +682,7 @@ and id. A link with only an id cannot select between two matching jobs.
   With no reading, an optional estimate lasts until the page is reopened. At 60%, 80% and 95% used,
   the suggestions are to finish open work, run one job at a time or hold new jobs. These are local
   guidelines. The suggestions never request a reading, contact a server, launch a worker or switch accounts.
-- **Cancel** (after a confirm whose Enter is Cancel): carries the confirmed job id, `owner` pid,
+- **Stop…** (after a confirm whose Enter is Cancel): carries the confirmed job id, `owner` pid,
   `childPid` and worker process start time through the confirmation dialog; reads the job's file
   again (bounded, single non-link regular-file handle, as for scans and log reads), and refuses
   plainly unless it says running and still names that same owner, worker pid and start time (asking
@@ -724,8 +748,8 @@ lit half as much. A native tab shows Scout, the native agent's own animated icon
 - **When the program ends** the tab stays, showing its launch label with ` (ended)` in the strip and a
   last line `[ended with code N - press Enter to close]`; Enter or the close button closes it.
 - **Keys** go to the program while a terminal tab is shown, as an xterm sends them. The window keeps
-  Ctrl+Tab and Ctrl+Shift+Tab (next and previous tab), Ctrl+Shift+W (close the tab), Ctrl+Shift+T (a
-  plain shell in the selected session's folder), Ctrl+Shift+K (the command palette; Ctrl+K is the
+  Ctrl+Tab and Ctrl+Shift+Tab (next and previous tab), Ctrl+Shift+W (close the tab), Ctrl+Shift+T
+  (New terminal), Ctrl+Shift+K (the command palette; Ctrl+K is the
   program's), Ctrl+Shift+C and Ctrl+V / Ctrl+Shift+V (copy, paste; Ctrl+C copies only while something is
   selected) and Shift+Page Up/Down (scroll back). Shift+Enter alone sends `CSI 13;2u` only when
   Switch launched Claude Code in the tab, identified by the executable's filename, not its title
@@ -770,8 +794,17 @@ An answer field that disappears when its question card changes also gives up the
 opens Switch's own agent in a folder, with no Claude account; see [Native agent](NATIVE-AGENT.md).
 Its row in `terminal-tabs.json` is `"kind": "native"`.
 
-**Codex tabs.** The palette's **New Codex tab…** opens the same folder-only picker ("New Codex tab",
-`NewSession::folder_only` with `FolderOnly::Codex`) and starts the owner's normal Codex CLI there
+**Plain terminal tabs.** Ctrl+Shift+T and the palette's **New shell tab** open **New terminal**.
+Choose a profile and a folder; the selected session's folder is prefilled when it still exists,
+otherwise the starting folder is home. The window shows the initial tab name. Windows offers the
+installed PowerShells, Command Prompt, Git Bash and registered WSL distributions; Unix offers
+the system shell and installed login shells. Discovery and the terminal launch run in the
+background. **Change default…** opens a separate choice with **Save default** and a way back to
+the automatic shell. Opening another profile once does not write this preference. Plain tabs keep
+no session ID or Claude account, and inherit no Claude session variables.
+
+**Codex tabs.** The palette's **New Codex tab…** opens **New session** with Codex selected, and
+starts the owner's normal Codex CLI there
 (`codex_open.rs`): `codex_program` (native `codex` on the path, or the native binary of an npm
 install whose `codex.cmd` is on the path), the plain shell's sanitized environment and no Codex
 overrides, so the owner's own config applies, run as `codex --cd <folder>` with the same absolute
@@ -783,7 +816,7 @@ checking the folder, finding `codex` and spawning its terminal (`codex_open::Ope
 background threads so a hanging network share or slow `PATH` search cannot hold the window. Finished
 openings are collected with `Job::take` first, drain any early PTY output and post `Msg::Term` on
 attach, and take focus only when the user has not switched tabs or started a newer opening since
-(otherwise they attach in the background). The handover preview's **In Codex CLI** opens the same
+(otherwise they attach in the background). Choosing **Codex** in Review handover opens the same
 kind of tab in the source session's folder, beside the source's tab, with the note (or the request
 to read the saved file, as for Claude Code) after `--`, so a note that starts like an option is
 never read as one; the handover is marked opened only once the tab attaches, and a spawn failure
@@ -1122,6 +1155,21 @@ title, type and model when known, depth, tool-call count, elapsed time, last too
 Click an agent card to open its transcript.
 An update elsewhere in the conversation does not cancel a press on an agent card. Releasing
 over a different agent after the cards move, or after following a different session, opens nothing.
+
+**Boxes in a native chat's Agents page** (owner, 2026-12-25; `view/opencode/panel/boxes.rs`). Subagents,
+worker jobs and workflows open in place like a background MCP job's box in a Claude chat: an arrow on
+the head, one frame around the head and the rows, and one group of buttons under them. The facts of both
+come from `agent_card::facts`, which leaves out what is not known. The open head shows the whole title,
+since the facts repeat the rest. Which boxes are open is kept by ID, so a new state or order does not
+close one. Every button carries the ID and the start (for a job, the process) it was drawn for, and both
+are looked up again on the click. Stop… is replaced by Cancel at the same place, with Stop agent or
+Stop job after it, so a double click takes the question back. An opened box low in the list scrolls up, so its
+buttons can come under the pointer: the second press of the double click that opened a box presses nothing
+but its head. Rows and heights are made again only when the list, the shown conversation, an open box, or the
+width with a box open changes: what a subagent does counts only while its box is open, and never makes the
+conversation's rows again (`Child::drawn_alike`). Texts from a job's file are masked with the session's keys
+when they arrive, not while drawing. **Show call** goes to the newest call with the ID that is not younger
+than the subagent, since some providers use an ID again.
 
 **Subagent states.** Every place agents show (Details › Background, the header of a subagent's
 conversation, the Agents page) says one of running, waiting, finished or stopped (the word "Interrupted"
@@ -1612,15 +1660,13 @@ refuses before reading the transcript. Both routes recheck persisted consent bef
 
 The preview is editable, with characters and approximate tokens (characters / 4). Its text wraps at word
 boundaries (a word is cut only when it alone is longer than a row); End, Up/Down and a click past a
-row's end stay on that row. The review card is up to 760 px wide (880 px with **Open in… ▾**). Its
-footer has Back, Cancel and Open in CLI (or Continue here) on the right and Copy, Save
-as… and **Open in… ▾** in a group on the left, which folds into **More ▾** when the card is too
-narrow for the two groups. **Open in… ▾** lists only what is there (`elsewhere_actions`): **In Claude
-Desktop**, **In Codex CLI**, **In ChatGPT app** and **In native agent** (with a choice of model when
-several are set up; the note is the new native tab's first message, see [Native agent](NATIVE-AGENT.md)).
-For Claude Desktop the note is copied to the clipboard and the app opened as the chosen account. Any
-dialog's footer narrows its buttons toward their labels' width rather than run past the card. Previewing or
-canceling does not save a handover. Only an explicit Save As or Open writes the edited text.
+row's end stay on that row. The editable name and the full-width summary come before the
+destination. Pick **Claude** (CLI or Desktop, and its account), **Native** (and its model), or
+**Codex**. For Native the note is the new tab's first message; for Desktop it is copied for you
+to paste. **Continue** opens the selected destination; **Continue here** uses the current Claude
+tab when eligible. Copy, Save as… and ChatGPT are separate actions, behind **More** or
+**Copy, save or share** where space is limited. Back and Cancel stay in the footer. The edited
+summary is saved before continuing so a failed opening can be retried.
 Local Markdown files live in `handover/<session-id>-<time>.md` beside config; the newest 20
 are kept per session. An opened edited handover is kept as a new revision. Save As never
 overwrites an existing file. Native Claude Code receives `claude --session-id <new-uuid> --name=<title> -- <text>`
@@ -1688,7 +1734,10 @@ with the accounts that have it when the accounts differ. A saved name that no ac
 as “(missing)” until another is chosen. Saving goes through the handover settings lock and leaves
 provider consent alone. **Summary written by** offers Claude (Haiku) first and then the OpenCode
 models this window last listed; choosing one is the yes to OpenCode (`helpers.handover`, with the
-model in `compact.model`) and is tested with one short call. The two are separate settings: one is
+model in `compact.model`) and is tested with one short call. The handover dialog also lists the native
+endpoints' models as writers. They and the native **Goal reviewer** and **Permission reviewer** are named
+as in the native picker (`choices::for_requests`), never as a faster version, and with a floating Claude
+alias only while it is the saved one. The two are separate settings: one is
 a Claude Code agent, the other who writes the summary. **None** adds no flag. A configured name is
 preselected but passed only if the target account and launch folder's catalog has it: the dialog
 and `compact --open` read that catalog before launching (the dialog even when its picker was
@@ -1704,7 +1753,7 @@ defined only by `--agents` JSON) is dropped the same way, with the notice. The r
 for backwards from the transcript's end (at most 64 MiB), so a later change wins over an older one.
 An automatic handover into a new tab picks the agent the same way. A stop because a JSON tab was
 not at rest counts against the automatic handover's retries, after which it asks. JSON tabs pass
-`--agent` as the terminal does. The review's **Open in JSON mode** box (Alt+J, right of the delete
+`--agent` as the terminal does. The review's **Open in JSON mode** box (Alt+J, just before the delete
 box) is New session's: shown only while Settings › Claude tabs › Chat talks to Claude Code through the terminal,
 off each time the dialog opens, never saved; with it ticked a handover that opens a new tab opens it
 as a one-off JSON tab through the same path (same checks, and the terminal with its reason when it
@@ -1833,10 +1882,15 @@ the usage pop-up) and the keyboard has not been used anywhere in the app for 1.5
 someone typing a sentence goes on typing where they are; several open one after another, in the
 order they finished. It opens over the Chat composer or a terminal with the dialog focused, not its
 editor or name field: typing edits nothing until a click in one of them, or Tab (to the name
-field). For its first 300 ms it also ignores keys and typed text, and clicks on Open in CLI
-and the delete box, so a key already on its way (an Enter half-typed into the composer)
-cannot act in it. The delete box starts off and where it continues (in place or a
-new tab) is checked again, as each time the review opens. When the window is not in front, its
+field). For its first 300 ms it also ignores keys, typed text and clicks that would
+start a continuation or change the deletion choice, so a key already on its way cannot act in it.
+After that, Enter still does nothing until Tab or a click has put the focus on a button, and a held,
+repeating Enter never acts in this window.
+The name and editable summary take the full width. **Continue in** chooses Claude, Native or Codex;
+choosing a destination or a model does not start it. Claude shows the account and the available
+CLI or Desktop options; Native shows its model. Copy, Save as and ChatGPT (when installed) stay
+separate and fold behind a menu in narrow windows. Only Claude CLI offers to delete the original,
+and the existing checks still wait for delivery before deleting anything. When the window is not in front, its
 taskbar button flashes (and, when it is hidden in the notification area, a notice says the handover
 is ready); it never takes the focus from another program.
 
@@ -1857,9 +1911,20 @@ The sweep checks for a missing file under the same lock as the publisher. Retent
 handovers, even when another window saves twenty later revisions. The handover is listed under the session's
 **Handovers…** at once, and the model's work survives a crash. Open keeps that same
 file when the text was not edited (an edited text is kept as a new file and the arrival copy is
-deleted) and remove the mark. Discarding the review deletes the copy: ✕ in the strip, or going
-back to the setup and closing the dialog; a handover written again replaces the unopened copy of
-the one before only after the replacement is saved. Only a file of the handover folder that
+deleted) and removes the mark. Back returns to setup without throwing away the summary or its
+edits; **Return to review** brings them back. There Tab goes from the focus box to Return to review
+and Hand over, and Ctrl+Enter alone writes nothing, since a new summary replaces the edited one.
+**Review** in the strip shows the written review even when it was left from the setup step. Closing
+the review leaves it in the strip, also with Cancel or Esc while its text is being saved or Claude
+Desktop is opening. The save then still ends but starts nothing. An opening of Claude Desktop goes on.
+When it succeeds, the review closes for good only if its text and name are still the ones handed over
+and nothing else of it runs; otherwise it stays, says that Desktop opened with the earlier text, and
+its edits are saved as an unopened handover, in the file of one saved since or in its place. When it
+fails the review says why. Until then a second opening of Claude Desktop is refused and leaves the
+first one's text on the clipboard. ✕ in the strip
+discards its copy. A handover written again replaces the unopened copy of
+the one before only after the replacement is saved. Canceling that writing, or dismissing its
+failure, in the strip puts the earlier review back there with its edits. Only a file of the handover folder that
 still has its mark is deleted.
 
 A handover that continues in the same tab is not delivered when Open is clicked: the tab still has
@@ -2440,6 +2505,18 @@ reviews and child requests leave that clock alone. An older build stores none, a
 has one, and a fork carries no budget. So a file is read with the later of the saved time and the
 last retained answer's timestamp. A clock that moved backwards cannot expire the cache early.
 
+**The undone message in a native chat.** When the undo job ends, the port sends one
+`Update::Undone`: the message to give back, and the one the undo before it gave. A failed undo sends
+none, and neither does a chat that opens with an undo staged, so a message returns once. From then
+on it is an ordinary draft: the box's own, or a held `draft_undone_<message id>` beside a draft,
+saved with the tab and carried by a model or account switch. The pane takes it out again only while
+it is exactly as given. `Session::undone_prompt` decides who wrote a prompt, from the `own` mark and
+the `message-box` note set when it was sent (a handover, or a custom command's typed line). Older
+messages count by their id. An undo that goes on to an earlier prompt adds its file changes to the staged
+plan with copies of their own, and Redo puts each file back in one step to what it held before the first
+of them. The plan holds the last undo first, as builds before this change redo files in the order of the
+plan. A file that Redo put back leaves the plan at once, so the pane reads the plan again when a Redo fails.
+
 The native opening worker reads the conversation up to a staged undo, after final cuts and forks.
 It stops at the newest measured answer or summary. An estimate counts what a request would carry,
 so nothing from before a summary but the projection's recent messages. After a takeover or Redo a
@@ -2477,7 +2554,7 @@ before paying the rewrite.
 ### Continuing in place
 
 A handover continues in the tab and CLI process that run the session, by default: from the
-dialog (whose **Open in CLI** then reads **Continue here**), automatically, and from
+dialog (whose **Continue** then reads **Continue here**), automatically, and from
 `compact --open` or `/switch-compact` through the pipe. It needs a tab of the running window
 whose identity is verified as that session, with a live process and the Chat view's pane (and,
 for the dialog and automatic handovers, as the chosen account). Otherwise, when **Where it
@@ -4130,7 +4207,10 @@ selected transcript are checked for changes in the background; Refresh and retur
 also rescan the index.
 
 Local names, pins, per-session and per-folder hiding, and last-seen transcript timestamps live
-in `marks.json` beside `config.json`. The file is replaced atomically, with unknown keys kept;
+in `marks.json` beside `config.json`. A session made by a handover, copy or branch also has
+`givenName`: the name if the user gave it, empty or missing if he did not. A linked session's name
+from an earlier version has no such record, so it counts as suggested until the user renames it. The
+field decides only what notifications show. The file is replaced atomically, with unknown keys kept;
 the app leaves a damaged marks file alone. Two windows may both write it: under the file's lock, a
 save that finds the file changed since this window read it applies only this window's own changes,
 per session or folder and field, onto the file as it is now, and the window then has the other's
@@ -4625,17 +4705,41 @@ changed, the saved tab has no `engine`, and a restart with tabs, a wake or a rel
 whatever the setting says. Where JSON mode cannot run (CLI sessions open outside the window, the
 marks file cannot be written) it opens through the terminal and the status says why.
 
-The New session dialog has the same for a new session: **Open in JSON mode** on the footer's left,
-beside Start and Cancel (so a low window keeps its folder rows), with the muted note "for this
-opening only". It is shown only while Settings › Claude tabs › Chat says "Through the terminal" (on JSON a new
-session opens in JSON mode anyway) and never in the folder-only pickers (Codex, native agent). Off each time the
-dialog opens, whether it was cancelled or started, and never saved. It is the last Tab stop (after
-App) and Space ticks it; with the app on Desktop it is quiet, out of the Tab order and ignored by
-Start (JSON mode is the CLI), and back on CLI it is as it was. Start with it ticked starts the new
-session in the folder and as the account chosen, as a JSON tab in the Chat layout, exactly as the
-one-off path above: not remembered (the folder default keeps the account and app as for any start,
-never JSON), the same checks and the same fallback to the terminal with its reason; the status says
-"… in JSON mode".
+**New session** keeps the editable path, recent-folder search and Browse together. Alongside (or
+below on a narrow window), choose Claude, Native or Codex. The existing commands open the same
+picker with the requested destination selected. Claude shows the folder's remembered account and
+lets you override it for the launch. Desktop chooses its own folder. Native offers what a native
+tab's own picker does (`NativeChoices`, also behind Review handover's native list and the model a
+tab starts with when none is named): gateway models with their backend, each faster version after
+its model with what the list says of its speed and usage, and floating Claude aliases only when
+the user picked one before **Read models** named its backend, or when nothing else is listed. The
+first model is preselected. An old chat whose endpoint is gone is offered the same list, or its own
+model where that is still listed. Without an endpoint it takes you to endpoint setup and returns to the
+same draft when Settings closes
+(the draft is dropped when another window replaces Settings); Codex uses your CLI
+setup without a Claude account. A folder changes the account, and the app only when it has a saved
+default for the CLI; otherwise the app chosen stays.
+
+**Open in JSON mode** is a one-off Claude CLI option, shown only when Chat normally uses the
+terminal. Switching away from CLI hides it without changing the choice; a new opening always
+starts with it off. The checks and fallback are the same as above.
+
+**Use a new worktree** applies to this opening only and starts off. The folder job makes the
+worktree with `add_worktree`, as for native tabs, before anything starts: a new branch
+`worktree-claude-<six characters>` from the folder's checked-out commit, without its uncommitted
+work, in the project's worktree folder (normally `.claude/worktrees`). Claude Code then starts in
+the chosen folder's own place in it (`folder_in_worktree`), or at its top, with a notice, when the
+commit does not have that subfolder. Native tabs still start at the top. It starts as in any other folder, never with its own `--worktree`, so the tab has Chat, JSON mode,
+handovers and reopening after a restart, and reopening makes no second worktree. The folder
+default is remembered for the project, not the worktree. When Git cannot make one (no repository,
+no commit yet), or the start is refused before that, the window stays open with its choices and
+the reason, until the folder or a choice about it changes. A worktree made for a start given up
+meanwhile is taken back, unforced, while Switch runs. When Switch quits while Git works, the
+worktree stays and Housekeeping lists it. If its submodules are missing, a notice gives the command
+to fetch them.
+
+In New session, Review handover and New terminal, what is chosen or ticked has a quiet fill with an
+accent outline and accent text (`Draw::mark_chosen`); solid accent is for the main button only.
 
 Archive is independent of Hide and of the Desktop app’s archive flag (`isArchived`). The UI keeps
 the two apart by name: "Archived" alone always means Switch's archive (the **Archived here** chip,
@@ -5149,7 +5253,19 @@ The permission prompt check recognizes English Claude CLI text; a changed or unr
 without a bell is not detected. A very long turn whose user record has fallen outside the bounded
 tail cannot reliably be distinguished from the previous turn.
 
-A native tab uses the same visibility check, settings and “Waiting for you” notice. The chat
+The head says what happened and where ("Finished · project"), where the tab knows it: a JSON tab
+from its requests and results, a terminal tab from its permission prompt and the transcript's end
+of a turn. A turn whose last record is an API error or a usage limit (`isApiErrorMessage`) has
+"Failed", also in a JSON tab whose transcript is read before the process says so. The place is the
+user's name for the session, else the project's folder, or the path where that is a drive's root.
+The user's name is one given with a rename in Switch, or typed when the session was handed over. It
+goes on through later handovers and copies. A name that Switch suggested from a title is not the
+user's. A `custom-title` record does not tell the two apart: `/rename` and `--name` write it alike,
+and Switch uses both to give Claude Code suggested names. So a name given only with Claude Code's own
+`/rename` is not in the head. After a bell alone, or a request that Chat could not read or answer,
+the head is the place alone. A plain shell has no place: its bell shows the tab's name.
+
+A native tab uses the same visibility check, settings and heads (`docs/NATIVE-AGENT.md`). The chat
 reports outstanding permissions and questions from its own session and confirmed children.
 The request kind, session and ID survive a revision or reconnect. Seeing the tab or settling
 the last request clears the mark. Saved chat rows keep the asking session, request ID, kind

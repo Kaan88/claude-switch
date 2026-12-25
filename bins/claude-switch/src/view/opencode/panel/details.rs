@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 /// The call that background work came from: the newest with its ID that is not younger than the
 /// work. Some providers use an ID again, so a later call is another one, also when the real one is
 /// not loaded.
-fn launch_call(model: &Model, call: &str, started: Option<i64>) -> Option<ItemId> {
+pub(in crate::view::opencode) fn launch_call(model: &Model, call: &str, started: Option<i64>) -> Option<ItemId> {
     let mut calls = model
         .items
         .iter()

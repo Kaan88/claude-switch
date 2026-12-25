@@ -7,7 +7,7 @@ use std::time::Instant;
 use claude_switch_core::App;
 use claude_switch_core::share::{LinkState, ShareState};
 use claude_switch_core::usage::Demand;
-use mdshared_ui::gfx::{Face, Painter, Rect, Wrap};
+use mdshared_ui::gfx::{Face, Painter, Rect, Rgb, Wrap, mix};
 use mdshared_ui::host::Cx;
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay::{
@@ -21,7 +21,7 @@ use crate::state::{AppState, Msg, Target};
 use crate::usage_ui::AccountUsage;
 
 #[path = "newsession.rs"]
-mod newsession;
+pub(crate) mod newsession;
 mod settings;
 mod terminal_appearance;
 pub(crate) use settings::cc_updates::refresh as refresh_updates;
@@ -165,6 +165,12 @@ pub enum Pending {
     ClosePane(u64, crate::panes::PaneId),
     /// End a bridge job's worker process tree (the worker view).
     CancelWorker(claude_switch_core::bridge::CancelTarget),
+    /// This start of a native chat's subagent.
+    StopAgent {
+        tab: u64,
+        id: String,
+        started: i64,
+    },
     /// Change MCP servers through `claude mcp` (Settings › Claude Code › Status).
     Mcp(settings::McpPlan),
     CloseOtherTabs(u64),
@@ -319,14 +325,14 @@ pub fn accounts(st: &mut AppState, now: Instant) -> Dialog {
     Dialog::Accounts { scroll: 0.0, shares, reading }
 }
 
-/// The New session picker for a folder only, starting a native agent tab.
+/// New session with Native selected.
 pub(crate) fn new_native_dialog(st: &AppState) -> Dialog {
-    Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::Native)))
+    Dialog::NewSession(Box::new(newsession::NewSession::for_kind(st, newsession::Kind::Native)))
 }
 
-/// The New session picker for a folder only, starting a Codex CLI tab.
+/// New session with Codex selected.
 pub(crate) fn new_codex_dialog(st: &AppState) -> Dialog {
-    Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::Codex)))
+    Dialog::NewSession(Box::new(newsession::NewSession::for_kind(st, newsession::Kind::Codex)))
 }
 
 /// What the goal dialog says before "Start goal": what Switch will do and how to stop it.
@@ -393,6 +399,45 @@ impl Draw<'_> {
         let t = Some(Target::Dialog(id));
         draw_dialog_button(p, &self.pal, r, label, primary, self.hover == t, self.pressed == t);
         self.hits.push((r, Target::Dialog(id)));
+    }
+
+    /// The ink for a reason or an error on a dialog's card, readable in both themes.
+    pub(crate) fn danger_ink(&self) -> Rgb {
+        mdshared_ui::tokens::legible(self.pal.danger, self.pal.popup, mdshared_ui::tokens::ACCENT_CONTRAST)
+    }
+
+    /// The look of what is chosen or ticked: a quiet fill and an accent outline over the button at
+    /// `r`. Solid accent is for a window's main button only. Returns the ink for its label.
+    pub(crate) fn mark_chosen(&self, p: &mut Painter, r: Rect, id: u32) -> Rgb {
+        let hovered = self.hover == Some(Target::Dialog(id));
+        let fill = if hovered { mix(self.pal.on, self.pal.text, 0.06) } else { self.pal.on };
+        p.frame(r, 5.0, fill, self.pal.accent);
+        mdshared_ui::tokens::legible(self.pal.accent, fill, mdshared_ui::tokens::ACCENT_CONTRAST)
+    }
+
+    /// One of several choices, marked when it is the `chosen` one.
+    pub(crate) fn choice(&mut self, p: &mut Painter, r: Rect, label: &str, chosen: bool, id: u32) {
+        self.button(p, r, if chosen { "" } else { label }, false, id);
+        if chosen {
+            let ink = self.mark_chosen(p, r, id);
+            p.text_center(Face::Semibold, 13.0, r, label, ink);
+        }
+    }
+
+    /// A tick box with its label in a button's frame; quiet, and not pressable, unless `enabled`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tick_row(&mut self, p: &mut Painter, r: Rect, label: &str, on: bool, enabled: bool, id: u32) {
+        use mdshared_ui::check::{TICK, Tick, draw_tick};
+        let mut ink = if enabled { self.pal.text } else { self.pal.muted };
+        if enabled {
+            self.button(p, r, "", false, id);
+            if on {
+                ink = self.mark_chosen(p, r, id);
+            }
+        }
+        let tick = if enabled { Tick::new(on) } else { Tick::disabled(on) };
+        draw_tick(p, &self.pal, Rect::new(r.x + 8.0, r.cy() - TICK / 2.0, TICK, TICK), tick);
+        p.text(Face::Ui, 13.0, r.x + TICK + 16.0, r.cy(), label, ink, r.w - TICK - 24.0);
     }
 
     /// Footer buttons from the right, the first given rightmost. Buttons that would not fit
@@ -1003,8 +1048,23 @@ fn draw_accounts(
 
 // ---- events ----------------------------------------------------------------------------------
 
+impl AppState {
+    /// "Set up endpoint…" keeps New session for when Settings closes. It is dropped once Settings
+    /// gave way to another window. A question or a name asked from Settings can lead back there.
+    pub(crate) fn drop_replaced_session(&mut self) {
+        if !matches!(&self.dialog, Some(Dialog::Settings(_) | Dialog::Confirm { .. } | Dialog::Name { .. })) {
+            self.session_after_settings = None;
+        }
+    }
+}
+
 /// A press on a dialog control.
 pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
+    clicked(st, now, id, x);
+    st.drop_replaced_session();
+}
+
+fn clicked(st: &mut AppState, now: Instant, id: u32, x: f32) {
     let Some(dialog) = st.dialog.take() else { return };
     match dialog {
         Dialog::Confirm { then, title, text, ok } => match (id, then) {
@@ -1050,6 +1110,7 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
             (OK, Pending::CloseTab(tab)) => st.close_tab_now(tab),
             (OK, Pending::ClosePane(tab, pane)) => st.close_pane_now(tab, pane),
             (OK, Pending::CancelWorker(target)) => st.cancel_worker(target),
+            (OK, Pending::StopAgent { tab, id, started }) => st.stop_agent(tab, &id, started),
             (OK, Pending::Mcp(plan)) => settings::mcp_run(st, plan),
             (OK, Pending::CloseOtherTabs(tab)) => st.close_other_tabs(tab),
             (OK | CANCEL, Pending::RestoreTab) => st.confirm_restore_tab(now, id == OK),
@@ -1136,7 +1197,11 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
         },
         Dialog::NewSession(mut picker) => {
             if picker.click(st, now, id) {
-                st.dialog = Some(Dialog::NewSession(picker));
+                if matches!(st.dialog, Some(Dialog::Settings(_))) {
+                    st.session_after_settings = Some(picker);
+                } else if st.dialog.is_none() {
+                    st.dialog = Some(Dialog::NewSession(picker));
+                }
             }
         }
         Dialog::FolderOpen(editor) => editor.click(st, id),
@@ -1390,12 +1455,14 @@ fn accounts_changed(st: &mut AppState, now: Instant) {
     st.refresh(now);
 }
 
-/// As [`key`], for a key that may be held. The Enter that opened the colour picker, or the goal
-/// dialog with the paused goal in it, must not go on to answer it.
+/// As [`key`], for a key that may be held. The Enter that opened the colour picker, the goal
+/// dialog with the paused goal in it, or a handover's window must not go on to answer it.
 pub fn key_press(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Option<&str>, repeat: bool) -> bool {
     let held = match &st.dialog {
         Some(Dialog::Settings(s)) if s.colour_open() => matches!(k, KeyName::Enter | KeyName::Escape),
-        Some(Dialog::Name { then: NameFor::Goal(_), .. }) => matches!(k, KeyName::Enter),
+        Some(Dialog::Name { then: NameFor::Goal(_), .. } | Dialog::NewSession(_) | Dialog::Compact(_)) => {
+            matches!(k, KeyName::Enter)
+        }
         _ => false,
     };
     (repeat && held) || key(st, now, k, mods, text)
@@ -1418,6 +1485,11 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
             }
         }
         Dialog::NewSession(picker) => {
+            if let Some(id) = picker.key_action(k) {
+                st.dialog = Some(dialog);
+                click(st, now, id, 0.0);
+                return true;
+            }
             if picker.key(st, k, mods, text) {
                 st.dialog = Some(dialog);
                 return true;

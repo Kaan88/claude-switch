@@ -2,6 +2,7 @@
 //! the Tasks, Agents, Shells and Files tabs. Details and cards scroll independently
 //! around the fixed tabs, sharing a scrollbar only in exceptionally short panels.
 
+mod boxes;
 mod diff_view;
 mod order;
 #[cfg(test)]
@@ -37,8 +38,11 @@ use crate::view::{
 };
 
 mod details;
+pub(super) use self::boxes::{WorkerText, child_facts};
+pub(super) use self::details::launch_call;
 use self::diff_view::DiffOverlay;
-use crate::opencode_chat::panels::PanelRequest;
+pub(super) use self::order::Key;
+use crate::opencode_chat::panels::{PanelRequest, WorkAction};
 use crate::state::Target;
 use crate::view::{
     chat::{
@@ -55,6 +59,8 @@ const ITEM_H: f32 = 28.0;
 const CHIP_H: f32 = 24.0;
 const CHILD_H: f32 = agent_card::HEAD + agent_card::BOTTOM + 60.;
 const DIVIDER_H: f32 = 11.;
+/// How far the rows of an open box stand from its frame.
+const BOX_INSET: f32 = 6.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Section {
@@ -70,27 +76,29 @@ pub(super) enum PanelEvent {
     Command(Command),
     /// Show this worker job (by id, in this state folder when known) in Details.
     WorkerJob(String, Option<std::path::PathBuf>),
-    OtherJobs,
+    /// What a box asks of the window around the chat.
+    Work(WorkAction),
+    /// Go to the call that started this one.
+    ShowCall(Key),
+    /// Open this subagent's conversation with the keyboard in its message box.
+    MessageChild(String),
     DiffComment(crate::opencode_chat::panels::DiffComment),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum PanelHit {
     Detail(Hit),
-    StopChild(String, i64),
     RetryMcp(String, u64),
-    EndChild(String, i64),
-    CancelChild,
     ToggleChip,
     CloseRail,
     Tab(Side),
     Fold(Section),
+    /// An agent in the rows of a workflow: its conversation.
     Child(String),
-    /// A worker job's card, by its job id.
-    Worker(String),
-    OtherJobs,
-    /// A workflow's card, by its id: opens and closes its steps.
-    Flow(String),
+    /// The head of a box, or a whole closed one: opens and closes it.
+    Box(Key),
+    /// A button of an open box: whose, which start of it, and what it does.
+    Act(Key, i64, boxes::Act),
     /// A button under an open workflow.
     FlowAct(String, FlowAct),
     Todo(usize),
@@ -141,13 +149,15 @@ pub(crate) struct PanelState {
     side: Option<Side>,
     folded: BTreeSet<Section>,
     expanded_todos: BTreeSet<usize>,
+    open: BTreeSet<Key>,
 }
 
 #[derive(Default)]
 pub(super) struct SidePanel {
     pub(super) native: bool,
     pub(super) shared: Details,
-    confirm_child: Option<(String, i64)>,
+    /// The box that asks whether to stop, and which start or process of it.
+    confirm: Option<(Key, i64)>,
     read_at: Option<Instant>,
     read_index: usize,
     has_outputs: bool,
@@ -158,8 +168,17 @@ pub(super) struct SidePanel {
     side: Option<Side>,
     folded: BTreeSet<Section>,
     expanded_todos: BTreeSet<usize>,
-    /// The workflows whose steps are shown, by id.
-    open_flows: BTreeSet<String>,
+    /// The boxes of the Agents page that are open.
+    open: BTreeSet<Key>,
+    /// Counts the changes of `open`.
+    opened: u64,
+    /// The box just opened: its start is scrolled into view.
+    reveal: Option<Key>,
+    /// The box the last click opened: the list may have scrolled under the pointer since.
+    just_opened: Option<Key>,
+    /// The boxes whose call is in the loaded conversation.
+    loaded: BTreeSet<Key>,
+    worker_texts: std::collections::HashMap<String, WorkerText>,
     details: RailScroll,
     cards: RailScroll,
     order: order::Order,
@@ -171,8 +190,8 @@ pub(super) struct SidePanel {
     shell_count: (usize, usize),
     agent_timer: bool,
     shell_timer: bool,
-    agent_rows: Option<(u64, Arc<RailRows>)>,
-    shell_rows: Option<(u64, Arc<RailRows>)>,
+    agent_rows: Option<((u64, u32), Arc<RailRows>)>,
+    shell_rows: Option<((u64, u32), Arc<RailRows>)>,
     /// Height before the cards when the whole body shares the cards scrollbar.
     shared_prefix: Option<f32>,
     rail_rect: Rect,
@@ -400,13 +419,56 @@ fn flow_rows(rows: &mut RailRows, flow: &FlowRun) {
     }
 }
 
-fn draw_card(p: &mut Painter, pal: &Palette, frame: Rect, card: Card, hot: bool, opens: bool) {
-    card.paint_heading(p, pal, frame, hot, opens, false);
+fn draw_card(p: &mut Painter, pal: &Palette, frame: Rect, card: &Card, hot: bool, lines: usize) {
+    card.paint_heading(p, pal, frame, hot, false, false);
+    draw_detail(p, pal, frame, card, lines);
+}
+
+fn draw_detail(p: &mut Painter, pal: &Palette, frame: Rect, card: &Card, lines: usize) {
     let d = Card::detail_rect(frame);
-    for (i, line) in card.detail.lines().take(if opens { 3 } else { 1 }).enumerate() {
+    for (i, line) in card.detail.lines().take(lines).enumerate() {
         p.text(Face::Ui, agent_card::DETAIL_SIZE, d.x, d.y + 9. + 20. * i as f32, line, pal.text, d.w);
     }
 }
+
+/// What a subagent does, for its card.
+fn child_label(c: &crate::opencode_chat::panels::Child) -> String {
+    if c.title.is_empty() { c.name.clone() } else { format!("{} · {}", c.name, first_line(&c.title)) }
+}
+
+/// An open box's head holds the whole of what its closed one starts with; the rest is in its facts.
+fn open_head_h(p: &mut Painter, width: f32, label: &str) -> f32 {
+    use mdshared_ui::gfx::Wrap;
+    let d = Card::detail_rect(Rect::new(0., 0., width, CHILD_H));
+    d.y + p.paragraph_height_wrapped(Face::Ui, agent_card::DETAIL_SIZE, d.w, label, Wrap::Words) + agent_card::BOTTOM
+}
+
+/// A subagent's or a worker job's head with its lines.
+fn draw_box(p: &mut Painter, pal: &Palette, frame: Rect, card: &Card, hot: bool, open: bool) {
+    draw_head(p, pal, frame, card, hot, open);
+    if open {
+        let (d, label) = (Card::detail_rect(frame), card.detail.lines().next().unwrap_or(""));
+        let wrap = mdshared_ui::gfx::Wrap::Words;
+        p.paragraph_wrapped(Face::Ui, agent_card::DETAIL_SIZE, d.x, d.y, d.w, label, pal.text, wrap);
+    } else {
+        draw_detail(p, pal, frame, card, 3);
+    }
+}
+
+/// The head of a box. An open one has its frame around the rows below too (`RailRows::boxes`), so
+/// only the head's own ground and the line under it are drawn.
+fn draw_head(p: &mut Painter, pal: &Palette, frame: Rect, card: &Card, hot: bool, open: bool) {
+    if !open {
+        card.paint_heading(p, pal, frame, hot, false, false);
+        return;
+    }
+    if hot {
+        p.rbox(Rect::new(frame.x + 1., frame.y + 1., frame.w - 2., frame.h - 2.), 6., pal.hover);
+    }
+    p.fill(Rect::new(frame.x + 6., frame.bottom() - p.px(), (frame.w - 12.).max(0.), p.px()), pal.line);
+    card.paint_title(p, pal, frame, false, true);
+}
+
 impl SidePanel {
     pub fn enable_diff_comments(&mut self) {
         self.diff_overlay.comments = true;
@@ -418,6 +480,7 @@ impl SidePanel {
             side: self.side,
             folded: self.folded.clone(),
             expanded_todos: self.expanded_todos.clone(),
+            open: self.open.clone(),
         }
     }
 
@@ -426,6 +489,9 @@ impl SidePanel {
         self.side = state.side;
         self.folded = state.folded;
         self.expanded_todos = state.expanded_todos;
+        self.open = state.open;
+        self.opened += 1;
+        self.agent_rows = None;
     }
 
     #[cfg(test)]
@@ -500,17 +566,22 @@ impl SidePanel {
 
     #[cfg(test)]
     pub fn stop_child_rect(&self) -> Option<Rect> {
-        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::StopChild(..)).then_some(*r))
+        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::Act(Key::Child(_), _, boxes::Act::Stop)).then_some(*r))
     }
 
     #[cfg(test)]
     pub fn end_child_rect(&self) -> Option<Rect> {
-        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::EndChild(..)).then_some(*r))
+        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::Act(Key::Child(_), _, boxes::Act::End)).then_some(*r))
     }
 
     #[cfg(test)]
     pub fn child_rect(&self) -> Option<Rect> {
-        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::Child(_)).then_some(*r))
+        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::Box(Key::Child(_))).then_some(*r))
+    }
+    /// The Open button of the first open subagent box.
+    #[cfg(test)]
+    pub fn open_child_rect(&self) -> Option<Rect> {
+        self.hits.iter().find_map(|(r, h)| matches!(h, PanelHit::Act(Key::Child(_), _, boxes::Act::Open)).then_some(*r))
     }
     #[cfg(test)]
     pub fn tab_rect(&self, side: Side) -> Option<Rect> {
@@ -590,7 +661,7 @@ impl SidePanel {
         PanelEvent::None
     }
 
-    pub fn pointer_press(&mut self, x: f32, y: f32, button: Button, mods: Mods) -> Option<PanelEvent> {
+    pub fn pointer_press(&mut self, x: f32, y: f32, button: Button, clicks: u32, mods: Mods) -> Option<PanelEvent> {
         if self.diff_overlay.is_open() {
             let _ = self.diff_overlay.pointer_press(x, y, button, mods);
             return Some(PanelEvent::Redraw);
@@ -612,7 +683,14 @@ impl SidePanel {
                 return Some(PanelEvent::Redraw);
             }
         }
+        if clicks < 2 {
+            self.just_opened = None;
+        }
         if let Some(h) = self.hit(x, y) {
+            // The second press of the double click that opened a box was meant for its head.
+            if self.just_opened.as_ref().is_some_and(|key| *h != PanelHit::Box(key.clone())) {
+                return Some(PanelEvent::None);
+            }
             self.pressed = Some(h.clone());
             return Some(PanelEvent::Redraw);
         }
@@ -653,23 +731,12 @@ impl SidePanel {
                     Some(PanelEvent::Redraw)
                 }
             }
-            PanelHit::StopChild(id, started) => {
-                self.confirm_child = Some((id, started));
+            PanelHit::Box(key) => {
+                self.toggle_box(key.clone());
+                self.just_opened = self.open.contains(&key).then_some(key);
                 Some(PanelEvent::Redraw)
             }
-            PanelHit::CancelChild => {
-                self.confirm_child = None;
-                Some(PanelEvent::Redraw)
-            }
-            PanelHit::EndChild(id, started) => {
-                if self.confirm_child.take() == Some((id.clone(), started))
-                    && panels.children.iter().any(|c| c.id == id && c.started == started && controllable(c))
-                {
-                    Some(PanelEvent::Command(Command::Panel(PanelRequest::StopChild { id, started })))
-                } else {
-                    Some(PanelEvent::Redraw)
-                }
-            }
+            PanelHit::Act(key, stamp, act) => Some(self.act(key, stamp, act, panels)),
             PanelHit::ToggleChip => {
                 self.choice = Some(true);
                 Some(PanelEvent::Redraw)
@@ -696,19 +763,7 @@ impl SidePanel {
                 Some(PanelEvent::Command(Command::ViewChild(Some(id))))
             }
             PanelHit::Child(_) => Some(PanelEvent::Redraw),
-            PanelHit::OtherJobs => Some(PanelEvent::OtherJobs),
-            PanelHit::Worker(job) => match panels.workers.iter().find(|w| w.job == job) {
-                Some(run) => Some(PanelEvent::WorkerJob(job, run.state.as_ref().map(|s| s.dir.clone()))),
-                None => Some(PanelEvent::Redraw),
-            },
-            PanelHit::Flow(id) => {
-                if !self.open_flows.remove(&id) {
-                    self.open_flows.insert(id);
-                }
-                // Its rows come and go with it.
-                self.agent_rows = None;
-                Some(PanelEvent::Redraw)
-            }
+
             PanelHit::FlowAct(id, act) if panels.flows.iter().any(|f| f.run.run_id == id) => {
                 Some(PanelEvent::Command(Command::Workflow { id, act }))
             }
@@ -834,14 +889,8 @@ impl SidePanel {
         }
         p.icon(glyph::CLOSE, 11.0, close_r.cx(), close_r.cy(), if close_hot { pal.text } else { pal.muted });
         self.hits.push((close_r, PanelHit::CloseRail));
-        let mut title_w = (head.w - 48.).max(0.);
-        if self.selected(panels) == Side::Agents && title_w >= 100. {
-            let link = Rect::new(close_r.x - 112., head.cy() - 12., 106., 24.);
-            let hot = self.hover == Some(PanelHit::OtherJobs) && !self.overlay_open();
-            crate::view::other_jobs::link(p, pal, link, hot);
-            self.hits.push((link, PanelHit::OtherJobs));
-            title_w = (title_w - 112.).max(0.);
-        }
+        let title_w = (head.w - 48.).max(0.);
+
         p.text(Face::Semibold, 12.0, head.x + 12.0, head.cy(), "Session details", pal.muted, title_w);
         p.fill(Rect::new(head.x, head.bottom(), head.w, p.px()), pal.line);
 
@@ -904,7 +953,7 @@ impl SidePanel {
             })
         .then(|| self.shared.rail_lines(p, &f, width));
         let shared_height = shared.as_ref().map_or(0., |s| s.height.max(28.));
-        let ordered = if shared.is_none() { self.ordered_cards(panels, now_ms) } else { None };
+        let ordered = if shared.is_none() { self.ordered_cards(p, panels, cwd, width, now_ms) } else { None };
         let other;
         let cards = if let Some(rows) = &ordered {
             rows.as_ref()
@@ -953,13 +1002,15 @@ impl SidePanel {
         }
         self.last_cards = ordered.clone();
         self.layout_regions(body, details.height, strip_h, cards.height + shared_height);
-        if let Some((start, end)) = shared.as_ref().and_then(|s| s.reveal) {
+        let opened = self.reveal.take().and_then(|key| ordered.as_ref()?.placed.of(&key));
+        if let Some((start, end)) = shared.as_ref().and_then(|s| s.reveal).or(opened) {
             let prefix = self.shared_prefix.unwrap_or(0.);
+            // Its end, but never at the price of its start.
             self.cards.offset = self
                 .cards
                 .offset
-                .min(start + prefix)
                 .max(end + prefix - self.cards.viewport.h)
+                .min(start + prefix)
                 .clamp(0., self.cards.max);
         }
 
@@ -1087,12 +1138,20 @@ impl SidePanel {
             hot
         };
 
+        for (y, _, h) in &rows.boxes {
+            let r = Rect::new(body.x, origin + y, body.w, *h);
+            if r.bottom() > body.y && r.y < body.bottom() {
+                p.frame(r, 7., pal.pane, pal.line);
+            }
+        }
         let first = rows.items.partition_point(|(y, h, _)| origin + y + h < body.y);
         for (y, h, row) in &rows.items[first..] {
             let r = Rect::new(body.x, origin + *y, body.w, *h);
             if r.y > body.bottom() {
                 break;
             }
+            let boxed = rows.boxes.iter().any(|(top, head, all)| *y >= top + head - 0.1 && *y < top + all);
+            let r = if boxed { Rect::new(r.x + BOX_INSET, r.y, (r.w - 2. * BOX_INSET).max(0.), r.h) } else { r };
             match row {
                 RailRow::Rule => {
                     p.fill(Rect::new(r.x + 6.0, r.cy(), (r.w - 12.0).max(0.0), p.px()), pal.line);
@@ -1134,24 +1193,9 @@ impl SidePanel {
                 }
                 RailRow::Child(i) => {
                     let c = &panels.children[*i];
-                    let r = if self.native && controllable(c) {
-                        let b = Rect::new(r.x + 5., r.bottom() - 26., 81., 23.);
-                        if self.confirm_child.as_ref().is_some_and(|(id, t)| id == &c.id && *t == c.started) {
-                            // A double click on Stop… must never confirm it.
-                            let hot = add_hit(b, PanelHit::CancelChild);
-                            runs::paint_action(p, pal, b, "Cancel", hot);
-                            let b = Rect::new(b.right() + 4., b.y, 85., b.h);
-                            let hot = add_hit(b, PanelHit::EndChild(c.id.clone(), c.started));
-                            runs::paint_action(p, pal, b, "Stop agent", hot);
-                        } else {
-                            let hot = add_hit(b, PanelHit::StopChild(c.id.clone(), c.started));
-                            runs::paint_action(p, pal, b, "Stop…", hot);
-                        }
-                        Rect::new(r.x, r.y, r.w, r.h - 28.)
-                    } else {
-                        r
-                    };
-                    let hot = add_hit(r, PanelHit::Child(c.id.clone())) || panels.viewing.as_ref() == Some(&c.id);
+                    let key = Key::Child(c.id.clone());
+                    let open = self.open.contains(&key);
+                    let hot = add_hit(r, PanelHit::Box(key)) || panels.viewing.as_ref() == Some(&c.id);
                     // Model and effort, as a Claude agent card says them. A long model id is cut first,
                     // so the effort always shows.
                     let model = c
@@ -1169,11 +1213,7 @@ impl SidePanel {
                         })
                         .unwrap_or_default();
                     // Give the task the full card width, clear of the running timer.
-                    let label = if c.title.is_empty() {
-                        c.name.clone()
-                    } else {
-                        format!("{} · {}", c.name, first_line(&c.title))
-                    };
+                    let label = child_label(c);
                     let detail = [first_line(&label), first_line(&model), &c.id]
                         .into_iter()
                         .filter(|s| !s.is_empty())
@@ -1185,20 +1225,35 @@ impl SidePanel {
                         status(c.state, "Completed", self.native),
                         (c.started > 0).then_some(c.started),
                         c.ended,
-                    );
-                    draw_card(p, pal, r, card, hot, true);
+                    )
+                    .expandable();
+                    draw_box(p, pal, r, &card, hot, open);
                 }
                 RailRow::Worker(i) => {
                     let run = &panels.workers[*i];
-                    let hot = add_hit(r, PanelHit::Worker(run.job.clone()));
-                    draw_card(p, pal, r, worker_card(run), hot, true);
+                    let key = Key::Worker(run.job.clone());
+                    let open = self.open.contains(&key);
+                    let hot = add_hit(r, PanelHit::Box(key));
+                    let card = worker_card(run).expandable();
+                    draw_box(p, pal, r, &card, hot, open);
+                }
+                RailRow::Gap => {}
+                RailRow::Fact { label, value } => boxes::paint_fact(p, pal, r, label, value),
+                RailRow::BoxText { text, muted } => boxes::paint_text(p, pal, r, text, *muted),
+                RailRow::Acts { key, stamp, acts } => {
+                    for (at, label, act) in acts {
+                        let b = Rect::new(r.x + at.x, r.y + at.y, at.w, at.h);
+                        let hot = add_hit(b, PanelHit::Act(key.clone(), *stamp, *act));
+                        runs::paint_action(p, pal, b, label, hot);
+                    }
                 }
                 RailRow::Flow(i) => {
                     let flow = &panels.flows[*i];
-                    let id = &flow.run.run_id;
-                    let hot = add_hit(r, PanelHit::Flow(id.clone()));
+                    let key = Key::Flow(flow.run.run_id.clone());
+                    let open = self.open.contains(&key);
+                    let hot = add_hit(r, PanelHit::Box(key));
                     let card = flow_card(flow);
-                    card.paint_heading(p, pal, r, hot, false, self.open_flows.contains(id));
+                    draw_head(p, pal, r, &card, hot, open);
                     let d = Card::detail_rect(r);
                     for (i, line) in card.detail.lines().take(3).enumerate() {
                         // What it expects in fewer words, where the card is too narrow for the sentence.
@@ -1246,7 +1301,7 @@ impl SidePanel {
                         shell.started,
                         shell.ended,
                     );
-                    draw_card(p, pal, r, card, false, false);
+                    draw_card(p, pal, r, &card, false, 1);
                 }
                 RailRow::Todo { index, label, status, expanded } => {
                     let row_r = Rect::new(r.x, r.y + 1.0, r.w, r.h - 2.0);
@@ -1384,7 +1439,7 @@ impl SidePanel {
 
     /// Update the order keys and counts when publishers deliver panel data, outside paint.
     pub fn observe_order(&mut self, panels: &PanelSnapshot) {
-        self.agent_revision = order::Order::agents_revision(panels);
+        self.agent_revision = order::Order::agents_revision(panels, &self.open);
         self.shell_revision = order::Order::shells_revision(panels);
         self.agent_count = agents_count(panels);
         self.shell_count = (panels.shells.iter().filter(|s| s.state.active()).count(), panels.shells.len());
@@ -1421,7 +1476,14 @@ impl SidePanel {
             }
         })
     }
-    fn ordered_cards(&mut self, panels: &PanelSnapshot, now_ms: i64) -> Option<Arc<RailRows>> {
+    fn ordered_cards(
+        &mut self,
+        p: &mut Painter,
+        panels: &PanelSnapshot,
+        folder: &Path,
+        width: f32,
+        now_ms: i64,
+    ) -> Option<Arc<RailRows>> {
         type BuildOrder = fn(&mut order::Order, &PanelSnapshot, i64) -> Vec<order::Entry>;
         let (cache, revision, height, empty, order): (_, _, _, _, BuildOrder) = match self.selected(panels) {
             Side::Agents => {
@@ -1436,6 +1498,8 @@ impl SidePanel {
             ),
             _ => return None,
         };
+        // Only an open box's text depends on the width.
+        let revision = (revision, if self.open.is_empty() { 0 } else { width.to_bits() });
         if let Some((cached, rows)) = cache
             && *cached == revision
         {
@@ -1443,29 +1507,51 @@ impl SidePanel {
         }
         let mut rows = RailRows::default();
         let entries = order(&mut self.order, panels, now_ms);
-        let placed = entries.into_iter().map(|entry| {
+        let mut placed = Vec::with_capacity(entries.len());
+        for entry in entries {
             if !rows.items.is_empty() {
                 rows.height += agent_card::GAP;
             }
             let y = rows.height;
-            let row = entry.row();
-            let height = if self.native && matches!(&row, RailRow::Child(i) if controllable(&panels.children[*i])) {
-                height + 28.
-            } else {
-                height
+            let open = self.open.contains(&entry.key);
+            let height = match entry.row() {
+                RailRow::Child(i) if open => open_head_h(p, width, &child_label(&panels.children[i])),
+                RailRow::Worker(i) if open => {
+                    open_head_h(p, width, worker_card(&panels.workers[i]).detail.lines().next().unwrap_or(""))
+                }
+                _ => height,
             };
-            rows.push(height, row);
-            // An open workflow's steps go with its card.
-            if let order::Key::Flow(id) = &entry.key
-                && self.open_flows.contains(id)
-                && let Some(flow) = panels.flows.iter().find(|f| &f.run.run_id == id)
-            {
-                flow_rows(&mut rows, flow);
+            rows.push(height, entry.row());
+            // What an open box holds goes with its head, in one frame.
+            if open {
+                let (key, confirm) = (&entry.key, self.confirm.as_ref());
+                let loaded = self.loaded.contains(key);
+                match entry.row() {
+                    RailRow::Child(i) => {
+                        let c = &panels.children[i];
+                        let viewing = panels.viewing.as_ref() == Some(&c.id);
+                        let body = boxes::child(c, folder, self.native, viewing, loaded, confirm);
+                        boxes::push(&mut rows, p, width, key, body);
+                    }
+                    RailRow::Worker(i) => {
+                        let run = &panels.workers[i];
+                        let body = boxes::worker(run, self.worker_texts.get(&run.job), loaded, self.native, confirm);
+                        boxes::push(&mut rows, p, width, key, body);
+                    }
+                    RailRow::Flow(i) => {
+                        rows.push(4., RailRow::Gap);
+                        flow_rows(&mut rows, &panels.flows[i]);
+                        rows.push(6., RailRow::Gap);
+                    }
+                    _ => {}
+                }
+                let all = rows.height - y;
+                rows.boxes.push((y, height, all));
             }
-            (entry, y, height)
-        });
-        let placed = order::Placed::new(placed);
-        rows.placed = placed;
+            let all = rows.height - y;
+            placed.push((entry, y, all));
+        }
+        rows.placed = order::Placed::new(placed.into_iter());
         if rows.items.is_empty() {
             rows.push(30., RailRow::MutedNote(empty.into()));
         }
@@ -1725,6 +1811,8 @@ impl SidePanel {
 struct RailRows {
     items: Vec<(f32, f32, RailRow)>,
     height: f32,
+    /// The open boxes: the top, the head's height and the whole one's.
+    boxes: Vec<(f32, f32, f32)>,
     placed: order::Placed,
 }
 
@@ -1826,6 +1914,22 @@ enum RailRow {
     FlowActs {
         id: String,
         acts: Vec<(&'static str, FlowAct)>,
+    },
+    /// Room between a box's frame and its rows.
+    Gap,
+    Fact {
+        label: &'static str,
+        value: String,
+    },
+    BoxText {
+        text: String,
+        muted: bool,
+    },
+    /// An open box's buttons, each placed in the row.
+    Acts {
+        key: Key,
+        stamp: i64,
+        acts: Vec<(Rect, &'static str, boxes::Act)>,
     },
     Shell(usize),
     Todo {

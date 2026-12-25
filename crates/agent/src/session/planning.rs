@@ -51,7 +51,7 @@ impl Session {
             id: format!("plan-{action}-{}", uuid::Uuid::new_v4()),
             prompt: self.mask_text(&text).into(),
             own: true,
-            pastes: Vec::new(),
+            typed: super::Typed::default(),
             queued: false,
             tells: Vec::new(),
             after_goal: None,

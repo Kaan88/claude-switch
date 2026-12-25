@@ -37,6 +37,8 @@ pub struct ConfirmedDelete {
 #[derive(Clone, Debug)]
 pub struct CarryCopy {
     pub title: String,
+    /// The user gave the original its title.
+    pub given: bool,
     pub copy: String,
     pub copy_file: PathBuf,
 }
@@ -95,8 +97,6 @@ pub struct PendingDelete {
 pub const DELETE_ROW: u32 = 67;
 /// The row menu's "Open a copy, then delete the original…".
 pub const COPY_DELETE: u32 = 68;
-/// The handover dialog's checkbox.
-pub const CHECKBOX: &str = "Delete the original session afterwards";
 
 /// The real Recycle Bin; in tests a bin that refuses everything, so that a test that forgets
 /// to give its own folder can never touch the real Recycle Bin.
@@ -125,6 +125,8 @@ impl Bin for NoBin {
 pub struct AfterCopy {
     pub original: String,
     pub title: String,
+    /// The user gave the original its title.
+    pub given: bool,
     pub copy: String,
     /// Where the copy's transcript appears.
     pub copy_file: PathBuf,
@@ -644,7 +646,7 @@ impl AppState {
                     claude_switch_core::delete::check_room(recycle.as_ref(), &items)
                         .map_err(|e| format!("It was kept: {e}. Nothing was deleted."))?;
                     let mut saved = claude_switch_core::marks::Marks::load(&roots).map_err(|e| e.to_string())?;
-                    saved.rename(&carry.copy, &carry.copy_file, &carry.title);
+                    saved.carry_name(&carry.copy, &carry.copy_file, &carry.title, carry.given);
                     saved.set_parent(&carry.copy, &worker_id);
                     saved.set_handed_over_to(&worker_id, &carry.copy);
                     if saved.pinned(&worker_id) {
@@ -737,6 +739,8 @@ impl AppState {
              Recycle Bin. This cannot be undone.",
             target.title, target.folder
         );
+        // Asked when a worker ends, whatever is open by then: a review keeps its edits in the strip.
+        self.park_open_review(Instant::now());
         self.confirm_scroll = 0.0;
         self.dialog = Some(Dialog::Confirm {
             title: "Delete permanently?".into(),
@@ -778,6 +782,7 @@ impl AppState {
         let text = format!(
             "This session's transcript changed since you were last asked. Confirm again to delete the updated session.\n\n{body}"
         );
+        self.park_open_review(now);
         self.confirm_scroll = 0.0;
         self.dialog = Some(Dialog::Confirm {
             title: "Delete session?".into(),
@@ -932,9 +937,11 @@ impl AppState {
         let original_canonical = std::fs::canonicalize(&original.file).ok();
         let original_stamp = std::fs::File::open(&original.file).ok().and_then(|f| FileStamp::of_file(&f));
         let last_turn_uuid = last_conversation_uuid(&original.file);
+        let title = self.title_of(original).to_owned();
         self.copy_deletes.push(AfterCopy {
             original: original.id.clone(),
-            title: self.title_of(original).to_owned(),
+            given: self.is_given_name(&original.id, &title),
+            title,
             copy: copy.to_owned(),
             copy_file,
             tab,
@@ -972,6 +979,7 @@ impl AppState {
                     stamp: Some(stamp),
                     carry_copy: Some(CarryCopy {
                         title: job.title.clone(),
+                        given: job.given,
                         copy: job.copy.clone(),
                         copy_file: job.copy_file.clone(),
                     }),

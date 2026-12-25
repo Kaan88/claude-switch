@@ -53,6 +53,22 @@ fn open(st: &mut AppState, session: Option<String>, source: TranscriptSource, cw
     id
 }
 
+/// The list has white space runs as one space, the handover's name field keeps them.
+#[test]
+fn a_given_name_with_two_spaces_holds_until_claude_code_has_another() {
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.apply_scan(crate::demo::scan(&st.config));
+    let i = st.sessions.iter().position(|s| !s.is_native() && st.marks.name(&s.id).is_none()).unwrap();
+    let id = st.sessions[i].id.clone();
+    st.sessions[i].named = true;
+    st.marks.set_given_name(&id, "Bed  four");
+    for (title, holds) in [("Bed four", true), ("Another name", false)] {
+        st.sessions[i].title = title.into();
+        assert_eq!(st.given_name(&id).is_some(), holds, "{title}");
+        assert_eq!(st.hands_on_given_name(&id, title, title), holds, "{title}: the next handover");
+    }
+}
+
 #[test]
 fn identical_running_snapshot_retries_after_transcript_appears() {
     let mut st = AppState::new(Source::Demo, None, Default::default());

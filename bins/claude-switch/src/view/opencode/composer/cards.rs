@@ -483,6 +483,22 @@ impl Composer {
         true
     }
 
+    /// Whether the user has a draft: in the box, or set aside for an old prompt shown in it. A
+    /// picture that is still loading counts.
+    pub(in crate::view::opencode) fn holds_draft(&self) -> bool {
+        self.durable_draft().has_content() || self.unsaved_pictures()
+    }
+
+    /// Takes a message that an undo gave back out again. One the user changed, or put with other
+    /// text, is their draft and stays.
+    pub(in crate::view::opencode) fn take_out(&mut self, text: &PromptText) {
+        if self.unsaved_pictures() || self.durable_draft().prompt != *text {
+            return;
+        }
+        self.cancel_recall();
+        self.clear_draft();
+    }
+
     /// Whether Undo and Redo go to pictures that came back without a caption.
     pub(super) fn undoes_pictures(&self) -> (bool, bool) {
         let head = self.editor.undo_head();

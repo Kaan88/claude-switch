@@ -12,6 +12,8 @@ pub struct TurnActivity {
     pub prompt: Option<u64>,
     pub waiting: bool,
     pub waiting_since: Option<i64>,
+    /// The turn ended in an error of the API or at a usage limit.
+    pub failed: bool,
 }
 
 /// Uses the list's meaningful-record classification; separate records with identical text are
@@ -35,6 +37,7 @@ pub fn turn_activity(file: &Path) -> Option<TurnActivity> {
             turn.waiting = waiting;
             if waiting {
                 turn.waiting_since = str_field(&v, "timestamp").and_then(crate::usage::timestamp);
+                turn.failed = flag(&v, "isApiErrorMessage");
             }
         }
         if prompt {
@@ -228,6 +231,36 @@ mod tests {
         let second = turn_activity(&file).unwrap();
         assert!(!second.waiting && !row_activity(&file).unwrap().1);
         assert_ne!(first.prompt, second.prompt);
+    }
+
+    /// Claude Code writes the error that ends a turn as an answer, with a stop reason or without.
+    #[test]
+    fn a_turn_that_ended_in_an_api_error_or_at_a_limit_has_failed() {
+        let dir = TempDir::new("failed-turn");
+        let file = dir.0.join("test.jsonl");
+        let prompt = |text: &str| serde_json::json!({"type":"user","message":{"role":"user","content":text}});
+        let done = serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn",
+            "content":[{"type":"text","text":"Done."}]}});
+        let limit = serde_json::json!({"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant",
+            "content":[{"type":"text","text":"Claude usage limit reached"}]}});
+        let full = serde_json::json!({"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant",
+            "model":"<synthetic>","stop_reason":"stop_sequence",
+            "content":[{"type":"text","text":"Prompt is too long"}]}});
+        let ended = serde_json::json!({"type":"system","subtype":"turn_duration","durationMs":5});
+        for error in [&limit, &full] {
+            let mut records = vec![prompt("go")];
+            let mut read = |record: &Value| {
+                records.push(record.clone());
+                put(&file, &records.iter().map(|r| format!("{r}\n")).collect::<String>());
+                let turn = turn_activity(&file).unwrap();
+                (turn.waiting, turn.failed)
+            };
+            assert_eq!(read(error), (true, true), "{error}");
+            assert_eq!(read(&ended), (true, true));
+            assert_eq!(read(&prompt("again")), (false, false), "a new turn");
+            assert_eq!(read(error), (true, true));
+            assert_eq!(read(&done), (true, false), "it went on after the error");
+        }
     }
 
     #[test]

@@ -343,6 +343,7 @@ impl AppState {
             } else if let Some(tab) = self.tabs.get_mut(id) {
                 tab.rename = (!name.is_empty()).then(|| name.to_owned());
             }
+            self.tell_native_names();
             return;
         }
         let session = tab.pane.as_ref().and(tab.resume_id.clone().or_else(|| tab.session.clone()));

@@ -15,13 +15,16 @@ use mdshared_ui::gfx::{Gfx, Painter, Rect};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::theme::{DARK, LIGHT};
 
-use super::{Button, PanelEvent, PanelHit, Section, Side};
+use super::boxes::Act;
+use super::{Button, Key, PanelEvent, PanelHit, Section, Side};
 use crate::opencode_chat::panels::{
     ContextUsage, DiffLoadState, FileDiffItem, FileDiffStatus, McpLoadState, McpServer, McpStatus, PanelSnapshot,
     TodoItem, TodoStatus, TokenBreakdown,
 };
 use crate::opencode_chat::types::{AgentInfo, Command, LinkState, ModelInfo, ModelRef, Port, RunState, Status, Update};
 use crate::view::opencode::OpenCodePane;
+
+mod boxes;
 
 const SCALE: f32 = 2.0;
 const W: f32 = 1280.0;
@@ -394,16 +397,6 @@ fn worker_pane() -> OpenCodePane {
 }
 
 #[test]
-fn other_jobs_is_reachable_in_agents_even_when_the_chat_has_no_jobs() {
-    let mut pane = worker_pane();
-    pane.status.panels.workers.clear();
-    pane.panel.side = Some(Side::Agents);
-    render_pane(&mut pane, true);
-    let r = pane.panel.hits.iter().find(|(_, h)| *h == PanelHit::OtherJobs).expect("Other jobs").0;
-    assert_eq!(click_panel(&mut pane, r.cx(), r.cy()), Some(PanelEvent::OtherJobs));
-}
-
-#[test]
 fn native_mcp_retry_button_targets_only_the_displayed_failure() {
     use crate::opencode_chat::panels::PanelRequest;
     let mut pane = sample_pane();
@@ -455,8 +448,12 @@ fn worker_jobs_show_in_agents_count_while_running_and_open_details() {
     assert_eq!(super::worker_status(&pane.status.panels.workers[2]).word, "Not found");
     assert_eq!(super::worker_status(&pane.status.panels.workers[0]).word, "Done");
     render_pane(&mut pane, true);
-    let hit = PanelHit::Worker("job_gew_1-synthetic-state-fixture-roundtri".into());
-    let r = pane.panel.hits.iter().find(|(_, h)| *h == hit).expect("the running job's card").0;
+    let key = Key::Worker("job_gew_1-synthetic-state-fixture-roundtri".into());
+    let r = pane.panel.hits.iter().find(|(_, h)| *h == PanelHit::Box(key.clone())).expect("the running job's card").0;
+    assert_eq!(click_panel(&mut pane, r.cx(), r.cy()), Some(PanelEvent::Redraw));
+    render_at(&mut pane, true, 1800., 1.);
+    let open = |h: &PanelHit| matches!(h, PanelHit::Act(k, _, Act::Open) if *k == key);
+    let r = pane.panel.hits.iter().find(|(_, h)| open(h)).expect("its Open button").0;
     let event = click_panel(&mut pane, r.cx(), r.cy());
     assert_eq!(
         event,
@@ -485,6 +482,16 @@ fn opencode_worker_jobs_shots() {
         render_pane(&mut pane, dark).write_png(&dir.join(format!("opencode-worker-jobs-{theme}.png"))).unwrap();
     }
     eprintln!("Wrote OpenCode worker job screenshots to: {}", dir.display());
+}
+
+fn ordered(pane: &mut OpenCodePane, now_ms: i64) -> Option<Arc<super::RailRows>> {
+    let (mut bmp, mut gfx) = (Bitmap::new(8, 8), Gfx::new());
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.);
+    pane.panel.ordered_cards(&mut p, &pane.status.panels, Path::new("/repo"), 300., now_ms)
+}
+
+fn child_hit(id: &str) -> PanelHit {
+    PanelHit::Box(Key::Child(id.into()))
 }
 
 fn hit_y(pane: &OpenCodePane, hit: PanelHit) -> f32 {
@@ -523,7 +530,7 @@ fn agent_scroll_range_ends_at_the_last_card_edge() {
     assert_eq!(viewport.h, super::CHILD_H);
     pane.wheel(viewport.cx(), viewport.cy(), 0., -10000., Instant::now());
     render_at(&mut pane, true, H, 1.);
-    assert_eq!(hit_y(&pane, PanelHit::Child("child_19".into())), viewport.y);
+    assert_eq!(hit_y(&pane, child_hit("child_19")), viewport.y);
     assert_eq!(pane.panel.child_rect().unwrap().h, super::CHILD_H);
 
     Arc::make_mut(&mut pane.status.panels.children).truncate(1);
@@ -598,7 +605,7 @@ fn exact_region_boundaries_and_scroll_anchors() {
 }
 
 fn click_panel(pane: &mut OpenCodePane, x: f32, y: f32) -> Option<PanelEvent> {
-    pane.panel.pointer_press(x, y, Button::Left, Mods::default());
+    pane.panel.pointer_press(x, y, Button::Left, 1, Mods::default());
     pane.panel.pointer_release(x, y, Button::Left, &pane.status.panels)
 }
 
@@ -630,10 +637,10 @@ fn full_panel_routes_wheels_and_clicks_to_visible_content() {
         let partial = pane.panel.child_rect().unwrap();
         assert_eq!(partial.y, lower.y);
         assert_eq!(partial.h, first.h - 40.);
-        assert_eq!(
-            click_panel(&mut pane, partial.cx(), partial.cy()),
-            Some(PanelEvent::Command(Command::ViewChild(Some("child_0".into()))))
-        );
+        for open in [true, false] {
+            assert_eq!(click_panel(&mut pane, partial.cx(), partial.cy()), Some(PanelEvent::Redraw));
+            assert_eq!(pane.panel.open.contains(&Key::Child("child_0".into())), open);
+        }
         assert_eq!(click_panel(&mut pane, partial.cx(), partial.bottom() + 2.), None);
         pane.wheel(first.cx(), first.cy(), 0., -65., Instant::now());
         render_at(&mut pane, true, H, scale);
@@ -659,7 +666,7 @@ fn resizing_keeps_the_same_partial_card() {
         let first = pane.panel.child_rect().unwrap();
         assert!((first.h - (super::CHILD_H - 40.)).abs() < 0.001);
         assert_eq!(first.y, pane.panel.cards.viewport.y);
-        assert_eq!(pane.panel.hit(first.cx(), first.cy()), Some(&PanelHit::Child("child_3".into())));
+        assert_eq!(pane.panel.hit(first.cx(), first.cy()), Some(&child_hit("child_3")));
     };
     check(&mut pane, H);
     assert_eq!(pane.panel.details.offset, 0.);
@@ -704,7 +711,7 @@ fn short_panel_scrolls_from_context_to_last_card() {
     pane.panel.wheel(rail.cx(), rail.cy(), -10000.);
     render_at(&mut pane, true, 190., 1.);
     assert!(!pane.panel.hits.iter().any(|(_, h)| *h == context));
-    assert!(hit_y(&pane, PanelHit::Child("child_19".into())) > top);
+    assert!(hit_y(&pane, child_hit("child_19")) > top);
     pane.panel.wheel(rail.cx(), rail.cy(), 10000.);
     render_at(&mut pane, true, 190., 1.);
     assert_eq!(hit_y(&pane, context), top);
@@ -973,13 +980,13 @@ fn the_reader_keeps_their_card_when_a_subagent_starts_above_it() {
     };
     start(&mut pane, "top", 1_897_373_800_000);
     render_at(&mut pane, true, 1400., 1.);
-    assert_eq!(hit_y(&pane, PanelHit::Child("top".into())), first.y);
+    assert_eq!(hit_y(&pane, child_hit("top")), first.y);
 
     // Scrolled down, the cards on screen stay where they are.
     pane.panel.wheel(first.cx(), first.cy(), -(2.5 * super::CHILD_H));
     render_at(&mut pane, true, 1400., 1.);
     let cards = |pane: &OpenCodePane| -> Vec<(Rect, PanelHit)> {
-        let card = |h: &PanelHit| matches!(h, PanelHit::Child(_) | PanelHit::Worker(_));
+        let card = |h: &PanelHit| matches!(h, PanelHit::Box(_));
         pane.panel.hits.iter().filter(|(_, h)| card(h)).cloned().collect()
     };
     let before = cards(&pane);
@@ -1110,14 +1117,14 @@ fn native_btw_shots() {
 fn panel_card_layout_is_reused_until_the_order_changes() {
     let mut pane = mixed_panel(Side::Agents);
     pane.panel.observe_order(&pane.status.panels);
-    let first = pane.panel.ordered_cards(&pane.status.panels, 100).unwrap();
-    let again = pane.panel.ordered_cards(&pane.status.panels, 200).unwrap();
+    let first = ordered(&mut pane, 100).unwrap();
+    let again = ordered(&mut pane, 200).unwrap();
     assert!(Arc::ptr_eq(&first, &again));
     Arc::make_mut(&mut pane.status.panels.children)[0].started += 50;
-    let before_update = pane.panel.ordered_cards(&pane.status.panels, 250).unwrap();
+    let before_update = ordered(&mut pane, 250).unwrap();
     assert!(Arc::ptr_eq(&first, &before_update), "paint must use the published revision");
     pane.panel.observe_order(&pane.status.panels);
-    let changed = pane.panel.ordered_cards(&pane.status.panels, 300).unwrap();
+    let changed = ordered(&mut pane, 300).unwrap();
     assert!(!Arc::ptr_eq(&first, &changed));
 }
 
@@ -1466,7 +1473,7 @@ fn a_native_workflow_is_a_card_that_opens_its_steps_and_its_buttons_act_on_it() 
     render_at(&mut pane, true, tall, 1.);
     assert_eq!(pane.panel.agent_count, (1, 1), "a run counts once, not again for its agents");
     assert!(pane.panel.timer_visible(&pane.status.panels));
-    let card = pane.panel.hits.iter().find(|(_, hit)| *hit == PanelHit::Flow("flow_1".into())).unwrap().0;
+    let card = pane.panel.hits.iter().find(|(_, hit)| *hit == PanelHit::Box(Key::Flow("flow_1".into()))).unwrap().0;
     // Its rows are placed one under another, so the height is the card's but for the rounding.
     assert!((card.h - super::CHILD_H).abs() < 0.01, "a card like a subagent's: {}", card.h);
     assert!(flow_acts(&pane).is_empty(), "closed, it shows no steps and no buttons");
@@ -1499,7 +1506,7 @@ fn a_native_workflow_is_a_card_that_opens_its_steps_and_its_buttons_act_on_it() 
         assert_eq!(flow_acts(&pane).into_iter().map(|(act, _)| act).collect::<Vec<_>>(), want, "{state:?}");
     }
     // Closed again, its rows go.
-    let card = pane.panel.hits.iter().find(|(_, hit)| *hit == PanelHit::Flow("flow_1".into())).unwrap().0;
+    let card = pane.panel.hits.iter().find(|(_, hit)| *hit == PanelHit::Box(Key::Flow("flow_1".into()))).unwrap().0;
     assert_eq!(click_panel(&mut pane, card.cx(), card.cy()), Some(PanelEvent::Redraw));
     pane.status.panels.flows = flow_pane(FlowRunState::Running).status.panels.flows;
     render_at(&mut pane, true, tall, 1.);
@@ -1515,7 +1522,7 @@ fn native_workflow_shots() {
     for (name, state) in [("running", FlowRunState::Running), ("limit", FlowRunState::Limit)] {
         for (theme, dark) in [("dark", true), ("light", false)] {
             let mut pane = flow_pane(state);
-            pane.panel.open_flows.insert("flow_1".into());
+            pane.panel.open.insert(Key::Flow("flow_1".into()));
             render_pane(&mut pane, dark);
             render_pane(&mut pane, dark).write_png(&dir.join(format!("native-workflow-{name}-{theme}.png"))).unwrap();
         }
@@ -1528,7 +1535,7 @@ fn stop_agent_confirms_one_start_and_keeps_workflow_controls_separate() {
     use crate::opencode_chat::panels::{FlowRunState, PanelRequest};
     let mut pane = flow_pane(FlowRunState::Running);
     render_at(&mut pane, true, 1800., 1.);
-    assert!(!pane.panel.hits.iter().any(|(_, hit)| matches!(hit, PanelHit::StopChild(..))));
+    assert!(!pane.panel.hits.iter().any(|(_, hit)| matches!(hit, PanelHit::Act(..))));
     // A workflow owns its agent by ID even when the label changes. A separate
     // Task must still be stoppable while that workflow is running.
     let children = Arc::make_mut(&mut pane.status.panels.children);
@@ -1538,19 +1545,22 @@ fn stop_agent_confirms_one_start_and_keeps_workflow_controls_separate() {
     task.workflow_managed = false;
     task.started = 42;
     children.push(task);
+    let task = Key::Child("task_b".into());
+    pane.panel.toggle_box(task.clone());
+    let act = |act| PanelHit::Act(task.clone(), 42, act);
     let press = |pane: &mut OpenCodePane, target: PanelHit| {
         render_at(pane, true, 1800., 1.);
         let r = pane.panel.hits.iter().find(|(_, hit)| hit == &target).unwrap().0;
         click_panel(pane, r.cx(), r.cy())
     };
-    assert_eq!(press(&mut pane, PanelHit::StopChild("task_b".into(), 42)), Some(PanelEvent::Redraw));
+    assert_eq!(press(&mut pane, act(Act::Stop)), Some(PanelEvent::Redraw));
     assert_eq!(
-        press(&mut pane, PanelHit::EndChild("task_b".into(), 42)),
+        press(&mut pane, act(Act::End)),
         Some(PanelEvent::Command(Command::Panel(PanelRequest::StopChild { id: "task_b".into(), started: 42 })))
     );
-    assert_eq!(press(&mut pane, PanelHit::StopChild("task_b".into(), 42)), Some(PanelEvent::Redraw));
+    assert_eq!(press(&mut pane, act(Act::Stop)), Some(PanelEvent::Redraw));
     render_at(&mut pane, true, 1800., 1.);
-    let r = pane.panel.hits.iter().find(|(_, hit)| matches!(hit, PanelHit::EndChild(_, 42))).unwrap().0;
+    let r = pane.panel.hits.iter().find(|(_, hit)| *hit == act(Act::End)).unwrap().0;
     Arc::make_mut(&mut pane.status.panels.children)[1].started = 43;
     assert_eq!(click_panel(&mut pane, r.cx(), r.cy()), Some(PanelEvent::Redraw));
 }

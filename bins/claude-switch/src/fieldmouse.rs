@@ -49,12 +49,21 @@ pub enum FieldId {
     Settings(u32),
     /// The find bar's box over the terminal shown.
     TermFind,
+    /// The message box under a worker job's page.
+    WorkerMessage,
 }
 
 /// The edit menu's items in the order the toolkit lists them; a menu id is an index here.
 /// Undo and Redo are there because every field has undo on (toolkit `TextField::set_undo`).
 const ACTIONS: [MenuAction; 6] =
     [MenuAction::Undo, MenuAction::Redo, MenuAction::Cut, MenuAction::Copy, MenuAction::Paste, MenuAction::SelectAll];
+
+/// Where the text of the field framed at `r` goes: 7 in from its edges, less above and below in a
+/// low field, so that its letters are not cut off.
+pub(crate) fn text_area(r: Rect) -> Rect {
+    let v = ((r.h - 19.0) / 2.0).clamp(0.0, 7.0);
+    Rect::new(r.x + 7.0, r.y + v, r.w - 14.0, r.h - 2.0 * v)
+}
 
 /// A single-line field with undo and redo (Ctrl+Z, Ctrl+Y, Ctrl+Shift+Z, and the edit menu).
 pub fn undoable() -> TextField {
@@ -189,6 +198,7 @@ impl AppState {
         let target = self.front_target_at(x, y)?;
         match (&self.dialog, target) {
             (None, Target::Search) => Some(FieldId::Search),
+            (None, Target::WorkerMessage) => Some(FieldId::WorkerMessage),
             (None, Target::Find(crate::termfind::FindControl::Text)) => Some(FieldId::TermFind),
             (Some(Dialog::Name { .. }), Target::Dialog(dialogs::FIELD)) => Some(FieldId::Name),
             (Some(Dialog::NewSession(_)), Target::Dialog(dialogs::FIELD)) => Some(FieldId::NewSession),
@@ -210,6 +220,10 @@ impl AppState {
     fn with_field<R>(&mut self, id: FieldId, f: impl FnOnce(&mut TextField, Option<FieldHit>) -> R) -> Option<R> {
         match (id, &mut self.dialog) {
             (FieldId::Search, None) => Some(f(&mut self.search, self.search_hit)),
+            (FieldId::WorkerMessage, None) if self.tabs.worker_details => {
+                let message = &mut self.workers.message;
+                message.hit.map(|hit| f(&mut message.field, Some(hit)))
+            }
             (FieldId::TermFind, None) => self.find_field().map(|(field, hit)| f(field, hit)),
             (FieldId::Name, Some(Dialog::Name { field, hit, .. })) => Some(f(field, *hit)),
             (FieldId::NewSession, Some(Dialog::NewSession(picker))) => {
@@ -245,6 +259,7 @@ impl AppState {
         }
         match (id, &mut self.dialog) {
             (FieldId::Search, None) => self.focus = Focus::Search,
+            (FieldId::WorkerMessage, None) => self.workers.message.focused = true,
             (FieldId::TermFind, None) => self.find_press(crate::termfind::FindControl::Text),
             (FieldId::NewSession, Some(Dialog::NewSession(picker))) => picker.focus_folder(),
             (FieldId::SessionName | FieldId::SessionTopic, Some(Dialog::Session(panel))) => {
@@ -279,7 +294,7 @@ impl AppState {
             }
             FieldId::Question => self.question_field_edited(),
             FieldId::QuestionForm(qi) => self.question_form_field_edited(qi),
-            FieldId::Name | FieldId::CompactName | FieldId::Settings(_) => {}
+            FieldId::Name | FieldId::CompactName | FieldId::Settings(_) | FieldId::WorkerMessage => {}
         }
     }
 
@@ -438,6 +453,7 @@ impl AppState {
             None if self.palette.is_some() || self.menu.is_some() => None,
             None if self.find_focused() => Some(FieldId::TermFind),
             None if self.question_focused() => self.focused_question_field(),
+            None if self.worker_message_focused() => Some(FieldId::WorkerMessage),
             None if self.focus == Focus::Search && !self.terminal_shown() && !self.tabs.workers_shown() => {
                 Some(FieldId::Search)
             }

@@ -60,7 +60,8 @@ pub enum HostAction {
     OpenLink(String),
     /// Show a worker job (by id, in this bridge state folder when known) in the worker view.
     ShowWorkerJob(String, Option<PathBuf>),
-    OtherJobs,
+    /// A button of a box in the Agents page.
+    Work(crate::opencode_chat::panels::WorkAction),
     DiffComment(crate::opencode_chat::panels::DiffComment),
     Fork {
         prompt: String,
@@ -290,6 +291,24 @@ pub trait ChatPane {
     fn agent_workers(&self) -> &[crate::opencode_chat::panels::WorkerRun] {
         &[]
     }
+
+    /// A subagent of this chat, for its page.
+    fn agent_view(&self, _id: &str) -> Option<crate::opencode_chat::panels::AgentView> {
+        None
+    }
+
+    /// Goes to the call that started a subagent, if it is still loaded.
+    fn show_agent_call(&mut self, _id: &str) -> bool {
+        false
+    }
+
+    /// Opens a subagent's conversation; with `message`, its message box has the keyboard.
+    fn open_agent(&mut self, _id: &str, _message: bool) -> bool {
+        false
+    }
+
+    /// Ends this start of a subagent.
+    fn stop_agent(&mut self, _id: &str, _started: i64) {}
 
     /// Return to the call that launched a job from this chat, if it is still loaded.
     fn show_worker_call(&mut self, _job: &str) -> bool {
@@ -808,15 +827,24 @@ impl AppState {
 
     pub(crate) fn drain_opencode_chat_updates(&mut self, now: Instant) -> (bool, bool) {
         let active = self.tabs.shown().map(|t| t.id);
+        let page = self.agent_page_tab();
         let mut shown_changed = false;
         let mut strip_changed = false;
         let mut save = false;
         let mut publish = false;
         let mut advance = Vec::new();
         let mut pending_actions = Vec::new();
+        let mut named = Vec::new();
+        self.tell_native_names();
         for tab in &mut self.tabs.list {
             let Some(pane) = &mut tab.opencode_chat else { continue };
+            let before = pane.title().map(str::to_owned);
             let d = pane.drain(now);
+            if let (Some(native), Some(name)) = (&tab.native, pane.title())
+                && before.as_deref() != Some(name)
+            {
+                named.push((native.session.clone(), name.to_owned()));
+            }
             if let Some(status) = pane.attention_status() {
                 let marked = tab.attention.marked;
                 let attended = self.window_focused && !self.notifications.hidden && active == Some(tab.id);
@@ -824,7 +852,7 @@ impl AppState {
                 strip_changed |= marked != tab.attention.marked;
             }
             advance.push(tab.id);
-            if d.changed && active == Some(tab.id) {
+            if d.changed && (active == Some(tab.id) || page == Some(tab.id)) {
                 shown_changed = true;
             }
             strip_changed |= d.strip;
@@ -833,6 +861,10 @@ impl AppState {
             if !d.actions.is_empty() {
                 pending_actions.push((tab.id, d.actions));
             }
+        }
+        for (session, name) in named {
+            // The list can be beside the chat.
+            shown_changed |= self.list_native_name(&session, &name);
         }
         for id in advance {
             self.advance_chat(id, now);
@@ -968,9 +1000,13 @@ impl AppState {
                         self.toast(format!("Could not open link: {e}"), now);
                     }
                 }
-                HostAction::OtherJobs => {
-                    if self.tabs.active == Some(tab_id) {
-                        self.open_other_jobs();
+                HostAction::Work(action) => {
+                    use crate::opencode_chat::panels::WorkAction;
+                    match action {
+                        WorkAction::Result(job, dir) => self.open_worker_result(tab_id, &job, dir.as_deref()),
+                        WorkAction::Message(job, dir) => self.open_worker_message(tab_id, &job, dir.as_deref()),
+                        WorkAction::Stop { job, dir, owner, pid } => self.stop_worker_job(job, dir, owner, pid, now),
+                        WorkAction::Agent { id, full } => self.open_agent_details(tab_id, id, full),
                     }
                 }
                 HostAction::ShowWorkerJob(job, dir) => {

@@ -160,6 +160,8 @@ pub struct History {
     endpoint_id: Option<String>,
     state: Mutex<State>,
     title: Mutex<Option<String>>,
+    /// The title is a rename's, not the model's.
+    renamed: std::sync::atomic::AtomicBool,
     /// The notices about instruction files already shown in this session, by their keys.
     told: Mutex<Vec<String>>,
     /// Takes the endpoint's keys out of whatever is written (an error text may repeat one).
@@ -1185,6 +1187,7 @@ impl History {
             parent,
             submissions,
             title,
+            renamed,
             complete,
             uncounted,
             request_ms,
@@ -1241,6 +1244,7 @@ impl History {
             endpoint_id: None,
             state: Mutex::new(state),
             title: Mutex::new(title),
+            renamed: renamed.into(),
             told: Mutex::new(told),
             redactor: Arc::new(std::sync::Mutex::new(redactor)),
             #[cfg(any(test, feature = "fake"))]
@@ -1330,6 +1334,7 @@ impl History {
         *self.opening_limit.lock().unwrap() = history.opening_limit.into_inner().unwrap();
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
+        self.renamed.store(history.renamed.into_inner(), std::sync::atomic::Ordering::Release);
         *self.told.lock().unwrap() = history.told.into_inner().unwrap();
         {
             let mut cost = self.cost.lock().unwrap();
@@ -2007,20 +2012,63 @@ impl History {
         Ok(())
     }
 
-    pub(crate) fn update_title(&self, old: &str, title: &str) -> io::Result<()> {
-        // A custom title can have arrived through a different window since open.
-        let saved = claude_switch_core::native_history::read_file(self.path())?;
-        if saved.custom_title.is_some() || saved.ai_title.as_deref() != Some(old) {
+    /// The name the user gave the chat in the file, as far as this instance has read it.
+    pub fn user_title(&self) -> Option<String> {
+        self.title().filter(|_| self.renamed.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Saves the model's `title` in place of its `old` one, if it gave one. Not when the user named
+    /// the chat, also through another window since the file was opened, and not when the file is no
+    /// longer as this instance left it or `wanted` does not hold right before the write.
+    pub(crate) fn update_title(&self, old: Option<&str>, title: &str, wanted: impl FnOnce() -> bool) -> io::Result<()> {
+        // Read without holding up a turn that writes, then only what came since.
+        let (renamed, ai, end) = self.titles(0)?;
+        let mut state = self.state.lock().unwrap();
+        let (renamed_since, ai_since, _) = self.titles(end)?;
+        if let Some(name) = renamed_since.or(renamed) {
+            *self.title.lock().unwrap() = Some(name);
+            self.renamed.store(true, std::sync::atomic::Ordering::Release);
             return Err(moved());
         }
-        let mut state = self.state.lock().unwrap();
-        let end = FileEnd::read(&mut state.file)?;
-        if self.title().as_deref() != Some(old) || state.end.as_ref() != Some(&end) {
+        if ai_since.or(ai).as_deref() != old
+            || self.title().as_deref() != old
+            || !self.current_end(&state)?
+            || !wanted()
+        {
             return Err(moved());
         }
         self.write(&mut state, json!({"type":"ai-title","aiTitle":title,"sessionId":self.session_id}), false)?;
         *self.title.lock().unwrap() = Some(title.to_owned());
         Ok(())
+    }
+
+    /// The last rename and the last title of the model's in the file from byte `from` on, and where
+    /// its last whole line ends.
+    fn titles(&self, from: u64) -> io::Result<(Option<String>, Option<String>, u64)> {
+        let mut file = File::open(&self.path)?;
+        file.seek(SeekFrom::Start(from))?;
+        let mut reader = BufReader::new(file);
+        let (mut renamed, mut ai, mut end) = (None, None, from);
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            reader.read_until(b'\n', &mut line)?;
+            if !line.ends_with(b"\n") {
+                return Ok((renamed, ai, end));
+            }
+            end += line.len() as u64;
+            // Only a short line can be a title: the rest is not parsed.
+            if line.len() > 64 * 1024 || !line.windows(7).any(|w| w == b"-title\"") {
+                continue;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else { continue };
+            let title = |key: &str| record[key].as_str().filter(|t| !t.trim().is_empty()).map(str::to_owned);
+            match record["type"].as_str() {
+                Some("custom-title") => renamed = title("customTitle").or(renamed),
+                Some("ai-title") => ai = title("aiTitle").or(ai),
+                _ => {}
+            }
+        }
     }
 
     pub fn path(&self) -> &Path {
@@ -2029,7 +2077,10 @@ impl History {
 
     /// Whether a summary can still apply to this instance's conversation.
     pub fn is_current(&self) -> io::Result<bool> {
-        let state = self.state.lock().unwrap();
+        self.current_end(&self.state.lock().unwrap())
+    }
+
+    fn current_end(&self, state: &State) -> io::Result<bool> {
         if state.writer.check().is_err() {
             return Ok(false);
         }
@@ -2459,6 +2510,7 @@ struct LoadedHistory {
     parent: Option<String>,
     submissions: HashSet<String>,
     title: Option<String>,
+    renamed: bool,
     complete: bool,
     uncounted: u32,
     request_ms: u64,
@@ -2790,6 +2842,7 @@ fn read<R: Read + Seek>(
         environment,
         parent,
         submissions,
+        renamed: custom.is_some(),
         title: custom.or(ai),
         complete: understood,
         uncounted,
@@ -3475,7 +3528,7 @@ mod admission_tests {
         assert_eq!(history.current(), Current::Checking, "the time is not ours yet: the file is compared once");
         assert!(history.verified(), "our record follows the title: the file is ours, title included");
         let before = std::fs::read(&path).unwrap();
-        assert!(history.update_title("Original", "New subject").is_err());
+        assert!(history.update_title(Some("Original"), "New subject", || true).is_err());
         assert_eq!(before, std::fs::read(&path).unwrap());
         history.message(&Message::user().with_text("third words"), None).unwrap();
         assert_eq!(history.current(), Current::Same, "the confirmed time is ours: nothing is compared again");

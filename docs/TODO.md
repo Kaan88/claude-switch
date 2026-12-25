@@ -78,11 +78,6 @@ Updated 2026-12-25. Read `DESIGN.md` first.
   endings into one wake; it is not the bridge feature. Still to confirm or build in the bridge: group routine reports
   while delivering failures, questions and blockers immediately, including during a handover.
 
-- **Redesigns asked for by the owner** (2026-12-22). He chose from the mockups on 2026-12-25; none is built, and building starts on
-  his word. Pictures and reasons: `docs/mockups/README.md` at commit d38c8178 (#239).
-  - New session, the one way in for every kind of session: **B**, the folder on the left, kind, account and options on the right.
-  - Review handover: **A**, one column with a wide preview.
-  - Plain terminal tabs apart from sessions, with a choice of shell: **B**, profiles on the left, "Change default…" on its own.
 ### Claude Code 2.1.332 to 2.1.353
 
 - **Worth considering** are the `Interrupt` hook (2.1.335), hooks that get the model and the window size (2.1.345)
@@ -145,12 +140,30 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
 
 ## Completed follow-ups
 
+- **Agents boxes in native chats** (owner, 2026-12-25; `feat/agent-box-parity`). Subagents, worker jobs and workflows open in
+  place like the boxes in Claude chats, with Stop… and its question inside the box. A subagent has a page like a worker job's.
+  A running worker job can be messaged through its bridge (`bridge::message`). The Other jobs button is gone from the side
+  panels; the page stays in the main menu. The findings of an independent review are fixed. Checked by unit tests and offscreen frames in both themes and a narrow window, and
+  the message against a stand-in for the bridge. Not tried: a message to a real job, and the boxes in the running app.
+- **Redesigns asked for by the owner** (2026-12-22). New session **B** puts the folder before the
+  session options; Review handover **A** gives the editable summary a full-width preview; New
+  terminal **B** separates a one-off shell choice from changing the default. See
+  `docs/mockups/README.md` at d38c8178 (#239). Checked by focused behaviour and offscreen light
+  and dark tests. A new worktree is made by Switch and opens an ordinary Claude tab; Enter needs a
+  focused button in a review; Cancel leaves a review that is opening; edits made while Claude Desktop
+  opens are kept. The worktree tests use
+  temporary repositories and a stand-in for Claude Code. No real windows, shell launches or live
+  model calls were tried.
+
+- **Undo puts the undone message back in the message box** (owner, 2026-12-25), with its pictures and pasted cards. A draft in the
+  box stays and the message waits beside it. Redo takes it out unless it was edited, and an undo can go on to an earlier message.
+  Tested against the scripted model: restart from the saved row, a model switch, one send only, a failed undo, lost keys and
+  pictures, and what the program wrote. Not tried in the running app.
 - Fast versions of the GPT models, for chats and subagents with the ChatGPT sign-in (owner, 2026-12-25). Offered where the sign-in's
   list names them, sent as the real model with the list's tier, and shown on the subagent's card, also after a restart. Fakes cover
   the list, the exact request, the picker, Task, saving, restart, fork, handover, a version that is gone and other endpoints.
   Subagents and workflow agents of a fast chat run at normal speed unless the Task call, an agent file or a workflow step
   names a version (owner). The real list was read once and names the tiers; no request at a tier was made with a real account.
-
 - Gateway models in the native picker show their backend. Floating Claude aliases are hidden unless
   already selected. A fake model list covers the three labels, saved aliases and an unrelated
   `opus`; settings tests cover old lists. No live gateway check.

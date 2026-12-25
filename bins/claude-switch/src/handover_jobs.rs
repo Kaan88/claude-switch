@@ -3,6 +3,7 @@
 //! runs, and opens again as the Review handover window by itself when the handover is written, as
 //! soon as nothing modal is open. The Sessions column's strip shows the ones being written, the
 //! failed ones and the ones whose review was closed without acting on it.
+use crate::attention::{WAITING, head};
 use crate::compact_dialog::Compact;
 use crate::dialogs::Dialog;
 use crate::state::{AppState, Target};
@@ -66,9 +67,9 @@ pub struct Jobs {
     pub open: bool,
     /// What finished since the window last flashed for it.
     pub(crate) flash: Option<String>,
-    /// The session's name and id the flash is about: the notice's title and the tab a click shows
+    /// The session the flash is about: the place in the notice's head and the tab a click shows
     /// (review of 2026-12-01, F57: the app's name alone says nothing).
-    pub(crate) flash_session: Option<(String, String)>,
+    pub(crate) flash_session: Option<String>,
     /// When a key was last pressed or text typed anywhere in the app.
     pub(crate) typed: Option<Instant>,
 }
@@ -112,10 +113,11 @@ impl AppState {
             self.compact.retire(job);
         }
         if dialog.parkable() {
+            dialog.withdraw_launch();
             let id = self.compact.jobs.next_id();
             self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Ready });
         } else {
-            // Dropped without opening it (back to the setup, then closed): its saved copy goes.
+            // Only an acted-on or empty setup dialog reaches here; written reviews are parked.
             dialog.discard_arrival(self);
         }
     }
@@ -196,7 +198,7 @@ impl AppState {
                 Some(Ok(())) => {
                     job.state = State::Finished;
                     self.compact.jobs.flash = Some("Handover ready".into());
-                    self.compact.jobs.flash_session = Some((job.title().to_owned(), job.session_id().to_owned()));
+                    self.compact.jobs.flash_session = Some(job.session_id().to_owned());
                     changed = true;
                 }
                 Some(Err(reason)) => {
@@ -215,7 +217,7 @@ impl AppState {
                         );
                     }
                     self.compact.jobs.flash = Some("Handover failed".into());
-                    self.compact.jobs.flash_session = Some((job.title().to_owned(), job.session_id().to_owned()));
+                    self.compact.jobs.flash_session = Some(job.session_id().to_owned());
                     job.state = State::Failed(reason);
                     changed = true;
                 }
@@ -237,7 +239,8 @@ impl AppState {
         let Some(i) = self.compact.jobs.list.iter().position(|j| j.state == State::Finished) else {
             return self.open_next_import();
         };
-        let job = self.compact.jobs.list.remove(i);
+        let mut job = self.compact.jobs.list.remove(i);
+        job.dialog.back_to_review();
         self.show_review(job.dialog, Some(now));
         true
     }
@@ -286,14 +289,13 @@ impl AppState {
             self.toast(format!("A handover of “{title}” is being written. It opens when it is ready."), now);
             return true;
         }
-        let job = self.compact.jobs.list.remove(i);
-        if let State::Failed(reason) = &job.state {
-            let mut dialog = job.dialog;
-            dialog.failed(reason.clone());
-            self.show_review(dialog, None);
+        let mut job = self.compact.jobs.list.remove(i);
+        if let State::Failed(reason) = job.state {
+            job.dialog.failed(reason);
         } else {
-            self.show_review(job.dialog, None);
+            job.dialog.back_to_review();
         }
+        self.show_review(job.dialog, None);
         true
     }
 
@@ -309,7 +311,8 @@ impl AppState {
         let Some(i) = self.compact.jobs.list.iter().position(|j| j.id == id) else { return };
         match act {
             Act::Review if self.dialog.is_none() => {
-                let job = self.compact.jobs.list.remove(i);
+                let mut job = self.compact.jobs.list.remove(i);
+                job.dialog.back_to_review();
                 self.show_review(job.dialog, None);
             }
             Act::Cancel | Act::Dismiss => {
@@ -317,10 +320,15 @@ impl AppState {
                 if let Some(work) = job.dialog.take_work() {
                     self.compact.retire(work);
                 }
-                // A written one dismissed unopened: its copy saved on arrival is deleted.
-                job.dialog.discard_arrival(self);
+                // Only the new summary is given up: the review it was to replace waits again.
+                let earlier = matches!(job.state, State::Writing | State::Failed(_)) && job.dialog.parkable();
+                if !earlier {
+                    // A written one dismissed unopened: its copy saved on arrival is deleted.
+                    job.dialog.discard_arrival(self);
+                }
                 if act == Act::Cancel {
-                    let text = format!("Handover of “{}” canceled.", job.title());
+                    let kept = if earlier { " The earlier one is kept." } else { "" };
+                    let text = format!("Handover of “{}” canceled.{kept}", job.title());
                     self.stopped_attempt(
                         job.session_id(),
                         crate::handover_progress::Phase::Summary,
@@ -328,6 +336,13 @@ impl AppState {
                         &text,
                     );
                     self.toast(text, now);
+                }
+                if earlier {
+                    let failed = if let State::Failed(why) = &job.state { Some(why.as_str()) } else { None };
+                    job.dialog.drop_summary_message(failed);
+                    job.dialog.back_to_review();
+                    job.state = State::Ready;
+                    self.compact.jobs.list.insert(i, job);
                 }
             }
             Act::Retry | Act::WithClaude => {
@@ -446,13 +461,11 @@ impl AppState {
         let Some(text) = self.compact.jobs.flash.take() else { return };
         let session = self.compact.jobs.flash_session.take();
         let Some(notice) = self.handover_signal(cx) else { return };
-        // The session's name is the title (the app's own name labels the notice already), and a
-        // click shows its tab when one is open.
-        let (title, tab) = match &session {
-            Some((title, id)) if !title.trim().is_empty() => (title.clone(), self.tab_of_session(id)),
-            _ => ("Handover".to_owned(), None),
-        };
-        self.signal_attention(cx, &title, &text, tab, notice);
+        // What happened and where, as every notice's head (the app's own name labels it already). A
+        // click shows the session's tab when one is open.
+        let place = session.as_deref().and_then(|id| self.session_place(id));
+        let tab = session.as_deref().and_then(|id| self.tab_of_session(id));
+        self.signal_attention(cx, &head(&text, place.as_deref()), WAITING, tab, notice);
     }
 
     fn handover_signal(&self, cx: &mut mdshared_ui::host::Cx<'_, crate::state::Msg>) -> Option<bool> {

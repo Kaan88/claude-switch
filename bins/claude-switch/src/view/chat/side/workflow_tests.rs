@@ -496,14 +496,11 @@ fn replacing_a_model_at_the_same_revision_rebuilds_the_cards_and_their_hits() {
     old.mcp_tasks.clear();
     old.workflows.clear();
     old.recount();
-    let empty = draw(&mut details, &old, Side::Agents, false, 1200);
-    assert_eq!(empty.len(), 1);
-    assert_eq!(empty[0].1, Target::OtherJobs);
+    assert!(draw(&mut details, &old, Side::Agents, false, 1200).is_empty());
     // Exercise the cache's own key, even if Details has already adopted the new generation.
     details.generation = Some(new.generation);
     let current = draw(&mut details, &new, Side::Agents, false, 1200);
-    assert_eq!(current.len(), new.agents.len() + 1);
-    assert_eq!(current.last().unwrap().1, Target::OtherJobs);
+    assert_eq!(current.len(), new.agents.len());
     for (i, agent) in new.agents.iter().enumerate() {
         let hit = Hit::new(&new, TAB, Side::Agents, i, Part::Open);
         assert!(has(&current, hit));

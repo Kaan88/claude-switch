@@ -114,7 +114,7 @@ pub enum PaneEvent {
     OpenLink(String),
     /// Show a worker job in Details.
     WorkerJob(String, Option<PathBuf>),
-    OtherJobs,
+    Work(crate::opencode_chat::panels::WorkAction),
     DiffComment(crate::opencode_chat::panels::DiffComment),
     Fork {
         prompt: String,
@@ -318,6 +318,12 @@ pub struct OpenCodePane {
     defer_checkpoint: bool,
     composer: Composer,
     child_box: child_box::ChildBox,
+    /// The subagent whose message box gets the keyboard once its conversation is here.
+    message_child: Option<String>,
+    /// The conversation and the open boxes `sync_boxes` last looked at.
+    boxes_at: Option<(u64, u64, u64, bool)>,
+    /// The masks and the job states the boxes' texts were made from.
+    worker_texts: (usize, std::collections::HashMap<String, std::sync::Arc<claude_switch_core::bridge::Job>>),
     plan: plan::Card,
     handover: Option<(Unsent, bool)>,
     browse_on_ready: bool,
@@ -388,6 +394,11 @@ pub(crate) struct PaneUiState {
     side_question: btw::SideQuestion,
 }
 
+/// What a draft outside the box is called.
+fn draft_label(id: &str) -> &'static str {
+    if id.starts_with(crate::opencode_chat::types::UNDONE_ID) { "Undone message" } else { "Unsent draft" }
+}
+
 fn shows_compaction(status: &Status) -> bool {
     status.compaction.is_active() || (status.native_writing && !status.native_handover_writing)
 }
@@ -449,6 +460,9 @@ impl OpenCodePane {
             defer_checkpoint: false,
             composer: Composer::new(draft),
             child_box: Default::default(),
+            message_child: None,
+            boxes_at: None,
+            worker_texts: Default::default(),
             plan: Default::default(),
             handover: None,
             browse_on_ready: false,
@@ -549,6 +563,7 @@ impl OpenCodePane {
             | self.side_question.collect();
         self.side_question.apply_usage(&mut self.status.panels.context);
         if self.workers.collect(Instant::now()) && self.workers.fill(&mut self.status.panels.workers) {
+            self.mask_workers();
             self.panel.observe_order(&self.status.panels);
             self.refresh_work_list();
             changed = true;
@@ -620,13 +635,18 @@ impl OpenCodePane {
                     if st.session.is_some() {
                         self.planned_session = None;
                     }
-                    if self.model.native_children.as_ref() != Some(&st.panels.children)
-                        || self.model.agent != st.panels.viewing
-                    {
+                    // Not for what the subagents write: their rows in the conversation do not have it.
+                    let alike = self.model.native_children.as_ref().is_some_and(|old| {
+                        let new = &st.panels.children;
+                        old.len() == new.len() && old.iter().zip(new.iter()).all(|(a, b)| a.drawn_alike(b))
+                    });
+                    if !alike || self.model.agent != st.panels.viewing {
                         if self.model.agent != st.panels.viewing {
                             self.lost_press();
                             if self.native {
                                 self.child_box.switch(st.panels.viewing.as_ref());
+                                let message = self.message_child.take();
+                                self.child_box.focused = message.is_some() && message == st.panels.viewing;
                             }
                             if st.panels.viewing.is_some() {
                                 self.composer.hide();
@@ -695,18 +715,18 @@ impl OpenCodePane {
                     self.workers.set_dirs(&self.status.worker_dirs);
                     self.workers.want(&self.status.panels.workers, Instant::now());
                     self.workers.fill(&mut self.status.panels.workers);
+                    self.mask_workers();
                     self.panel.observe_order(&self.status.panels);
                     self.refresh_work_list();
                     changed = true;
                 }
+                Update::Undone { taken, given, note } => {
+                    self.follow_undo(taken, given, note);
+                    changed = true;
+                }
                 Update::PutBack { id, text } => {
-                    self.status.outgoing.retain(|o| o.id != id);
+                    self.forget_message(&id);
                     self.settle_target_notice();
-                    self.staged_sends.retain(|s| s.record.id != id);
-                    self.staged_take_backs.retain(|s| s.record.id != id);
-                    self.adopting_unsent.retain(|s| s.record.id != id);
-                    self.unadopted_unsent.retain(|u| u.id != id);
-                    self.pending_ops.retain(|op| op.unsent().id != id);
                     if !self.composer.put_back(&text) && self.native && !text.is_empty() {
                         self.unadopted_unsent.push(Unsent::draft(text));
                     }
@@ -720,6 +740,48 @@ impl OpenCodePane {
         }
         self.sync_ime_surface(had_preedit);
         changed
+    }
+
+    /// Takes the message out of every list that holds it. Whether one did.
+    fn forget_message(&mut self, id: &str) -> bool {
+        let held = |this: &Self| {
+            this.status.outgoing.len()
+                + this.staged_sends.len()
+                + this.staged_take_backs.len()
+                + this.adopting_unsent.len()
+                + this.unadopted_unsent.len()
+                + this.pending_ops.len()
+        };
+        let before = held(self);
+        self.status.outgoing.retain(|o| o.id != id);
+        self.staged_sends.retain(|s| s.record.id != id);
+        self.staged_take_backs.retain(|s| s.record.id != id);
+        self.adopting_unsent.retain(|s| s.record.id != id);
+        self.unadopted_unsent.retain(|u| u.id != id);
+        self.pending_ops.retain(|op| op.unsent().id != id);
+        held(self) != before
+    }
+
+    /// The message box follows an undo or a Redo ([`Update::Undone`]). A draft in the box is never
+    /// joined with the message: that waits beside it, as a recovered draft does.
+    fn follow_undo(&mut self, taken: Option<Unsent>, given: Option<Unsent>, note: Option<String>) {
+        if let Some(taken) = taken
+            && !self.forget_message(&taken.id)
+        {
+            self.composer.take_out(&taken.text);
+        }
+        let Some(given) = given else { return };
+        if self.composer.holds_draft() {
+            // At once: nothing else wakes the pane to show it.
+            let refused = self.submit_adoptions(vec![given]);
+            self.unadopted_unsent.extend(refused);
+        } else {
+            self.composer.clear_draft();
+            self.composer.put_back(&given.text);
+        }
+        if let Some(note) = note {
+            self.composer.set_notice(note);
+        }
     }
 
     #[cfg(test)]
@@ -948,7 +1010,7 @@ impl OpenCodePane {
                 StagedOpKind::Handover { .. } => Command::Handover { operation, id, text: record.text.clone() },
                 StagedOpKind::Send { .. } => Command::Send { operation, id, text: record.text.clone() },
                 StagedOpKind::SendCommitRevert { expected, .. } => {
-                    Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
+                    Command::SendCommitRevert { operation, id, text: record.text.clone(), expected: Box::new(expected) }
                 }
                 StagedOpKind::Slash { name, text, .. } => {
                     if self.native {
@@ -1600,6 +1662,7 @@ impl OpenCodePane {
         // 5b. Right-hand session side panel (or collapsed toggle chip when closed).
         let hide_toggle_chip =
             self.native && self.model.agent.is_none() && composer_layout.toolbar.h > 0.0 && panel_room;
+        self.sync_boxes();
         self.panel.draw_rail(
             p,
             pal,
@@ -1895,7 +1958,7 @@ impl OpenCodePane {
                     ],
                 ),
                 SendState::Draft => (
-                    "Unsent draft".to_owned(),
+                    draft_label(&item.id).to_owned(),
                     false,
                     vec![
                         (OutgoingHit::TakeBack(item.id.clone()), "Put in the message box"),
@@ -1991,7 +2054,7 @@ impl OpenCodePane {
                     _ if by_itself.is_some() => Some("Waiting"),
                     SendState::Queued => Some("Queued"),
                     SendState::Held => Some("Not sent"),
-                    SendState::Draft => Some("Unsent draft"),
+                    SendState::Draft => Some(draft_label(&item.id)),
                     SendState::Uncertain | SendState::CancelUnconfirmed => Some("Not confirmed"),
                     SendState::Failed(_) => Some("Unsent"),
                     _ => None,
@@ -2694,7 +2757,17 @@ impl OpenCodePane {
             }
             PanelEvent::None => None,
             PanelEvent::Redraw => Some(PaneEvent::Redraw),
-            PanelEvent::OtherJobs => Some(PaneEvent::OtherJobs),
+            PanelEvent::Work(action) => Some(PaneEvent::Work(action)),
+            PanelEvent::ShowCall(key) => {
+                if let Some(at) = self.call_of(&key) {
+                    self.ui.jump_to_tool(&self.model, at);
+                }
+                Some(PaneEvent::Redraw)
+            }
+            PanelEvent::MessageChild(id) => {
+                self.view_child(id, true);
+                Some(PaneEvent::Redraw)
+            }
             PanelEvent::WorkerJob(job, dir) => Some(PaneEvent::WorkerJob(job, dir)),
             PanelEvent::DiffComment(location) => Some(PaneEvent::DiffComment(location)),
             PanelEvent::Command(cmd) => {
@@ -2706,6 +2779,102 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
         }
+    }
+
+    /// Opens a subagent's conversation; with `message`, its message box gets the keyboard.
+    fn view_child(&mut self, id: String, message: bool) {
+        if self.model.agent.as_ref() == Some(&id) {
+            self.child_box.focused |= message;
+            return;
+        }
+        self.revert.close();
+        self.ui.focused = self.focus_before_press;
+        self.message_child = message.then(|| id.clone());
+        let _ = self.port.send(Command::ViewChild(Some(id)));
+    }
+
+    /// The item of the call that started a subagent or a worker job, while the tab's own
+    /// conversation shows it and nothing else could be meant.
+    fn call_of(&self, key: &panel::Key) -> Option<claude_switch_core::transcript::ItemId> {
+        if !self.native || self.model.agent.is_some() {
+            return None;
+        }
+        match key {
+            panel::Key::Child(id) => {
+                let child = self.status.panels.children.iter().find(|c| c.id == *id && !c.call.is_empty())?;
+                panel::launch_call(&self.model, &child.call, Some(child.started).filter(|&at| at > 0))
+            }
+            panel::Key::Worker(job) => self.worker_call(job),
+            _ => None,
+        }
+    }
+
+    /// The call that launched a worker job from this chat, if it is loaded and the only one.
+    fn worker_call(&self, job: &str) -> Option<claude_switch_core::transcript::ItemId> {
+        use claude_switch_core::transcript::ItemKind;
+        if !self.native || self.model.agent.is_some() || job.is_empty() {
+            return None;
+        }
+        let run = self.status.panels.workers.iter().find(|run| run.job == job && !run.call.is_empty())?;
+        // A newer call can reuse the ID of an older launch outside the
+        // loaded page. Only the successful result identifies this job.
+        let mut calls = self.model.items.iter().filter_map(|(&at, item)| {
+            let ItemKind::Tool { id, state: claude_switch_core::transcript::ToolState::Ok, .. } = &item.kind else {
+                return None;
+            };
+            if id != &run.call {
+                return None;
+            }
+            let result = self.status.details.results.get(&at)?;
+            crate::opencode_chat::session::worker_runs::started_jobs(&result.text)
+                .iter()
+                .any(|(id, _)| id == job)
+                .then_some(at)
+        });
+        calls.next().filter(|_| calls.next().is_none())
+    }
+
+    /// What the open boxes can say of the conversation, looked up when either changed.
+    fn sync_boxes(&mut self) {
+        let (open, opened) = self.panel.open_boxes();
+        let at = (self.model.generation, self.model.revision, opened, self.model.agent.is_some());
+        if self.boxes_at == Some(at) {
+            return;
+        }
+        let loaded = open.iter().filter(|key| self.call_of(key).is_some()).cloned().collect();
+        self.boxes_at = Some(at);
+        self.panel.set_loaded(loaded);
+    }
+
+    /// What the worker jobs' boxes say from their files, without the keys the session knows.
+    fn mask_workers(&mut self) {
+        const HEAD: usize = 1200;
+        let masks = self.status.panels.work.mask_revision;
+        let runs = self.status.panels.workers.iter().filter_map(|run| Some((&run.job, run.state.as_ref()?)));
+        if self.worker_texts.0 == masks
+            && runs.clone().count() == self.worker_texts.1.len()
+            && runs
+                .clone()
+                .all(|(job, state)| self.worker_texts.1.get(job).is_some_and(|old| std::sync::Arc::ptr_eq(old, state)))
+        {
+            return;
+        }
+        let hide = |text: &str| self.port.mask_plan_text(text);
+        let texts = runs
+            .clone()
+            .map(|(job, state)| {
+                let last_tool = match &state.in_flight {
+                    Some(now) if state.live() => Some(format!("{now} (running)")),
+                    _ => state.last_tool.clone(),
+                };
+                // Its start is all a box shows; a key cut at the end of it is not in that.
+                let reply = state.reply.as_ref().map(|r| hide(&r.chars().take(HEAD).collect::<String>()));
+                (job.clone(), panel::WorkerText { reply, last_tool: last_tool.map(|t| hide(&t)) })
+            })
+            .collect();
+        let states = runs.map(|(job, state)| (job.clone(), state.clone())).collect();
+        self.worker_texts = (masks, states);
+        self.panel.set_worker_texts(texts);
     }
 
     /// The entry of the conversation's open menu the user chose.
@@ -2982,6 +3151,7 @@ impl OpenCodePane {
                 pastes: pastes.clone(),
                 pictures: std::sync::Arc::new(pictures.clone()),
                 unavailable: false,
+                typed: None,
                 handover: false,
             },
             shown: Vec::new(),
@@ -3399,7 +3569,7 @@ impl OpenCodePane {
         }
         // 0. Panel modal overlays (diff viewer).
         if self.panel.overlay_open() {
-            let ev = self.panel.pointer_press(x, y, button, mods).unwrap_or(PanelEvent::Redraw);
+            let ev = self.panel.pointer_press(x, y, button, clicks, mods).unwrap_or(PanelEvent::Redraw);
             return self.handle_panel_event(ev);
         }
         // 1. Conversation context menu.
@@ -3501,7 +3671,7 @@ impl OpenCodePane {
 
         self.focus_before_press = self.ui.focused;
         // The rail and chip are painted above the cards.
-        if let Some(ev) = self.panel.pointer_press(x, y, button, mods) {
+        if let Some(ev) = self.panel.pointer_press(x, y, button, clicks, mods) {
             self.asks.clear_focus();
             self.ui.pointer_lost();
             return self.handle_panel_event(ev);
@@ -4398,7 +4568,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::Copy(text) => out.actions.push(HostAction::Copy(text)),
             PaneEvent::Cut(text) => out.actions.push(HostAction::Cut(text)),
             PaneEvent::OpenLink(url) => out.actions.push(HostAction::OpenLink(url)),
-            PaneEvent::OtherJobs => out.actions.push(HostAction::OtherJobs),
+            PaneEvent::Work(action) => out.actions.push(HostAction::Work(action)),
             PaneEvent::WorkerJob(job, dir) => out.actions.push(HostAction::ShowWorkerJob(job, dir)),
             PaneEvent::DiffComment(location) => out.actions.push(HostAction::DiffComment(location)),
             PaneEvent::Fork { prompt, draft } => out.actions.push(HostAction::Fork { prompt, draft }),
@@ -4920,31 +5090,35 @@ impl ChatPane for OpenCodePane {
         &self.status.panels.workers
     }
 
-    fn show_worker_call(&mut self, job: &str) -> bool {
-        use claude_switch_core::transcript::ItemKind;
-        if !self.native || self.model.agent.is_some() || job.is_empty() {
-            return false;
+    fn agent_view(&self, id: &str) -> Option<crate::opencode_chat::panels::AgentView> {
+        let child = self.status.panels.children.iter().find(|c| c.id == id)?.clone();
+        let facts = panel::child_facts(&child, &self.folder, self.native);
+        let call = self.call_of(&panel::Key::Child(id.to_owned())).is_some();
+        Some(crate::opencode_chat::panels::AgentView { child, facts, call })
+    }
+
+    fn show_agent_call(&mut self, id: &str) -> bool {
+        self.call_of(&panel::Key::Child(id.to_owned())).is_some_and(|at| self.ui.jump_to_tool(&self.model, at))
+    }
+
+    fn open_agent(&mut self, id: &str, message: bool) -> bool {
+        let there = self.status.panels.children.iter().any(|c| c.id == id);
+        if there {
+            self.view_child(id.to_owned(), message);
         }
-        let Some(run) = self.status.panels.workers.iter().find(|run| run.job == job && !run.call.is_empty()) else {
-            return false;
-        };
-        // A newer call can reuse the ID of an older launch outside the
-        // loaded page. Only the successful result identifies this job.
-        let mut calls = self.model.items.iter().filter_map(|(&at, item)| {
-            let ItemKind::Tool { id, state: claude_switch_core::transcript::ToolState::Ok, .. } = &item.kind else {
-                return None;
-            };
-            if id != &run.call {
-                return None;
-            }
-            let result = self.status.details.results.get(&at)?;
-            crate::opencode_chat::session::worker_runs::started_jobs(&result.text)
-                .iter()
-                .any(|(id, _)| id == job)
-                .then_some(at)
-        });
-        let Some(at) = calls.next() else { return false };
-        calls.next().is_none() && self.ui.jump_to_tool(&self.model, at)
+        there
+    }
+
+    fn stop_agent(&mut self, id: &str, started: i64) {
+        let there = |c: &crate::opencode_chat::panels::Child| c.id == id && c.started == started;
+        if self.status.panels.children.iter().any(|c| there(c) && panel::controllable(c)) {
+            let request = crate::opencode_chat::panels::PanelRequest::StopChild { id: id.to_owned(), started };
+            let _ = self.port.send(Command::Panel(request));
+        }
+    }
+
+    fn show_worker_call(&mut self, job: &str) -> bool {
+        self.worker_call(job).is_some_and(|at| self.ui.jump_to_tool(&self.model, at))
     }
 
     fn worker_deadline(&self) -> Option<Instant> {
@@ -5096,6 +5270,7 @@ impl ChatPane for OpenCodePane {
 impl OpenCodePane {
     pub(crate) fn set_workers_for_test(&mut self, workers: Vec<crate::opencode_chat::panels::WorkerRun>) {
         self.status.panels.workers = workers;
+        self.mask_workers();
         self.panel.observe_order(&self.status.panels);
         self.refresh_work_list();
     }

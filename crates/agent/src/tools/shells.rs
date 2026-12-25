@@ -2515,6 +2515,11 @@ impl Shells {
         close_items(doomed, true);
     }
 
+    #[cfg(test)]
+    pub(crate) fn turn_is_undone(&self, prompt: &str) -> bool {
+        self.undone_turns.held().contains(prompt)
+    }
+
     /// Ends the running background work that subagents started in the turns of `prompts`, which
     /// are being undone. For the agents of a workflow that went on in such a turn: they are of
     /// their run's call, which is of an earlier turn and stands, so

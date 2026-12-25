@@ -1,6 +1,11 @@
 use super::*;
 use crate::dialogs;
 
+thread_local! {
+    /// What `copy_text` last put on the clipboard.
+    pub(super) static COPIED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
 #[test]
 fn a_regeneration_that_cannot_be_saved_keeps_the_previous_paid_copy() {
     let mut st = app();
@@ -34,7 +39,7 @@ fn preview_names_the_continuation_without_editing_markdown_and_refuses_a_blank_n
     dialog.key(&KeyName::Tab, Mods::default(), None);
     dialog.text_input("My edited name 😺");
     assert_eq!(dialog.new_name.text(), "My edited name 😺");
-    assert_eq!(dialog.preview.text, "## Goal\n\nContinue the work.");
+    assert_eq!(dialog.preview.text(), "## Goal\n\nContinue the work.");
     dialog.new_name.select_all();
     dialog.key(&KeyName::Backspace, Mods::default(), None);
     assert!(dialog.click(&mut st, now, OK, 0.0), "invalid names leave the editor open");
@@ -119,7 +124,7 @@ fn preview_offers_default_first_and_changing_account_clears_the_explicit_agent()
     assert_eq!(dialog.agent_name(), None);
     dialog.click(&mut st, now, AGENT, 0.0);
     assert_eq!(dialog.agents[0].name, "work-reviewer");
-    assert_eq!(dialog.preview.text, "An editable handover");
+    assert_eq!(dialog.preview.text(), "An editable handover");
 }
 
 fn app() -> AppState {
@@ -165,15 +170,17 @@ fn a_handover_is_saved_on_arrival_and_discarding_it_deletes_the_copy() {
     assert!(compact::list(&roots, &id).unwrap().is_empty());
     assert!(compact::unopened(&roots).unwrap().is_empty());
 
-    // Back to the setup and closed: dropped, so its copy goes too.
+    // Back to setup and close also parks the review, including edits.
     let session = st.sessions.iter().find(|s| s.id == id).unwrap().clone();
     st.ask_compact_for(session, None, true);
     let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("expected handover dialog") };
-    dialog.phase = Phase::Setup;
     dialog.apply(&mut st, Ok(Update::Preview("third".into())));
-    dialog.phase = Phase::Setup;
+    dialog.preview.set_text("edited third");
+    assert!(dialog.click(&mut st, Instant::now(), BACK, 0.0));
     st.compact_closed(dialog, Instant::now());
-    assert!(compact::list(&roots, &id).unwrap().is_empty());
+    let parked = &st.compact.jobs.list[0].dialog;
+    assert_eq!(parked.preview.text(), "edited third");
+    assert_eq!(compact::list(&roots, &id).unwrap().len(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -311,9 +318,9 @@ fn demo_requires_provider_consent_and_preview_before_the_open_action() {
     assert_eq!(compact(&st).accounts[compact(&st).account].0, "work");
     assert!(st.config.compact.consents.contains("demo"));
     assert!(compact(&st).job.is_none());
-    let before = claude_switch_core::compact::size(&compact(&st).preview.text);
+    let before = claude_switch_core::compact::size(compact(&st).preview.text());
     dialogs::text_input(&mut st, "edit ");
-    assert_eq!(claude_switch_core::compact::size(&compact(&st).preview.text).0, before.0 + 5);
+    assert_eq!(claude_switch_core::compact::size(compact(&st).preview.text()).0, before.0 + 5);
     assert!(st.tabs.list.is_empty());
     click(&mut st, OK);
     assert!(st.dialog.is_none());
@@ -349,6 +356,17 @@ fn delete_the_original_is_on_each_time_and_toggles_by_click_or_alt_d() {
 
 /// The review at `w` x `h` and `scale`: the footer's buttons, by id, as drawn.
 fn draw_review(dialog: &mut Compact, w: f32, h: f32, scale: f32, shot: Option<&str>) -> Vec<(Rect, Target)> {
+    paint_review(dialog, w, h, scale, shot, mdshared_ui::theme::DARK)
+}
+
+fn paint_review(
+    dialog: &mut Compact,
+    w: f32,
+    h: f32,
+    scale: f32,
+    shot: Option<&str>,
+    pal: mdshared_ui::theme::Palette,
+) -> Vec<(Rect, Target)> {
     use mdshared_text::Bitmap;
     use mdshared_ui::gfx::{Gfx, Painter};
     let mut gfx = Gfx::new();
@@ -356,8 +374,8 @@ fn draw_review(dialog: &mut Compact, w: f32, h: f32, scale: f32, shot: Option<&s
     let mut hits = Vec::new();
     {
         let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-        p.fill(Rect::new(0.0, 0.0, w, h), mdshared_ui::theme::DARK.page);
-        let mut d = dialogs::Draw::for_test(&mut hits, mdshared_ui::theme::DARK);
+        p.fill(Rect::new(0.0, 0.0, w, h), pal.page);
+        let mut d = dialogs::Draw::for_test(&mut hits, pal);
         dialog.draw(&mut d, &mut p, w, h);
     }
     if let (Some(shot), Ok(dir)) = (shot, std::env::var("CS_SHOT_DIR")) {
@@ -367,68 +385,86 @@ fn draw_review(dialog: &mut Compact, w: f32, h: f32, scale: f32, shot: Option<&s
 }
 
 #[test]
-fn review_footer_fits_from_the_smallest_window_to_a_wide_one_at_every_scale() {
-    use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
+fn review_places_the_editable_summary_above_destinations_and_keeps_actions_reachable() {
+    use mdshared_ui::theme::{DARK, LIGHT};
     let mut st = app();
     let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
-    let text = "## Goal\n\n> Localize Sfera subtitle projects into Turkish, working from the English EMT plus German \
-                audio evidence, then verify and write by code. Two jobs completed back to back.\n";
-    dialog.apply(&mut st, Ok(Update::Preview(text.repeat(4))));
-    let footer_ids = [OK, CANCEL, BACK, COPY, SAVE, OPEN_IN, MORE];
-    // Without, then with Codex and the ChatGPT app installed ("Open in… ▾" joins the left group
-    // and the card widens to 880 px; every action shows from a 900 px window).
-    // Segoe UI's labels unfold at 760 px without them; Noto Sans (Linux) and the Mac's font are
-    // wider, and fold behind More until the next size.
-    let unfolded_plain = if cfg!(windows) { 760.0 } else { 900.0 };
-    for (offered, card_w, unfolded_from) in [(false, 760.0_f32, unfolded_plain), (true, 880.0, 900.0)] {
-        dialog.offers = crate::codex_open::Offers { codex: offered, chatgpt: offered };
-        // 620 px is narrower than the window can be made: it stands for a card with less room.
-        for (w, h) in [(620.0, 480.0), (760.0, 480.0), (900.0, 600.0), (1400.0, 900.0)] {
-            for scale in [1.0, 1.25, 1.5, 2.0] {
-                let shot = (scale == 1.0).then(|| format!("cs-review-{w}x{h}"));
-                let hits = draw_review(&mut dialog, w, h, scale, shot.as_deref());
-                let card = dialog_card(card_w.min(w - 28.0), 480.0_f32.min(h - 24.0), w, h);
-                let buttons: Vec<_> = hits
-                    .iter()
-                    .filter_map(|(r, t)| match t {
-                        Target::Dialog(id) if footer_ids.contains(id) => Some((*id, *r)),
-                        _ => None,
-                    })
-                    .collect();
-                for (id, r) in &buttons {
-                    assert!(
-                        r.x >= card.x + DIALOG_PAD - 0.5 && r.right() <= card.right() - DIALOG_PAD + 0.5,
-                        "{w}x{h}@{scale}: {id} {r:?}"
-                    );
-                    assert!(
-                        r.y >= card.bottom() - DIALOG_FOOTER && r.bottom() <= card.bottom(),
-                        "{w}x{h}@{scale}: {id}"
-                    );
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nFix the export.\n\nTest the midnight boundary.".into())));
+    dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
+    for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
+        for (width, w, h) in
+            [("normal", 680.0, 607.0), ("narrow", 368.0, 607.0), ("short", 368.0, 480.0), ("wide-short", 760.0, 480.0)]
+        {
+            for scale in [1.0, 1.5, 2.0] {
+                let shot = (scale == 1.0).then(|| format!("review-handover-{theme}-{width}"));
+                let hits = paint_review(&mut dialog, w, h, scale, shot.as_deref(), pal);
+                let hit = |id| hits.iter().find(|(_, t)| *t == Target::Dialog(id)).unwrap().0;
+                assert!(hit(NAME_FIELD).bottom() < hit(EDITOR).y);
+                assert!(hit(EDITOR).bottom() + 16.0 <= hit(CLAUDE_DESTINATION).y, "{w}x{h}: no room for the label");
+                assert!(hit(ACCOUNT).bottom() < hit(OK).y);
+                for id in [OK, CANCEL, BACK] {
+                    let r = hit(id);
+                    assert!(r.x >= 0.0 && r.right() <= w && r.bottom() <= h, "{id}: {r:?}");
                 }
-                for (i, (a, ra)) in buttons.iter().enumerate() {
-                    for (b, rb) in &buttons[i + 1..] {
-                        assert!(ra.right() <= rb.x || rb.right() <= ra.x, "{w}x{h}@{scale}: {a} overlaps {b}");
-                    }
-                }
-                let has = |id| buttons.iter().any(|(b, _)| *b == id);
-                assert!(has(OK) && has(CANCEL) && has(BACK), "{w}x{h}");
-                // Copy and Save as… are either both shown or both behind More.
-                assert!(
-                    (has(COPY) && has(SAVE) && has(OPEN_IN) == offered && !has(MORE))
-                        || (!has(COPY) && !has(SAVE) && !has(OPEN_IN) && has(MORE)),
-                    "{w}x{h}"
-                );
-                if w >= unfolded_from {
-                    assert!(has(COPY), "every action shows: {w}x{h}, offered {offered}");
+                if w < 400.0 {
+                    // Clear of the footer, which starts 20 above its buttons, and of the last tick
+                    // with the note between them.
+                    assert!(hit(MORE).bottom() + 6.0 <= hit(OK).y - 20.0, "{width}");
+                    assert!(hit(DELETE_ORIGINAL).bottom() + 18.0 <= hit(MORE).y, "{width}: the note is cut off");
                 }
             }
         }
     }
-    // A narrower card folds them; More offers both.
-    draw_review(&mut dialog, 620.0, 480.0, 1.0, None);
-    assert!(dialog.more_at.is_some());
+    // A message, and the longest note, take their room from the summary, never from each other.
+    for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
+        for (name, message, agent) in [
+            ("message", true, ""),
+            ("agent", false, "main-reviewer"),
+            ("both", true, "main-reviewer"),
+            ("long-agent", false, "a-reviewer-with-a-name-that-is-much-too-long-for-one-line-and-even-for-two-of-them"),
+        ] {
+            for (width, h) in [("narrow", 607.0), ("short", 480.0)] {
+                dialog.message = message.then(|| ("Could not save the handover: access is denied.".into(), true));
+                dialog.session_agent = (!agent.is_empty()).then(|| agent.into());
+                let shot = format!("review-handover-{theme}-{width}-{name}");
+                let hits = paint_review(&mut dialog, 368.0, h, 1.0, Some(&shot), pal);
+                let hit = |id| hits.iter().find(|(_, t)| *t == Target::Dialog(id)).unwrap().0;
+                assert!(crate::fieldmouse::text_area(hit(NAME_FIELD)).h >= 19.0, "the name is cut off");
+                assert!(hit(EDITOR).bottom() + 16.0 <= hit(CLAUDE_DESTINATION).y, "{shot}: no room for the label");
+                assert!(hit(MORE).bottom() + 6.0 <= hit(OK).y - 20.0, "{shot}");
+            }
+        }
+    }
+    (dialog.message, dialog.session_agent) = (None, None);
+    draw_review(&mut dialog, 368.0, 607.0, 1.0, None);
     assert!(dialog.click(&mut st, Instant::now(), MORE, 0.0));
-    let Some((crate::state::MenuKind::HandoverMore, _)) = &st.menu else { panic!("More opens its menu") };
+    let Some((crate::state::MenuKind::HandoverMore, menu)) = &st.menu else { panic!("More opens its menu") };
+    assert_eq!(menu.items.iter().map(|item| item.id).collect::<Vec<_>>(), [COPY, SAVE, CHATGPT]);
+}
+
+#[test]
+fn destination_changes_and_back_keep_the_edited_summary_and_name() {
+    let mut st = app();
+    let now = Instant::now();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("Initial summary.".into())));
+    dialog.offers.codex = true;
+    dialog.preview.select_all();
+    dialog.text_input("Edited summary.\nSecond line.");
+    draw_review(&mut dialog, 680.0, 607.0, 1.0, None);
+    dialog.key(&KeyName::Tab, Mods::default(), None);
+    dialog.text_input("Edited name");
+    dialog.key(&KeyName::Tab, Mods::default(), None);
+    dialog.key(&KeyName::Tab, Mods::default(), None);
+    dialog.key(&KeyName::Right, Mods::default(), None);
+    assert_eq!(dialog.destination, CODEX_DESTINATION);
+    assert!(!dialog.json_enabled());
+    assert!(st.tabs.list.is_empty(), "selecting Codex does not start it");
+    assert!(dialog.click(&mut st, now, BACK, 0.0));
+    assert!(dialog.parkable(), "closing setup should park the existing review");
+    assert!(dialog.click(&mut st, now, RESUME_REVIEW, 0.0));
+    assert_eq!(dialog.new_name.text(), "Edited name");
+    assert_eq!(dialog.preview.text(), "Edited summary.\nSecond line.");
 }
 
 #[test]
@@ -549,7 +585,7 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
     let now = Instant::now();
     let source = st.selected_session().unwrap().clone();
     let dialog = Compact::new(&st, source.clone(), None);
-    assert!(!dialog.native && !dialog.elsewhere_actions().iter().any(|(_, id)| *id == NATIVE), "no endpoint yet");
+    assert!(!dialog.destination_available(NATIVE_DESTINATION), "no endpoint yet");
     st.config.native_agent.endpoints.push(NativeEndpoint {
         name: "Claude".into(),
         format: NativeFormat::Anthropic,
@@ -570,10 +606,12 @@ fn in_native_agent_opens_a_native_tab_with_the_handover_and_keeps_the_original()
         provider: None,
     });
     let mut dialog = Compact::new(&st, source.clone(), None);
-    assert!(dialog.elsewhere_actions().iter().any(|(_, id)| *id == NATIVE));
+    assert!(dialog.destination_available(NATIVE_DESTINATION));
     dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nContinue.".into())));
     let before = st.tabs.list.len();
-    dialog.click(&mut st, now, NATIVE, 0.0);
+    assert!(dialog.click(&mut st, now, NATIVE_DESTINATION, 0.0));
+    assert_eq!(st.tabs.list.len(), before, "selecting a destination does not open it");
+    assert!(!dialog.click(&mut st, now, OK, 0.0));
     assert_eq!(st.tabs.list.len(), before + 1, "a native tab opened");
     assert!(st.tabs.list.iter().any(|t| t.native.is_some()));
     assert!(st.by_id.contains_key(&source.id));
@@ -607,7 +645,7 @@ fn a_native_endpoint_writes_the_handover_after_its_own_consent() {
     let mut dialog = Compact::new(&st, source, None);
     let entry = format!("{NATIVE_ENTRY}Claude\tsonnet[1m]");
     let at = dialog.models.iter().position(|m| *m == entry).expect("listed");
-    assert_eq!(writer_label(&entry), "sonnet[1m] · Claude (native agent)");
+    assert_eq!(dialog.writer(at), "sonnet[1m] · Claude (native agent)");
     assert_eq!(claude_switch_core::compact::provider(&entry), None, "never taken for an OpenCode model");
     dialog.job = None;
     dialog.model = at;
@@ -675,29 +713,11 @@ Continue."
     );
     let shown = |hits: &[(Rect, Target)], id| hits.iter().any(|(_, t)| *t == Target::Dialog(id));
     let hits = draw_review(&mut dialog, 1400.0, 900.0, 1.0, None);
-    assert!(!shown(&hits, OPEN_IN), "not installed: not offered");
-    assert!(dialog.click(&mut st, now, CODEX, 0.0), "a stray id does nothing");
-    for (codex, chatgpt, labels) in [
-        (true, true, &["In Codex CLI", "In ChatGPT app"][..]),
-        (true, false, &["In Codex CLI"][..]),
-        (false, true, &["In ChatGPT app"][..]),
-    ] {
-        dialog.offers = crate::codex_open::Offers { codex, chatgpt };
-        // Full width: Copy and Save as… stay buttons beside Open in….
-        let hits = draw_review(&mut dialog, 1400.0, 900.0, 1.0, None);
-        assert!(shown(&hits, COPY) && shown(&hits, SAVE) && shown(&hits, OPEN_IN) && !shown(&hits, MORE));
-        st.menu = None;
-        assert!(dialog.click(&mut st, now, OPEN_IN, 0.0));
-        let Some((_, menu)) = &st.menu else { panic!("Open in… opens its menu") };
-        let got: Vec<_> = menu.items.iter().map(|i| i.label.as_str()).collect();
-        assert_eq!(got, labels);
-    }
-    // A narrow card folds them all into More.
-    draw_review(&mut dialog, 620.0, 480.0, 1.0, None);
-    assert!(dialog.click(&mut st, now, MORE, 0.0));
-    let Some((_, menu)) = &st.menu else { panic!("More opens its menu") };
-    let labels: Vec<_> = menu.items.iter().map(|i| i.label.as_str()).collect();
-    assert_eq!(labels, ["Copy", "Save as…", "In ChatGPT app"]);
+    assert!(!shown(&hits, CODEX_DESTINATION) && !shown(&hits, CHATGPT));
+    assert!(dialog.click(&mut st, now, CODEX_DESTINATION, 0.0), "a stray id does nothing");
+    dialog.offers = crate::codex_open::Offers { codex: true, chatgpt: true };
+    let hits = draw_review(&mut dialog, 1400.0, 900.0, 1.0, None);
+    assert!(shown(&hits, CODEX_DESTINATION) && shown(&hits, CHATGPT));
 }
 
 #[test]
@@ -736,7 +756,7 @@ fn an_imported_session_tells_the_summary_its_paths_fixes_the_note_and_keeps_the_
     assert!(dialog.focus.text.contains(r"`C:\Users\anna\tiles` is now `/home/kaan/tiles`"));
     dialog.apply(&mut st, Ok(Update::Preview(r"Edit C:\Users\anna\tiles\src\main.rs and E:\data\x.bin".into())));
     assert_eq!(
-        dialog.preview.text,
+        dialog.preview.text(),
         concat!(
             r"Imported from Windows: `C:\Users\anna\tiles` is now `/home/kaan/tiles`; ",
             "other Windows paths may not exist here.\n\n",
@@ -952,7 +972,7 @@ fn failed_open_then_chatgpt_covers_and_settles_original_unopened_revision() {
 
     // Edit the preview and try a native tab: the edited file is saved and covers `original`, then
     // opening fails.
-    dialog.preview.set("## Goal\n\nEdited before opening.".into());
+    dialog.preview.set_text("## Goal\n\nEdited before opening.");
     assert!(dialog.open_in_native(&mut st, None).is_err());
     let edited = dialog.arrived.clone().unwrap();
     assert_ne!(edited, original);
@@ -961,7 +981,7 @@ fn failed_open_then_chatgpt_covers_and_settles_original_unopened_revision() {
 
     // Now submit to ChatGPT (`keep_for_elsewhere`): the newly marked file must cover both
     // earlier ones and retire their marks immediately, and settling it leaves nothing unopened.
-    dialog.preview.set("## Goal\n\nEdited again for ChatGPT.".into());
+    dialog.preview.set_text("## Goal\n\nEdited again for ChatGPT.");
     let submitted = dialog.keep_for_elsewhere(&mut st).unwrap();
     assert_ne!(submitted, edited);
     assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), submitted.clone())]);
@@ -977,12 +997,99 @@ fn signed_out_plan_is_not_a_handover_writer() {
     assert_eq!(dialog.models, [CLAUDE_ENTRY, "native:gateway\tlocal"]);
 }
 
+fn native_ids(dialog: &Compact) -> Vec<String> {
+    dialog.native_targets.list.iter().map(|m| format!("{}/{}", m.provider, m.id)).collect()
+}
+
 #[test]
 fn signed_out_plan_is_not_a_handover_target() {
     let mut st = app();
     st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
     let dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
-    assert_eq!(dialog.native_targets, [("gateway".into(), "local".into())]);
+    assert_eq!(native_ids(&dialog), ["gateway/local"]);
+}
+
+/// Finding: the review's native list named gateway models without their backend, offered floating
+/// aliases, and had no faster versions.
+#[test]
+fn the_native_targets_are_the_ones_of_a_native_tabs_picker() {
+    use mdshared_ui::theme::{DARK, LIGHT};
+    let mut st = app();
+    st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nFix the export.".into())));
+    let shown: Vec<_> = (0..dialog.native_targets.list.len()).filter_map(|i| dialog.native_label(i)).collect();
+    let want = [
+        ("claude-opus-4-8 · Claude · Gateway".to_owned(), None),
+        ("gpt-6-luna · Codex · Gateway".to_owned(), None),
+        ("gpt-6.2-sol · ChatGPT plan".to_owned(), None),
+        ("gpt-6.2-sol-fast · ChatGPT plan".to_owned(), Some("2x speed, increased usage")),
+    ];
+    assert_eq!(shown, want);
+
+    let now = Instant::now();
+    dialog.select_destination(NATIVE_DESTINATION);
+    for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
+        for (width, w, h) in [("", 680.0, 607.0), ("-narrow", 368.0, 480.0)] {
+            dialog.click(&mut st, now, NATIVE_MODEL, 0.0);
+            let list = format!("review-handover-{theme}-native-list{width}");
+            let hits = paint_review(&mut dialog, w, h, 1.0, Some(&list), pal);
+            let first = hits.iter().find(|(_, t)| *t == Target::Dialog(OPTION)).unwrap().0;
+            let title = 24.0 + 51.0;
+            assert!(first.y >= title + 50.0, "{list}: the heading runs into the session's name");
+            dialog.click(&mut st, now, OPTION + 3, 0.0);
+            paint_review(&mut dialog, w, h, 1.0, Some(&format!("review-handover-{theme}-native-fast{width}")), pal);
+        }
+    }
+    // Another endpoint before it does not move the choice; a model that is gone is no choice.
+    st.config.native_agent.endpoints.reverse();
+    dialog.reopened(&st, None);
+    assert_eq!(dialog.native_label(dialog.native_targets.at).unwrap().0, want[3].0);
+    assert_eq!(dialog.message, None);
+    st.config.native_agent.endpoints.remove(0);
+    dialog.reopened(&st, None);
+    assert_eq!(dialog.native_label(dialog.native_targets.at).unwrap().0, want[0].0);
+    let said = format!("{} is not available now. {} is selected.", want[3].0, want[0].0);
+    assert_eq!(dialog.message, Some((said, false)), "Continue would go to another model");
+    dialog.message = None;
+    dialog.reopened(&st, None);
+    assert_eq!(dialog.message, None, "nobody picked the one that is selected now");
+}
+
+/// Finding: the summary writers named gateway models without their backend and offered floating
+/// aliases. The saved one stays offered, also when the list is read again, and can write.
+#[test]
+fn the_native_writers_are_the_models_of_the_picker_and_a_saved_alias_stays() {
+    let mut st = app();
+    st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+    let shown = |dialog: &Compact| -> Vec<String> {
+        (1..dialog.models.len()).map(|i| dialog.writer(i).trim_end_matches(" (native agent)").to_owned()).collect()
+    };
+    let models = ["claude-opus-4-8 · Claude · Gateway", "gpt-6-luna · Codex · Gateway", "gpt-6.2-sol · ChatGPT plan"];
+    let source = st.selected_session().unwrap().clone();
+    let mut dialog = Compact::new(&st, source.clone(), None);
+    assert_eq!(shown(&dialog), models, "no alias and no faster version");
+    dialog.apply(&mut st, Ok(Update::Loaded(None, Ok(vec!["fast/one".into()]))));
+    assert_eq!(shown(&dialog), [&["fast/one"][..], &models].concat());
+
+    st.config.compact.model = format!("{NATIVE_ENTRY}Gateway\topus");
+    let mut dialog = Compact::new(&st, source, None);
+    dialog.job = None;
+    let with_alias = [&["opus · Claude · Gateway"][..], &models].concat();
+    assert_eq!(shown(&dialog), with_alias);
+    dialog.model = 1;
+    dialog.apply(&mut st, Ok(Update::Loaded(None, Ok(Vec::new()))));
+    assert!(shown(&dialog) == with_alias && dialog.model == 1, "still selected");
+    for (width, w, h) in [("normal", 680.0, 607.0), ("narrow", 368.0, 480.0)] {
+        for (theme, pal) in [("light", mdshared_ui::theme::LIGHT), ("dark", mdshared_ui::theme::DARK)] {
+            paint_review(&mut dialog, w, h, 1.0, Some(&format!("handover-writer-{theme}-{width}")), pal);
+            dialog.choice = Some(Choice::Model);
+            paint_review(&mut dialog, w, h, 1.0, Some(&format!("handover-writers-{theme}-{width}")), pal);
+            dialog.choice = None;
+        }
+    }
+    dialog.make(&mut st, true);
+    assert!(dialog.is_review(), "and it writes");
 }
 
 #[test]
@@ -991,5 +1098,384 @@ fn signed_out_plan_is_not_a_reopened_handover_target() {
     let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
     st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
     dialog.reopened(&st, None);
-    assert_eq!(dialog.native_targets, [("gateway".into(), "local".into())]);
+    assert_eq!(native_ids(&dialog), ["gateway/local"]);
+}
+
+#[test]
+fn a_held_enter_does_nothing_and_a_new_press_uses_the_focused_button() {
+    let mut st = app();
+    let now = Instant::now();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("Continue.".into())));
+    dialog.focus_review(OK);
+    st.dialog = Some(Dialog::Compact(Box::new(dialog)));
+    dialogs::key_press(&mut st, now, &KeyName::Enter, Mods::default(), None, true);
+    assert!(st.dialog.is_some(), "a repeating Enter started the handover");
+    dialogs::key_press(&mut st, now, &KeyName::Enter, Mods::default(), None, false);
+    assert!(st.dialog.is_none(), "a press of its own continues");
+}
+
+/// A review over a scratch home whose summary was saved on arrival, open in the window.
+fn saved_review(scratch: &std::path::Path) -> (AppState, claude_switch_core::Roots, PathBuf) {
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let mut st = app();
+    st.source = Source::Real(roots.clone());
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nSaved.".into())));
+    let saved = dialog.arrived.clone().expect("saved on arrival");
+    st.dialog = Some(Dialog::Compact(Box::new(dialog)));
+    (st, roots, saved)
+}
+
+/// The open review as it is while Claude Desktop opens; what is sent ends the job.
+fn opening_desktop(st: &mut AppState) -> mpsc::Sender<Result<String, String>> {
+    let (tx, rx) = mpsc::channel();
+    let Some(Dialog::Compact(mut dialog)) = st.dialog.take() else { panic!("the review") };
+    copy_text(dialog.preview_text());
+    dialog.hand_to_desktop(st, "Main");
+    st.dialog = Some(Dialog::Compact(dialog));
+    st.desktop_job = Some(Job::start(|| {}, move |_, _| rx.recv().unwrap()).unwrap());
+    tx
+}
+
+fn end_desktop(st: &mut AppState, tx: &mpsc::Sender<Result<String, String>>, opens: bool) {
+    tx.send(if opens { Ok("Opened.".into()) } else { Err("Desktop did not open.".into()) }).unwrap();
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while !st.take_desktop_job(Instant::now()) {
+        assert!(Instant::now() < end, "the Desktop job did not end");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+/// Leaves the opening review with Escape and opens it again from the strip.
+fn leave_and_reopen(st: &mut AppState) {
+    let now = Instant::now();
+    dialogs::key(st, now, &KeyName::Escape, Mods::default(), None);
+    let id = st.compact.jobs.list[0].id;
+    st.handover_act(id, crate::handover_jobs::Act::Review, now);
+}
+
+fn compact_mut(st: &mut AppState) -> &mut Compact {
+    let Some(Dialog::Compact(dialog)) = &mut st.dialog else { panic!("the review is not open") };
+    dialog
+}
+
+/// Finding: what was edited after Claude Desktop took the text went when Desktop had opened.
+#[test]
+fn edits_made_while_claude_desktop_opens_outlive_the_opening() {
+    for (parked, opens, rename) in [
+        (false, true, false),
+        (true, true, false),
+        (false, true, true),
+        (true, true, true),
+        (false, false, false),
+        (true, false, false),
+    ] {
+        let case = format!("parked {parked}, opens {opens}, rename {rename}");
+        let scratch = crate::testing::Scratch::created("cs-desktop-review-edited");
+        let (mut st, roots, saved) = saved_review(&scratch);
+        let tx = opening_desktop(&mut st);
+        leave_and_reopen(&mut st);
+        if rename {
+            compact_mut(&mut st).new_name.set_text("Edited name");
+        } else {
+            compact_mut(&mut st).edit_for_test(" Edited.");
+        }
+        if parked {
+            dialogs::key(&mut st, Instant::now(), &KeyName::Escape, Mods::default(), None);
+        }
+        end_desktop(&mut st, &tx, opens);
+        let dialog = match (&st.dialog, st.compact.jobs.list.first()) {
+            (Some(Dialog::Compact(dialog)), None) if !parked => dialog,
+            (None, Some(job)) if parked => &job.dialog,
+            _ => panic!("{case}: the edited review is gone"),
+        };
+        assert!(if rename {
+            dialog.new_name.text() == "Edited name"
+        } else {
+            dialog.preview_text().ends_with("Edited.")
+        });
+        let session = dialog.session.id.clone();
+        if opens {
+            let notice = dialog.notice_text().unwrap_or_default();
+            assert!(notice.contains("earlier text"), "{case}: {notice:?}");
+            let kept = dialog.saved.clone().expect("the edits are saved");
+            assert_ne!(kept, saved, "{case}: a revision of its own");
+            assert_eq!(std::fs::read_to_string(&kept).unwrap(), dialog.preview_text());
+            assert_eq!(compact::unopened(&roots).unwrap(), [(session, kept)], "{case}: offered after a crash");
+        } else {
+            assert_eq!(dialog.error_message(), Some("Desktop did not open."), "{case}");
+            assert_eq!(compact::unopened(&roots).unwrap(), [(session, saved)], "{case}");
+        }
+    }
+}
+
+/// The same cause: a new summary being written from the reopened review.
+#[test]
+fn a_new_summary_being_written_outlives_the_opening_of_claude_desktop() {
+    use crate::handover_jobs::State;
+    let scratch = crate::testing::Scratch::created("cs-desktop-review-rewritten");
+    let (mut st, ..) = saved_review(&scratch);
+    let tx = opening_desktop(&mut st);
+    leave_and_reopen(&mut st);
+    dialogs::click(&mut st, Instant::now(), BACK, 0.0);
+    let (write, gate) = mpsc::channel();
+    compact_mut(&mut st).start_test_generation(|| {}, gate);
+    dialogs::click(&mut st, Instant::now(), OK, 0.0);
+    assert_eq!(st.compact.jobs.list[0].state, State::Writing);
+    end_desktop(&mut st, &tx, true);
+    assert_eq!(st.compact.jobs.list.len(), 1, "the writer was dropped with its paid summary");
+    write.send(Ok("## Goal\n\nWritten again.".into())).unwrap();
+    let end = Instant::now() + std::time::Duration::from_secs(10);
+    while !st.take_background_handovers() {
+        assert!(Instant::now() < end);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(st.compact.jobs.list[0].state, State::Finished);
+    assert!(st.compact.jobs.list[0].dialog.preview_text().ends_with("Written again."));
+}
+
+/// The same cause: another Continue, whose text is still being saved.
+#[test]
+fn another_continue_being_saved_outlives_the_opening_of_claude_desktop() {
+    use crate::save_queue;
+    for opens in [true, false] {
+        let scratch = crate::testing::Scratch::created("cs-desktop-review-again");
+        let (mut st, ..) = saved_review(&scratch);
+        let tx = opening_desktop(&mut st);
+        leave_and_reopen(&mut st);
+        compact_mut(&mut st).edit_for_test(" Edited.");
+        save_queue::set_threaded(true);
+        let (release, wait) = mpsc::channel::<()>();
+        let _slow = save_queue::submit(|| {}, move || wait.recv());
+        dialogs::click(&mut st, Instant::now(), OK, 0.0);
+        end_desktop(&mut st, &tx, opens);
+        release.send(()).unwrap();
+        save_queue::flush();
+        save_queue::set_threaded(false);
+        let dialog = compact(&st);
+        assert!(dialog.review_busy, "opens {opens}: its text can change under the launch being saved");
+        assert!(matches!(dialog.review_write, Some((Some(OK), _))), "opens {opens}: the launch goes on");
+    }
+}
+
+/// Finding: a text saved while Claude Desktop opened (another Continue, refused or left) was saved
+/// once more when Desktop had opened, and both were offered again at the next start.
+#[test]
+fn a_review_saved_again_while_claude_desktop_opens_leaves_one_unopened_copy() {
+    use crate::save_queue;
+    let now = Instant::now();
+    for (way, more) in [
+        ("desktop again", false),
+        ("desktop again", true),
+        ("another place fails", false),
+        ("left, saved before", false),
+        ("left, saved before", true),
+        ("left, saved after", false),
+    ] {
+        let case = format!("{way}, edited again {more}");
+        let scratch = crate::testing::Scratch::created("cs-desktop-review-twice");
+        let (mut st, roots, first) = saved_review(&scratch);
+        let handed = compact(&st).preview_text().to_owned();
+        let tx = opening_desktop(&mut st);
+        leave_and_reopen(&mut st);
+        let dialog = compact_mut(&mut st);
+        dialog.edit_for_test(" Edited.");
+        dialog.desktop = true;
+        dialog.native = true;
+        dialog.native_targets.list.clear();
+        st.config.native_agent.endpoints.clear();
+        let mut release = None;
+        match way {
+            "desktop again" | "another place fails" => {
+                let place = if way == "desktop again" { DESKTOP } else { NATIVE };
+                dialogs::click(&mut st, now, place, 0.0);
+                assert!(compact(&st).error_message().is_some(), "{case}: refused, and it says so");
+            }
+            _ => {
+                save_queue::set_threaded(true);
+                let (go, wait) = mpsc::channel::<()>();
+                let _slow = save_queue::submit(|| {}, move || wait.recv());
+                dialogs::click(&mut st, now, DESKTOP, 0.0);
+                leave_and_reopen(&mut st);
+                if way == "left, saved before" {
+                    go.send(()).unwrap();
+                    save_queue::flush();
+                    st.take_review_launch(now);
+                    assert_ne!(compact(&st).saved.as_ref(), Some(&first), "{case}");
+                } else {
+                    release = Some(go);
+                }
+            }
+        }
+        if more {
+            compact_mut(&mut st).edit_for_test(" Again.");
+        }
+        end_desktop(&mut st, &tx, true);
+        if let Some(go) = release {
+            go.send(()).unwrap();
+        }
+        save_queue::flush();
+        save_queue::set_threaded(false);
+        st.take_review_launch(now);
+
+        let dialog = compact(&st);
+        let kept = dialog.saved.clone().expect("the edits are saved");
+        let unopened = compact::unopened(&roots).unwrap();
+        assert_eq!(unopened, [(dialog.session.id.clone(), kept.clone())], "{case}: one copy is offered again");
+        assert_eq!(std::fs::read_to_string(&kept).unwrap(), dialog.preview_text(), "{case}");
+        assert!(dialog.notice_text().is_some_and(|t| t.contains("earlier text")), "{case}");
+        assert_eq!(COPIED.with(|copied| copied.borrow().clone()), handed, "{case}: Desktop's text is on the clipboard");
+    }
+}
+
+/// Finding: what the opening of Claude Desktop had come to was wiped when the review was reopened
+/// from the setup step. What that step itself said does not go along.
+#[test]
+fn a_review_left_from_the_setup_step_still_says_what_claude_desktop_came_to() {
+    let now = Instant::now();
+    for opens in [true, false] {
+        let scratch = crate::testing::Scratch::created("cs-desktop-review-notice");
+        let (mut st, ..) = saved_review(&scratch);
+        let tx = opening_desktop(&mut st);
+        leave_and_reopen(&mut st);
+        compact_mut(&mut st).edit_for_test(" Edited.");
+        dialogs::click(&mut st, now, BACK, 0.0);
+        dialogs::key(&mut st, now, &KeyName::Enter, Mods { ctrl: true, ..Mods::default() }, None);
+        assert!(compact(&st).notice_text().is_some_and(|t| t.contains("Tab")));
+        dialogs::click(&mut st, now, CANCEL, 0.0);
+        let id = st.compact.jobs.list[0].id;
+        st.handover_act(id, crate::handover_jobs::Act::Review, now);
+        assert!(compact(&st).is_review() && compact(&st).message.is_none(), "the setup step's hint stays there");
+
+        dialogs::click(&mut st, now, BACK, 0.0);
+        dialogs::click(&mut st, now, CANCEL, 0.0);
+        end_desktop(&mut st, &tx, opens);
+        let id = st.compact.jobs.list[0].id;
+        st.handover_act(id, crate::handover_jobs::Act::Review, now);
+        assert!(compact(&st).is_review());
+        if opens {
+            let said = compact(&st).notice_text();
+            assert!(said.is_some_and(|t| t.contains("earlier text")), "{said:?}");
+        } else {
+            assert_eq!(compact(&st).error_message(), Some("Desktop did not open."));
+        }
+    }
+}
+
+#[test]
+fn the_keyboard_reaches_return_to_review_and_ctrl_enter_never_writes_over_a_review() {
+    let mut st = app();
+    let now = Instant::now();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("Summary.".into())));
+    dialog.edit_for_test(" Edited.");
+    st.dialog = Some(Dialog::Compact(Box::new(dialog)));
+    let ctrl = Mods { ctrl: true, ..Mods::default() };
+    dialogs::click(&mut st, now, BACK, 0.0);
+    dialogs::key(&mut st, now, &KeyName::Enter, ctrl, None);
+    assert_eq!(compact(&st).preview_text(), "Summary. Edited.", "a new summary went over the edited one");
+    assert!(!compact(&st).is_review() && compact(&st).notice_text().is_some_and(|t| t.contains("Tab")));
+
+    let focus = compact(&st).focus.text.clone();
+    dialogs::key(&mut st, now, &KeyName::Tab, Mods::default(), None);
+    dialogs::text_input(&mut st, "x");
+    assert_eq!(compact(&st).focus.text, focus, "typing on a button edits nothing");
+    dialogs::key(&mut st, now, &KeyName::Enter, Mods::default(), None);
+    assert!(compact(&st).is_review(), "Tab, Enter returns to the review");
+    assert_eq!(compact(&st).preview_text(), "Summary. Edited.");
+
+    // The focused button shows its ring, and the line that names the keys fits.
+    for (theme, pal) in [("light", mdshared_ui::theme::LIGHT), ("dark", mdshared_ui::theme::DARK)] {
+        for (width, w, h) in [("normal", 680.0, 607.0), ("narrow", 368.0, 480.0)] {
+            dialogs::click(&mut st, now, BACK, 0.0);
+            dialogs::key(&mut st, now, &KeyName::Enter, ctrl, None);
+            dialogs::key(&mut st, now, &KeyName::Tab, Mods::default(), None);
+            let shot = format!("handover-setup-{theme}-{width}");
+            let hits = paint_review(compact_mut(&mut st), w, h, 1.0, Some(&shot), pal);
+            let hit = |id| hits.iter().find(|(_, t)| *t == Target::Dialog(id)).unwrap().0;
+            let card = 16.0 + mdshared_ui::overlay::DIALOG_PAD;
+            assert!(hit(RESUME_REVIEW).x >= card && hit(OK).right() <= w - card, "{width}: a button is cut off");
+            assert!(hit(REFRESH).x >= card && hit(REFRESH).right() <= w - card, "{width}");
+            dialogs::key(&mut st, now, &KeyName::Space, Mods::default(), None);
+            let dialog = compact_mut(&mut st);
+            dialog.message = Some(("Desktop opened with the earlier text, not your edits.".into(), false));
+            paint_review(dialog, w, h, 1.0, Some(&format!("review-handover-{theme}-{width}-desktop")), pal);
+        }
+    }
+    // Hand over is the next stop: only there does the keyboard write a new one.
+    dialogs::click(&mut st, now, BACK, 0.0);
+    dialogs::key(&mut st, now, &KeyName::Tab, Mods::default(), None);
+    dialogs::key(&mut st, now, &KeyName::Tab, Mods::default(), None);
+    dialogs::key(&mut st, now, &KeyName::Enter, Mods::default(), None);
+    assert!(compact(&st).is_review() && !compact(&st).preview_text().contains("Edited."));
+}
+
+#[test]
+fn a_review_left_while_claude_desktop_opens_waits_in_the_strip_and_settles_with_the_job() {
+    for (escape, opens) in [(true, true), (false, false)] {
+        let scratch = crate::testing::Scratch::created("cs-desktop-review-left");
+        let (mut st, roots, _) = saved_review(&scratch);
+        let now = Instant::now();
+        let tx = opening_desktop(&mut st);
+        if escape {
+            dialogs::key(&mut st, now, &KeyName::Escape, Mods::default(), None);
+        } else {
+            dialogs::click(&mut st, now, CANCEL, 0.0);
+        }
+        assert!(st.dialog.is_none(), "Cancel and Escape leave a review that is opening");
+        let parked = &st.compact.jobs.list[0];
+        assert_eq!(parked.state, crate::handover_jobs::State::Ready);
+        assert!(!parked.dialog.review_busy && parked.dialog.message.is_none(), "its buttons work when it is back");
+
+        end_desktop(&mut st, &tx, opens);
+        assert!(st.dialog.is_none());
+        if opens {
+            assert!(st.compact.jobs.list.is_empty(), "opened: it leaves the strip");
+            assert!(compact::unopened(&roots).unwrap().is_empty());
+        } else {
+            assert_eq!(st.compact.jobs.list[0].dialog.error_message(), Some("Desktop did not open."));
+            assert_eq!(compact::unopened(&roots).unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_review_parked_during_a_slow_save_never_starts_by_itself() {
+    use crate::handover_jobs::Act;
+    use crate::save_queue;
+    for dismiss in [false, true] {
+        let scratch = crate::testing::Scratch::created("cs-slow-review-save");
+        let (mut st, roots, _) = saved_review(&scratch);
+        let now = Instant::now();
+        let Some(Dialog::Compact(dialog)) = &mut st.dialog else { panic!("the review") };
+        dialog.edit_for_test(" Edited.");
+        save_queue::set_threaded(true);
+        let (release, wait) = mpsc::channel::<()>();
+        let _slow = save_queue::submit(|| {}, move || wait.recv());
+        dialogs::click(&mut st, now, OK, 0.0);
+        assert!(compact(&st).review_busy, "saving first");
+        // Closing the window parks it; the user then chooses to stay.
+        st.park_open_review(now);
+        assert!(!st.compact.jobs.list[0].dialog.review_busy, "parking withdraws the pending launch");
+        let id = st.compact.jobs.list[0].id;
+        if dismiss {
+            st.handover_act(id, Act::Dismiss, now);
+        }
+        release.send(()).unwrap();
+        save_queue::flush();
+        save_queue::set_threaded(false);
+        st.take_review_launch(now);
+        if dismiss {
+            assert!(st.compact.jobs.list.is_empty());
+            assert!(compact::unopened(&roots).unwrap().is_empty(), "the late copy goes with the dismissed review");
+            continue;
+        }
+        st.handover_act(id, Act::Review, now);
+        assert!(!st.take_review_launch(now), "reopening starts nothing");
+        assert!(st.tabs.list.is_empty() && !compact(&st).review_busy);
+        let kept = compact(&st).saved.clone().unwrap();
+        assert!(std::fs::read_to_string(&kept).unwrap().ends_with("Edited."), "the finished save is followed");
+        assert_eq!(compact::unopened(&roots).unwrap(), [(compact(&st).session.id.clone(), kept)]);
+    }
 }

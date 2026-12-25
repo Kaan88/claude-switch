@@ -23,7 +23,7 @@ impl Compact {
 
     /// The line under the choices about the agent: kept, dropped, or not kept where it cannot be.
     pub(super) fn agent_note(&self) -> String {
-        const CLI_ONLY: &str = "Agent choice (Alt+A) is CLI-only. There is no supported Desktop launch option.";
+        const CLI_ONLY: &str = "Agent choice (Alt+A) is CLI-only.";
         let Some(own) = self.session_agent.as_deref() else { return CLI_ONLY.into() };
         if self.in_place {
             return format!("Continues in this tab, which keeps its process and the agent “{own}”.");
@@ -31,11 +31,10 @@ impl Compact {
         let account = self.accounts.get(self.account).map_or("this account", |a| a.1.as_str());
         match self.agent_name() {
             Some(name) if name == own => format!("Keeps the session's agent “{own}”."),
-            _ if self.agents_loaded && !self.agents.iter().any(|a| a.name == own) => format!(
-                "The session ran as “{own}”, which was not found for {account} in its folder, so the new chat starts as {}.",
-                self.agent_label()
-            ),
-            _ => format!("The session ran as “{own}”; the new chat starts as {} as chosen.", self.agent_label()),
+            _ if self.agents_loaded && !self.agents.iter().any(|a| a.name == own) => {
+                format!("The session's agent “{own}” was not found for {account}. Starts as {}.", self.agent_label())
+            }
+            _ => format!("Starts as {}, not the session's agent “{own}”.", self.agent_label()),
         }
     }
 
@@ -99,7 +98,7 @@ impl Compact {
             Some(Choice::Model) => self.models.len(),
             Some(Choice::Account) => self.accounts.len(),
             Some(Choice::Agent) => 1 + self.agents.len(),
-            Some(Choice::NativeTarget) => self.native_targets.len(),
+            Some(Choice::NativeTarget) => self.native_targets.list.len(),
             None => self.history.len(),
         }
     }
@@ -118,17 +117,17 @@ impl Compact {
             self.load_agents(st);
         }
         if choice == Choice::NativeTarget {
-            self.native_target_focus = 0;
-            if !self.session.is_native() {
-                self.delete_original = false;
-            }
+            self.native_target_focus = self.native_targets.at;
+        }
+        if choice == Choice::Account && self.phase == Phase::Preview {
+            self.native_target_focus = if self.account < self.accounts.len() { self.account } else { 0 };
         }
         self.scroll = match choice {
             Choice::Model => self.model,
             Choice::Account if self.account < self.accounts.len() => self.account,
             Choice::Account => 0,
             Choice::Agent => self.agent,
-            Choice::NativeTarget => 0,
+            Choice::NativeTarget => self.native_targets.at,
         }
         .min(self.count().saturating_sub(PAGE));
     }
@@ -203,17 +202,7 @@ impl Compact {
                 self.set_account(st, i);
             }
             Some(Choice::Agent) if i <= self.agents.len() => self.agent = i,
-            Some(Choice::NativeTarget) if i < self.native_targets.len() => {
-                let target = self.native_targets[i].clone();
-                match self.open_in_native(st, Some(target)) {
-                    Ok(()) => {
-                        self.acted = true;
-                        self.opened(st);
-                        return false;
-                    }
-                    Err(e) => self.error(e),
-                }
-            }
+            Some(Choice::NativeTarget) => self.native_targets.pick(i),
             _ => {}
         }
         true

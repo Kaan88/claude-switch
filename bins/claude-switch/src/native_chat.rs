@@ -17,6 +17,7 @@ use claude_switch_agent::shown::{Shown, ShownKind};
 use claude_switch_agent::{Answer, End, Event, Failure, Session};
 use claude_switch_core::transcript::{Item, ItemId, ItemKind, NoticeKind, ToolCard, ToolState};
 
+use crate::attention::Happened;
 use crate::opencode_chat::panels::{
     Child, ChildState, DiffLoadState, FileDiffItem, FileDiffStatus, MAX_DIFF_FILES, MAX_PATCH_BYTES, McpLoadState,
     McpServer, McpStatus, Shell, TodoItem, TodoStatus,
@@ -28,7 +29,7 @@ use crate::opencode_chat::types::{
     SessionTarget, Status, Step, StepKind, Unsent, Update,
 };
 use claude_switch_agent::commands::CustomCommand;
-use claude_switch_agent::session::OpeningContext;
+use claude_switch_agent::session::{OpeningContext, Typed};
 use claude_switch_agent::subagents::ChildState as SubState;
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
@@ -1722,20 +1723,21 @@ impl Inner {
         let idle = !self.session.is_running();
         let pictures =
             text.pictures.iter().filter_map(|p| Some((p.media_type.clone(), STANDARD.encode(p.bytes()?)))).collect();
-        let (masked_text, pastes) = match self.session.masked(&text.full) {
-            std::borrow::Cow::Borrowed(_) => (text.full.clone(), text.pastes.clone()),
-            std::borrow::Cow::Owned(clean) => (clean, Vec::new()),
+        let masked = masked_prompt(&self.session, text.clone());
+        let typed = match masked.typed {
+            Some(line) => Typed { pastes: line.pastes, command: Some(line.full) },
+            None => masked.pastes.into(),
         };
-        let prompt = claude_switch_agent::Prompt { text: masked_text, pictures };
+        let prompt = claude_switch_agent::Prompt { text: masked.full, pictures };
         let submission = if let Some(expected) = expected {
             self.session.prepare_action().and_then(|_| {
                 let boundary = self.session.undo_boundary();
                 confirmed_undo(boundary.as_ref().map(|b| &b.staged), expected, &self.session)
                     .map_err(ActionError::Undo)?;
-                self.send_as(&id, prompt, pastes, boundary.as_ref(), text.handover)
+                self.send_as(&id, prompt, typed, boundary.as_ref(), text.handover)
             })
         } else if let Some(goal) = message.behind.filter(|g| Some(*g) == self.goal_first() && !text.handover) {
-            match self.session.steer_before_idle(id.clone(), prompt, pastes, goal) {
+            match self.session.steer_before_idle(id.clone(), prompt, typed, goal) {
                 Ok(None) => {
                     self.set_outgoing(&id, text, SendState::Held);
                     self.line.insert(0, message);
@@ -1746,7 +1748,7 @@ impl Inner {
                 Err(e) => Err(e),
             }
         } else {
-            self.send_as(&id, prompt, pastes, None, text.handover)
+            self.send_as(&id, prompt, typed, None, text.handover)
         };
         // A preflight for undo can reload the file before the send is attempted.
         if matches!(submission, Ok(false)) || (submission.is_err() && self.session.has_submission(&id)) {
@@ -1769,6 +1771,7 @@ impl Inner {
                     self.early.push(Update::PutBack { id, text });
                 }
             }
+            self.show_staged();
             self.notice(&why.to_string());
             return false;
         }
@@ -1814,11 +1817,7 @@ impl Inner {
     }
 
     fn set_outgoing(&mut self, id: &str, text: PromptText, state: SendState) {
-        let mut text = text;
-        if let std::borrow::Cow::Owned(clean) = self.session.masked(&text.full) {
-            text.full = clean;
-            text.pastes.clear();
-        }
+        let text = masked_prompt(&self.session, text);
         match self.status.outgoing.iter_mut().find(|o| o.id == id) {
             Some(o) => o.state = state,
             None => self.status.outgoing.push(Outgoing { id: id.to_owned(), text, state }),
@@ -2276,6 +2275,15 @@ impl Inner {
                 },
                 started: c.started_ms,
                 ended: c.ended_ms,
+                call: c.call.clone(),
+                work: crate::opencode_chat::panels::ChildWork {
+                    last_tool: c.work.last_tool.clone(),
+                    start: c.work.start.clone(),
+                    text: c.work.text.clone(),
+                    result: c.work.result.clone(),
+                    usage: c.work.usage,
+                    cost_nanos: c.work.cost_nanos,
+                },
             })
             .collect();
         if self.viewing.as_ref().is_some_and(|id| !rows.iter().any(|c| &c.id == id)) {
@@ -2784,8 +2792,9 @@ impl Inner {
     /// submission gate so custom commands and skills share admission, checkpoints and attachments.
     fn dispatch_slash(&mut self, operation: u64, id: String, name: &str, text: &str, mut prompt: PromptText) {
         if let Some(command) = self.custom.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+            let (full, pastes) = (std::mem::take(&mut prompt.full), std::mem::take(&mut prompt.pastes));
+            prompt.typed = Some(Box::new(PromptText { full, pastes, ..Default::default() }));
             prompt.full = claude_switch_agent::commands::expand(command, text);
-            prompt.pastes.clear();
             self.ack(operation);
             if !self.status.outgoing.iter().any(|o| o.id == id) {
                 self.send_text(id, prompt, None);
@@ -2806,14 +2815,14 @@ impl Inner {
         &self,
         id: &str,
         prompt: claude_switch_agent::Prompt,
-        pastes: Vec<std::ops::Range<usize>>,
+        typed: Typed,
         confirmed: Option<&claude_switch_agent::session::UndoBoundary>,
         handover: bool,
     ) -> Result<bool, claude_switch_agent::session::ActionError> {
         if handover {
-            self.session.try_send_handover_with_id_and_pastes(id.to_owned(), prompt, pastes, confirmed)
+            self.session.try_send_handover_with_id_and_pastes(id.to_owned(), prompt, typed.pastes, confirmed)
         } else {
-            self.session.try_send_with_id_and_pastes(id.to_owned(), prompt, pastes, confirmed)
+            self.session.try_send_with_id_and_pastes(id.to_owned(), prompt, typed, confirmed)
         }
     }
 
@@ -3244,13 +3253,16 @@ impl Inner {
                     Vec::new()
                 };
                 self.status.native_alert = match &end {
-                    End::Done => self.session.conversation().last().map(|m| {
-                        let answer = self.session.mask_ended_text(&m.as_concat_text());
-                        let plain = crate::remote::plain_markdown(&answer.chars().take(4096).collect::<String>());
-                        self.session.mask_ended_text(&plain).chars().take(300).collect()
-                    }),
-                    End::Stopped => Some("Stopped".into()),
-                    End::TurnLimit => Some(self.session.budget_notice().to_string()),
+                    End::Done => {
+                        let text = self.session.conversation().last().map(|m| {
+                            let answer = self.session.mask_ended_text(&m.as_concat_text());
+                            let plain = crate::remote::plain_markdown(&answer.chars().take(4096).collect::<String>());
+                            self.session.mask_ended_text(&plain).chars().take(300).collect()
+                        });
+                        Some((Happened::Finished, text.unwrap_or_default()))
+                    }
+                    End::Stopped => Some((Happened::Stopped, String::new())),
+                    End::TurnLimit => Some((Happened::Paused, self.session.budget_notice())),
                     End::Failed { .. } => None,
                 };
                 let reason = match end {
@@ -3297,7 +3309,7 @@ impl Inner {
                     }
                 };
                 if let Some(reason) = &reason {
-                    self.status.native_alert = Some(reason.clone());
+                    self.status.native_alert = Some((Happened::Failed, reason.clone()));
                     self.notice(reason);
                     // A full conversation stays full until it is compacted.
                     self.failure_notice = self.status.notice.clone().filter(|_| reason != CONTEXT_FULL);
@@ -3579,10 +3591,7 @@ impl Inner {
             self.built = self.built.map(|_| u64::MAX);
             self.status.notice = self.status.notice.as_deref().map(|text| self.session.mask_text(text));
             for entry in &mut self.status.outgoing {
-                if let std::borrow::Cow::Owned(clean) = self.session.masked(&entry.text.full) {
-                    entry.text.full = clean;
-                    entry.text.pastes.clear();
-                }
+                entry.text = masked_prompt(&self.session, std::mem::take(&mut entry.text));
             }
             for ask in &mut self.status.asks {
                 let label = match ask {
@@ -4023,6 +4032,7 @@ impl Inner {
         self.release_revert(!matches!(result, Some(Ok(Reverted::Redone(..)))));
         match result.unwrap_or_else(|| Err("Undo or Redo was interrupted.".into())) {
             Ok(Reverted::Redone(left, context)) => {
+                self.give_back(None);
                 self.status.revert = None;
                 // A reading still under way may be of the conversation without them.
                 self.context_read = None;
@@ -4041,6 +4051,7 @@ impl Inner {
             }
             Ok(Reverted::Staged(staged, files)) => {
                 let cwd = self.session.cwd().to_path_buf();
+                self.give_back(Some(&staged.message_id));
                 self.status.revert = Some(revert_info(&staged, &cwd, self.session.version()));
                 self.built = self.built.map(|_| u64::MAX);
                 self.turn_diff();
@@ -4075,8 +4086,59 @@ impl Inner {
                     self.notice(&notice.join(" "));
                 }
             }
-            Err(e) => self.notice(&e),
+            Err(e) => {
+                self.show_staged();
+                self.notice(&e);
+            }
         }
+    }
+
+    /// The staged undo as the session has it. A Redo that fails has put some files back all the same,
+    /// and the undo is confirmed only as it is shown.
+    fn show_staged(&mut self) {
+        let staged = self.session.staged().map(|s| revert_info(&s, self.session.cwd(), self.session.version()));
+        let same = match (&self.status.revert, &staged) {
+            (Some(old), Some(new)) => old.same_boundary(new),
+            (old, new) => old.is_none() && new.is_none(),
+        };
+        if !same {
+            self.status.revert = staged;
+            self.status_changed = true;
+            // What it hides is counted, and hidden, anew.
+            self.built = self.built.map(|_| u64::MAX);
+        }
+    }
+
+    /// The message box follows an undo to `undone`, or Redo: what the undo that is still shown
+    /// gave back goes for it.
+    fn give_back(&mut self, undone: Option<&str>) {
+        let taken = self.status.revert.as_ref().and_then(|r| self.undone_message(&r.message_id)).map(|(m, _)| m);
+        let (given, note) = undone.and_then(|id| self.undone_message(id)).unzip();
+        if let Some(taken) = &taken {
+            self.status.outgoing.retain(|o| o.id != taken.id);
+        }
+        self.early.push(Update::Undone { taken, given, note: note.flatten() });
+    }
+
+    /// What the user wrote in the undone prompt `id`, and what of it is lost.
+    fn undone_message(&self, id: &str) -> Option<(Unsent, Option<String>)> {
+        let undone = self.session.undone_prompt(id)?;
+        let mut text = PromptText::from(undone.text);
+        if PromptText::valid_pastes(&text.full, &undone.pastes) {
+            text.pastes = undone.pastes;
+        }
+        let mut pictures = Vec::new();
+        for (media, data) in &undone.pictures {
+            match STANDARD.decode(data) {
+                Ok(data) if !data.is_empty() => {
+                    pictures.push(claude_switch_core::transcript::Picture::inline(media, data));
+                }
+                _ => text.unavailable = true,
+            }
+        }
+        text.pictures = pictures.into();
+        let lost = undone_lost(undone.masked, text.unavailable).map(str::to_owned);
+        (!text.is_empty()).then(|| (Unsent::undone(id, text), lost))
     }
 
     /// The Agents panel's worker jobs: each workers bridge job a `run` call of an MCP server
@@ -4408,15 +4470,7 @@ impl Inner {
         }
         let first = self.built.is_none();
         if self.built != Some(version) {
-            let staged = self.session.staged().map(|staged| revert_info(&staged, self.session.cwd(), version));
-            let same = match (&self.status.revert, &staged) {
-                (Some(old), Some(new)) => old.same_boundary(new),
-                _ => self.status.revert.is_none() && staged.is_none(),
-            };
-            if !same {
-                self.status.revert = staged;
-                self.status_changed = true;
-            }
+            self.show_staged();
             let title = self.session.title();
             if self.status.title != title {
                 self.status.title = title;
@@ -4572,6 +4626,31 @@ impl Inner {
     }
 }
 
+/// What of an undone message did not come back: the history keeps no key. One line of a narrow box.
+pub(crate) fn undone_lost(key: bool, picture: bool) -> Option<&'static str> {
+    match (key, picture) {
+        (true, true) => Some("The undone message lost a key and a picture. Add them."),
+        (true, false) => Some("The undone message lost its key. Type it again."),
+        (false, true) => Some("A picture of the undone message is gone. Add it again."),
+        (false, false) => None,
+    }
+}
+
+/// `text` with the session's keys hidden, as it is sent and shown.
+fn masked_prompt(session: &Session, mut text: PromptText) -> PromptText {
+    let hide = |text: &mut PromptText| {
+        if let std::borrow::Cow::Owned(clean) = session.masked(&text.full) {
+            text.full = clean;
+            text.pastes.clear();
+        }
+    };
+    hide(&mut text);
+    if let Some(typed) = &mut text.typed {
+        hide(typed);
+    }
+    text
+}
+
 /// The pane's view of a staged undo: its prompt and what it did to each file.
 fn confirmed_undo(staged: Option<&Staged>, expected: &RevertInfo, session: &Session) -> Result<(), String> {
     if staged.is_some_and(|staged| revert_info(staged, session.cwd(), session.version()).same_boundary(expected)) {
@@ -4582,20 +4661,25 @@ fn confirmed_undo(staged: Option<&Staged>, expected: &RevertInfo, session: &Sess
 }
 
 fn revert_info(staged: &Staged, cwd: &Path, version: u64) -> RevertInfo {
+    let mut files: Vec<RevertFile> = Vec::new();
+    for f in &staged.files {
+        let file = f.path.strip_prefix(cwd).unwrap_or(&f.path).display().to_string();
+        let status = f.change.word().to_owned();
+        // An undo that went on to an earlier prompt may have put the same file back again. The last
+        // undo's comes first, and says what became of it.
+        match files.iter_mut().find(|shown| shown.file == file && shown.status != "kept" && status != "kept") {
+            Some(shown) => {
+                shown.additions += f.additions;
+                shown.deletions += f.deletions;
+            }
+            None => files.push(RevertFile { file, additions: f.additions, deletions: f.deletions, status }),
+        }
+    }
     RevertInfo {
         message_id: staged.message_id.clone(),
         part_id: None,
         snapshot: Some(version.to_string()),
-        files: staged
-            .files
-            .iter()
-            .map(|f| RevertFile {
-                file: f.path.strip_prefix(cwd).unwrap_or(&f.path).display().to_string(),
-                additions: f.additions,
-                deletions: f.deletions,
-                status: f.change.word().to_owned(),
-            })
-            .collect(),
+        files,
         hidden_messages: 0,
     }
 }
@@ -4703,3 +4787,5 @@ mod mem;
 mod order_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod undo_text_tests;
