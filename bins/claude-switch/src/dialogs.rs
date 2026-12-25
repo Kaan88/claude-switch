@@ -21,7 +21,7 @@ use crate::state::{AppState, Msg, Target};
 use crate::usage_ui::AccountUsage;
 
 #[path = "newsession.rs"]
-mod newsession;
+pub(crate) mod newsession;
 mod settings;
 mod terminal_appearance;
 pub(crate) use settings::cc_updates::refresh as refresh_updates;
@@ -319,14 +319,14 @@ pub fn accounts(st: &mut AppState, now: Instant) -> Dialog {
     Dialog::Accounts { scroll: 0.0, shares, reading }
 }
 
-/// The New session picker for a folder only, starting a native agent tab.
+/// New session with Native selected.
 pub(crate) fn new_native_dialog(st: &AppState) -> Dialog {
-    Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::Native)))
+    Dialog::NewSession(Box::new(newsession::NewSession::for_kind(st, newsession::Kind::Native)))
 }
 
-/// The New session picker for a folder only, starting a Codex CLI tab.
+/// New session with Codex selected.
 pub(crate) fn new_codex_dialog(st: &AppState) -> Dialog {
-    Dialog::NewSession(Box::new(newsession::NewSession::folder_only(st, newsession::FolderOnly::Codex)))
+    Dialog::NewSession(Box::new(newsession::NewSession::for_kind(st, newsession::Kind::Codex)))
 }
 
 /// What the goal dialog says before "Start goal": what Switch will do and how to stop it.
@@ -1136,7 +1136,11 @@ pub fn click(st: &mut AppState, now: Instant, id: u32, x: f32) {
         },
         Dialog::NewSession(mut picker) => {
             if picker.click(st, now, id) {
-                st.dialog = Some(Dialog::NewSession(picker));
+                if matches!(st.dialog, Some(Dialog::Settings(_))) {
+                    st.session_after_settings = Some(picker);
+                } else if st.dialog.is_none() {
+                    st.dialog = Some(Dialog::NewSession(picker));
+                }
             }
         }
         Dialog::FolderOpen(editor) => editor.click(st, id),
@@ -1395,7 +1399,7 @@ fn accounts_changed(st: &mut AppState, now: Instant) {
 pub fn key_press(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Option<&str>, repeat: bool) -> bool {
     let held = match &st.dialog {
         Some(Dialog::Settings(s)) if s.colour_open() => matches!(k, KeyName::Enter | KeyName::Escape),
-        Some(Dialog::Name { then: NameFor::Goal(_), .. }) => matches!(k, KeyName::Enter),
+        Some(Dialog::Name { then: NameFor::Goal(_), .. } | Dialog::NewSession(_)) => matches!(k, KeyName::Enter),
         _ => false,
     };
     (repeat && held) || key(st, now, k, mods, text)
@@ -1418,6 +1422,11 @@ pub fn key(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Optio
             }
         }
         Dialog::NewSession(picker) => {
+            if let Some(id) = picker.key_action(k) {
+                st.dialog = Some(dialog);
+                click(st, now, id, 0.0);
+                return true;
+            }
             if picker.key(st, k, mods, text) {
                 st.dialog = Some(dialog);
                 return true;

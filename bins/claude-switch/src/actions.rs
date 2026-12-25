@@ -333,9 +333,9 @@ impl AppState {
                 self.warn("Desktop not installed", Refusal::NoDesktopApp.to_string());
             }
             NEW_DESKTOP => {
-                let folder = self.start_folder();
-                let account = self.folder_open(&folder, App::Desktop).0.to_owned();
-                self.new_session_now(now, App::Desktop, &account, &folder, false);
+                self.check_folders();
+                let picker = crate::dialogs::newsession::NewSession::desktop(self);
+                self.dialog = Some(Dialog::NewSession(Box::new(picker)));
             }
             crate::delete::DELETE_ROW | crate::delete::COPY_DELETE => self.delete_action(id),
             ARCHIVE_OLD | ARCHIVE_ROW | ARCHIVE_FOLDER | UNARCHIVE_ROW | UNARCHIVE_SELECTED | UNARCHIVE_ALL
@@ -1965,12 +1965,25 @@ impl AppState {
     /// Starts a new session in `cwd` as `account` in `app`. `json`: the New session dialog's "Open
     /// in JSON mode" (CLI only): a one-off JSON opening as [`Self::open_json_now`]'s, whatever
     /// Settings › Chat says, and not remembered; the folder default keeps only account and app.
+    #[cfg(test)]
     pub fn new_session_now(&mut self, now: Instant, app: App, account: &str, cwd: &Path, json: bool) {
+        self.new_session_with_options(now, app, account, cwd, json, false);
+    }
+
+    pub(crate) fn new_session_with_options(
+        &mut self,
+        now: Instant,
+        app: App,
+        account: &str,
+        cwd: &Path,
+        json: bool,
+        worktree: bool,
+    ) {
         let (retry_account, retry_folder) = (account.to_owned(), cwd.to_owned());
         let key = Some(crate::launch_profiles::LaunchKey::NewSession(retry_account.clone(), retry_folder.clone()));
         if app == App::Cli
             && self.defer_for_launch(Some(account), key, move |st, now| {
-                st.new_session_now(now, app, &retry_account, &retry_folder, json)
+                st.new_session_with_options(now, app, &retry_account, &retry_folder, json, worktree)
             })
         {
             return;
@@ -1988,6 +2001,9 @@ impl AppState {
             let account = account.as_str();
             let cwd = cwd.as_path();
             let json = json && app == App::Cli;
+            if worktree && app == App::Cli {
+                l.args.push("--worktree".into());
+            }
             if app == App::Cli && !st.cli_in_tabs() && !st.source.is_demo() {
                 match crate::compact_open::session_id() {
                     Ok(id) => l.args.extend(["--session-id".into(), id]),

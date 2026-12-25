@@ -4619,17 +4619,17 @@ changed, the saved tab has no `engine`, and a restart with tabs, a wake or a rel
 whatever the setting says. Where JSON mode cannot run (CLI sessions open outside the window, the
 marks file cannot be written) it opens through the terminal and the status says why.
 
-The New session dialog has the same for a new session: **Open in JSON mode** on the footer's left,
-beside Start and Cancel (so a low window keeps its folder rows), with the muted note "for this
-opening only". It is shown only while Settings › Claude tabs › Chat says "Through the terminal" (on JSON a new
-session opens in JSON mode anyway) and never in the folder-only pickers (Codex, native agent). Off each time the
-dialog opens, whether it was cancelled or started, and never saved. It is the last Tab stop (after
-App) and Space ticks it; with the app on Desktop it is quiet, out of the Tab order and ignored by
-Start (JSON mode is the CLI), and back on CLI it is as it was. Start with it ticked starts the new
-session in the folder and as the account chosen, as a JSON tab in the Chat layout, exactly as the
-one-off path above: not remembered (the folder default keeps the account and app as for any start,
-never JSON), the same checks and the same fallback to the terminal with its reason; the status says
-"… in JSON mode".
+**New session** keeps the editable path, recent-folder search and Browse together. Alongside (or
+below on a narrow window), choose Claude, Native or Codex. The existing commands open the same
+picker with the requested destination selected. Claude shows the folder's remembered account and
+lets you override it for the launch. Desktop chooses its own folder. Native shows configured
+endpoint models, or takes you to endpoint setup and returns to the same draft; Codex uses your CLI
+setup without a Claude account.
+
+**Open in JSON mode** is a one-off Claude CLI option, shown only when Chat normally uses the
+terminal. Switching away from CLI hides it without changing the choice; a new opening always
+starts with it off. The checks and fallback are the same as above. **Use a new worktree** passes
+Claude Code's worktree option for this opening only.
 
 Archive is independent of Hide and of the Desktop app’s archive flag (`isArchived`). The UI keeps
 the two apart by name: "Archived" alone always means Switch's archive (the **Archived here** chip,

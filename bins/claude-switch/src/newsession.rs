@@ -7,7 +7,6 @@ use claude_switch_core::App;
 use claude_switch_core::config::ChatEngine;
 use claude_switch_core::sessions::folder_key;
 use mdshared_app::job::{Cancel, Job};
-use mdshared_ui::check::{TICK, Tick, draw_tick};
 use mdshared_ui::gfx::{Face, Painter, Rect};
 use mdshared_ui::keys::{KeyName, Mods};
 use mdshared_ui::overlay::{DIALOG_FOOTER, DIALOG_PAD, dialog_card};
@@ -36,28 +35,33 @@ const ACCOUNT: u8 = 1;
 const APP: u8 = 2;
 const LIST: u8 = 3;
 const JSON: u8 = 4;
+const KIND: u8 = 5;
+const WORKTREE: u8 = 6;
+const BROWSE_FOCUS: u8 = 7;
+const START: u8 = 8;
+const CLOSE: u8 = 9;
+const WORKTREE_BOX: u32 = 24;
 
-/// A picker for a folder only: the program its tab runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FolderOnly {
-    Codex,
-    /// The native agent (`native_chat_tab`).
+pub(crate) enum Kind {
+    Claude,
     Native,
+    Codex,
 }
 
-impl FolderOnly {
-    fn title(self) -> &'static str {
+impl Kind {
+    const ALL: [Self; 3] = [Self::Claude, Self::Native, Self::Codex];
+
+    fn label(self) -> &'static str {
         match self {
-            Self::Codex => "New Codex tab",
-            Self::Native => "New native agent tab",
+            Self::Claude => "Claude",
+            Self::Native => "Native",
+            Self::Codex => "Codex",
         }
     }
 
-    fn note(self) -> &'static str {
-        match self {
-            Self::Codex => "Your own Codex CLI setup, in a terminal tab. Not a Claude session.",
-            Self::Native => "Switch's own agent, through your gateway. Not a Claude Code session.",
-        }
+    fn id(self) -> u32 {
+        25 + self as u32
     }
 }
 
@@ -88,8 +92,11 @@ pub struct NewSession {
     /// Relative input resolves against this rather than Switch's launch directory; when `None`,
     /// relative input is refused with [`FULL_PATH`].
     base: Option<PathBuf>,
-    /// "New Codex tab" or "New native agent tab": the folder only; neither has a Claude account or app.
-    folder_only: Option<FolderOnly>,
+    kind: Kind,
+    models: Vec<(String, String)>,
+    model: usize,
+    worktree: bool,
+    launch_error: Option<String>,
     /// Start found this folder missing and offered to create it: Start again with the same path
     /// creates it. Any edit of the field withdraws the offer.
     create: Option<PathBuf>,
@@ -262,7 +269,9 @@ impl AppState {
         match outcome {
             FolderOutcome::Ready(cwd) => {
                 picker.cancel_browse();
-                picker.launch(self, now, &cwd);
+                if picker.launch(self, now, &cwd) {
+                    self.dialog = Some(Dialog::NewSession(picker));
+                }
             }
             FolderOutcome::Creatable(path) => {
                 picker.create = Some(path);
@@ -276,7 +285,7 @@ impl AppState {
                 self.dialog = Some(Dialog::NewSession(picker));
             }
             FolderOutcome::CreateFailed(path, err) => {
-                self.error("Could not create the folder", format!("{}: {err}", path.display()));
+                picker.launch_error = Some(format!("Could not create {}: {err}", path.display()));
                 picker.focus = FOLDER;
                 self.dialog = Some(Dialog::NewSession(picker));
             }
@@ -385,7 +394,11 @@ impl NewSession {
             focus: 0,
             error: None,
             base,
-            folder_only: None,
+            kind: Kind::Claude,
+            models: crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None),
+            model: 0,
+            worktree: false,
+            launch_error: None,
             create: None,
             checking: None,
             browsing: None,
@@ -398,12 +411,31 @@ impl NewSession {
         picker
     }
 
-    /// The picker for a folder only, starting a Codex or a native agent tab.
-    pub(crate) fn folder_only(st: &AppState, kind: FolderOnly) -> Self {
+    /// Existing entry points open the same picker with the requested kind or app selected.
+    pub(crate) fn for_kind(st: &AppState, kind: Kind) -> Self {
         let mut picker = Self::new(st);
-        picker.folder_only = Some(kind);
-        picker.json_offered = false;
+        picker.kind = kind;
         picker
+    }
+
+    pub(crate) fn desktop(st: &AppState) -> Self {
+        let mut picker = Self::new(st);
+        if !picker.desktop_missing {
+            picker.app = App::Desktop;
+        }
+        picker
+    }
+
+    pub(super) fn refresh_native_models(&mut self, st: &AppState) {
+        self.models = crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None);
+        self.model = self.model.min(self.models.len().saturating_sub(1));
+    }
+
+    fn set_kind(&mut self, kind: Kind) {
+        self.cancel_check();
+        self.launch_error = None;
+        self.kind = kind;
+        self.focus = KIND;
     }
 
     /// The cleaned absolute folder the current field text refers to, using `self.base` for
@@ -430,131 +462,200 @@ impl NewSession {
     }
 
     pub(super) fn draw(&mut self, d: &mut Draw<'_>, p: &mut Painter, w: f32, h: f32) {
-        let pal = d.pal;
-        // The card without the list's rows: the fields, the list's label and gap, the footer.
-        let fixed = if self.folder_only.is_some() { 132.0 } else { 216.0 } + 28.0 + DIALOG_FOOTER;
-        let list_height = self.list.height(h - 48.0 - fixed);
-        let card = dialog_card(600.0, fixed + list_height, w, h);
+        let wide = w >= 600.0;
+        let claude = self.kind == Kind::Claude;
+        let options_h = if claude { 224.0 } else { 122.0 };
+        // At narrow widths the folder and kind stack. Reserve their controls before giving
+        // the recent list its rows, so the footer stays reachable in a short window.
+        let compact = !wide && h < 505.0;
+        let pitch = if compact { 31.0 } else { 41.0 };
+        let button_h = pitch - 6.0;
+        let options_h = if compact { options_h - if claude { 52.0 } else { 22.0 } } else { options_h };
+        let folder_h = 62.0 + button_h;
+        let available = h - 34.0 - 58.0 - DIALOG_FOOTER;
+        let list_height = self.list.height(available - folder_h - if wide { 0.0 } else { options_h + 12.0 });
+        let body_h =
+            if wide { (folder_h + list_height).max(options_h) } else { folder_h + list_height + 12.0 + options_h };
+        let card = dialog_card(680.0, 58.0 + body_h + DIALOG_FOOTER, w, h);
         let footer = d.card(p, card);
-        d.title(p, card, self.folder_only.map_or("New session", FolderOnly::title));
+        d.title(p, card, "New session");
         let x = card.x + DIALOG_PAD;
-        let width = card.w - 2.0 * DIALOG_PAD;
+        let content_w = card.w - 2.0 * DIALOG_PAD;
+        let width = if wide { (content_w - 24.0) / 2.0 } else { content_w };
+        let top = card.y + 59.0;
+        self.draw_folder(d, p, Rect::new(x, top, width, button_h), list_height);
+        let (ox, oy) = if wide { (x + width + 24.0, top) } else { (x, top + folder_h + list_height + 12.0) };
+        self.draw_options(d, p, Rect::new(ox, oy, width, button_h), pitch);
+        let label = if self.kind == Kind::Native && self.models.is_empty() {
+            "Set up endpoint…"
+        } else if self.checking.is_some() {
+            "Checking…"
+        } else if self.create.is_some() && !self.folder_unused() {
+            "Create and start"
+        } else {
+            "Start session"
+        };
+        let buttons = [(label, true, OK), ("Cancel", false, CANCEL)];
+        if self.checking.is_some() {
+            d.footer_disabled(p, footer, &buttons, &[OK]);
+        } else {
+            d.footer(p, footer, &buttons);
+        }
+        let id = match self.focus {
+            START => OK,
+            CLOSE => CANCEL,
+            _ => return,
+        };
+        if let Some((r, _)) = d.hits.iter().rev().find(|(_, target)| *target == Target::Dialog(id)) {
+            mdshared_ui::focus::draw_ring(p, &d.pal, *r, 5.0);
+        }
+    }
 
-        let fr = Rect::new(x, card.y + 64.0, width - BROWSE_W - 8.0, 32.0);
-        // The desktop app asks for its own folder: the field stays usable and Start ignores it.
+    fn draw_folder(&mut self, d: &mut Draw<'_>, p: &mut Painter, row: Rect, list_height: f32) {
+        let pal = d.pal;
         let unused = self.folder_unused();
-        let label = if unused { "Folder · not used: the desktop app asks for its own" } else { "Folder" };
-        p.text(Face::Ui, 12.0, x, fr.y - 9.0, label, pal.muted, width);
-        d.button(p, Rect::new(fr.right() + 8.0, fr.y, BROWSE_W, 32.0), "Browse…", false, BROWSE);
+        let label = if unused { "Folder · Desktop asks for its own" } else { "Folder" };
+        p.text(Face::Ui, 12.0, row.x, row.y - 11.0, label, pal.muted, row.w);
+        let fr = Rect::new(row.x, row.y, row.w - BROWSE_W - 6.0, row.h);
+        d.button(p, Rect::new(fr.right() + 6.0, fr.y, BROWSE_W, fr.h), "Browse…", false, BROWSE);
+        if self.focus == BROWSE_FOCUS {
+            mdshared_ui::focus::draw_ring(p, &pal, Rect::new(fr.right() + 6.0, fr.y, BROWSE_W, fr.h), 5.0);
+        }
         let typing = self.focus == FOLDER;
         p.frame(fr, 5.0, pal.field, if typing { pal.accent } else { pal.line });
         let colors = FieldColors { text: pal.text, placeholder: pal.muted, selection: pal.selection, caret: pal.text };
-        let placeholder = "Folder path, or type to filter the list";
-        self.field.draw(p, fr.inset(8.0), Face::Ui, 13.0, &colors, placeholder, typing, true);
-        self.hit = crate::fieldmouse::hit(p, fr.inset(8.0), 13.0);
+        self.field.draw(p, fr.inset(7.0), Face::Ui, 13.0, &colors, "Search recent folders…", typing, true);
+        self.hit = crate::fieldmouse::hit(p, fr.inset(7.0), 13.0);
         d.hits.push((fr, Target::Dialog(FIELD)));
-        if let Some(error) = self.error.filter(|_| !unused) {
-            p.text(Face::Ui, 12.0, x, fr.bottom() + 10.0, error, pal.danger, width);
-        } else if let Some(check) = self.checking.as_ref().filter(|_| !unused) {
+        let y = fr.bottom() + 17.0;
+        if let Some(error) = self.launch_error.as_deref().or(self.error) {
+            p.text(Face::Ui, 12.0, row.x, y, error, pal.danger, row.w);
+        } else if let Some(check) = &self.checking {
             let note = if check.creating { "Creating folder…" } else { "Checking folder…" };
-            p.text(Face::Ui, 12.0, x, fr.bottom() + 10.0, note, pal.muted, width);
-        }
-
-        let mut y = card.y + 118.0;
-        p.text(Face::Ui, 12.0, x, y + 6.0, "Recent folders", pal.muted, width);
-        if let Some(count) = self.list.count() {
-            p.text_right(Face::Ui, 12.0, x + width, y + 6.0, &count, pal.muted);
-        }
-        y += 18.0;
-        let chosen = self
-            .current_folder()
-            .map_or_else(|| folder_key(&clean(Path::new(self.field.text().trim()))), |p| folder_key(&p));
-        self.list.draw(d, p, Rect::new(x, y, width, list_height), &chosen, self.focus == LIST);
-        if unused {
-            // The folder is not used for Desktop: the list is quiet.
-            p.rbox_a(Rect::new(x - 1.0, y - 1.0, width + 2.0, list_height + 2.0), 5.0, pal.popup, 0.6);
-        }
-        y += list_height + 10.0;
-        if let Some(kind) = self.folder_only {
-            p.text(Face::Ui, 12.0, x, y + 8.0, kind.note(), pal.muted, width);
-            d.footer(p, footer, &[("Start", true, OK), ("Cancel", false, CANCEL)]);
-            return;
-        }
-
-        p.text(Face::Ui, 12.0, x, y + 16.0, "Account", pal.muted, 67.0);
-        let r = Rect::new(x + 70.0, y, width - 70.0, 32.0);
-        p.frame(r, 5.0, pal.field, if self.focus == ACCOUNT { pal.accent } else { pal.line });
-        if let Some((_, name)) = self.accounts.get(self.account) {
-            let inset = if self.accounts.len() > 1 { 44.0 } else { 8.0 };
-            let room = r.w - 2.0 * inset;
-            p.text(Face::Ui, 13.0, r.x + inset, r.cy(), name, pal.text, room);
-            if self.remembered {
-                let nx = r.x + inset + p.measure(Face::Ui, 13.0, name).min(room);
-                let note = " · remembered for this folder";
-                p.text(Face::Ui, 12.0, nx, r.cy(), note, pal.muted, (r.x + inset + room - nx).max(0.0));
+            p.text(Face::Ui, 12.0, row.x, y, note, pal.muted, row.w);
+        } else {
+            p.text(Face::Ui, 12.0, row.x, y, "Recent folders", pal.muted, row.w);
+            if let Some(count) = self.list.count() {
+                p.text_right(Face::Ui, 12.0, row.right(), y, &count, pal.muted);
             }
         }
-        if self.accounts.len() > 1 {
-            d.button(p, Rect::new(r.x + 2.0, y + 2.0, 34.0, 28.0), "‹", false, PREVIOUS);
-            d.button(p, Rect::new(r.right() - 36.0, y + 2.0, 34.0, 28.0), "›", false, NEXT);
+        let chosen = self.current_folder().map_or_else(String::new, |p| folder_key(&p));
+        self.list.draw(d, p, Rect::new(row.x, y + 11.0, row.w, list_height), &chosen, self.focus == LIST);
+    }
+
+    fn draw_options(&self, d: &mut Draw<'_>, p: &mut Painter, mut row: Rect, pitch: f32) {
+        let pal = d.pal;
+        p.text(Face::Ui, 12.0, row.x, row.y - 11.0, "Session kind", pal.muted, row.w);
+        let third = (row.w - 12.0) / 3.0;
+        for (i, kind) in Kind::ALL.into_iter().enumerate() {
+            let r = Rect::new(row.x + i as f32 * (third + 6.0), row.y, third, row.h);
+            self.choice_button(d, p, r, kind.label(), self.kind == kind, kind.id(), KIND);
         }
-        p.text(Face::Ui, 12.0, x, y + 58.0, "App", pal.muted, 67.0);
-        let r = Rect::new(x + 70.0, y + 42.0, width - 70.0, 32.0);
-        draw_app(d, p, r, self.app, self.desktop_missing);
+        row.y += pitch + 15.0;
+        match self.kind {
+            Kind::Codex => {
+                p.paragraph_wrapped(
+                    Face::Ui,
+                    12.0,
+                    row.x,
+                    row.y - 12.0,
+                    row.w,
+                    "Uses your Codex CLI setup in a terminal tab. No Claude account is used.",
+                    pal.muted,
+                    mdshared_ui::gfx::Wrap::Words,
+                );
+                return;
+            }
+            Kind::Native if self.models.is_empty() => {
+                p.paragraph_wrapped(
+                    Face::Ui,
+                    12.0,
+                    row.x,
+                    row.y - 12.0,
+                    row.w,
+                    "Add an endpoint and read its models in Native tabs settings first.",
+                    pal.muted,
+                    mdshared_ui::gfx::Wrap::Words,
+                );
+                return;
+            }
+            _ => {}
+        }
+        let (label, name, count) = if self.kind == Kind::Native {
+            let (endpoint, model) = &self.models[self.model];
+            ("Native model", format!("{model} · {endpoint}"), self.models.len())
+        } else {
+            let name = self.accounts.get(self.account).map_or("No account", |(_, name)| name);
+            (
+                if self.remembered { "Claude account · remembered for this folder" } else { "Claude account" },
+                name.to_owned(),
+                self.accounts.len(),
+            )
+        };
+        p.text(Face::Ui, 12.0, row.x, row.y - 11.0, label, pal.muted, row.w);
+        p.frame(row, 5.0, pal.field, if self.focus == ACCOUNT { pal.accent } else { pal.line });
+        p.text_center(
+            Face::Semibold,
+            13.0,
+            Rect::new(row.x + 39.0, row.y, (row.w - 78.0).max(1.0), row.h),
+            &name,
+            pal.text,
+        );
+        if count > 1 {
+            d.button(p, Rect::new(row.x + 2.0, row.y + 2.0, 33.0, row.h - 4.0), "‹", false, PREVIOUS);
+            d.button(p, Rect::new(row.right() - 35.0, row.y + 2.0, 33.0, row.h - 4.0), "›", false, NEXT);
+        }
+        if self.kind != Kind::Claude {
+            return;
+        }
+        row.y += pitch;
+        draw_app(d, p, row, self.app, self.desktop_missing);
         if self.focus == APP {
-            mdshared_ui::focus::draw_ring(p, &pal, r, 5.0);
+            mdshared_ui::focus::draw_ring(p, &pal, row, 5.0);
         }
-        let buttons = [("Start", true, OK), ("Cancel", false, CANCEL)];
-        d.footer(p, footer, &buttons);
-        if self.json_offered {
-            // On the footer's left, beside Start: it changes how Start starts, and it costs the
-            // list no row in a low window.
-            let layout = super::footer_layout(p, footer, &buttons, &[]);
-            let start = layout.right.iter().map(|&(x, _)| x).fold(footer.right(), f32::min);
-            let row = Rect::new(x, footer.y + (DIALOG_FOOTER - 32.0) / 2.0, (start - 24.0 - x).max(0.0), 32.0);
-            self.draw_json_box(d, p, row);
+        if self.json_enabled() {
+            row.y += pitch;
+            self.choice_button(d, p, row, "Open in JSON mode", self.json, JSON_BOX, JSON);
+        }
+        if !self.folder_unused() {
+            row.y += pitch;
+            self.choice_button(d, p, row, "Use a new worktree", self.worktree, WORKTREE_BOX, WORKTREE);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn choice_button(&self, d: &mut Draw<'_>, p: &mut Painter, r: Rect, label: &str, chosen: bool, id: u32, stop: u8) {
+        d.button(p, r, label, false, id);
+        if chosen {
+            p.frame(r, 5.0, d.pal.selection, d.pal.accent);
+            p.text_center(Face::Semibold, 13.0, r.inset(4.0), label, d.pal.text);
+        }
+        if self.focus == stop && (stop != KIND || chosen) {
+            mdshared_ui::focus::draw_ring(p, &d.pal, r, 5.0);
         }
     }
 
     /// Desktop is chosen: it asks for its own folder, so the field is not used.
     fn folder_unused(&self) -> bool {
-        self.folder_only.is_none() && self.app == App::Desktop
+        self.kind == Kind::Claude && self.app == App::Desktop
     }
 
-    /// The tick can be changed: offered, and the app is the CLI (JSON mode is Claude Code's CLI).
     fn json_enabled(&self) -> bool {
-        self.json_offered && self.app == App::Cli
+        self.kind == Kind::Claude && self.json_offered && self.app == App::Cli
     }
 
-    /// Start opens the new session in JSON mode.
     fn json_wanted(&self) -> bool {
         self.json && self.json_enabled()
     }
 
-    /// "Open in JSON mode", in the footer; quiet and out of the hits and the Tab order while the app
-    /// is Desktop.
-    fn draw_json_box(&self, d: &mut Draw<'_>, p: &mut Painter, row: Rect) {
-        let pal = d.pal;
-        let enabled = self.json_enabled();
-        let tick = if enabled { Tick::new(self.json) } else { Tick::disabled(self.json) };
-        let tick = if self.focus == JSON { tick.with_focus() } else { tick };
-        draw_tick(p, &pal, Rect::new(row.x, row.cy() - TICK / 2.0, TICK, TICK), tick);
-        let label = "Open in JSON mode";
-        let note = if enabled { "for this opening only" } else { "CLI only" };
-        let room = row.w - TICK - 8.0;
-        let w = p.measure(Face::Ui, 13.0, label).min(room);
-        let text_x = row.x + TICK + 8.0;
-        p.text(Face::Ui, 13.0, text_x, row.cy(), label, if enabled { pal.text } else { pal.muted }, room);
-        let note_x = text_x + w + 10.0;
-        p.text(Face::Ui, 12.0, note_x, row.cy(), note, pal.muted, (row.right() - note_x).max(0.0));
-        if enabled {
-            d.hits.push((Rect::new(row.x, row.y, TICK + 8.0 + w, row.h), Target::Dialog(JSON_BOX)));
-        }
-    }
-
     fn step_account(&mut self, forward: bool) {
-        let n = self.accounts.len();
+        let n = if self.kind == Kind::Native { self.models.len() } else { self.accounts.len() };
         if n > 1 {
+            if self.kind == Kind::Native {
+                self.cancel_check();
+                self.model = (self.model + if forward { 1 } else { n - 1 }) % n;
+                return;
+            }
             self.cancel_check();
             self.account = (self.account + if forward { 1 } else { n - 1 }) % n;
             self.remembered = false;
@@ -599,22 +700,37 @@ impl NewSession {
             .unwrap_or(None)
         }) {
             Ok(job) => self.browsing = Some(job),
-            Err(e) => st.error("Could not browse for a folder", e.to_string()),
+            Err(e) => self.launch_error = Some(format!("Could not browse for a folder: {e}")),
         }
     }
 
-    fn launch(&self, st: &mut AppState, now: Instant, cwd: &Path) {
-        if self.folder_only == Some(FolderOnly::Native) {
-            if let Err(e) = st.open_native_agent_tab(cwd, None, None) {
-                st.error("Could not open the native agent", e);
+    fn launch(&mut self, st: &mut AppState, now: Instant, cwd: &Path) -> bool {
+        let result = match self.kind {
+            Kind::Native => {
+                let Some((endpoint, model)) = self.models.get(self.model).cloned() else { return true };
+                let tab = crate::native_chat_tab::NativeTab {
+                    scheduled: None,
+                    session: crate::opencode_chat::new_session_id(),
+                    endpoint,
+                    model,
+                    mode: crate::native_chat_tab::NativeMode::NEW_TAB,
+                    effort: None,
+                    network: false,
+                };
+                st.open_native_agent_tab(cwd, Some(tab), None).map(|_| ())
             }
-        } else if self.folder_only == Some(FolderOnly::Codex) {
-            if let Err(e) = st.open_codex_tab(cwd, None) {
-                st.error("Could not open Codex", e);
+            Kind::Codex => st.open_codex_tab(cwd, None).map(|_| ()),
+            Kind::Claude => {
+                let Some((slug, _)) = self.accounts.get(self.account) else { return true };
+                st.new_session_with_options(now, self.app, slug, cwd, self.json_wanted(), self.worktree);
+                Ok(())
             }
-        } else if let Some((slug, _)) = self.accounts.get(self.account) {
-            st.new_session_now(now, self.app, slug, cwd, self.json_wanted());
+        };
+        if let Err(e) = result {
+            self.launch_error = Some(e);
+            return true;
         }
+        false
     }
 
     fn start_check_with<C, D, R>(
@@ -638,33 +754,42 @@ impl NewSession {
             .unwrap_or(FolderOutcome::Missing)
         }) {
             Ok(job) => self.checking = Some(FolderCheck { creating, job }),
-            Err(e) => st.error("Could not check the folder", e.to_string()),
+            Err(e) => self.launch_error = Some(format!("Could not check the folder: {e}")),
         }
     }
 
     pub(super) fn click(&mut self, st: &mut AppState, now: Instant, id: u32) -> bool {
         self.sync_defaults(st);
+        if let Some(kind) = Kind::ALL.into_iter().find(|kind| kind.id() == id) {
+            self.set_kind(kind);
+            return true;
+        }
         match id {
             CANCEL => return false,
+            OK if self.kind == Kind::Native && self.models.is_empty() => {
+                // `dialogs::click` parks this picker while Settings is open.
+                st.dialog = Some(super::settings_page(st, Some(super::NATIVE_AGENT)));
+                return true;
+            }
             OK if self.folder_unused() => {
                 self.cancel_check();
                 self.cancel_browse();
                 // Nothing is checked or created: the desktop app chooses the folder.
                 if let Some((slug, _)) = self.accounts.get(self.account) {
-                    st.new_session_now(now, App::Desktop, slug, &st.source.home(), false);
+                    st.new_session_with_options(now, App::Desktop, slug, &st.source.home(), false, false);
                 }
                 return false;
             }
             OK if self.checking.is_some() => return true,
             OK => {
                 self.cancel_browse();
+                self.launch_error = None;
                 if st.source.is_demo() {
                     match folder_from_text(self.field.text(), self.base.as_deref(), |path| {
                         path == st.source.home() || st.all_groups.iter().any(|g| g.cwd == path)
                     }) {
                         Ok(cwd) => {
-                            self.launch(st, now, &cwd);
-                            return false;
+                            return self.launch(st, now, &cwd);
                         }
                         Err(error) => {
                             self.error = Some(error);
@@ -694,7 +819,7 @@ impl NewSession {
             }
             FIELD => self.focus = FOLDER,
             BROWSE => {
-                self.focus = FOLDER;
+                self.focus = BROWSE_FOCUS;
                 self.cancel_check();
                 if !st.source.is_demo() && self.browsing.is_none() && !mdshared_ui::platform::dialog_open() {
                     match self.current_folder().or_else(|| self.base.clone()) {
@@ -714,6 +839,11 @@ impl NewSession {
             JSON_BOX if self.json_enabled() => {
                 self.focus = JSON;
                 self.toggle_json();
+            }
+            WORKTREE_BOX if self.kind == Kind::Claude && !self.folder_unused() => {
+                self.focus = WORKTREE;
+                self.cancel_check();
+                self.worktree = !self.worktree;
             }
             id if id >= ROW => self.pick(st, (id - ROW) as usize),
             _ => {}
@@ -746,20 +876,38 @@ impl NewSession {
         self.sync_defaults(st);
     }
 
-    /// The stops in order: the folder (with its list), the account, the app, and "Open in JSON
-    /// mode" while it can be changed.
     fn tab(&mut self, back: bool) {
-        let json = self.json_enabled();
-        self.focus = match (self.focus, back) {
-            _ if self.folder_only.is_some() => FOLDER,
-            (LIST, true) => FOLDER,
-            (FOLDER | LIST, false) | (APP, true) => ACCOUNT,
-            (ACCOUNT, false) | (JSON, true) => APP,
-            (FOLDER, true) if json => JSON,
-            (FOLDER, true) => APP,
-            (APP, false) if json => JSON,
-            _ => FOLDER,
-        };
+        let mut stops = vec![FOLDER, BROWSE_FOCUS, KIND];
+        if self.kind == Kind::Claude || self.kind == Kind::Native && !self.models.is_empty() {
+            stops.push(ACCOUNT);
+        }
+        if self.kind == Kind::Claude {
+            stops.push(APP);
+            if self.json_enabled() {
+                stops.push(JSON);
+            }
+            if !self.folder_unused() {
+                stops.push(WORKTREE);
+            }
+        }
+        stops.extend([CLOSE, START]);
+        let current = if self.focus == LIST { FOLDER } else { self.focus };
+        let i = stops.iter().position(|&s| s == current).unwrap_or(0);
+        self.focus = stops[(i + if back { stops.len() - 1 } else { 1 }) % stops.len()];
+    }
+
+    pub(super) fn key_action(&self, key: &KeyName) -> Option<u32> {
+        if !matches!(key, KeyName::Enter | KeyName::Space) {
+            return None;
+        }
+        match self.focus {
+            BROWSE_FOCUS => Some(BROWSE),
+            JSON if self.json_enabled() => Some(JSON_BOX),
+            WORKTREE => Some(WORKTREE_BOX),
+            CLOSE => Some(CANCEL),
+            START => Some(OK),
+            _ => None,
+        }
     }
 
     /// True when the key was used up. Otherwise Enter and Escape go on through the common dialog
@@ -773,6 +921,10 @@ impl NewSession {
                 self.pick(st, index);
             }
             KeyName::Tab => self.tab(mods.shift),
+            KeyName::Left | KeyName::Up | KeyName::Right | KeyName::Down if self.focus == KIND => {
+                let step = if matches!(key, KeyName::Left | KeyName::Up) { 2 } else { 1 };
+                self.set_kind(Kind::ALL[(self.kind as usize + step) % Kind::ALL.len()]);
+            }
             KeyName::Left | KeyName::Up if self.focus == ACCOUNT => self.step_account(false),
             KeyName::Right | KeyName::Down if self.focus == ACCOUNT => self.step_account(true),
             KeyName::Left | KeyName::Up if self.focus == APP => self.set_app(App::Cli),

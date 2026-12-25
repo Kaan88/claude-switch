@@ -1923,17 +1923,8 @@ impl AppState {
         self.sync_native_rules(RulesFrom::Tab(id));
     }
 
-    /// "New native agent tab…": the folder picker, or Settings › Native agent when no endpoint
-    /// has a model yet.
+    /// "New native agent tab…": New session with Native selected.
     pub(crate) fn ask_new_native_tab(&mut self) {
-        if default_model(self).is_none() {
-            self.dialog = Some(crate::dialogs::settings_page(self, Some(crate::dialogs::NATIVE_AGENT)));
-            self.note(
-                "Set up the native agent first",
-                "Add your gateway's endpoint and read its models, then open the tab again.".into(),
-            );
-            return;
-        }
         self.check_folders();
         self.dialog = Some(crate::dialogs::new_native_dialog(self));
     }

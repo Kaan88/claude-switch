@@ -65,17 +65,26 @@ fn press(st: &mut AppState, key: KeyName) {
 
 /// Draws the open dialog as the window does and gives the bitmap and its hits.
 fn paint(st: &mut AppState, (w, h): (f32, f32), scale: f32) -> (Bitmap, Vec<(Rect, Target)>) {
+    paint_theme(st, (w, h), scale, theme::DARK)
+}
+
+fn paint_theme(
+    st: &mut AppState,
+    (w, h): (f32, f32),
+    scale: f32,
+    pal: theme::Palette,
+) -> (Bitmap, Vec<(Rect, Target)>) {
     let mut bitmap = Bitmap::new((w * scale) as u32, (h * scale) as u32);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut bitmap, &mut gfx, scale);
-    p.fill(Rect::new(0.0, 0.0, w, h), theme::DARK.page);
+    p.fill(Rect::new(0.0, 0.0, w, h), pal.page);
     let mut hits = Vec::new();
     let (hover, tip) = (st.hover, st.tip.shown().cloned());
     let mut d = super::super::Draw {
         hits: &mut hits,
         hover,
         pressed: None,
-        pal: theme::DARK,
+        pal,
         radius: 9.0,
         shadow: 0.0,
         scout_phase: None,
@@ -87,10 +96,33 @@ fn paint(st: &mut AppState, (w, h): (f32, f32), scale: f32) -> (Bitmap, Vec<(Rec
     }
     if let Some(tip) = tip {
         let bubble = mdshared_ui::overlay::Bubble::tip(&mut p, &tip.text, tip.anchor, w, h);
-        bubble.draw(&mut p, &theme::DARK);
+        bubble.draw(&mut p, &pal);
     }
     st.hits = hits.clone();
     (bitmap, hits)
+}
+
+#[test]
+fn redesigned_session_fits_both_themes_and_widths() {
+    let mut st = state_with(&numbered(16));
+    let shots = std::env::var_os("CS_DIALOG_TEST_SHOTS").map(PathBuf::from);
+    for (theme, pal) in [("light", theme::LIGHT), ("dark", theme::DARK)] {
+        for (width, size) in [("normal", (680.0, 480.0)), ("narrow", (368.0, 560.0))] {
+            for scale in [1.0, 1.5, 2.0] {
+                let (bitmap, hits) = paint_theme(&mut st, size, scale, pal);
+                let field = hit(&hits, FIELD).unwrap();
+                let kind = hit(&hits, Kind::Claude.id()).unwrap();
+                let start = hit(&hits, OK).unwrap();
+                assert!(if width == "normal" { kind.x >= field.right() } else { kind.y >= field.bottom() });
+                assert!(hit(&hits, WORKTREE_BOX).unwrap().bottom() <= start.y);
+                if scale == 1.0
+                    && let Some(folder) = &shots
+                {
+                    bitmap.write_png(&folder.join(format!("new-session-{theme}-{width}.png"))).unwrap();
+                }
+            }
+        }
+    }
 }
 
 fn row_hits(hits: &[(Rect, Target)]) -> Vec<(Rect, usize)> {
@@ -170,7 +202,9 @@ fn enter_refuses_an_invalid_folder_then_starts_with_the_chosen_folder_and_accoun
     let chosen = listed(&st)[1].clone();
     dialogs::click(&mut st, now, ROW + 1, 0.0);
     assert_eq!(picker(&st).field.text(), chosen.to_string_lossy());
-    press(&mut st, KeyName::Tab);
+    for _ in 0..3 {
+        press(&mut st, KeyName::Tab);
+    }
     press(&mut st, KeyName::Right);
     assert_eq!(picker(&st).accounts[picker(&st).account].0, "work");
     press(&mut st, KeyName::Enter);
@@ -233,7 +267,7 @@ fn the_arrows_enter_the_list_and_move_through_it_and_enter_picks_before_it_start
 #[test]
 fn tab_keeps_its_stops_and_home_and_end_stay_the_field_s_until_the_list_has_the_keyboard() {
     let mut st = state_with(&numbered(5));
-    for want in [ACCOUNT, APP, JSON, FOLDER] {
+    for want in [BROWSE_FOCUS, KIND, ACCOUNT, APP, JSON, WORKTREE, CLOSE, START, FOLDER] {
         press(&mut st, KeyName::Tab);
         assert_eq!(picker(&st).focus, want);
     }
@@ -242,9 +276,9 @@ fn tab_keeps_its_stops_and_home_and_end_stay_the_field_s_until_the_list_has_the_
     assert_eq!((highlighted(&st), picker(&st).focus), (None, FOLDER));
     press(&mut st, KeyName::Down);
     press(&mut st, KeyName::Tab);
-    assert_eq!(picker(&st).focus, ACCOUNT);
+    assert_eq!(picker(&st).focus, BROWSE_FOCUS);
     press(&mut st, KeyName::Down);
-    assert_eq!(highlighted(&st), Some(0), "arrows on the account do not move the list");
+    assert_eq!(highlighted(&st), Some(0), "arrows on Browse do not move the list");
 }
 
 #[test]
@@ -524,16 +558,16 @@ fn open_in_json_mode_is_offered_off_with_the_setting_on_the_terminal_only() {
     assert!(!picker(&st).json_offered);
     let (_, hits) = paint(&mut st, (900.0, 700.0), 1.0);
     assert!(hit(&hits, JSON_BOX).is_none(), "with the setting on JSON a new session opens in JSON mode anyway");
-    for want in [ACCOUNT, APP, FOLDER] {
+    for want in [BROWSE_FOCUS, KIND, ACCOUNT, APP, WORKTREE, CLOSE, START, FOLDER] {
         press(&mut st, KeyName::Tab);
-        assert_eq!(picker(&st).focus, want, "three stops, as before");
+        assert_eq!(picker(&st).focus, want);
     }
     dialogs::click(&mut st, Instant::now(), JSON_BOX, 0.0);
     assert!(!picker(&st).json);
 
     st.config.chat.engine = None;
     st.dialog = Some(super::super::new_native_dialog(&st));
-    assert!(!picker(&st).json_offered);
+    assert!(!picker(&st).json_enabled());
     let (_, hits) = paint(&mut st, (900.0, 700.0), 1.0);
     assert!(hit(&hits, JSON_BOX).is_none());
 }
@@ -553,11 +587,12 @@ fn open_in_json_mode_is_ticked_by_a_click_or_space_and_is_for_the_cli_only() {
     assert!(picker(&st).json);
     shift_tab(&mut st);
     assert_eq!(picker(&st).focus, APP);
-    press(&mut st, KeyName::Tab);
-    press(&mut st, KeyName::Tab);
-    assert_eq!(picker(&st).focus, FOLDER);
+    for want in [JSON, WORKTREE, CLOSE, START, FOLDER] {
+        press(&mut st, KeyName::Tab);
+        assert_eq!(picker(&st).focus, want);
+    }
     shift_tab(&mut st);
-    assert_eq!(picker(&st).focus, JSON, "Shift+Tab from the folder comes back to it");
+    assert_eq!(picker(&st).focus, START);
 
     // Desktop: quiet, out of the Tab order and the hits, and Start ignores it.
     dialogs::click(&mut st, now, DESKTOP, 0.0);
@@ -567,7 +602,7 @@ fn open_in_json_mode_is_ticked_by_a_click_or_space_and_is_for_the_cli_only() {
     dialogs::click(&mut st, now, JSON_BOX, 0.0);
     assert!(picker(&st).json, "a click on the quiet box changes nothing");
     press(&mut st, KeyName::Tab);
-    assert_eq!(picker(&st).focus, FOLDER, "from the app to the folder");
+    assert_eq!(picker(&st).focus, CLOSE, "Desktop skips JSON and worktree");
     shift_tab(&mut st);
     assert_eq!(picker(&st).focus, APP);
     dialogs::click(&mut st, now, CLI, 0.0);
@@ -698,18 +733,8 @@ fn the_json_box_fits_at_the_minimum_window_size() {
         let app = hit(&hits, CLI).unwrap();
         let field = hit(&hits, FIELD).unwrap();
         assert!(app.bottom() <= ok.y && ok.bottom() <= size.1, "{size:?}");
-        assert!((json.cy() - ok.cy()).abs() < 1.0 && json.x == field.x, "{size:?}: on the footer's left");
-        let mut gfx = Gfx::new();
-        let mut bmp = Bitmap::new(10, 10);
-        // Measured as the dialog measures it, at its scale: a size changes a font's fitting.
-        let mut p = Painter::new(&mut bmp, &mut gfx, scale);
-        let text = mdshared_ui::check::TICK + 8.0 + p.measure(Face::Ui, 13.0, "Open in JSON mode");
-        let note = 10.0 + p.measure(Face::Ui, 12.0, "for this opening only");
-        assert!(
-            json.w >= text,
-            "{size:?}: the label is whole ({json:?} for {text}; field {field:?}, ok {ok:?}, cancel {cancel:?})"
-        );
-        assert!(json.x + text + note + 24.0 <= cancel.x.min(ok.x), "{size:?}: the note ends before the buttons");
+        assert!(json.x > field.right() && json.y >= app.bottom());
+        assert!(json.bottom() <= cancel.y, "JSON is with the Claude options, above the footer");
         if let Some(folder) = &shots {
             bitmap.write_png(&folder.join(format!("new-session-json-{}x{}-{scale}.png", size.0, size.1))).unwrap();
         }
@@ -829,7 +854,8 @@ fn real_start_validates_probes_and_creates_folders_off_the_window_thread() {
     }
     settle_new_session(&mut st, now);
     assert!(st.dialog.is_some(), "dialog stays open on creation failure");
-    assert_eq!(st.info.as_ref().map(|i| i.title()), Some("Could not create the folder"));
+    assert!(picker(&st).launch_error.as_deref().is_some_and(|e| e.contains("denied")));
+    assert!(st.info.is_none(), "creation errors stay in the dialog");
 }
 
 #[test]

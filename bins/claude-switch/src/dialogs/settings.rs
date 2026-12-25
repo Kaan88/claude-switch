@@ -972,6 +972,10 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             st.dialog = None;
             st.follow_native_settings();
             st.apply_pending_native_model_refreshes();
+            if let Some(mut picker) = st.session_after_settings.take() {
+                picker.refresh_native_models(st);
+                st.dialog = Some(Dialog::NewSession(picker));
+            }
         }
         Outcome::Changed { id: SET_BUILD_FOLDERS, value: Value::Text(text) } if !st.config_damaged => {
             // Saved as typed; the page is not rebuilt, so the field keeps its caret.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- New session puts folders and search together, with Claude, Native and Codex options beside them. Claude CLI can start in a new worktree.
+
 - An “always allow” rule removed in another Switch window now stops applying in open native tabs. If native Settings is open, this happens when you close it or save a change.
 - If a renewed ChatGPT sign-in cannot be saved, Switch tries again while idle. A signed-out tab keeps its place and asks you to sign in again.
 - A provider’s key is deleted only after its removal is saved. **View command** hides keys passed to Docker servers.

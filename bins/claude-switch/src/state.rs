@@ -468,6 +468,7 @@ pub struct AppState {
     /// The `info` that says why the window did not close: it is seen over an open dialog.
     pub(crate) info_over_dialog: crate::topbar::InfoOverDialog,
     pub dialog: Option<Dialog>,
+    pub(crate) session_after_settings: Option<Box<crate::dialogs::newsession::NewSession>>,
     /// Generation counter for housekeeping scans so stale results are dropped.
     pub housekeeping_gen: u64,
     /// Rows of Housekeeping on their way to the Recycle Bin.
@@ -715,6 +716,7 @@ impl AppState {
             info: None,
             info_over_dialog: Default::default(),
             dialog: None,
+            session_after_settings: None,
             housekeeping_gen: 0,
             housekeeping_work: None,
             housekeeping_clipboard: None,
