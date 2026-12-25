@@ -6022,3 +6022,50 @@ fn a_native_summary_never_goes_to_an_account_with_only_paid_extra_usage_left() {
 }
 
 mod idle;
+
+#[test]
+fn native_plan_menu_saves_the_mode_and_only_the_reviewed_plan_can_start_in_ask() {
+    let reply = || fake::anthropic_turn(&["Understood."], &[], Tokens::default());
+    let model = FakeModel::start(vec![reply(), reply(), reply()]);
+    let (mut st, id, _) = tab_with_history("plan-review", &model);
+    let session = live_session(&st, id);
+    let saved_mode = |st: &AppState| {
+        let saved = crate::resume_tabs::saved_text(&st.tabs);
+        let rows = crate::resume_tabs::native_rows(&saved);
+        let native = &rows[0].2;
+        assert_eq!(st.marks.native_mode(&native.session).unwrap()["mode"], native.mode.name());
+        native.mode
+    };
+    let turns =
+        || model.model_requests().iter().map(|r| r.json()).filter(|r| r.get("tools").is_some()).collect::<Vec<_>>();
+    st.tab_menu_chosen(Instant::now(), id, NATIVE_PLAN);
+    assert!(st.native_tab_menu_items(id).iter().any(|item| item.id == NATIVE_PLAN && item.checked));
+    assert_eq!(saved_mode(&st), NativeMode::Plan);
+    let initial = session.current_plan().unwrap();
+    let first = session.edit_plan(initial.revision, "Replace the parser.".into()).unwrap();
+    wait(&mut st, "first plan saved", |_| session.review_plan(first.revision).is_some());
+    let latest = session.edit_plan(first.revision, "Add a parser regression test.".into()).unwrap();
+    wait(&mut st, "edited plan saved", |_| session.review_plan(latest.revision).is_some());
+
+    st.accept_native_plan(id, first.revision, NativeMode::Ask);
+    assert_eq!(saved_mode(&st), NativeMode::Plan);
+    assert!(session.review_plan(latest.revision).is_some());
+    assert!(model.model_requests().is_empty());
+
+    let reason = "Explain how to reproduce the bug.";
+    session.reject_plan(latest.revision, reason).unwrap();
+    wait(&mut st, "feedback answered", |_| turns().len() == 1 && session.review_plan(latest.revision).is_some());
+    assert_eq!(saved_mode(&st), NativeMode::Plan);
+    let feedback = &turns()[0];
+    assert!(feedback["messages"].to_string().contains(reason));
+    assert!(feedback["tools"].to_string().contains("PlanEdit"));
+
+    st.accept_native_plan(id, latest.revision, NativeMode::Ask);
+    wait(&mut st, "accepted plan sent", |_| turns().len() == 2 && !session.is_running());
+    assert_eq!(saved_mode(&st), NativeMode::Ask);
+    assert!(session.current_plan().is_none());
+    let execution = &turns()[1];
+    let messages = execution["messages"].to_string();
+    assert!(messages.contains(&latest.text) && !messages.contains(&first.text));
+    assert!(!execution["tools"].to_string().contains("PlanEdit"));
+}
