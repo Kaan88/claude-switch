@@ -192,6 +192,8 @@ pub struct PanelSnapshot {
     /// Worker jobs this chat's calls started, oldest first.
     pub workers: Vec<WorkerRun>,
     pub children: std::sync::Arc<Vec<Child>>,
+    /// The chat's workflows, oldest first (native agent).
+    pub flows: std::sync::Arc<Vec<FlowRun>>,
     pub viewing: Option<String>,
     pub child_error: bool,
     pub context: ContextUsage,
@@ -205,6 +207,7 @@ impl PanelSnapshot {
     pub fn has_content(&self) -> bool {
         !self.shells.is_empty()
             || !self.children.is_empty()
+            || !self.flows.is_empty()
             || !self.workers.is_empty()
             || self.context.tokens.is_some()
             || self.context.total_cost_nanos > 0
@@ -255,6 +258,59 @@ impl Child {
         facts.push("Read only".into());
         (title, facts.join(" · "))
     }
+}
+
+/// Where a native chat's workflow stands (`claude_switch_agent::workflows::FlowState`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowRunState {
+    Running,
+    /// No new agent starts; those that run finish.
+    Paused,
+    Done,
+    Failed,
+    Stopped,
+    /// It reached its limit of tokens or agents.
+    Limit,
+    /// The session closed while it ran.
+    Interrupted,
+}
+
+impl FlowRunState {
+    /// An engine drives it: it can be paused and stopped.
+    pub fn active(self) -> bool {
+        matches!(self, Self::Running | Self::Paused)
+    }
+
+    /// It ended without being done and can go on with the replies it has.
+    pub fn resumable(self) -> bool {
+        matches!(self, Self::Failed | Self::Stopped | Self::Limit | Self::Interrupted)
+    }
+}
+
+/// What the user does to a workflow from its card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FlowAct {
+    Pause,
+    Resume,
+    Stop,
+}
+
+/// A workflow of a native chat for the Agents tab. `run` is the form Claude tabs list Claude
+/// Code's own workflows in (one phase for each step of the plan), so that both draw the same card
+/// and the same rows; the rest is what only the native engine knows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FlowRun {
+    pub run: claude_switch_core::transcript::WorkflowRun,
+    pub state: FlowRunState,
+    /// Why it ended as it did.
+    pub note: String,
+    /// Tokens counted against its limit (input not read from the cache, and output), and the limit.
+    pub spent: u64,
+    pub limit: u64,
+    /// Input read from the cache, over all its runs.
+    pub cached: u64,
+    /// Agents counted against its limit, and the limit.
+    pub agents: (u32, u32),
 }
 
 /// A job of the workers bridge that a call in this chat started: `cliworkers.run` inside a Code

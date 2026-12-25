@@ -156,6 +156,8 @@ enum PickerChoice {
     Picture,
     Session(Option<String>),
     Model(ModelRef),
+    /// The native agent may start workflows by itself, or not: the effort menu's last entry.
+    Workflows(bool),
     Overflow(OverflowItem),
     Agent(String),
     Empty,
@@ -227,6 +229,7 @@ pub(super) enum ComposerAction {
     CheckSession(u64, String),
     OpenedModelPicker,
     PickModel(ModelRef),
+    Workflows(bool),
     PickAgent(String),
     Copy(String),
     Cut(String),
@@ -2062,6 +2065,7 @@ impl Composer {
                 match choice {
                     PickerChoice::Session(_) => ComposerAction::NewSession,
                     PickerChoice::Model(model) => ComposerAction::PickModel(model),
+                    PickerChoice::Workflows(on) => ComposerAction::Workflows(on),
                     PickerChoice::Overflow(item) => match item {
                         OverflowItem::Model => self.open_model_picker(status),
                         OverflowItem::Effort => {

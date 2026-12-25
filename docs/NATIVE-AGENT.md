@@ -142,8 +142,8 @@ Left out of oi-kit's list: live voice, which is not a chat, and models run insid
 ## Tools
 
 Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashOutput, KillShell and
-SessionHistory, then WebSearch when a search provider is set, Task for subagents, Skill when there are
-skills, and the tools of the tab's MCP servers.
+SessionHistory, then WebSearch when a search provider is set, Task for subagents, Workflow for
+workflows (below), Skill when there are skills, and the tools of the tab's MCP servers.
 
 - **Permission mode**, one per tab, in the tab's `⋯` menu, on the message box's **Mode** button and
   with `/permissions ask|edits|open|sandbox`. A change holds at once, for the running
@@ -454,6 +454,47 @@ When a handover is ready, a separate notice brings the new session the results t
   `shell/result.ts` and PR #63699, read at `c3a0e3dea16b`. Its issue #55981 (a report beside the
   answer to a question confused the model) is why answers come first.
 
+## Workflows
+
+For wide work (many files or items, or several independent checks of the same material) the agent
+can write a plan and let Switch run it in the background, in place of starting subagents one by one
+and reading every answer itself. Only the plan's result comes back into the chat. How it is built,
+what was measured and what was rejected is in [NATIVE-WORKFLOWS.md](NATIVE-WORKFLOWS.md).
+
+- **Asking for one.** Ask for the workflow itself: "Run a workflow to review these files, one agent
+  per file." A small model at low effort needs it that plainly; asked in passing it has done the
+  work alone or with subagents. To let the agent decide by itself, turn on **Workflows** at the end
+  of the effort menu; the effort chip turns purple. It is off by default and kept per chat. The
+  tool adds about 310 tokens to each request, 340 with Workflows on, read from the cache after a
+  chat's first.
+- **What a plan can do.** Find, search and read files and filter lines without a model, which costs
+  nothing; start one agent, or one for each item of a list; run steps in order or at the same time;
+  skip a step when an earlier one gave nothing; repeat steps up to five times; name a model and an
+  effort for each agent step. A plan cannot run a command or change a file itself: an agent with the
+  Bash, Edit or Write tool does that, under the tab's permission mode and with the same cards.
+- **Its agents** get a few lines of instructions and only the tools their step names, none by
+  default: what they are to read is put into their prompt. They are the tab's subagents: they wait
+  for the same places (`/subagents N`), count towards the same 1,000 model calls, and Undo takes
+  their file changes back.
+- **Limits.** A workflow may start 6 agents and use 150,000 tokens (input not read from a cache,
+  plus output) unless its plan says otherwise, 24 and 2,000,000 at most. A step that would not fit
+  is not started, and a run that reaches a limit ends with what it has. The agent cannot lift a
+  limit; **Resume** on the run's card gives the run its limits again.
+- **In the Agents tab** a workflow is one card with its state, its tokens and agents against the
+  limits, and its ID. Click it for the steps, each agent (a click opens its conversation) and
+  **Pause**, **Resume** and **Stop**. Pause lets running agents finish and starts no new one.
+- **When it ends.** A run that takes under 30 seconds answers in the call that started it. A longer
+  one goes on in the background and the chat is told when it ends, like any background work. Stop
+  ends every workflow, and none is told of.
+- **Going on later.** A run that failed, was stopped or was cut off by closing the tab keeps every
+  finished agent's answer in `<session>.agents/flow_<id>.json`. Resume runs only what is missing.
+  Nothing resumes by itself in a reopened chat: **Resume** on the card goes on and tells the chat
+  the result, and without it the agent hears with your next message that the run was cut off.
+- **Saved workflows.** A plan in `.claude/switch-workflows/NAME.json`, in the project or in the
+  user's Claude folder, runs by name with arguments.
+- A model or effort change and an automatic summary wait for a running workflow. Undoing the turn
+  that started one ends it and removes it; Redo brings it back, stopped.
+
 ## Goals
 
 Choose **Set goal…** in a native tab's menu. The tab starts work when idle. Each finished round gets a separate review. An answer that ends with `GOAL STATUS: WAITING` holds the review while work of the goal runs, and so does an answer without a status line while a subagent of the goal works, each for 20 minutes at most. `BLOCKED` pauses the goal and `MET` is reviewed at once, also while subagents work. Work from before the goal holds it only when the answer says that it waits and nothing of the goal's own runs, for the same 20 minutes. A missing result starts another round with what is missing. A blocker, a failed review, two rounds without progress or the round limit pauses the goal. The limit uses the goal setting in Settings › Chat (five by default, counting the first round).
@@ -525,7 +566,7 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 - Recovered drafts fill an empty message box. Extra drafts stay below the conversation with
   **Put in the message box** and **Discard**. They stay out of the send queue.
 - `/subagents N` sets how many subagents run at once, 4 by default. They use the tab's model,
-  unless the call or an agent file names another.
+  unless the call or an agent file names another. A workflow's agents take the same places.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
   `.mcp.json` servers run.
 - `/compact` writes a summary and goes on from it in the same session (below).
@@ -919,5 +960,6 @@ the handover copied to the clipboard), Codex CLI, ChatGPT app, or another native
 - Conversations: `<settings folder>/native/<folder>/<session>.jsonl`, in Claude Code's record
   shape, so Switch's own session tools read them. Only one session can write each file.
 - Undo copies: beside the conversation, per turn.
+- Subagents' conversations and workflows' states: `<session>.agents/` beside the conversation.
 - Your global instructions and skills: `AGENTS.md` and `skills` in the settings folder.
 - Keys and sign-ins: the system's credential store.
