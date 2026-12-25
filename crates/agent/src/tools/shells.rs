@@ -85,7 +85,7 @@ pub struct Shells {
     undone_launches: Mutex<std::collections::HashSet<String>>,
     list: Mutex<Vec<Arc<Background>>>,
     next: AtomicU64,
-    /// Serial tool calls in one assistant message share a single move request.
+    /// A move request applies to the live wait and sibling Tasks in the same step.
     foreground: Mutex<ForegroundStep>,
     /// Told when something starts or ends.
     notify: Mutex<Option<Notify>>,
@@ -1352,9 +1352,15 @@ pub(crate) fn spawn(
     Ok(shell)
 }
 
+pub(crate) enum WaitingFor {
+    Command,
+    Task,
+}
+
 #[derive(Default)]
 struct ForegroundStep {
     launch: Option<String>,
+    move_tasks: bool,
     moved: watch::Sender<bool>,
 }
 
@@ -1381,6 +1387,7 @@ impl Drop for Foreground<'_> {
 impl Shells {
     pub(crate) fn foreground(
         &self,
+        kind: WaitingFor,
         conversation: Option<&oi_kit_provider_types::conversation::Conversation>,
     ) -> Foreground<'_> {
         // The local launch stamp is fresh even if a provider reuses its message ID.
@@ -1389,9 +1396,14 @@ impl Shells {
             .and_then(crate::news::launch);
         let mut step = self.foreground.held();
         if launch.is_none() || step.launch != launch {
-            *step = ForegroundStep { launch, ..Default::default() };
+            step.launch = launch;
+            step.move_tasks = false;
         }
-        let wait = Foreground { shells: self, signal: Some(step.moved.subscribe()) };
+        // Sibling Tasks already run together. Commands start serially and may depend
+        // on the previous command's result, so each command needs a separate press.
+        let (sender, signal) = watch::channel(matches!(kind, WaitingFor::Task) && step.move_tasks);
+        step.moved = sender;
+        let wait = Foreground { shells: self, signal: Some(signal) };
         drop(step);
         self.notify();
         wait
@@ -1403,11 +1415,13 @@ impl Shells {
     }
 
     pub(crate) fn move_foreground(&self) -> bool {
-        let step = self.foreground.held();
-        if *step.moved.borrow() {
+        let mut step = self.foreground.held();
+        let moved = *step.moved.borrow();
+        if moved || step.moved.send(true).is_err() {
             return false;
         }
-        step.moved.send(true).is_ok()
+        step.move_tasks = true;
+        true
     }
 
     pub fn set_notify(&self, notify: Notify) {

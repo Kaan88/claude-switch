@@ -82,3 +82,67 @@ fn send_without_stopping_delivers_the_message_then_one_command_result() {
     assert_eq!(last.matches("<task-notification>").count(), 1);
     assert!(!session.has_pending_news());
 }
+
+#[test]
+fn moving_the_first_command_keeps_later_commands_in_order() {
+    // These are separate tool calls in one assistant message. The last command depends
+    // on the second finishing, even if the user lets the first continue in the background.
+    let [build, stage, commit] = if cfg!(windows) {
+        [
+            "Set-Content building yes; while (!(Test-Path finish)) { Start-Sleep -Milliseconds 50 }",
+            "Set-Content staging yes; while (!(Test-Path release)) { Start-Sleep -Milliseconds 50 }; Set-Content staged yes",
+            "if (Test-Path staged) { Set-Content committed ready } else { Set-Content committed early }",
+        ]
+    } else {
+        [
+            "echo yes > building; while [ ! -e finish ]; do sleep 0.05; done",
+            "echo yes > staging; while [ ! -e release ]; do sleep 0.05; done; echo yes > staged",
+            "if [ -e staged ]; then echo ready; else echo early; fi > committed",
+        ]
+    };
+    let call = |id, command: &str| Call(id, "Bash", json!({"command":command}));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[call("build", build), call("stage", stage), call("commit", commit)],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Working."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = |name: &str| dir.path().join(name);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.cwd = dir.path().to_owned();
+    config.claude_home = None;
+    config.wake = true;
+    config.rules.write().unwrap().shell = true;
+    let session = Session::open_file("order", config, &path("session.jsonl"), Arc::new(|| {})).unwrap();
+    let until = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !done() {
+            for event in session.drain() {
+                if let Event::Ask { id, .. } = event {
+                    session.answer(&id, Answer::Once);
+                }
+            }
+            assert!(Instant::now() < deadline, "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    session.send("build, stage, commit");
+    until("first command", &|| path("building").exists() && session.can_move_foreground());
+    let queued = session.send("report progress");
+    assert!(session.move_foreground(&queued));
+    until("second command", &|| {
+        path("staging").exists() && (session.can_move_foreground() || path("committed").exists())
+    });
+    let second_waited = session.can_move_foreground() && !path("committed").exists();
+    std::fs::write(path("release"), "yes").unwrap();
+    until("last command finished", &|| path("committed").exists() && !session.is_running());
+    std::fs::write(path("finish"), "yes").unwrap();
+    until("background command finished", &|| session.shells().iter().all(|shell| shell.ended.is_some()));
+    assert_eq!(std::fs::read_to_string(path("committed")).unwrap().trim(), "ready");
+    assert!(second_waited, "the second command did not get its own foreground wait");
+    assert_eq!(session.shells().len(), 1);
+}

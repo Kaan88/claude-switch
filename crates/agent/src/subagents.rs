@@ -26,7 +26,7 @@ use crate::event::{End, Event};
 use crate::panics::{self, Held as _, Mutex};
 use crate::session::{Answer, Session};
 
-use crate::tools::shells::{Background, Shells, WILL_HEAR};
+use crate::tools::shells::{Background, Shells, WILL_HEAR, WaitingFor};
 
 pub(crate) const STARTED: &str = "Subagent running in the background with ID: ";
 
@@ -1065,7 +1065,7 @@ impl Subagents {
         if let Some(work) = child.background.get() {
             return Ok(format!("{STARTED}{}. Subagent ID: {}. {WILL_HEAR}", work.id(), child.id));
         }
-        let mut request = self.config.wake.then(|| self.shells.foreground(conversation));
+        let mut request = self.config.wake.then(|| self.shells.foreground(WaitingFor::Task, conversation));
         loop {
             let finished = child.finished.notified();
             if let Some(result) = child.run.lock().unwrap().result.clone() {
