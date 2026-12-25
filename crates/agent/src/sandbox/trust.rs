@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use super::git::{self, read};
+use super::git;
 use super::scan;
 use crate::command_safety::{self, Shell};
 use crate::path_policy::EnvView;
@@ -35,7 +35,7 @@ impl Unknown {
     /// The line on the card. The answer approves all of them, so it names all of them.
     pub fn reason(&self, cwd: &Path) -> String {
         let not_whole = self.not_whole.as_ref().map(|why| {
-            format!("Git may run programs named by a repository in here, and Switch could not look: {why}.")
+            format!("Git may run programs named by a repository in here, and Switch could not look: {why:?}.")
         });
         if self.repositories.is_empty() {
             return not_whole.unwrap_or_default();
@@ -45,13 +45,13 @@ impl Unknown {
             let path = crate::path_policy::strip_verbatim(r.path.clone());
             match path.strip_prefix(&cwd) {
                 Ok(rel) if rel.as_os_str().is_empty() => "this folder".to_owned(),
-                Ok(rel) => rel.display().to_string(),
-                Err(_) => path.display().to_string(),
+                Ok(rel) => format!("{rel:?}"),
+                Err(_) => format!("{path:?}"),
             }
         };
         let names: Vec<String> = self.repositories.iter().map(name).collect();
         let named = format!(
-            "Git repositories here that are new to Switch or changed, whose settings can run programs: {}.",
+            "Git repositories here that are new to Switch or changed, whose settings can run programs: {}. Both Allow once and Allow for this session trust these repositories in all tabs, even after a restart, until their settings or hooks change.",
             names.join(", ")
         );
         not_whole.map_or(named.clone(), |more| format!("{named} {more}"))
@@ -71,7 +71,10 @@ struct Approvals {
 static APPROVED: Mutex<Approvals> = Mutex::new(Approvals { current: BTreeMap::new(), pending: None });
 
 fn key(path: &Path) -> String {
-    crate::path_policy::strip_verbatim(path.to_path_buf()).to_string_lossy().into_owned()
+    crate::path_policy::strip_verbatim(path.to_path_buf())
+        .into_os_string()
+        .into_string()
+        .expect("checked repository name")
 }
 
 /// An absent file is empty. An unreadable one grants nothing and must not be overwritten.
@@ -97,7 +100,12 @@ pub(crate) fn unknown(roots: &[PathBuf], file: Option<&Path>) -> Unknown {
             }
         };
         for path in found.git.into_iter().chain(found.bare) {
-            let repository = Repository { mark: mark(&path), path };
+            let Some(mark) = mark(&path) else {
+                out.not_whole
+                    .get_or_insert_with(|| format!("could not verify all Git settings and hooks for {path:?}"));
+                continue;
+            };
+            let repository = Repository { mark, path };
             if approved.get(&key(&repository.path)) != Some(&repository.mark) && !out.repositories.contains(&repository)
             {
                 out.repositories.push(repository);
@@ -166,9 +174,21 @@ fn save(file: &Path, marks: Marks) {
     }
 }
 
+/// Missing optional inputs are normal. A broken link or any other read failure
+/// means we cannot identify this repository safely.
+fn optional(path: &Path, max: usize) -> Option<Vec<u8>> {
+    match path.symlink_metadata() {
+        Ok(_) if path.metadata().ok()?.is_file() => claude_switch_core::read_bounded(path, max).ok(),
+        Ok(_) => None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
 /// A hash over what makes Git run something for this repository, or leads it elsewhere: config,
 /// pointers, attributes and hooks. Not what a fetch, a push or a new branch changes.
-fn mark(path: &Path) -> String {
+fn mark(path: &Path) -> Option<String> {
+    path.to_str()?;
     let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
     let mut eat = |name: &str, bytes: &[u8]| {
         ctx.update(&(name.len() as u64).to_le_bytes());
@@ -176,43 +196,75 @@ fn mark(path: &Path) -> String {
         ctx.update(&(bytes.len() as u64).to_le_bytes());
         ctx.update(bytes);
     };
+    // Invalidate marks made before the complete-read and executable checks.
+    eat("version", b"2");
     // Beside `.git`, or in the folder of a bare one.
     let is_git = path.file_name().is_some_and(|n| scan::is_git_name(&n.to_string_lossy()));
     let tree = path.parent().filter(|_| is_git).unwrap_or(path);
     let mut dirs = vec![path.to_path_buf()];
-    if path.is_file() {
-        eat("pointer", &read(path, 4096).unwrap_or_default());
+    if path.metadata().ok()?.is_file() {
+        eat("pointer", &claude_switch_core::read_bounded(path, 4096).ok()?);
         dirs = git::pointed(path);
+        dirs.first()?;
     } else if let Some(common) = git::common_of(path) {
         dirs.push(common);
     }
     // The hooks folder and config files elsewhere that its own config names.
     let named = git::named_by(tree, &dirs);
     for file in named.config {
-        let text = read(&file, 1 << 20).unwrap_or_default();
-        eat(&file.to_string_lossy(), git::without_branches(&String::from_utf8_lossy(&text)).as_bytes());
+        let text = optional(&file, 1 << 20)?;
+        eat(file.to_str()?, git::without_branches(std::str::from_utf8(&text).ok()?).as_bytes());
     }
     let mut hook_folders = named.hooks;
     for dir in dirs {
         hook_folders.push(dir.join("hooks"));
-        eat("folder", dir.to_string_lossy().as_bytes());
-        for file in ["commondir", "gitdir", "info/attributes", "objects/info/alternates"] {
-            eat(file, &read(&dir.join(file), 1 << 20).unwrap_or_default());
+        eat("folder", dir.to_str()?.as_bytes());
+        for file in ["commondir", "gitdir"] {
+            let pointer = optional(&dir.join(file), 4096)?;
+            eat(file, std::str::from_utf8(&pointer).ok()?.as_bytes());
+        }
+        for file in ["info/attributes", "objects/info/alternates"] {
+            eat(file, &optional(&dir.join(file), 1 << 20)?);
         }
         for file in ["config", "config.worktree"] {
-            let bytes = read(&dir.join(file), 1 << 20).unwrap_or_default();
-            eat(file, git::without_branches(&String::from_utf8_lossy(&bytes)).as_bytes());
+            let bytes = optional(&dir.join(file), 1 << 20)?;
+            eat(file, git::without_branches(std::str::from_utf8(&bytes).ok()?).as_bytes());
         }
     }
     for folder in hook_folders {
-        let hooks = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|e| e.path());
-        let mut hooks: Vec<PathBuf> = hooks.filter(|p| p.extension().is_none_or(|e| e != "sample")).collect();
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && folder.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                continue;
+            }
+            Err(_) => return None,
+        };
+        let mut hooks = Vec::new();
+        for entry in entries {
+            let hook = entry.ok()?.path();
+            if hook.extension().is_none_or(|e| e != "sample") {
+                hooks.push(hook);
+            }
+        }
         hooks.sort();
         for hook in hooks {
-            eat(&hook.to_string_lossy(), &read(&hook, 64 << 20).unwrap_or_else(|| b"unread".to_vec()));
+            let metadata = hook.metadata().ok()?;
+            if !metadata.is_file() {
+                return None;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let executable = metadata.permissions().mode() & 0o111;
+                eat("execute bits", &executable.to_le_bytes());
+            }
+            eat(hook.to_str()?, &claude_switch_core::read_bounded(&hook, 64 << 20).ok()?);
         }
     }
-    ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect()
+    Some(ctx.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// Whether a script runs Git, or may: also a program that runs it (`gh`), code that has its name,
