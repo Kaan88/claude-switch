@@ -35,6 +35,8 @@
 mod draw;
 mod layout;
 #[cfg(test)]
+mod metrics_tests;
+#[cfg(test)]
 mod shots;
 #[cfg(test)]
 mod tests;
