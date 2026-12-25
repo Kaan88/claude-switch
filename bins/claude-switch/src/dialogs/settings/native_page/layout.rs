@@ -243,6 +243,51 @@ fn command_rows(st: &AppState, name: &str) -> Vec<Row> {
         .collect()
 }
 
+fn credential_name(name: &str) -> bool {
+    let key = name.to_ascii_lowercase().replace(['-', '_'], "");
+    [
+        "token",
+        "password",
+        "passwd",
+        "secret",
+        "key",
+        "credential",
+        "credentials",
+        "auth",
+        "authorization",
+        "signature",
+        "sig",
+        "session",
+        "sessionid",
+    ]
+    .iter()
+    .any(|suffix| key.ends_with(suffix))
+}
+
+// Keep ordinary arguments byte-for-byte. Decode only to classify a query
+// parameter. Hide nested queries as a unit, including encoded redirects.
+fn mask_query(arg: &str) -> String {
+    let Some((prefix, query)) = arg.split_once('?') else { return arg.to_owned() };
+    let mut result = format!("{prefix}?");
+    let mut parser = reqwest::Url::parse("https://example.invalid").unwrap();
+    for segment in query.split_inclusive(['&', ';', '#']) {
+        let field = segment.trim_end_matches(['&', ';', '#']);
+        parser.set_query(Some(field));
+        if let Some((key, _)) = field.split_once('=')
+            && parser.query_pairs().any(|(name, value)| {
+                credential_name(&name) || value.contains(['?', '&']) || value.to_ascii_lowercase().contains("%3f")
+            })
+        {
+            result.push_str(key);
+            result.push_str("=[hidden]");
+            result.push_str(&segment[field.len()..]);
+        } else {
+            result.push_str(segment);
+        }
+    }
+    result
+}
+
 fn masked_command(st: &AppState, server: &NativeMcpServer) -> String {
     let mut hide_next = false;
     let mut words = Vec::new();
@@ -253,12 +298,7 @@ fn masked_command(st: &AppState, server: &NativeMcpServer) -> String {
             continue;
         }
         let flag = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
-        let key = flag.to_ascii_lowercase().replace(['-', '_'], "");
-        if flag.starts_with('-')
-            && ["token", "password", "passwd", "secret", "key", "credential", "auth", "authorization"]
-                .iter()
-                .any(|suffix| key.ends_with(suffix))
-        {
+        if flag.starts_with('-') && credential_name(flag) {
             hide_next = flag == arg;
             words.push(if hide_next { flag.to_owned() } else { format!("{flag}=[hidden]") });
             continue;
@@ -273,7 +313,7 @@ fn masked_command(st: &AppState, server: &NativeMcpServer) -> String {
             words.push("[hidden]".into());
             continue;
         }
-        let word = arg.to_owned();
+        let word = mask_query(arg);
         words.push(if word.is_empty() || word.contains(char::is_whitespace) || word.contains('"') {
             format!("{word:?}")
         } else {
