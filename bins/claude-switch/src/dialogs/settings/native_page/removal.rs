@@ -1,0 +1,236 @@
+//! A save may merge changes from another window without rebuilding the visible
+//! form. Bind each button to the entry that produced it, before decoding a
+//! press or touching any credentials. IDs themselves are only display slots.
+use super::*;
+use claude_switch_core::config::{AllowedMcp, NativeAgent, NativeOutsideRule, NativeRule};
+
+#[derive(Default)]
+pub(super) struct Targets {
+    rules: Vec<NativeRule>,
+    outside: Vec<NativeOutsideRule>,
+    writable: Vec<String>,
+    allowed: Vec<AllowedMcp>,
+    servers: Vec<(String, String, bool)>,
+    search: Vec<(String, SearchKind)>,
+}
+
+pub(super) fn remember(st: &AppState, name: &str) {
+    let agent = &st.config.native_agent;
+    let mut targets = Targets::default();
+    match name {
+        PERMISSIONS => {
+            targets.rules.extend(agent.rules.iter().take(SHOWN_RULES).cloned());
+            targets.outside.extend(agent.outside_sandbox_rules.iter().take(SHOWN_OUTSIDE_RULES).cloned());
+            targets.writable.extend(agent.auto_writable.iter().take(SHOWN_AUTO_WRITABLE).cloned());
+        }
+        TOOLS => {
+            targets.allowed.extend(agent.mcp_allowed.iter().take(SHOWN_ALLOWED).cloned());
+            // No copies of arguments or environment values. A replacement under
+            // the same name must not inherit the previous server's buttons.
+            targets
+                .servers
+                .extend(agent.mcp.iter().take(SHOWN_MCP).map(|s| (s.name.clone(), s.fingerprint(), s.enabled)));
+            // Name and kind identify a provider. Its address and key environment
+            // are editable on the detail form without rebuilding that form.
+            targets.search.extend(agent.search.iter().take(SHOWN_SEARCH).map(|p| (p.name.clone(), p.kind)));
+        }
+        _ => {}
+    }
+    st.native_page.targets.replace(targets);
+}
+
+fn find<T: PartialEq>(original: &[T], current: &[T], offset: u32, limit: usize) -> Option<u32> {
+    let target = original.get(offset as usize)?;
+    current.iter().take(limit).position(|r| r == target).map(|i| i as u32)
+}
+
+impl Targets {
+    fn resolve(&self, agent: &NativeAgent, row: u32) -> Option<u32> {
+        if (RULE..RULE + SHOWN_RULES as u32).contains(&row) {
+            return Some(RULE + find(&self.rules, &agent.rules, row - RULE, SHOWN_RULES)?);
+        }
+        if (OUTSIDE_RULE..OUTSIDE_RULE + SHOWN_OUTSIDE_RULES as u32).contains(&row) {
+            return Some(
+                OUTSIDE_RULE
+                    + find(&self.outside, &agent.outside_sandbox_rules, row - OUTSIDE_RULE, SHOWN_OUTSIDE_RULES)?,
+            );
+        }
+        if (AUTO_WRITABLE_REMOVE..AUTO_WRITABLE_REMOVE + SHOWN_AUTO_WRITABLE as u32).contains(&row) {
+            return Some(
+                AUTO_WRITABLE_REMOVE
+                    + find(&self.writable, &agent.auto_writable, row - AUTO_WRITABLE_REMOVE, SHOWN_AUTO_WRITABLE)?,
+            );
+        }
+        if (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&row) {
+            return Some(ALLOWED + find(&self.allowed, &agent.mcp_allowed, row - ALLOWED, SHOWN_ALLOWED)?);
+        }
+        if (MCP_FIRST..NEW_MCP_NAME).contains(&row) {
+            let offset = row - MCP_FIRST;
+            let (name, mark, enabled) = self.servers.get((offset / MCP_STRIDE) as usize)?;
+            let i = agent
+                .mcp
+                .iter()
+                .take(SHOWN_MCP)
+                .position(|s| s.name == *name && s.enabled == *enabled && s.fingerprint() == *mark)?;
+            return Some(mcp_id(i, offset % MCP_STRIDE));
+        }
+        if (SEARCH_FIRST..NEW_SEARCH_NAME).contains(&row) {
+            let offset = row - SEARCH_FIRST;
+            let (name, kind) = self.search.get((offset / SEARCH_STRIDE) as usize)?;
+            let i = agent.search.iter().take(SHOWN_SEARCH).position(|p| p.name == *name && p.kind == *kind)?;
+            return Some(SEARCH_FIRST + i as u32 * SEARCH_STRIDE + offset % SEARCH_STRIDE);
+        }
+        Some(row)
+    }
+}
+
+pub(super) fn resolve(st: &mut AppState, row: u32) -> Option<u32> {
+    // Programmatic changes outside the form already refer to the current config.
+    if !matches!(&st.dialog, Some(Dialog::Settings(_))) {
+        return Some(row);
+    }
+    let resolved = st.native_page.targets.borrow().resolve(&st.config.native_agent, row);
+    if resolved.is_none() {
+        st.toast("That entry changed in another window. Check the updated list.".into(), Instant::now());
+        refresh(st);
+    }
+    resolved
+}
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use crate::source::Source;
+    use claude_switch_core::{Roots, config};
+
+    fn windows(page: &str, detail: bool) -> (crate::testing::Scratch, AppState, AppState) {
+        let scratch = crate::testing::Scratch::created("cs-settings-target");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let mut initial = config::load(&roots);
+        let agent = &mut initial.native_agent;
+        for name in ["first", "middle", "last"] {
+            agent.rules.push(config::NativeRule {
+                folder: None,
+                folder_id: None,
+                kind: NativeRuleKind::Path,
+                pattern: format!("{name}.invalid"),
+                match_kind: Default::default(),
+                fingerprint: None,
+                disabled: false,
+            });
+            agent.mcp.push(NativeMcpServer {
+                name: name.into(),
+                command: "fixture-not-launched".into(),
+                args: vec![],
+                env: vec![],
+                enabled: false,
+            });
+            agent.search.push(SearchProvider {
+                name: name.into(),
+                kind: SearchKind::SearXng,
+                base_url: format!("https://{name}.invalid"),
+                key_env: None,
+            });
+        }
+        config::save(&roots, &initial).unwrap();
+        let window = || AppState::new(Source::Real(roots.clone()), None, Default::default());
+        let (mut a, b) = (window(), window());
+        a.dialog = Some(super::super::super::settings_page(&mut a, Some(page)));
+        if detail {
+            let Some(Dialog::Settings(s)) = &a.dialog else { panic!() };
+            let open = s
+                .form
+                .rows()
+                .iter()
+                .find_map(|r| match r {
+                    Row::Action { id, label, .. } if label == "middle" => Some(*id),
+                    _ => None,
+                })
+                .unwrap();
+            apply(&mut a, open, None);
+            let Some(Dialog::Settings(s)) = &a.dialog else { panic!() };
+            assert!(s.form.rows().iter().any(|r| r.id() == Some(SEARCH_FIRST + SEARCH_STRIDE + S_REMOVE)));
+        }
+        (scratch, a, b)
+    }
+
+    fn merge_change(a: &mut AppState, b: &mut AppState) {
+        b.save_config();
+        b.drain_config();
+        a.config.show_hidden = !a.config.show_hidden;
+        a.save_config();
+        a.drain_config();
+    }
+
+    #[test]
+    fn permissions_remove_follows_the_displayed_rule_after_a_merge() {
+        let (_scratch, mut a, mut b) = windows(PERMISSIONS, false);
+        b.config.native_agent.rules.remove(0);
+        merge_change(&mut a, &mut b);
+        assert_eq!(a.config.native_agent.rules.len(), 2);
+        apply(&mut a, RULE + 1, None);
+        a.drain_config();
+        assert_eq!(a.config.native_agent.rules.len(), 1);
+        assert_eq!(a.config.native_agent.rules[0].pattern, "last.invalid");
+    }
+    #[test]
+    fn tools_remove_refuses_a_disappeared_server() {
+        let (_scratch, mut a, mut b) = windows(TOOLS, false);
+        b.config.native_agent.mcp.remove(1);
+        merge_change(&mut a, &mut b);
+        assert_eq!(a.config.native_agent.mcp.len(), 2);
+        apply(&mut a, mcp_id(1, MCP_REMOVE), None);
+        a.drain_config();
+        assert_eq!(a.config.native_agent.mcp.len(), 2);
+        assert_eq!(a.config.native_agent.mcp[1].name, "last");
+    }
+    #[test]
+    fn provider_detail_remove_follows_the_open_provider_after_a_merge() {
+        let (_scratch, mut a, mut b) = windows(TOOLS, true);
+        b.config.native_agent.search.remove(0);
+        merge_change(&mut a, &mut b);
+        assert_eq!(a.config.native_agent.search.len(), 2);
+        apply(&mut a, SEARCH_FIRST + SEARCH_STRIDE + S_REMOVE, None);
+        a.drain_config();
+        assert_eq!(a.config.native_agent.search.len(), 1);
+        assert_eq!(a.config.native_agent.search[0].name, "last");
+    }
+    #[test]
+    fn equal_display_labels_do_not_override_folder_or_server_identity() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        for folder in ["first", "second", "third"] {
+            st.config
+                .native_agent
+                .outside_sandbox_rules
+                .push(config::NativeOutsideRule { folder: Some(folder.into()), pattern: "fixture".into() });
+            st.config.native_agent.auto_writable.push(folder.into());
+            st.config.native_agent.mcp_allowed.push(config::AllowedMcp {
+                folder: folder.into(),
+                folder_id: None,
+                name: "identical".into(),
+                fingerprint: "fixture".into(),
+            });
+        }
+        super::remember(&st, PERMISSIONS);
+        st.config.native_agent.outside_sandbox_rules.remove(0);
+        st.config.native_agent.auto_writable.remove(0);
+        let resolve = |st: &AppState, row| st.native_page.targets.borrow().resolve(&st.config.native_agent, row);
+        assert_eq!(resolve(&st, OUTSIDE_RULE + 1), Some(OUTSIDE_RULE));
+        assert_eq!(resolve(&st, AUTO_WRITABLE_REMOVE + 1), Some(AUTO_WRITABLE_REMOVE));
+        assert_eq!(resolve(&st, AUTO_WRITABLE_REMOVE), None);
+        st.config.native_agent.mcp = vec![NativeMcpServer {
+            name: "fixture".into(),
+            command: "first".into(),
+            args: vec![],
+            env: vec![],
+            enabled: false,
+        }];
+        super::remember(&st, TOOLS);
+        st.config.native_agent.mcp_allowed.remove(0);
+        st.config.native_agent.mcp[0].command = "replacement".into();
+        assert_eq!(resolve(&st, ALLOWED + 1), Some(ALLOWED));
+        assert_eq!(resolve(&st, ALLOWED), None);
+        assert_eq!(resolve(&st, mcp_id(0, MCP_ON)), None);
+        assert_eq!(resolve(&st, mcp_id(0, MCP_REMOVE)), None);
+    }
+}

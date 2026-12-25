@@ -26,11 +26,12 @@ use mdshared_app::job::Job;
 
 pub(super) mod key_jobs;
 mod layout;
+mod removal;
 #[cfg(test)]
 pub(super) use layout::{BACK, NEW_PROVIDER, SEARCH, SERVER, show_add, show_provider};
 pub(super) use layout::{
-    INSTRUCTIONS, PERMISSIONS, TOOLS, index_rows, instructions, is_native, is_note, mark, permissions, reset_panel,
-    rows, title, tools,
+    INSTRUCTIONS, PERMISSIONS, SearchPanel, TOOLS, index_rows, instructions, is_native, is_note, mark, permissions,
+    reset_panel, reveal, rows, title, tools,
 };
 use mdshared_ui::settings::Value;
 use std::time::{Duration, Instant};
@@ -160,6 +161,8 @@ type AutoCheckJob = (AutoCheckRequest, Job<Result<(), AutoCheckError>>);
 #[derive(Default)]
 pub(crate) struct Read {
     panel: layout::Panel,
+    targets: std::cell::RefCell<removal::Targets>,
+    browse_installed: bool,
     pub(super) endpoint_slots: HashMap<String, usize>,
     pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
@@ -756,9 +759,16 @@ fn mcp_rows(st: &AppState) -> Vec<Row> {
 /// Chrome and Firefox through OpenCode Browse (roadmap M4 A6): a switch while Browse is installed,
 /// a line saying how to get it while it is not. Switch never installs it.
 fn browser_row(st: &AppState) -> Row {
+    browser_status(st, browse_command(st).is_some())
+}
+
+fn browser_row_cached(st: &AppState) -> Row {
+    browser_status(st, st.native_page.browse_installed)
+}
+
+fn browser_status(st: &AppState, installed: bool) -> Row {
     let on = st.config.native_agent.mcp.iter().any(|s| s.enabled && claude_switch_core::config::is_browse(s));
-    let found =
-        browse_command(st).is_some() || st.config.native_agent.mcp.iter().any(claude_switch_core::config::is_browse);
+    let found = installed || st.config.native_agent.mcp.iter().any(claude_switch_core::config::is_browse);
     if found {
         Row::toggle(BROWSER, "Chrome and Firefox in native tabs", on)
             .help("Through OpenCode Browse. Prompts depend on the tab’s mode and saved rules.")
@@ -1239,6 +1249,7 @@ fn outside_rule_rows_for(outside: &[claude_switch_core::config::NativeOutsideRul
 /// Reads which endpoints have a saved key (the page is opening), and looks at the instructions
 /// part's files in the background.
 pub(super) fn load(st: &mut AppState) {
+    st.native_page.browse_installed = browse_command(st).is_some();
     sync_endpoint_rows(st);
     key_jobs::load(st);
     native_instructions::load(st);
@@ -2032,7 +2043,7 @@ fn keep_window_text(
     }
 }
 
-fn sync_endpoint_rows(st: &mut AppState) {
+pub(super) fn sync_endpoint_rows(st: &mut AppState) {
     let endpoints = &st.config.native_agent.endpoints;
     let page = &mut st.native_page;
     page.endpoint_slots.retain(|name, _| endpoints.iter().any(|e| e.name == *name));
@@ -2101,9 +2112,7 @@ mod tests {
         apply(&mut st, NEW_MCP_COMMAND, Some(Value::Text("worker --key private-value".into())));
         apply(&mut st, ADD_MCP, None);
         assert!(ids(super::tools(&st)).contains(&mcp_id(0, MCP_ON)));
-        assert!(
-            index_rows(&st, TOOLS).iter().all(|r| matches!(r,Row::Header(text) if !text.contains("private-value")))
-        );
+        assert!(index_rows(&st, TOOLS).iter().all(|(r, _)| !format!("{r:?}").contains("private-value")));
         apply(&mut st, mcp_id(0, MCP_ON), None);
         assert!(!st.config.native_agent.mcp[0].enabled);
         apply(&mut st, layout::SEARCH, None);
@@ -2123,9 +2132,7 @@ mod tests {
         apply(&mut st, id(0, KEY), Some(Value::Text("test-key".into())));
         apply(&mut st, layout::BACK, None);
         assert!(has(&st, open) && !has(&st, id(0, KEY)));
-        assert!(
-            index_rows(&st, NATIVE_AGENT).iter().all(|r| matches!(r,Row::Header(text) if !text.contains("test-key")))
-        );
+        assert!(index_rows(&st, NATIVE_AGENT).iter().all(|(r, _)| !format!("{r:?}").contains("test-key")));
         apply(&mut st, open, None);
         assert!(super::rows(&st).iter().any(|r| matches!(r,Row::Text{value,secret:true,..} if value=="test-key")));
         st.config.native_agent.endpoints.clear();
