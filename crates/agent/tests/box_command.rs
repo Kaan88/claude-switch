@@ -106,3 +106,47 @@ fn box_command_masks_a_key_first_loaded_by_the_submission_worker() {
     assert!(!dir.path().join("proof").exists());
     assert!(model.model_requests().is_empty());
 }
+
+#[test]
+fn a_strict_reasoning_provider_accepts_a_normal_prompt_after_a_box_command() {
+    use claude_switch_agent::providers::Choice;
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start_dynamic(|request| {
+        for message in request.json()["messages"].as_array().unwrap() {
+            if message["role"] == "assistant"
+                && message["tool_calls"].is_array()
+                && message["reasoning_content"].as_str().is_none_or(|text| text.trim().is_empty())
+            {
+                return fake::Reply::status(400, serde_json::json!({"error":{"message":"missing reasoning_content"}}));
+            }
+        }
+        fake::openai_turn(&["OK"], &[], Some(Tokens::default()))
+    });
+    let mut config = Config::for_provider(
+        Choice { id: "custom_deepseek".into(), values: Default::default() },
+        Secret::new("test-command-key"),
+        "deepseek-chat",
+    );
+    config.reroute = Some(model.url.clone());
+    config.cwd = dir.path().to_owned();
+    config.claude_home = None;
+    let session = Session::open_file("commands", config, &dir.path().join("commands.jsonl"), Arc::new(|| {})).unwrap();
+    assert!(session.try_box_command("m1".into(), "!echo local-proof".into()).unwrap());
+    let ask = until(&session, |e| matches!(e, Event::Ask { .. }));
+    let id = ask.iter().find_map(|e| if let Event::Ask { id, .. } = e { Some(id) } else { None }).unwrap();
+    session.answer(id, Answer::Once);
+    let events = until(&session, |e| matches!(e, Event::Idle(_)));
+    assert!(events.contains(&Event::Idle(End::Done)), "{events:?}");
+    assert!(model.model_requests().is_empty());
+    session.send("What did the command print?");
+    let events = until(&session, |e| matches!(e, Event::Idle(_)));
+    assert!(events.contains(&Event::Idle(End::Done)), "{events:?}");
+    let request = model.model_requests()[0].json();
+    assert!(
+        request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool" && m["content"].to_string().contains("local-proof"))
+    );
+}
