@@ -1393,6 +1393,7 @@ impl OpenCodePane {
         let answer_covered = self.side_question.rect.contains(self.mouse.0, self.mouse.1);
         let bg_mouse = if popup || answer_covered { (-1.0, -1.0) } else { self.mouse };
 
+        self.ui.set_awaiting(self.asks.awaited(&self.model, self.status.session.as_deref()));
         let card = self.status.asks.first().filter(|_| asks_rect.h > 0.0).map(|a| mdshared_ui::anim::Id::new(a.id()));
         let visible = !self.ui.working_covered && !self.ui.overlay_open() && conv_rect.h > 0.;
         self.ui.motion.begin(now, motion && visible, &self.model, outgoing_rows.len(), card);
@@ -2549,7 +2550,6 @@ impl OpenCodePane {
                 }
                 Some(PaneEvent::Redraw)
             }
-            AskEvent::Terminal => Some(PaneEvent::OpenTerminal),
             AskEvent::Redraw => Some(PaneEvent::Redraw),
         }
     }
@@ -3392,7 +3392,9 @@ impl OpenCodePane {
                     if current_prompt.is_some() && self.model.agent.is_none() {
                         items.push(mdshared_ui::menu::Item::new(MENU_UNDO, "Rewind").sep());
                     }
-                    if self.native && let Some(message) = self.ui.menu_item().and_then(|id| self.model.native_branch(id)) {
+                    if self.native
+                        && let Some(message) = self.ui.menu_item().and_then(|id| self.model.native_branch(id))
+                    {
                         self.conv_fork_prompt = Some(message.to_owned());
                         items.push(mdshared_ui::menu::Item::new(MENU_FORK, "Branch"));
                     }
