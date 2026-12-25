@@ -37,7 +37,7 @@ fn box_command_waits_for_permission_and_preserves_the_result_without_inference()
         let call = ask
             .iter()
             .find_map(|e| match e {
-                Event::Ask { id, name, input } if name == "Bash" && input["command"] == &script[1..] => Some(id),
+                Event::Ask { id, name, input } if name == "Bash" && input["command"] == script[1..] => Some(id),
                 _ => None,
             })
             .unwrap();

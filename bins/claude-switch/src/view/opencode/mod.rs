@@ -3330,7 +3330,10 @@ impl OpenCodePane {
             self.child_box.press((x, y), button, mods, now);
             return Some(PaneEvent::Redraw);
         }
-        self.child_box.cancel();
+        // Let the field track successive presses for word and line selection.
+        if self.child_box.cursor(x, y) != Some(Cursor::Text) {
+            self.child_box.cancel();
+        }
         self.child_box.focused = false;
         // 2. Find bar edit menu or find bar controls.
         if self.find_input.menu_open() {

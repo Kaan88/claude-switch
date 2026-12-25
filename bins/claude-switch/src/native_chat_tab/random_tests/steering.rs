@@ -111,7 +111,7 @@ fn sequence(pool: &WorkerPool, index: usize, seed: u64, fault: Option<Fault>) {
     };
     let keep_gate = gate("keep");
     let stop_gate = gate("stop");
-    parent.send(format!("[STEER_PAIR:{tag}]"));
+    parent.send(format!("[P:{tag}] [STEER_PAIR:{tag}]"));
     wait(&mut st, seed, "both children inside model calls", |_| {
         parent.can_move_foreground() && pool.shared.lock().unwrap().child_gates.is_empty()
     });

@@ -4802,6 +4802,12 @@ fn native_child_message_keeps_refused_drafts_separate_from_parent_and_siblings()
     };
     open(&mut pane, &st, "one");
     pane.text("first", now);
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    let field = pane.child_box.rect;
+    let word = Rect::new(field.x + 5., field.y, 2., field.h);
+    click(&mut pane, word, now + Duration::from_millis(10));
+    click(&mut pane, word, now + Duration::from_millis(20));
+    assert_eq!(pane.child_box.field.selected_text(), "first");
     port.set_reject_sends(true);
     send(&mut pane);
     port.set_reject_sends(false);
