@@ -211,6 +211,19 @@ pub(crate) fn root(base_url: &str) -> String {
 /// The name of the client of an Anthropic endpoint of the user's own: what oi-kit looks a model up by.
 const ANTHROPIC_GATEWAY: &str = "gateway-anthropic";
 
+/// The request field a faster version of a model is asked for with. Codex sends the id its model
+/// list gives (`service_tier` of `ResponsesApiRequest`, codex-rs/codex-api/src/common.rs).
+pub(crate) const SERVICE_TIER: &str = "service_tier";
+
+/// `model` without the tier of a faster version: for a request Switch makes by itself through the
+/// conversation's own client.
+pub(crate) fn at_standard_speed(mut model: ModelConfig) -> ModelConfig {
+    if let Some(params) = &mut model.request_params {
+        params.remove(SERVICE_TIER);
+    }
+    model
+}
+
 /// The provider and the model settings every request of a session is made with.
 pub struct Client {
     pub provider: Arc<dyn Provider>,
@@ -240,7 +253,7 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
     // know gets the picture: the gateway's names often are not there, and its refusal says more
     // than an answer about a picture the model never saw.
     let pictures = config.supports_pictures();
-    let mut model = ModelConfig::new(&config.model)
+    let mut model = ModelConfig::new(config.base_model())
         .with_context_limit(config.context_window.map(|w| w as usize))
         .with_vision_support(pictures);
     let provider: Arc<dyn Provider> = match config.format {
@@ -280,6 +293,9 @@ fn build_with(config: &Config, session: Option<&str>) -> anyhow::Result<Client> 
             let mut params = HashMap::from([("store".to_string(), json!(false))]);
             if let Some(effort) = effort {
                 params.insert("reasoning_effort".to_string(), json!(effort.wire()));
+            }
+            if let Some((_, tier)) = config.split_version(&config.model) {
+                params.insert(SERVICE_TIER.to_string(), json!(tier));
             }
             model = model.with_merged_request_params(params);
             let identity = responses_identity("responses", config.endpoint_name.as_deref(), &root, &account);

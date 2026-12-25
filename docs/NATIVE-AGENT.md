@@ -50,6 +50,17 @@ OpenAI's own sign-in in your browser, with no key (see `NATIVE-CHATGPT-SIGNIN.md
 are kept in the credential store and renewed on their own. **Sign out** also ends the sign-in at
 OpenAI.
 
+Where the sign-in's model list names faster versions of a model, the picker, `/model` and Task offer
+them after it, such as `gpt-6.2-sol-fast`, with the list's own words on speed and usage. The request
+names the real model and the list's tier. Switch never picks one itself, and its own requests (titles,
+summaries, reviews) stay at the usual speed; a `/btw` question runs at the chat's. Subagents and workflow
+agents of a fast chat run at normal speed unless the Task call, an agent file or a workflow step names a
+version, which the model is told to do only when you or an agent file asks. A resumed subagent keeps its
+version, or is refused if the list dropped it. `/model`
+takes the full name; a part of a name that also fits the model means the model. If the list stops naming
+the version you chose, nothing is sent until you choose another. OpenAI's real list names the versions;
+a request at that speed has not been tried with a real account (see "Fast and Ultrafast" in `NATIVE-CHATGPT-SIGNIN.md`).
+
 Signed-in requests send a stable cache ID and place the system prompt first. The endpoint's
 routing token stays in memory for one turn. If the endpoint refuses the routing additions,
 Switch retries without them. A refusal of the developer role triggers a retry with `instructions`.
@@ -743,7 +754,7 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   If the diff changes while you write, select the lines again before adding the comment.
 - `/btw QUESTION` opens a temporary answer card. It can run during a turn and has no tools.
   It uses the current model context, including any compaction summary, and sends a separate
-  request with the tab's model settings and without the conversation's gateway session ID.
+  request with the tab's model settings, its speed included, and without the conversation's gateway session ID.
   The card shows its input and output tokens. The tab counts the call toward its cost, and its
   context meter still follows the main conversation. The card says when earlier turns were
   omitted or tool results shortened to fit. Changing the model keeps the card. Closing the tab

@@ -72,9 +72,10 @@ impl Preparing {
             shown.push(ModelInfo {
                 provider: self.model.provider.clone(),
                 id: self.model.id.clone(),
-                name: self.model.id.clone(),
+                name: claude_switch_core::config::shown_model(&self.model.id).into_owned(),
                 variants: Vec::new(),
                 hidden_alias: false,
+                note: None,
                 default_variant: None,
                 images: None,
             });

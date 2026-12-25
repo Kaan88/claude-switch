@@ -395,13 +395,13 @@ fn unknown_window(config: &Config, fixed: u64) -> Option<String> {
     }
     let set = match &config.endpoint_name {
         Some(name) => {
-            format!("Type it in Settings › Native tabs › Models, under {name}, in the field {}", config.model)
+            format!("Type it in Settings › Native tabs › Models, under {name}, in the field {}", config.base_model())
         }
         None => "Give it with --context-window".to_owned(),
     };
     Some(format!(
         "The context window of {} is not known, so {} tokens are assumed and work is summarised at {limit}. The instructions and tools alone take about {fixed}, which is too much for that. {set}, or choose a model whose window is known.",
-        config.model,
+        config.model_name(&config.model),
         crate::config::effective_window(None),
     ))
 }

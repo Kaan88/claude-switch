@@ -265,5 +265,5 @@ pub(crate) async fn list(
             }
         }
     }
-    Ok(ModelRead { models: out, kept, base_windows, fallback })
+    Ok(ModelRead { models: out, kept, base_windows, speed_tiers: Default::default(), fallback })
 }

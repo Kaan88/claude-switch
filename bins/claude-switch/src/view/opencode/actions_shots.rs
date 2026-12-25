@@ -86,6 +86,7 @@ fn base_status() -> Status {
             name: "Claude Sonnet 4".into(),
             variants: vec!["low".into(), "high".into()],
             hidden_alias: false,
+            note: None,
             default_variant: None,
         }],
         commands: vec![

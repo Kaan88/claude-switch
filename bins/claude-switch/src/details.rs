@@ -63,7 +63,8 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     let when = format!("{}  ({})", ago(now, s.last_active_ms), local_date_time(s.last_active_ms));
     let mut facts: Vec<(&str, String)> = if s.is_native() {
         let live_tab = st.native_tab_of(&s.id).and_then(|t| t.native.as_ref());
-        let model = live_tab.map(|n| n.model.as_str()).or(s.model.as_deref()).unwrap_or("Unknown").to_owned();
+        let model = live_tab.map(|n| n.model.as_str()).or(s.model.as_deref()).unwrap_or("Unknown");
+        let model = claude_switch_core::config::shown_model(model).into_owned();
         let endpoint = live_tab
             .map(|n| n.endpoint.clone())
             .or_else(|| s.endpoint.clone())
@@ -71,8 +72,7 @@ pub fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
                 // Only infer an endpoint for legacy history when EXACTLY ONE configured endpoint
                 // offers the model; never guess the first configured service (B17).
                 s.model.as_deref().and_then(|m| {
-                    let mut matches =
-                        st.config.native_agent.endpoints.iter().filter(|e| e.models.iter().any(|x| x.id == m));
+                    let mut matches = st.config.native_agent.endpoints.iter().filter(|e| e.offers(m));
                     let first = matches.next()?;
                     matches.next().is_none().then(|| first.name.clone())
                 })

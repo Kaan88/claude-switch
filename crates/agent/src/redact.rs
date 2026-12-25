@@ -168,6 +168,8 @@ const WORDS: &[&str] = &[
     "native-cost",
     "native-plan",
     "native-subagent-limit",
+    "nativeCostAt",
+    "nativeCostRun",
     "native_cost_nanos",
     "native_cost_tracked",
     "native_cost_usage",

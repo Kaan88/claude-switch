@@ -251,6 +251,9 @@ pub struct Ui {
     /// The row opened or closed since the last layout, which says whether the view is still at
     /// the end.
     refollow: Option<Id>,
+    /// A click that opened or closed a row stopped following the end, and the reader has not
+    /// moved since: a message they send brings the end back (`sent`).
+    pub(in crate::view) fold_paused: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -345,6 +348,7 @@ impl Ui {
     pub(in crate::view) fn restore_reading_offset(&mut self, offset: f32) {
         self.offset = offset;
         self.follow.pause();
+        self.fold_paused = false;
         self.suspend_motion();
     }
 
@@ -370,6 +374,7 @@ impl Ui {
     fn navigate(&mut self) {
         self.cancel_unread_scroll();
         self.navigated = true;
+        self.fold_paused = false;
         self.restore_row = None;
     }
 
@@ -1088,6 +1093,7 @@ impl Ui {
                     self.follow.scrolled(self.offset, self.max);
                 }
             }
+            self.fold_paused &= !self.follow.active();
         }
         if let Some((id, pending)) = &mut self.tool_jump
             && *pending

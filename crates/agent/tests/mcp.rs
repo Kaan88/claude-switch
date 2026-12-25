@@ -275,22 +275,21 @@ fn a_card_open_while_its_server_is_retried_can_still_be_allowed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The calls of a turn run one after another, with the tool list of its start. Here Retry is
-/// clicked while the first runs, so the server of the second is still starting when that comes.
-fn retry_while_an_earlier_call_runs(slow: Duration) -> (std::path::PathBuf, FakeModel, Session, mpsc::Receiver<()>) {
+/// A server that worked, ended and could not reconnect; it could start again now, `slow`ly. The
+/// next turn makes `calls`.
+fn a_failed_server(slow: Duration, calls: &[Call]) -> (std::path::PathBuf, FakeModel, Session, mpsc::Receiver<()>) {
     let dir = std::env::temp_dir().join(format!("cs-mcp-retry-turn-{}", uuid::Uuid::new_v4()));
     let jobs = dir.join("jobs");
     std::fs::create_dir_all(&jobs).unwrap();
     let echo = |id, text| Call(id, "mcp__fake__echo", json!({"text": text}));
     let turn = |calls: &[Call]| fake::anthropic_turn(&[], calls, Tokens::default());
     let done = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
-    let first = Call("first", "mcp__jobs__slow", json!({"file": "watch-cancel"}));
     let model = FakeModel::start(vec![
         turn(&[echo("drop", "drop")]),
         done(),
         turn(&[echo("again", "hi")]),
         done(),
-        turn(&[first, echo("second", "kept")]),
+        turn(calls),
         done(),
     ]);
     let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
@@ -314,6 +313,16 @@ fn retry_while_an_earlier_call_runs(slow: Duration) -> (std::path::PathBuf, Fake
     }
     assert!(matches!(s.mcp()[0].state, ServerState::Failed(_)), "{:?}", s.mcp());
     std::fs::remove_file(dir.join("broken")).unwrap();
+    (dir, model, s, wake)
+}
+
+/// The calls of a turn run one after another, with the tool list of its start. Here Retry is
+/// clicked while the first runs, so the server of the second is still starting when that comes.
+fn retry_while_an_earlier_call_runs(slow: Duration) -> (std::path::PathBuf, FakeModel, Session, mpsc::Receiver<()>) {
+    let first = Call("first", "mcp__jobs__slow", json!({"file": "watch-cancel"}));
+    let second = Call("second", "mcp__fake__echo", json!({"text": "kept"}));
+    let (dir, model, s, wake) = a_failed_server(slow, &[first, second]);
+    let jobs = dir.join("jobs");
     s.send("Do both");
     settle(&s, &wake);
     s.answer("first", Answer::Once);
@@ -339,6 +348,35 @@ fn a_call_to_a_server_that_starts_again_waits_for_that_start() {
     );
     let starts = std::fs::read_to_string(dir.join("starts")).unwrap();
     assert_eq!(starts.lines().count(), 2, "at first, and once by Retry");
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The other order: the call already starts the server when Retry is clicked.
+#[test]
+fn retry_waits_for_a_call_that_already_starts_the_server() {
+    let call = Call("late", "mcp__fake__echo", json!({"text": "kept"}));
+    let (dir, _model, s, wake) = a_failed_server(Duration::from_millis(1500), &[call]);
+    let starts = || std::fs::read_to_string(dir.join("starts")).unwrap().lines().count();
+    assert_eq!(starts(), 1);
+    s.send("Echo it");
+    settle(&s, &wake);
+    s.answer("late", Answer::Once);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while starts() < 2 {
+        assert!(Instant::now() < deadline, "the call did not start the server");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(s.retry_mcp("fake", Some(s.mcp()[0].generation)));
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "late" && output.contains("echo: kept"))),
+        "{events:?}"
+    );
+    until_ready(&s, &wake);
+    assert_eq!(starts(), 2, "at first, and once by the call");
     s.close();
     drop(s);
     let _ = std::fs::remove_dir_all(dir);
