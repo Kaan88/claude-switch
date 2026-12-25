@@ -1097,7 +1097,7 @@ fn auto_writable_rows_for(folders: &[String], offered: bool, unused: &HashMap<St
     if !offered && folders.is_empty() {
         return Vec::new();
     }
-    let mut rows = vec![Row::header("Saved extra folders for auto mode")];
+    let mut rows = vec![Row::header("Folders that commands may also write to in auto mode")];
     if folders.is_empty() {
         rows.push(Row::header(
             "None yet — add build-cache folders (such as Cargo, npm, or pip caches) outside the project.",
@@ -1300,6 +1300,23 @@ pub(super) fn load(st: &mut AppState) {
     native_instructions::load(st);
     st.native_page.caches.clear();
     st.native_page.unused_folders.clear();
+    scan_folders(st);
+}
+
+impl AppState {
+    /// Replace an in-flight scan so removing and then re-adding a repaired path cannot
+    /// resurrect an old warning.
+    pub(crate) fn writable_folders_changed(&mut self) {
+        self.native_page.unused_folders.retain(|folder, _| self.config.native_agent.auto_writable.contains(folder));
+        if self.native_page.cache_job.is_some()
+            || matches!(&self.dialog, Some(Dialog::Settings(settings)) if settings.category() == NATIVE_AGENT)
+        {
+            scan_folders(self);
+        }
+    }
+}
+
+fn scan_folders(st: &mut AppState) {
     let folders = st.config.native_agent.auto_writable.clone();
     let offered = auto_mode_offered();
     st.native_page.cache_job = match st.source {
@@ -3350,6 +3367,9 @@ mod tests {
             if *id == AUTO_WRITABLE_REMOVE && label.starts_with("Unused") && label.contains(&folder))));
         assert!(rows.iter().any(|row| matches!(row, Row::Header(line) if line.contains("registry or git"))));
         assert_eq!(st.config.native_agent.auto_writable, [folder]);
+        apply(&mut st, AUTO_WRITABLE_REMOVE, None);
+        assert!(st.native_page.unused_folders.is_empty());
+        assert!(st.config.native_agent.auto_writable.is_empty());
     }
 
     #[test]

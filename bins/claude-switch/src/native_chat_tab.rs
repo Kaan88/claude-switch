@@ -690,6 +690,7 @@ impl AppState {
             return false;
         }
         self.config.native_agent.auto_writable.push(text);
+        self.writable_folders_changed();
         self.save_config();
         self.sync_native_rules(RulesFrom::Settings);
         true
@@ -699,6 +700,7 @@ impl AppState {
     pub(crate) fn remove_auto_writable_folder(&mut self, index: usize) {
         if index < self.config.native_agent.auto_writable.len() {
             self.config.native_agent.auto_writable.remove(index);
+            self.writable_folders_changed();
             self.save_config();
             self.sync_native_rules(RulesFrom::Settings);
         }
