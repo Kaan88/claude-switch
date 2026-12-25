@@ -2025,7 +2025,6 @@ impl Compact {
 }
 
 impl Compact {
-    #[cfg(test)]
     pub(crate) fn error_message(&self) -> Option<&str> {
         self.message.as_ref().filter(|(_, err)| *err).map(|(m, _)| m.as_str())
     }
