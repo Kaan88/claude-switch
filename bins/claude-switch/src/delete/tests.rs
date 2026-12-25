@@ -583,7 +583,7 @@ fn a_full_bin_keeps_a_copied_original_with_its_marks_and_is_no_reason_to_ask_abo
     let mut r = real("full-bin");
     let turn = |id: &str| {
         format!(
-            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"sessionId\":\"{id}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
+            "{{\"type\":\"user\",\"uuid\":\"turn-last\",\"parentUuid\":null,\"sessionId\":\"{id}\",\"message\":{{\"role\":\"user\",\"content\":\"hi\"}}}}\n"
         )
     };
     put(&r.transcript, &turn(ID));
@@ -592,6 +592,8 @@ fn a_full_bin_keeps_a_copied_original_with_its_marks_and_is_no_reason_to_ask_abo
     r.st.delete_after_copy(&original, NEW, "main", None);
     let copy = r.st.copy_deletes[0].copy_file.clone();
     put(&copy, &turn(NEW));
+    put(&copy.with_extension("").join("subagents").join("agent-1.jsonl"), "{}\n");
+    crate::account_copy::whole_copy(&r.transcript, &copy, NEW).expect("the complete copy reaches the bin check");
     assert!(r.st.check_copy_deletes(Instant::now()));
     r.kept();
     assert!(r.info().1.contains("has no room"), "{:?}", r.info());
