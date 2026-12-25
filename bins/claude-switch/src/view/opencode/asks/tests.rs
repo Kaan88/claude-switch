@@ -1537,32 +1537,80 @@ fn the_front_card_marks_only_its_sessions_running_call() {
 }
 
 #[test]
-fn a_file_preview_must_be_reviewed_before_approval() {
+fn a_file_preview_shows_overflow_but_only_resources_require_review() {
+    let now = Instant::now();
+    for action in ["write", "edit"] {
+        let mut asks = Asks::default();
+        let Ask::Permission(mut card) = sample_permission(action, vec![]) else { unreachable!() };
+        card.action = action.into();
+        card.resources = vec!["src/main.rs".into()];
+        card.preview = Arc::new((0..300).map(|i| format!("+     line {i}")).collect());
+        asks.set(&[Ask::Permission(card.clone())]);
+        let area = Rect::new(0.0, 0.0, 640.0, 610.0);
+        paint_asks(&mut asks, area, now);
+        assert!(asks.painted.well_over > 0.0 && asks.visible_hit(Hit::ToggleExpand));
+        assert!(asks.visible_hit(Hit::AllowOnce), "the preview is optional for {action}");
+        assert_eq!(asks.well_scroll, 0.0);
+        let yes = hit_rect(&asks, Hit::AllowOnce);
+        assert!(matches!(
+            click(&mut asks, yes, now + ARM_DELAY),
+            Some(AskEvent::Command(Command::Permission { decision: Decision::Once, .. }))
+        ));
+        card.resources.extend((0..20).map(|n| format!("src/module_{n}.rs")));
+        let mut asks = Asks::default();
+        asks.set(&[Ask::Permission(card)]);
+        paint_asks(&mut asks, area, now);
+        assert!(!asks.visible_hit(Hit::AllowOnce), "unread resources still gate approval");
+    }
+}
+
+#[test]
+fn a_file_preview_does_not_trap_paging_in_a_short_card() {
     let now = Instant::now();
     let mut asks = Asks::default();
-    let Ask::Permission(mut card) = sample_permission("write", vec![]) else { unreachable!() };
-    card.action = "write".into();
+    let Ask::Permission(mut card) = sample_permission("edit", vec![]) else { unreachable!() };
+    card.action = "edit".into();
     card.resources = vec!["src/main.rs".into()];
-    card.preview = Arc::new((0..24).map(|i| format!("+ line {i}")).collect());
-    asks.set(&[Ask::Permission(card.clone())]);
-    let area = Rect::new(0.0, 0.0, 640.0, 200.0);
-    paint_asks(&mut asks, area, now);
-    let end = asks.painted.well_rect.unwrap().bottom() - 40.0;
-    asks.card_scroll = end;
+    card.preview = Arc::new((0..300).map(|i| format!("+     line {i}")).collect());
+    asks.set(&[Ask::Permission(card)]);
+    let area = Rect::new(0.0, 0.0, 640.0, 220.0);
     paint_asks(&mut asks, area, now);
     assert!(!asks.visible_hit(Hit::AllowOnce));
-    asks.card_scroll = 0.0;
-    while asks.card_scroll < end {
-        paint_asks(&mut asks, area, now);
-        asks.card_scroll = (asks.card_scroll + 80.0).min(end);
+    assert!(asks.enter_focus(true));
+    let ready = now + ARM_DELAY;
+    for _ in 0..4 {
+        asks.key(&key(KeyName::PageDown), ready);
+        paint_asks(&mut asks, area, ready);
+        if asks.visible_hit(Hit::AllowOnce) {
+            return;
+        }
     }
-    paint_asks(&mut asks, area, now);
-    assert!(asks.visible_hit(Hit::AllowOnce));
-    Arc::make_mut(&mut card.preview)[0] = "+ different".into();
-    asks.set(&[Ask::Permission(card)]);
-    asks.card_scroll = end;
-    paint_asks(&mut asks, area, now);
-    assert!(!asks.visible_hit(Hit::AllowOnce), "same path, different contents");
+    panic!("Page Down should reach Yes without paging through 300 lines");
+}
+
+#[test]
+fn a_file_preview_preserves_indentation_and_code_but_marks_hidden_characters() {
+    let Ask::Permission(mut card) = sample_permission("edit", vec![]) else { unreachable!() };
+    card.resources = vec![r"src\main.rs".into()];
+    card.preview = Arc::new(vec![
+        r#"+     let path = "src\main.rs";  "#.into(),
+        "−     println!(\"old\");".into(),
+        "+ a\tb\u{200B}c\u{202E}d\r".into(),
+    ]);
+    let mut bmp = Bitmap::new(1, 1);
+    let mut gfx = Gfx::new();
+    let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+    let well = layout::measure_well(&card, 620., false, &mut p);
+    let rows: Vec<_> = well.lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(
+        rows,
+        [
+            r#""src\\main.rs""#,
+            r#"+     let path = "src\main.rs";␠␠"#,
+            r#"−     println!("old");"#,
+            r"+ a\tb\u{200B}c\u{202E}d\r"
+        ]
+    );
 }
 
 #[test]

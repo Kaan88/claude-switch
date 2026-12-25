@@ -80,7 +80,7 @@ came before native tabs, and the next one waits until all open work is done (own
 | | "Errors and fixes" field in the handover summary, shared with Claude tabs (E2) | merged (#157) |
 | L2 | Handover into a native tab | merged (#162, `f1fbcda0`) |
 | L3 | A native endpoint as summary writer and search model | merged (#162, `a60bcaaa` and `76c1de77`) |
-| L4 | One-off conversion of the owner's OpenCode history: `crates/agent/examples/convert_opencode`, not a feature (E6) | merged (#162, `9c7ccfcd`); needs the PC (the run) |
+| L4 | One-off conversion of the owner's OpenCode history (E6) | Retired. The `crates/agent/examples/convert_opencode` example from #162 was removed in #232. |
 | L5 | WebFetch | merged (#162, `900baad1`) |
 | L6 | Skills from Claude Code's folders | merged (#162, `bbc8dac1`) |
 | L7 | Docs: `docs/NATIVE-AGENT.md` and the README. The default flip waits on the owner (E7) | merged (#162, `b2a4276d`); the flip is owner's word |
@@ -322,7 +322,7 @@ stands in. Order is the item id in section 4.
 | Handover out of a native tab | M1 (N8). | | |
 | Handover into a native tab | **Build.** "In native agent" beside "In OpenCode" in the handover preview, through `Command::Handover`. | 2 | L2 |
 | Summary writer and search-by-meaning model | **Build.** The native provider as a third choice beside Haiku and OpenCode, under the same consent and data rules. | 2 | L3 |
-| Existing OpenCode history | **No feature** (owner, E6): a one-off conversion for the owner instead, the example `crates/agent/examples/convert_opencode`, run once on his PC through OpenCode's server: a dry run by default, `--write` to write. | 1 | L4 |
+| Existing OpenCode history | **Retired** (owner, E6). The one-off `crates/agent/examples/convert_opencode` example was removed. Previously converted chats still open as native sessions. | 1 | L4 |
 
 ## 4. Milestones
 

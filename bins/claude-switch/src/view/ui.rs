@@ -768,6 +768,8 @@ impl Ui {
         self.chat_scroll_wake = None;
         if self.generation.replace(m.generation).is_some_and(|g| g != m.generation) {
             self.pointer_lost();
+            // Item ids can repeat in another transcript.
+            self.jump = Default::default();
             self.copied = None;
             self.expanded.clear();
             self.tool_expanded.clear();

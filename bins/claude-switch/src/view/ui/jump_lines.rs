@@ -175,7 +175,16 @@ impl Ui {
         {
             self.jump.builds += 1;
         }
-        self.jump.marks.clear();
+        // An answer can relayout the conversation on every frame. Keep just
+        // the active marks by message id, including a hover's first frame
+        // when only the clock has started. Paging can change their indices.
+        let animated: std::collections::BTreeMap<_, _> = self
+            .jump
+            .marks
+            .drain(..)
+            .filter(|mark| mark.growth > 0. || mark.last.is_some())
+            .map(|mark| (mark.id, (mark.growth, mark.last)))
+            .collect();
         self.jump.ink.clear();
         self.jump.tops.clear();
         self.jump.earlier = None;
@@ -226,7 +235,8 @@ impl Ui {
                 self.jump.ink.pop();
             }
             self.jump.ink.push(i);
-            self.jump.marks.push(Mark { id, hit, y, line, growth: 0., last: None });
+            let (growth, last) = animated.get(&id).copied().unwrap_or_default();
+            self.jump.marks.push(Mark { id, hit, y, line, growth, last });
         }
     }
 
