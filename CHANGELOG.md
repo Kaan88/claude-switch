@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- An “always allow” rule removed in another Switch window now stops applying in open native tabs. Settings pages follow such changes.
-- ChatGPT sign-ins that could not be renewed are tried again while Switch is idle. A signed-out tab keeps its connection and says what to do.
+- An “always allow” rule removed in another Switch window now stops applying in open native tabs. If native Settings is open, this happens when you close it or save a change.
+- If a renewed ChatGPT sign-in cannot be saved, Switch tries again while idle. A signed-out tab keeps its place and asks you to sign in again.
 - A provider’s key is deleted only after its removal is saved. **View command** hides keys passed to Docker servers.
 
 - Reviewed mode can now compare your permission choices with a model’s suggestions on this PC. It starts off. The optional reviews use paid calls and never decide whether a tool runs.

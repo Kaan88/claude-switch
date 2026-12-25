@@ -158,7 +158,7 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 
 ## Completed follow-ups
 
-- Follow-ups to D1 and D2 (#252). Open tabs obey rules removed in another window, idle ChatGPT renewals retry,
+- Follow-ups to D1 and D2 (#252). Open tabs obey rules removed in another window, unsaved ChatGPT renewals are saved again while idle,
   provider keys go only after the save, and MCP commands hide Docker keys. Each has a regression test. No live
   ChatGPT account, second real window or Credential Manager check.
 
