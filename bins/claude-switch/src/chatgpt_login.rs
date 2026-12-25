@@ -25,7 +25,19 @@ impl Stored {
 
     fn from_json(text: &str) -> Option<Stored> {
         let v: Value = serde_json::from_str(text).ok()?;
-        let url = |k: &str| v[k].as_str().filter(|u| u.starts_with("https://")).map(str::to_owned);
+        let url = |k: &str| {
+            v[k].as_str()
+                .filter(|u| {
+                    // The rotation tests use a loopback issuer, never a real credential.
+                    #[cfg(test)]
+                    if k == "tokenUrl" && u.strip_prefix("http://127.0.0.1:").is_some_and(|p| p.parse::<u16>().is_ok())
+                    {
+                        return true;
+                    }
+                    u.starts_with("https://")
+                })
+                .map(str::to_owned)
+        };
         Some(Stored {
             grant: Grant::from_json(v["grant"].as_str()?)?,
             token_url: url("tokenUrl")?,
@@ -130,11 +142,15 @@ impl Cached {
         }
     }
 
-    fn matches(&self, stored: &Stored, current: &Grant) -> bool {
-        !self.signed.is_ended()
-            && self.token_url == stored.token_url
-            && self.revoke_url == stored.revoke_url
-            && current == &stored.grant
+    fn observe(&self) -> Result<Option<Stored>, String> {
+        if !self.signed.reconcile()? {
+            return Ok(None);
+        }
+        Ok(Some(Stored {
+            grant: self.signed.inspect(Clone::clone),
+            token_url: self.token_url.clone(),
+            revoke_url: self.revoke_url.clone(),
+        }))
     }
 }
 
@@ -142,34 +158,29 @@ pub(crate) fn read(roots: &Roots, name: &str) -> Result<Option<Stored>, String> 
     let slot = slot(name);
     let Ok(live) = slot.try_read() else { return Ok(Accounts::load(roots, name)?.active) };
     let loading = live.loading.lock().unwrap();
-    let active = live.load(roots, name)?.active;
-    if let Some(stored) = &active {
-        let cached = live.grant.get_or_init(|| Cached::new(roots, name, stored));
-        if cached.signed.inspect(|current| cached.matches(stored, current)) {
-            return Ok(active);
+    let Some(current) = live.grant.get() else {
+        let active = live.load(roots, name)?.active;
+        if let Some(stored) = &active {
+            live.grant.get_or_init(|| Cached::new(roots, name, stored));
         }
-    } else if live.grant.get().is_none() {
-        return Ok(None);
+        return Ok(active);
+    };
+    // Another window can rotate a token while a request still owns this handle.
+    // Reconcile under its renewal mutex without replacing the running session.
+    if let Some(stored) = current.observe()? {
+        return Ok(Some(stored));
     }
     drop(loading);
     drop(live);
-    // Recheck under exclusive ownership. A successful refresh can also change the record.
     let mut live = slot.write().unwrap();
-    let active = if let Some(old) = live.grant.get() {
-        old.signed.inspect(|current| {
-            let active = live.load(roots, name)?.active;
-            if active.as_ref().is_none_or(|stored| !old.matches(stored, current)) {
-                old.signed.end();
-            }
-            Ok::<_, String>(active)
-        })?
-    } else {
-        live.load(roots, name)?.active
-    };
-    if live.grant.get().is_some_and(|c| !c.signed.is_ended()) {
-        return Ok(active);
+    if let Some(current) = live.grant.get()
+        && !current.signed.is_ended()
+        && let Some(stored) = current.observe()?
+    {
+        return Ok(Some(stored));
     }
     live.grant.take();
+    let active = live.load(roots, name)?.active;
     if let Some(stored) = &active {
         live.grant = std::sync::OnceLock::from(Cached::new(roots, name, stored));
     }
@@ -233,19 +244,30 @@ pub(crate) fn signed(source: &crate::source::Source, e: &Endpoint) -> Result<Arc
 
 fn make_signed(roots: &Roots, name: &str, stored: &Stored) -> Arc<Signed> {
     let (roots, name) = (roots.clone(), name.to_owned());
-    Signed::with_checked_save(
+    let token_url = stored.token_url.clone();
+    let revoke_url = stored.revoke_url.clone();
+    Signed::with_store(
         stored.grant.clone(),
         stored.token_url.clone(),
-        move |previous, next| {
+        move |last_saved, pending| {
             let guard = change(&roots, &name)?;
             let mut accounts = login_accounts(&roots, &name)?;
-            let Some(active) = &mut accounts.active else { return Ok(false) };
-            if active.grant != *previous {
-                return Ok(false);
+            let Some(active) = &mut accounts.active else { return Ok(None) };
+            if active.grant.client_id != last_saved.client_id
+                || active.token_url != token_url
+                || active.revoke_url != revoke_url
+            {
+                return Ok(None);
             }
+            if active.grant != *last_saved {
+                // The other window has already published a rotation. An in-flight
+                // response in this window must never overwrite that newer record.
+                return Ok(Some(active.grant.clone()));
+            }
+            let Some(next) = pending else { return Ok(Some(active.grant.clone())) };
             active.grant = next.clone();
             accounts.publish(&guard)?;
-            Ok(true)
+            Ok(Some(next.clone()))
         },
         None,
     )
@@ -538,58 +560,166 @@ pub(crate) mod tests {
         secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
     }
 
+    fn windows(roots: &Roots, name: &str, server: &std::net::TcpListener) -> (Arc<Signed>, Arc<Signed>) {
+        let mut record = stored("app_first");
+        record.token_url = format!("http://{}", server.local_addr().unwrap());
+        record.grant.access = chatgpt::new_host_id();
+        record.grant.refresh = chatgpt::new_host_id();
+        Accounts { active: Some(record.clone()), ..Default::default() }.save(roots, name).unwrap();
+        let a = make_signed(roots, name, &record);
+        let e = Endpoint { name: name.into(), chatgpt: true, ..Default::default() };
+        let b = signed(&crate::source::Source::Real(roots.clone()), &e).unwrap();
+        (a, b)
+    }
+
+    // Verify the incoming token without including a request, response or grant in failure output.
+    fn rotate(
+        server: &std::net::TcpListener,
+        signed: &Arc<Signed>,
+        expected: &Grant,
+        during: impl FnOnce() + Send,
+    ) -> Result<(), String> {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::time::{Duration, Instant};
+        server.set_nonblocking(true).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let start = Instant::now();
+                let mut conn = loop {
+                    match server.accept() {
+                        Ok((conn, _)) => break conn,
+                        Err(e)
+                            if e.kind() == std::io::ErrorKind::WouldBlock
+                                && start.elapsed() < Duration::from_secs(10) =>
+                        {
+                            std::thread::sleep(Duration::from_millis(5))
+                        }
+                        Err(_) => panic!("expected a refresh request"),
+                    }
+                };
+                conn.set_nonblocking(false).unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+                let mut reader = std::io::BufReader::new(&conn);
+                let mut length = None;
+                for line in reader.by_ref().lines() {
+                    let line = line.unwrap();
+                    if line.is_empty() {
+                        break;
+                    }
+                    if let Some((header, value)) = line.split_once(':')
+                        && header.eq_ignore_ascii_case("content-length")
+                    {
+                        length = Some(value.trim().parse::<usize>().unwrap());
+                    }
+                }
+                let mut form = vec![0; length.unwrap()];
+                reader.read_exact(&mut form).unwrap();
+                assert!(
+                    reqwest::Url::parse("http://localhost/")
+                        .unwrap()
+                        .join(&format!("?{}", std::str::from_utf8(&form).unwrap()))
+                        .unwrap()
+                        .query_pairs()
+                        .any(|(key, value)| key == "refresh_token" && value == expected.refresh),
+                    "only the latest refresh token can be sent"
+                );
+                during();
+                let body =
+                    json!({"access_token":chatgpt::new_host_id(),"refresh_token":chatgpt::new_host_id()}).to_string();
+                write!(conn, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                    .unwrap();
+            });
+            claude_switch_agent::runtime::get().block_on(signed.force())
+        })
+    }
+
+    #[test]
+    fn two_windows_share_rotations_before_sending_and_during_a_turn() {
+        let scratch = crate::testing::Scratch::created("cs-rotate-window");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let name = keys.endpoint("two");
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (a, b) = windows(&roots, &name, &server);
+        let initial = a.inspect(Clone::clone);
+        rotate(&server, &a, &initial, || {}).unwrap();
+        let first = a.inspect(Clone::clone);
+        let rt = claude_switch_agent::runtime::get();
+        assert!(rt.block_on(b.access()).is_ok_and(|token| token == first.access));
+        rotate(&server, &a, &first, || {}).unwrap();
+        let second = a.inspect(Clone::clone);
+        assert!(read(&roots, &name).unwrap().is_some_and(|s| s.grant == second));
+        assert!(Arc::ptr_eq(&b, &cached(&name).unwrap().unwrap()));
+        assert!(!b.is_ended() && b.inspect(|g| *g == second));
+        rotate(&server, &b, &second, || {}).unwrap();
+        let latest = b.inspect(Clone::clone);
+        assert!(latest != second);
+        assert!(Accounts::load(&roots, &name).unwrap().active.is_some_and(|s| s.grant == latest));
+        secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
+    }
+
     #[test]
     fn a_refresh_cannot_restore_a_grant_ended_by_another_window() {
-        use std::io::{Read, Write};
         let scratch = crate::testing::Scratch::created("cs-login-renew");
         let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
         std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
         let keys = secret::testing::Keys::new(&roots);
-        for case in ["changed", "absent", "unavailable", "current"] {
+        for case in ["changed", "absent", "rotated", "issuer", "unavailable", "current"] {
             let name = keys.endpoint(case);
-            save_account(&roots, &name);
-            let mut account = Accounts::load(&roots, &name).unwrap();
             let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            account.active.as_mut().unwrap().token_url = format!("http://{}", server.local_addr().unwrap());
-            let signed = make_signed(&roots, &name, account.active.as_ref().unwrap());
-            let unavailable = (case == "unavailable").then(|| keys.unavailable_sign_in(case));
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    let (mut conn, _) = server.accept().unwrap();
-                    let mut buf = [0; 4096];
-                    assert!(conn.read(&mut buf).unwrap() > 0);
-                    if matches!(case, "changed" | "absent") {
-                        let mut other = Accounts::load(&roots, &name).unwrap();
-                        other.active = (case == "changed").then(|| stored("app_other"));
-                        other.save(&roots, &name).unwrap();
+            let (signed, _) = windows(&roots, &name, &server);
+            let initial = signed.inspect(Clone::clone);
+            let mut unavailable = None;
+            let result = rotate(&server, &signed, &initial, || {
+                let mut other = Accounts::load(&roots, &name).unwrap();
+                match case {
+                    "changed" => other.active = Some(stored("app_other")),
+                    "absent" => other.active = None,
+                    "rotated" => {
+                        let active = other.active.as_mut().unwrap();
+                        active.grant.refresh = chatgpt::new_host_id();
+                        active.grant.access = chatgpt::new_host_id();
+                        active.grant.expires_at = 4_000_000_000;
                     }
-                    let body = json!({"access_token":chatgpt::new_host_id()}).to_string();
-                    write!(
-                        conn,
-                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .unwrap();
-                });
-                let result = claude_switch_agent::runtime::get().block_on(signed.force());
-                drop(unavailable);
-                let active = Accounts::load(&roots, &name).unwrap().active;
-                secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
-                if case == "current" {
-                    assert!(result.is_ok() && !signed.is_ended());
-                    assert!(active.is_some_and(|s| {
-                        signed.inspect(|g| *g == s.grant && *g != account.active.as_ref().unwrap().grant)
-                    }));
-                } else {
-                    assert!(signed.is_ended() && result.is_err(), "{case}");
-                    let expected = match case {
-                        "changed" => Some("app_other"),
-                        "unavailable" => Some("app_first"),
-                        _ => None,
-                    };
-                    assert!(active.as_ref().map(|s| s.grant.client_id.as_str()) == expected);
+                    "issuer" => other.active.as_mut().unwrap().revoke_url = None,
+                    "unavailable" => {
+                        unavailable = Some(keys.unavailable_sign_in(case));
+                        return;
+                    }
+                    _ => return,
                 }
+                other.save(&roots, &name).unwrap();
             });
+            let retained = signed.inspect(Clone::clone);
+            if let Some(error) = unavailable {
+                assert!(error.reads() > 0 && !signed.is_ended());
+                assert!(retained != initial);
+                drop(error);
+                assert!(Accounts::load(&roots, &name).unwrap().active.is_some_and(|s| s.grant == initial));
+                assert!(
+                    claude_switch_agent::runtime::get()
+                        .block_on(signed.access())
+                        .is_ok_and(|token| token == retained.access)
+                );
+            }
+            let active = Accounts::load(&roots, &name).unwrap().active;
+            secret::remove_long(&roots, &chatgpt_secret(&name)).unwrap();
+            if matches!(case, "current" | "rotated" | "unavailable") {
+                assert!(result.is_ok() && !signed.is_ended(), "{case}");
+                assert!(active.is_some_and(|s| retained == s.grant && retained != initial));
+                if case == "rotated" {
+                    assert_eq!(retained.expires_at, 4_000_000_000);
+                }
+            } else {
+                assert!(signed.is_ended() && result.is_err(), "{case}");
+                let expected = match case {
+                    "changed" => Some("app_other"),
+                    "issuer" => Some("app_first"),
+                    _ => None,
+                };
+                assert!(active.as_ref().map(|s| s.grant.client_id.as_str()) == expected);
+            }
         }
     }
     use super::*;
