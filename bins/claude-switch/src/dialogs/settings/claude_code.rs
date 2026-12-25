@@ -79,7 +79,14 @@ fn options(st: &AppState, setting: Setting) -> (Vec<(String, Option<serde_json::
     (list, index)
 }
 
+#[cfg(test)]
+thread_local! { static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(in crate::dialogs::settings) fn reads() -> usize { READS.get() }
+
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
+    #[cfg(test)]
+    READS.set(reads()+1);
     let master = claude_switch_core::settings_sync::master_account(&st.config, &st.config.settings_share)
         .map_or("the first account", |a| a.name.as_str());
     let labels = ["Model", "Effort", "Permission mode", "Theme"];

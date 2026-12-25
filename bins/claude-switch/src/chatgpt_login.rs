@@ -383,6 +383,14 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn review_missing_login_points_to_models() {
+        let scratch = crate::testing::Scratch::created("cs-login-path");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        let why = make_signed(&roots,"example",Accounts::default()).err().unwrap();
+        assert!(why.contains("Settings › Native tabs › Models"));
+    }
+
+    #[test]
     fn an_unreadable_sign_in_can_be_replaced() {
         let scratch = crate::testing::Scratch::created("cs-login-recover");
         let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };

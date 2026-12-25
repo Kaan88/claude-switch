@@ -1138,6 +1138,40 @@ mod tests {
     use crate::{source::Source, term::Term, winfile::WindowFile};
 
     #[test]
+    fn review_native_pages_defer_external_refresh_as_one_group() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.dialog = Some(settings_page(&mut st, Some(NATIVE_AGENT)));
+        for name in [NATIVE_AGENT,native_page::PERMISSIONS,native_page::TOOLS,native_page::INSTRUCTIONS,GENERAL] {
+            settings_event(&mut st, SettingsEvent::Page(page_index(name)));
+            assert_eq!(st.native_settings_open(), name != GENERAL, "{name}");
+        }
+    }
+
+    #[test]
+    fn review_status_links_to_general() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        cc_status::load(&mut st);
+        assert!(cc_status::rows(&st).iter().any(|r|matches!(r, Row::Action{id:cc_status::OPEN_USAGE,label,..} if label.contains(GENERAL))));
+    }
+
+    #[test]
+    fn review_settings_paths_in_readme() {
+        let readme=include_str!("../../../../README.md");
+        for path in ["Settings › Claude tabs › Updates","Settings › Native tabs › Models","Settings → General"] {
+            assert!(readme.contains(path),"{path}");
+        }
+    }
+
+    #[test]
+    fn review_last_test_names_the_model_even_when_claude_writes() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.config.helpers.handover=false;
+        st.record_helper_run("example/model".into(),Ok(()));
+        let label=helper_check(&st,false);
+        assert!(label.contains("example/model") && !label.contains("writer"));
+    }
+
+    #[test]
     fn context_threshold_offers_tokens_first_and_saves_a_choice() {
         let mut st = AppState::new(Source::Demo, None, Default::default());
         let options = auto_points(&st);
