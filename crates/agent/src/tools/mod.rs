@@ -726,7 +726,7 @@ pub struct Tools {
     /// The skills the Skill tool loads; none: no Skill tool.
     skills: Vec<crate::skills::SkillFile>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
-    /// Only the parent may offer the document, and only while planning.
+    /// A parent has a stable pair of plan tools. Only Plan mode permits using them.
     plan: Option<Arc<crate::plan::Document>>,
     /// The session's workflows; none: no Workflow tool.
     workflows: Option<Arc<crate::workflows::Workflows>>,
@@ -831,18 +831,19 @@ impl Tools {
         self.plan.as_deref()
     }
 
-    /// The revision in the offer lets the model notice a user edit between two steps.
-    fn plan_definitions(&self) -> Vec<Tool> {
-        let mut tools: Vec<_> =
-            self.definitions.iter().filter(|t| crate::rules::Rules::permits_in_plan(&t.name)).cloned().collect();
-        if let Some(document) = self.plan_document("PlanRead") {
-            let revision = document.snapshot().revision;
+    pub(crate) fn plan_revision(&self) -> Option<u64> {
+        self.plan.as_ref().filter(|_| self.cx.planning() && !self.cx.child).map(|plan| plan.snapshot().revision)
+    }
+
+    /// Mode and revision belong in the note after the prompt, outside the cached tool definitions.
+    fn append_plan_tools(&self, tools: &mut Vec<Tool>) {
+        if self.plan_document("PlanRead").is_some() {
             let Value::Object(schema) = serde_json::json!({
                 "type":"object", "properties":{}, "additionalProperties":false
             }) else {
                 unreachable!()
             };
-            tools.push(Tool::new("PlanRead", format!("Plan mode. Read the shared plan at revision {revision}. Read again after a user edit. Do not execute the plan until the user accepts it."), Arc::new(schema)));
+            tools.push(Tool::new("PlanRead", "Only in Plan mode. Read the shared plan and its revision before editing. Read again after a user edit. Wait for the user to accept the plan before executing it.", Arc::new(schema)));
         }
         if self.plan_document("PlanEdit").is_some() {
             let Value::Object(schema) = serde_json::json!({
@@ -856,9 +857,8 @@ impl Tools {
             }) else {
                 unreachable!()
             };
-            tools.push(Tool::new("PlanEdit", "Replace one unique passage of the shared plan. Use the revision from PlanRead and empty old_text only for an empty plan. Preserve user edits. This never approves the plan.", Arc::new(schema)));
+            tools.push(Tool::new("PlanEdit", "Only in Plan mode. Replace one unique passage of the shared plan. Use the revision from PlanRead and empty old_text only for an empty plan. Preserve user edits. This never approves the plan.", Arc::new(schema)));
         }
-        tools
     }
 
     pub(crate) fn with_history(mut self, used: Arc<std::sync::Mutex<crate::redact::Redactor>>) -> Self {
@@ -993,13 +993,11 @@ impl Tools {
             let at = all.iter().position(|t| t.name == crate::subagents::NAME).map_or(all.len(), |i| i + 1);
             all.insert(at, tool);
         }
+        self.append_plan_tools(&mut all);
         all
     }
 
     pub(crate) fn base_definitions(&self) -> Vec<Tool> {
-        if self.cx.planning() {
-            return self.plan_definitions();
-        }
         let search = self.search.lock().unwrap().clone();
         self.base_definitions_with(search.as_ref())
     }
@@ -1205,12 +1203,10 @@ impl Tools {
 #[async_trait]
 impl ToolProvider<Loaded> for Tools {
     async fn tools(&self, _session: &Loaded) -> Result<Vec<Tool>> {
-        // Even discovery can launch processes. Do not touch configured servers.
-        if self.cx.planning() {
-            *self.offered.lock().unwrap() = OfferedSnapshot::default();
-            return Ok(self.plan_definitions());
-        }
-        if let Some(mcp) = &self.mcp {
+        // Keep the current snapshot in Plan. Discovery can launch processes.
+        if !self.cx.planning()
+            && let Some(mcp) = &self.mcp
+        {
             // Starts any pending servers; already-started servers and unchanged settings leave
             // the tool list identical from turn to turn. A server keeps its instructions when the
             // first of its tools as listed is held back.
@@ -1261,9 +1257,10 @@ impl Tools {
             return Ok(CallToolResult::error(vec![ContentBlock::text(crate::rules::PLAN_ONLY)]));
         }
         if matches!(call.name.as_ref(), "PlanRead" | "PlanEdit") {
-            let Some(document) =
-                self.plan_document(&call.name).filter(|_| planning && !emit.cancel_token().is_cancelled())
-            else {
+            if !planning {
+                return Ok(CallToolResult::error(vec![ContentBlock::text(crate::rules::PLAN_OFF)]));
+            }
+            let Some(document) = self.plan_document(&call.name).filter(|_| !emit.cancel_token().is_cancelled()) else {
                 return Ok(CallToolResult::error(vec![ContentBlock::text("No plan is open for this call.")]));
             };
             let mut input = Value::Object(call.arguments.unwrap_or_default());

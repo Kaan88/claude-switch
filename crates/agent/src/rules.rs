@@ -933,6 +933,7 @@ pub fn mcp_call<'a>(name: &'a str, servers: impl Iterator<Item = &'a str>) -> Op
     (matches.next().is_none() && !tool.is_empty() && !tool.contains('/')).then_some((server, tool))
 }
 
+pub(crate) const PLAN_OFF: &str = "Plan mode is off. Only the user can enable it to read or edit the shared plan.";
 pub(crate) const PLAN_ONLY: &str =
     "Plan mode allows only local reads and changes to the plan. Wait for the user to accept the plan.";
 

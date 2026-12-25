@@ -4522,7 +4522,7 @@ impl Inner {
             self.store.submit(notice, submission.message(self.redactor().text(&submission.prompt.text).into_owned()));
         // After the user's words: the file still starts with the prompt, and an undo to it takes
         // its note away with it. The prompt is in, so a note that cannot be saved is left out.
-        let note = crate::prompt::fresh_note(&self.store.snapshot(), &self.config.cwd);
+        let note = crate::prompt::fresh_note(&self.store.snapshot(), &self.config.cwd, self.tools.plan_revision());
         if let (Ok(()), Some(note)) = (&saved, note) {
             let _ = self.store.append(note);
         }
@@ -5063,8 +5063,10 @@ impl Inner {
         // The date and the branch may have changed while the turn ran, as long as it ran: told
         // again after the message, where a message that starts a turn has its note.
         let (store, cwd) = (self.store.clone(), self.config.cwd.clone());
-        let note: crate::steer::Note =
-            Arc::new(move || crate::runtime::waiting(|| crate::prompt::fresh_note(&store.snapshot(), &cwd)));
+        let note_tools = self.tools.clone();
+        let note: crate::steer::Note = Arc::new(move || {
+            crate::runtime::waiting(|| crate::prompt::fresh_note(&store.snapshot(), &cwd, note_tools.plan_revision()))
+        });
         let steps: Vec<Step<'static, Loaded, crate::store::Effect>> = vec![
             Step::Operation(Arc::new(ExitOnErrorOperation)),
             Step::Operation(Arc::new(approval)),

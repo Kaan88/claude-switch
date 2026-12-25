@@ -121,8 +121,8 @@ pub(crate) fn is_note(message: &Message) -> bool {
 
 /// The note to send with a new message: none while the newest one the model still reads says the
 /// same. Read from the conversation itself, so it holds after reopening, undo and compaction.
-pub(crate) fn fresh_note(conversation: &Conversation, folder: &Path) -> Option<Message> {
-    let now = note(folder);
+pub(crate) fn fresh_note(conversation: &Conversation, folder: &Path, plan_revision: Option<u64>) -> Option<Message> {
+    let mut now = note(folder);
     // A note before the newest summary is not read after it (`compaction::projected` keeps the
     // recent messages the user sees), so there it is told again.
     let told = conversation
@@ -133,6 +133,18 @@ pub(crate) fn fresh_note(conversation: &Conversation, folder: &Path) -> Option<M
         .filter(|m| m.is_agent_visible() && !m.is_user_visible())
         .map(|m| m.as_concat_text())
         .find(|t| t.starts_with(NOTE));
+    // A mode change needs an explicit end as well as a start. Leave ordinary chats alone.
+    if let Some(revision) = plan_revision {
+        let plan = format!(
+            "\nPlan mode is on. Shared plan revision {revision}. Use PlanRead and PlanEdit to maintain the proposal. Only local reads and plan edits are allowed. Wait for user acceptance before execution."
+        );
+        now.insert_str(now.len() - NOTE_END.len(), &plan);
+    } else if told.as_ref().is_some_and(|text| text.contains("\nPlan mode is ")) {
+        now.insert_str(
+            now.len() - NOTE_END.len(),
+            "\nPlan mode is off. Follow normal permissions. Leaving Plan mode alone does not authorize execution.",
+        );
+    }
     (told.as_ref() != Some(&now)).then(|| {
         Message::user().with_text(now).with_metadata(MessageMetadata::agent_only()).with_generated_id_if_missing()
     })
@@ -221,11 +233,11 @@ mod tests {
                 Message::user().with_text(text).with_metadata(MessageMetadata::agent_only()),
             ])
         };
-        assert!(fresh_note(&told(note_of("2020-01-01", None)), &dir).is_some());
-        assert!(fresh_note(&told(note(&dir)), &dir).is_none());
+        assert!(fresh_note(&told(note_of("2020-01-01", None)), &dir, None).is_some());
+        assert!(fresh_note(&told(note(&dir)), &dir, None).is_none());
         // The same words from the user are not the app's note.
         let typed = Conversation::new_unvalidated([Message::user().with_text(note(&dir))]);
-        assert!(fresh_note(&typed, &dir).is_some());
+        assert!(fresh_note(&typed, &dir, None).is_some());
     }
 
     #[test]
