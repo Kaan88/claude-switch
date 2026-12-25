@@ -1736,6 +1736,14 @@ impl AppState {
         for (id, names) in due {
             let Some(tab) = self.tabs.get(id) else { continue };
             let (Some(native), Some(folder)) = (tab.native.clone(), tab.folder.clone()) else { continue };
+            if self.native_session(id).is_some_and(|session| session.chatgpt_sign_in_ended()) {
+                self.error(
+                    "The MCP server was not started",
+                    "Signed out of ChatGPT. Sign in again in Settings › Native tabs › Models, then retry /mcp allow."
+                        .into(),
+                );
+                continue;
+            }
             if !self.apply_mcp_approvals(&folder, &names) {
                 continue;
             }
