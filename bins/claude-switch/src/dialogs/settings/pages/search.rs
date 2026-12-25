@@ -5,13 +5,26 @@ use mdshared_ui::textfield::{FieldArea, FieldColors, FieldHit, FieldInput, TextF
 
 pub(super) const FIELD: u32 = u32::MAX;
 
+#[derive(Clone)]
+pub(super) enum Detail {
+    Native(native_page::SearchPanel),
+    Editor(u32),
+}
+
+#[derive(Clone)]
+pub(super) struct Target {
+    pub page: usize,
+    pub row: u32,
+    pub detail: Option<Detail>,
+}
+
 pub(super) struct Search {
     pub field: TextField,
     pub input: FieldInput,
     pub focused: bool,
     pub results: Option<Form>,
-    pub jump: Option<(usize, Option<u32>)>,
-    targets: Vec<(usize, Option<u32>)>,
+    pub jump: Option<Target>,
+    targets: Vec<Target>,
     query: String,
 }
 
@@ -82,34 +95,46 @@ impl Search {
         for (page, &(name, build)) in pages().iter().enumerate() {
             let title = rail_label(name).0;
             let scope = group(name).unwrap_or(title);
-            let native = native_page::is_native(name);
-            let entries = if native {
+            let mut entries: Vec<_> = if native_page::is_native(name) {
                 native_page::index_rows(st, name)
-            } else if name == super::super::cc_advanced::ADVANCED {
-                super::super::cc_advanced::index_rows()
+                    .into_iter()
+                    .map(|(row, panel)| (row, panel.map(Detail::Native)))
+                    .collect()
             } else {
-                build(st)
+                let rows = if name == super::super::CLAUDE_CODE {
+                    super::super::claude_code::index_rows(st)
+                } else if name == super::super::cc_advanced::ADVANCED {
+                    super::super::cc_advanced::index_rows()
+                } else {
+                    build(st)
+                };
+                rows.into_iter().map(|row| (row, None)).collect()
             };
-            for row in entries {
-                let id = row.id();
-                if id.is_some_and(is_note) {
-                    continue;
-                }
+            let editor = match name {
+                super::super::HANDOVERS => Some((super::super::EDIT_FOCUS, super::super::focus_texts(st))),
+                super::super::CHAT => Some((super::super::EDIT_CHIPS, super::super::chat_page::chips(st))),
+                _ => None,
+            };
+            if let Some((action, rows)) = editor {
+                entries.extend(rows.into_iter().map(|row| (row, Some(Detail::Editor(action)))));
+            }
+            for (row, detail) in entries {
+                let Some(id) = row.id().filter(|&id| !is_note(id)) else { continue };
                 let (label, help) = match row {
                     Row::Toggle { label, help, .. }
                     | Row::Choice { label, help, .. }
                     | Row::Text { label, help, .. }
                     | Row::Number { label, help, .. } => (label, help),
-                    Row::Action { label, .. } => (label, String::new()),
-                    Row::Header(label) if native => (label, String::new()),
+                    Row::Action { label, button, .. } => (format!("{label} · {button}"), String::new()),
                     Row::Header(_) => continue,
                 };
                 if label.is_empty() {
                     continue;
                 }
                 let aliases = match id {
-                    Some(super::super::EDIT_FOCUS) => "summary text focus coordination non-code",
-                    Some(super::super::EDIT_CHIPS) => "compact own commands reorder chips",
+                    super::super::EDIT_FOCUS => "summary text focus coordination non-code",
+                    super::super::EDIT_CHIPS => "compact own commands reorder chips",
+                    native_page::IMPORT_MCP => "OpenCode import",
                     _ => "",
                 };
                 let text = format!("{scope} {title} {label} {help} {aliases}").to_lowercase();
@@ -120,7 +145,7 @@ impl Search {
                     heading = Some(scope);
                     rows.push(Row::header(scope));
                 }
-                self.targets.push((page, id));
+                self.targets.push(Target { page, row: id, detail });
                 let key = self.targets.len() as u32;
                 rows.push(Row::action(key, label, "Go to"));
                 descriptions.push((key, if scope == title { title.to_owned() } else { format!("{scope} › {title}") }));
@@ -145,9 +170,9 @@ impl Search {
 
     pub fn event(&mut self, outcome: Outcome) -> SettingsEvent {
         if let Outcome::Action(id) = outcome {
-            if let Some(&(page, row)) = self.targets.get(id as usize - 1) {
-                self.jump = Some((page, row));
-                return SettingsEvent::Page(page);
+            if let Some(target) = self.targets.get(id as usize - 1) {
+                self.jump = Some(target.clone());
+                return SettingsEvent::Page(target.page);
             }
             return SettingsEvent::Form(Outcome::Redraw);
         }
@@ -407,7 +432,7 @@ mod tests {
             .search
             .targets
             .iter()
-            .position(|&target| target == (advanced, Some(cc_advanced::FIRST)))
+            .position(|target| target.page == advanced && target.row == cc_advanced::FIRST)
             .expect("advanced entry missing");
         assert_eq!(st.cc_page.search, "unrelated local filter");
         let SettingsEvent::Page(dest) = page.search.event(Outcome::Action(at as u32 + 1)) else {
@@ -429,8 +454,11 @@ mod tests {
         page.search.update(&st);
         for key in ["enableWorkflows", "workflowKeywordTriggerEnabled", "workflowSizeGuideline"] {
             let index = claude_switch_core::cc_config::ENTRIES.iter().position(|e| e.key == key).unwrap();
-            let target = (page_index(cc_advanced::ADVANCED), Some(cc_advanced::FIRST + 2 * index as u32));
-            assert!(page.search.targets.contains(&target), "{key}");
+            let row = cc_advanced::FIRST + 2 * index as u32;
+            assert!(
+                page.search.targets.iter().any(|t| t.page == page_index(cc_advanced::ADVANCED) && t.row == row),
+                "{key}"
+            );
         }
     }
 
