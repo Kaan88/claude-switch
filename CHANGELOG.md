@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Native Details opens on Tasks first when there are tasks and keeps the page you choose. In Shells, background MCP calls are labeled **MCP task**; click a loaded call's name to jump to it.
+- Native tab tooltips say when a compaction or handover summary is being written.
+
 - An “always allow” rule removed in another Switch window now stops applying in open native tabs. If native Settings is open, this happens when you close it or save a change.
 - If a renewed ChatGPT sign-in cannot be saved, Switch tries again while idle. A signed-out tab keeps its place and asks you to sign in again.
 - A provider’s key is deleted only after its removal is saved. **View command** hides keys passed to Docker servers.

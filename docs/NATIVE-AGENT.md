@@ -406,7 +406,9 @@ on, or ends its turn, and is told when the work ends.
 - **Commands:** started in the background, or moved there when they reach their time limit (2
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.
-- **MCP calls** move there after 2 minutes, and are ended after 12 hours.
+- **MCP calls** move there after 2 minutes, and are ended after 12 hours. They appear as **MCP task**
+  rows in **Shells**. Click the name to jump to the call when it is in the loaded conversation;
+  expand the row for output and controls.
 - **Workers' jobs:** for each job that `run` starts, the tab waits in the background. The agent can
   list, message and cancel jobs meanwhile.
 

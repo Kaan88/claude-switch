@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use claude_switch_core::transcript::{BackgroundShell, ItemId, McpStatus, McpTask, ShellStatus};
+use claude_switch_core::transcript::{BackgroundShell, ItemId, McpStatus, McpTask, ShellKind, ShellStatus};
 
 use mdshared_ui::gfx::Painter;
 
@@ -48,6 +48,9 @@ impl Details {
         let key = Key::Shell(shell.tool);
         match part {
             Part::Expand => return Some(Action::Expand(key)),
+            Part::Open if shell.kind == ShellKind::McpCall => {
+                return model.items.contains_key(&shell.tool).then_some(Action::Jump(shell.tool));
+            }
             Part::Open => return model.shell_log(shell).is_some().then_some(Action::ShellFull(shell.tool)),
             _ => {}
         }
@@ -121,9 +124,14 @@ impl Details {
             let key = Key::Shell(shell.tool);
             let expanded = self.expanded.contains(&key);
             let command = shell.command.split_whitespace().collect::<Vec<_>>().join(" ");
-            let label = if shell.is_monitor() { format!("Monitor · {command}") } else { command };
+            let label = match shell.kind {
+                ShellKind::Command => command,
+                ShellKind::McpCall => format!("{} · {command}", crate::view::agent_card::MCP_TASK),
+                ShellKind::Monitor { .. } => format!("Monitor · {command}"),
+            };
             let log = f.model.shell_log(shell).is_some();
-            out.push(ROW, Line::Header { label, index, expanded, active: running, split: log, opens: log });
+            let opens = if shell.kind == ShellKind::McpCall { f.model.items.contains_key(&shell.tool) } else { log };
+            out.push(ROW, Line::Header { label, index, expanded, active: running, split: opens, opens });
             let state = if gone && shell.is_monitor() && f.model.shell_parent_ended(shell) {
                 "Ended".to_owned()
             } else if gone {

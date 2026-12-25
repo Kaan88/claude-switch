@@ -30,7 +30,7 @@ impl SidePanel {
                     _ => ShellStatus::Finished(None),
                 };
                 Some(BackgroundShell {
-                    kind: ShellKind::Command,
+                    kind: if s.is_call { ShellKind::McpCall } else { ShellKind::Command },
                     tool,
                     id: s.id.clone(),
                     command: s.title.clone(),

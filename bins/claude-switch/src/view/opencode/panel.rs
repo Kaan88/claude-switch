@@ -1222,7 +1222,14 @@ impl SidePanel {
                 RailRow::Shell(i) => {
                     let shell = &panels.shells[*i];
                     let card = Card::from_session(
-                        if shell.script { "Script" } else { "Shell" }.into(),
+                        if shell.is_call {
+                            agent_card::MCP_TASK
+                        } else if shell.script {
+                            "Script"
+                        } else {
+                            "Shell"
+                        }
+                        .into(),
                         shell.title.clone(),
                         status(shell.state, "Finished", self.native),
                         shell.started,

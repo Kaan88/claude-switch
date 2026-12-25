@@ -160,8 +160,8 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
 - **Native interface audit:** hover shows goal rounds or what it waits for, usage-limit reset or continuation,
   and when a compaction or handover summary is being written (39, 40). Undo and Redo rebuild Tasks from the effective transcript
   (59; `native_chat.rs:3982,4438`). Details opens on Tasks first when there are tasks and keeps the
-  page the user chose (60); background MCP calls use the Shells rows and their output and Stop controls
-  (63; `native_chat.rs:4315`, `view/opencode/panel/details.rs:61`).
+  page the user chose (60); background MCP calls are named MCP tasks in Shells. Loaded rows jump to the call and
+  still have their output and Stop controls (63).
 - **Larger native audit items:** run a command with `!` (52), send a queued message without stopping a movable command
   or Task or wait for a step that cannot move (57), and message an open running Task (61), all in #233 and its
   follow-ups in #250. Sessions rows offer topics and suggested names (72), Related links in Details (73), and

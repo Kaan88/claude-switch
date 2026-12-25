@@ -11,6 +11,7 @@ use super::agent_status::{State, Status};
 use super::chat::side::workflows::{RunState, counts_text, run_state};
 use super::model::Model;
 
+pub(super) const MCP_TASK: &str = "MCP task";
 pub(super) const HEAD: f32 = 31.0;
 pub(super) const INSET: f32 = 12.0;
 /// How far from the card's left edge a click still expands it: the arrow is 12 px wide to paint, too
@@ -156,7 +157,7 @@ impl Card {
         if let Some(call) = &task.worker_call {
             fields.extend([call.worker.as_deref(), effort.as_deref(), call.label.as_deref()].into_iter().flatten());
         }
-        fields.extend(["MCP task", &task.id]);
+        fields.extend([MCP_TASK, &task.id]);
         let mut detail = fields.join(" · ");
         if !running {
             ended_duration(&mut detail, task.start_ms, task.end_ms);

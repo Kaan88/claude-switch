@@ -46,6 +46,7 @@ pub struct BackgroundShell {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellKind {
     Command,
+    McpCall,
     Monitor { expires_ms: Option<i64> },
 }
 
