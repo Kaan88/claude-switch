@@ -864,16 +864,18 @@ impl History {
                 serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
                 output.write_all(b"\n")?;
                 if end_here {
-                    // IDs from providers can be reused after a retry or rewind.
-                    // Never publish a branch at a different occurrence.
-                    for later in std::io::Read::by_ref(&mut input).lines() {
-                        if let Ok(record) = serde_json::from_str::<Value>(&later?)
-                            && record["native"]["id"].as_str() == Some(prompt)
-                        {
-                            return Err(io::Error::other("This message ID occurs more than once."));
-                        }
-                    }
                     break;
+                }
+            }
+            if include_answer {
+                // IDs from providers can be reused after a retry or rewind.
+                // Never publish a branch at a different occurrence.
+                for later in std::io::Read::by_ref(&mut input).lines() {
+                    if let Ok(record) = serde_json::from_str::<Value>(&later?)
+                        && record["native"]["id"].as_str() == Some(prompt)
+                    {
+                        return Err(io::Error::other("This message ID occurs more than once."));
+                    }
                 }
             }
             serde_json::to_writer(&mut output, &json!({"type": OWN_TYPE, "op": FORK_PREFIX, "sessionId": session}))
@@ -2441,6 +2443,12 @@ mod fork_tests {
         let (fork, prefix) = History::open(&target, "branch", &dir, "test", Default::default()).unwrap();
         assert_eq!(prefix.messages().len(), 2);
         assert_eq!(prefix.messages()[1].id.as_deref(), Some("answer"));
+        let mut duplicate = Message::user().with_text("Reused ID");
+        duplicate.id = Some("answer".into());
+        source.message(&duplicate, None).unwrap();
+        let ambiguous = dir.join("ambiguous.jsonl");
+        assert!(History::branch_at(&path, &ambiguous, "second", "answer", true).is_err());
+        assert!(!ambiguous.exists());
         drop((source, fork));
         std::fs::remove_dir_all(dir).unwrap();
     }
