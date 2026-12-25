@@ -40,6 +40,31 @@ pub(crate) use native_page::{AutoCheckError, AutoCheckRequest};
 pub(crate) use pages::Settings;
 pub(crate) use remote::refresh as refresh_remote_rows;
 
+/// A merge or a refusal can replace a list after the form drew the local edit.
+pub(crate) fn refresh_native_rows_after_save(st: &mut AppState, before: &claude_switch_core::config::NativeAgent) {
+    let agent = &st.config.native_agent;
+    let rules_changed = agent.rules != before.rules
+        || agent.outside_sandbox_rules != before.outside_sandbox_rules
+        || agent.auto_writable != before.auto_writable
+        || agent.auto_extra_sites != before.auto_extra_sites;
+    let lists_changed = agent.endpoints == before.endpoints
+        && (rules_changed
+            || agent.card_reviewer != before.card_reviewer
+            || agent.mcp != before.mcp
+            || agent.mcp_allowed != before.mcp_allowed
+            || agent.search != before.search
+            || agent.search_default != before.search_default);
+    // An endpoint refresh already redraws the page, but open tabs still need the merged rules.
+    if rules_changed {
+        st.sync_native_rules(crate::native_chat_tab::RulesFrom::AfterSave);
+    }
+    refresh_native_endpoint_rows(st, &before.endpoints);
+    if lists_changed {
+        native_page::refresh_open(st);
+        refresh_search(st);
+    }
+}
+
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
     native_page::refresh_after_save(st, before);
     if st.config.native_agent.endpoints != before

@@ -106,23 +106,36 @@ pub(super) fn resolve(st: &mut AppState, row: u32) -> Option<u32> {
 }
 /// A competing edit can refuse the save after Remove was pressed. Keep the
 /// shared key until the writer confirms that neither window's config uses it.
-pub(super) fn finish_search_keys(st: &mut AppState) {
+pub(super) fn finish_key_removals(st: &mut AppState) {
     if st.config_job.is_some() {
         return;
     }
     let mut kept = false;
-    for (key, keyed) in std::mem::take(&mut st.native_page.pending_search_keys) {
+    let search = std::mem::take(&mut st.native_page.pending_search_keys);
+    let endpoints = std::mem::take(&mut st.native_page.pending_endpoint_keys);
+    for ((key, keyed), is_search) in
+        search.into_iter().map(|k| (k, true)).chain(endpoints.into_iter().map(|k| (k, false)))
+    {
         if st.config_damaged
             || key_users(&st.saved_config().native_agent, &key) > 0
             || key_users(&st.config.native_agent, &key) > 0
         {
-            kept = true;
+            kept |= is_search;
             continue;
         }
         st.native_page.typed_keys.remove(&key);
-        st.search_key_gone(&key);
-        if keyed {
-            remove_key(st, &key);
+        if is_search {
+            st.search_key_gone(&key);
+        }
+        if keyed && !remove_key(st, &key) {
+            // The durable removal journal did not accept this entry. Retry on the
+            // next save, after checking again whether a provider owns the key.
+            let pending = if is_search {
+                &mut st.native_page.pending_search_keys
+            } else {
+                &mut st.native_page.pending_endpoint_keys
+            };
+            pending.push((key, keyed));
         }
     }
     // The open tabs lost the provider when Remove was pressed, and it is still in the settings.
@@ -133,6 +146,89 @@ pub(super) fn finish_search_keys(st: &mut AppState) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_key_removal_enqueue_retries_on_next_save_unless_readded() {
+        use claude_switch_core::secret;
+        let scratch = crate::testing::Scratch::created("cs-key-retry");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        let hold = key_jobs::tests::hold(&mut st);
+        let endpoint = keys.endpoint("removed");
+        let search = config::search_secret(&keys.endpoint("search"));
+        let restored = keys.endpoint("restored");
+        st.native_page.pending_endpoint_keys.extend([(endpoint.clone(), true), (restored.clone(), true)]);
+        st.native_page.pending_search_keys.push((search.clone(), true));
+        let journal = roots.config_file().with_file_name("pending-key-removals.json");
+        std::fs::create_dir(&journal).unwrap();
+        st.save_config();
+        st.drain_config();
+        std::fs::remove_dir(&journal).unwrap();
+        assert!(!secret::removal_pending(&roots, &endpoint));
+        st.config.native_agent.endpoints.push(Endpoint {
+            name: restored.clone(),
+            base_url: "https://example.invalid".into(),
+            ..Default::default()
+        });
+        st.save_config();
+        st.drain_config();
+        st.source = Source::Demo;
+        drop(hold);
+        assert!(secret::removal_pending(&roots, &endpoint));
+        assert!(secret::removal_pending(&roots, &search));
+        assert!(!secret::removal_pending(&roots, &restored));
+        assert!(st.native_page.pending_search_keys.is_empty() && st.native_page.pending_endpoint_keys.is_empty());
+    }
+
+    #[test]
+    fn refused_endpoint_removal_keeps_its_key() {
+        let scratch = crate::testing::Scratch::created("cs-settings-model-conflict");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+        let name = keys.endpoint("provider");
+        let mut file = config::load(&roots);
+        file.native_agent.endpoints.push(Endpoint {
+            name: name.clone(),
+            base_url: "https://example.invalid".into(),
+            ..Default::default()
+        });
+        config::save(&roots, &file).unwrap();
+        let mut a = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        sync_endpoint_rows(&mut a);
+        let slot = a.native_page.endpoint_slots[&name];
+        let hold = key_jobs::tests::hold(&mut a);
+        file.native_agent.endpoints[0].base_url = "https://other.invalid".into();
+        config::save(&roots, &file).unwrap();
+        crate::save_queue::set_threaded(true);
+        apply(&mut a, id(slot, REMOVE), None);
+        crate::save_queue::set_threaded(false);
+        assert!(a.config.native_agent.endpoints.is_empty());
+        a.drain_config();
+        let scheduled = claude_switch_core::secret::removal_pending(&roots, &name);
+        a.source = Source::Demo;
+        drop(hold);
+        assert_eq!(a.config.native_agent.endpoints, file.native_agent.endpoints);
+        assert!(!scheduled, "refused removal must keep the key");
+    }
+
+    #[test]
+    fn refused_rule_removal_restores_the_visible_rule() {
+        let (_scratch, mut a, mut b) = windows(PERMISSIONS, false);
+        b.config.native_agent.rules[0].pattern = "edited.invalid".into();
+        b.save_config();
+        b.drain_config();
+        crate::save_queue::set_threaded(true);
+        apply(&mut a, RULE + 1, None);
+        crate::save_queue::set_threaded(false);
+        assert_eq!(a.config.native_agent.rules.len(), 2);
+        a.drain_config();
+        assert_eq!(a.config.native_agent.rules, b.config.native_agent.rules);
+        let Some(Dialog::Settings(s)) = &a.dialog else { panic!() };
+        assert!(s.form.rows().iter().any(|r| r.id() == Some(RULE + 2)), "missing retained rule");
+    }
+
     #[test]
     fn a_search_removal_refused_by_the_writer_keeps_the_key() {
         let scratch = crate::testing::Scratch::created("cs-settings-search-conflict");
@@ -231,9 +327,12 @@ mod tests {
     fn merge_change(a: &mut AppState, b: &mut AppState) {
         b.save_config();
         b.drain_config();
+        // Simulate a press from the previous draw while a merge updates the config.
+        let drawn = a.dialog.take();
         a.config.show_hidden = !a.config.show_hidden;
         a.save_config();
         a.drain_config();
+        a.dialog = drawn;
     }
 
     #[test]

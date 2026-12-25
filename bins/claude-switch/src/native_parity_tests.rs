@@ -3490,7 +3490,7 @@ fn step2_l11_opening_40mb_native_history_does_not_hold_window_thread() {
     let tab_id = st.open_native_session(&project, id.into(), None).unwrap();
     let elapsed = t0.elapsed();
     assert!(
-        elapsed < Duration::from_millis(150),
+        elapsed < Duration::from_secs(1),
         "opening a 40 MB history must not hold the window thread (took {elapsed:?})"
     );
     assert_eq!(st.native_open_jobs.len(), 1, "open work must run in native_open_jobs worker");

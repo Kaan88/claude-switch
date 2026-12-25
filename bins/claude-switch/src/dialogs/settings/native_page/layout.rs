@@ -309,8 +309,16 @@ fn masked_command(st: &AppState, server: &NativeMcpServer) -> String {
             hide_next = arg.eq_ignore_ascii_case("bearer") || arg.eq_ignore_ascii_case("basic");
             continue;
         }
+        // Docker also accepts an environment assignment inside a single option.
+        if let Some((name, _)) = arg.strip_prefix("--env=").and_then(|pair| pair.split_once('='))
+            && credential_name(name)
+        {
+            words.push(format!("--env={name}=[hidden]"));
+            continue;
+        }
         let flag = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
-        if flag.starts_with('-') && credential_name(flag) {
+        let assignment = flag != arg && flag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if (flag.starts_with('-') || assignment) && credential_name(flag) {
             hide_next = flag == arg;
             words.push(if hide_next { flag.to_owned() } else { format!("{flag}=[hidden]") });
             continue;
