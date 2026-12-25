@@ -982,8 +982,8 @@ mod tests {
             ..Default::default()
         };
         let (mut st, roots, _scratch) = real_app("restore-plan", Vec::new());
-        let mut ep=ep;
-        ep.name=claude_switch_core::secret::testing::Keys::new(&roots).endpoint("restore-plan");
+        let mut ep = ep;
+        ep.name = claude_switch_core::secret::testing::Keys::new(&roots).endpoint("restore-plan");
         st.config.native_agent.add_endpoint(ep.clone());
         st.refresh_native_models_on_start();
         wait_refreshes(&mut st, Instant::now());
@@ -993,7 +993,7 @@ mod tests {
         });
         let model = ModelRef { provider: ep.name.clone(), id: "saved-gpt".into(), variant: None };
         let source = st.source.clone();
-        let restoring=ep.clone();
+        let restoring = ep.clone();
         let port = Preparing::start(
             wake,
             Arc::new(Meter::default()),
@@ -1013,14 +1013,13 @@ mod tests {
         assert!(matches!(status.link, LinkState::Unsupported { .. }));
         assert_eq!(status.native_models_note.as_deref(), Some("Sign in to ChatGPT"));
         assert!(status.models.is_empty() && !status.native_model_unlisted);
-        crate::chatgpt_login::tests::save_account(&roots,&ep.name);
-        crate::chatgpt_login::signed(&st.source,&ep).unwrap();
-        port.update_native_models(st.native_models(),None);
+        crate::chatgpt_login::tests::save_account(&roots, &ep.name);
+        crate::chatgpt_login::signed(&st.source, &ep).unwrap();
+        port.update_native_models(st.native_models(), None);
         woken.recv_timeout(Duration::from_secs(5)).expect("sign-in restarts the suspended open");
-        let updates=port.drain();
+        let updates = port.drain();
         assert!(updates.iter().any(|u| matches!(u,Update::Status(status) if matches!(&status.link,LinkState::Unsupported{why,..} if why=="reached the signed-in opener"))));
-        claude_switch_core::secret::remove_long(&roots,&claude_switch_core::config::chatgpt_secret(&ep.name)).unwrap();
-
+        claude_switch_core::secret::remove_long(&roots, &claude_switch_core::config::chatgpt_secret(&ep.name)).unwrap();
     }
 
     #[test]

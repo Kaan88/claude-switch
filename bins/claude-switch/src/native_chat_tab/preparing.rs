@@ -34,7 +34,9 @@ enum State {
     Opening(Job<Result<NativePort, String>>, bool),
     Ready(Box<NativePort>),
     /// The opening failed. Try again opens it once more; until then the pane says what went wrong.
-    Failed,
+    Failed {
+        signed_out: bool,
+    },
 }
 
 impl Preparing {
@@ -111,6 +113,14 @@ impl Port for Preparing {
         slot.shown = models.iter().map(|(_, _, m)| m.clone()).collect();
         slot.note = note.clone();
         slot.pending = Some((models, note));
+        drop(slot);
+        // Only a sign-in can unblock this failed restore. A failed history
+        // read or any other failure still waits for an explicit retry.
+        if matches!(*self.state.lock().unwrap(), State::Failed { signed_out: true })
+            && matches!(crate::chatgpt_login::cached(&self.model.provider), Ok(Some(_)))
+        {
+            self.send(Command::RetryHistory);
+        }
     }
 
     fn update_native_context_window(&self, window: Option<u64>) {
@@ -130,7 +140,7 @@ impl Port for Preparing {
         match (&*state, command) {
             (State::Ready(port), command) => port.send(command),
             (_, Command::Model(model)) => self.meter.pick_before_ready(model),
-            (State::Failed, Command::RetryHistory) => match Self::job(self.wake.clone(), self.open.clone()) {
+            (State::Failed { .. }, Command::RetryHistory) => match Self::job(self.wake.clone(), self.open.clone()) {
                 Ok(job) => {
                     *state = State::Opening(job, true);
                     true
@@ -188,7 +198,8 @@ impl Port for Preparing {
                         }
                         // What went wrong, for the pane to say with a Try again of its own.
                         Err(why) => {
-                            *state = State::Failed;
+                            *state =
+                                State::Failed { signed_out: crate::chatgpt_login::signed_out(&self.model.provider) };
                             return vec![self.status(LinkState::Unsupported { version: "native".into(), why })];
                         }
                     }
@@ -228,14 +239,14 @@ impl Port for Preparing {
     fn native_unsent(&self) -> Vec<Unsent> {
         match &*self.state.lock().unwrap() {
             State::Ready(port) => port.native_unsent(),
-            State::Opening(..) | State::Failed => self.unsent.clone(),
+            State::Opening(..) | State::Failed { .. } => self.unsent.clone(),
         }
     }
 
     fn native_is_held(&self, id: &str) -> bool {
         match &*self.state.lock().unwrap() {
             State::Ready(port) => port.native_is_held(id),
-            State::Opening(..) | State::Failed => self.unsent.iter().any(|u| u.id == id && !u.cancelling),
+            State::Opening(..) | State::Failed { .. } => self.unsent.iter().any(|u| u.id == id && !u.cancelling),
         }
     }
 }
