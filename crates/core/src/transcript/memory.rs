@@ -82,7 +82,10 @@ mod tests {
         let next = memory.assistant(ItemId { offset: 3, block: 0 }, Some(START), call(0), None).unwrap();
         assert!(matches!(first.kind, ItemKind::Tool { duration_ms: Some(2000), state: ToolState::Ok, .. }));
         assert!(matches!(next.kind, ItemKind::Tool { duration_ms: None, state: ToolState::Running, .. }));
-        assert_eq!(memory.finish().results[&at].text, "result 0");
+        assert!(matches!(first.kind,ItemKind::Tool{card:Some(ToolCard::Shell{result,..}),..} if result==["result 0"]));
+        let details = memory.finish();
+        assert_eq!(details.results.len(), 1);
+        assert_eq!(details.results[&at].timestamp.as_deref(), Some("2026-01-01T11:00:02.000Z"));
     }
 
     /// Run with --ignored --nocapture. No wall-clock threshold on shared builders.
