@@ -58,7 +58,7 @@ enum Line {
         detail: String,
         expanded: bool,
     },
-    Item(ReportItem),
+    Item(Box<ReportItem>),
     /// A plain line of guidance or an error.
     Note {
         text: String,
@@ -567,7 +567,7 @@ impl Housekeeping {
             if let Some(hint) = group.empty_hint.filter(|_| shown.is_empty()) {
                 self.lines.push(Line::Note { text: hint.into(), error: false });
             }
-            self.lines.extend(shown.into_iter().cloned().map(Line::Item));
+            self.lines.extend(shown.into_iter().cloned().map(Box::new).map(Line::Item));
         }
         self.lines.extend(report.problems.iter().map(|p| Line::Note { text: p.clone(), error: true }));
         let max_scroll = self.lines.len().saturating_sub(self.rows_in_view);
