@@ -217,6 +217,35 @@ mod tests {
     }
 
     #[test]
+    fn only_an_empty_regular_merge_rr_is_harmless() {
+        let t = TempDir::new("hk-rerere");
+        let Some(main) = repo(&t.0) else { return };
+        let tree = main.with_file_name("tree");
+        run(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        run(&main, &["worktree", "add", "-qb", "topic", tree.to_str().unwrap()]);
+        let marker = main.join(".git/worktrees/tree/MERGE_RR");
+        let clean = verify(&main, &tree).unwrap();
+        put(&marker, "");
+        assert_eq!(verify(&main, &tree).unwrap(), clean);
+        put(&marker, "pending");
+        assert!(verify(&main, &tree).is_err());
+        fs::remove_file(&marker).unwrap();
+        fs::create_dir(&marker).unwrap();
+        assert!(verify(&main, &tree).is_err());
+        fs::remove_dir(&marker).unwrap();
+        let empty = main.join("empty");
+        put(&empty, "");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&empty, &marker).unwrap();
+        #[cfg(windows)]
+        if let Err(e) = std::os::windows::fs::symlink_file(&empty, &marker) {
+            assert!(matches!(e.raw_os_error(), Some(1314)), "{e}");
+            return;
+        }
+        assert!(verify(&main, &tree).is_err());
+    }
+
+    #[test]
     fn a_change_during_the_history_walk_stops_the_move() {
         let t = TempDir::new("hk-during-history");
         let Some(main) = repo(&t.0) else { return };
