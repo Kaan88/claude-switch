@@ -1492,23 +1492,28 @@ fn stop_agent_confirms_one_start_and_keeps_workflow_controls_separate() {
     let mut pane = flow_pane(FlowRunState::Running);
     render_at(&mut pane, true, 1800., 1.);
     assert!(!pane.panel.hits.iter().any(|(_, hit)| matches!(hit, PanelHit::StopChild(..))));
-    let agent = &mut Arc::make_mut(&mut pane.status.panels.children)[0];
-    agent.name = "Task".into();
-    agent.started = 42;
+    // A workflow owns its agent by ID even when the label changes. A separate
+    // Task must still be stoppable while that workflow is running.
+    let children = Arc::make_mut(&mut pane.status.panels.children);
+    let mut task = children[0].clone();
+    task.id = "task_b".into();
+    task.name = "Task".into();
+    task.started = 42;
+    children.push(task);
     let press = |pane: &mut OpenCodePane, target: PanelHit| {
         render_at(pane, true, 1800., 1.);
         let r = pane.panel.hits.iter().find(|(_, hit)| hit == &target).unwrap().0;
         click_panel(pane, r.cx(), r.cy())
     };
-    assert_eq!(press(&mut pane, PanelHit::StopChild("child_a".into(), 42)), Some(PanelEvent::Redraw));
+    assert_eq!(press(&mut pane, PanelHit::StopChild("task_b".into(), 42)), Some(PanelEvent::Redraw));
     assert_eq!(
-        press(&mut pane, PanelHit::EndChild("child_a".into(), 42)),
-        Some(PanelEvent::Command(Command::Panel(PanelRequest::StopChild { id: "child_a".into(), started: 42 })))
+        press(&mut pane, PanelHit::EndChild("task_b".into(), 42)),
+        Some(PanelEvent::Command(Command::Panel(PanelRequest::StopChild { id: "task_b".into(), started: 42 })))
     );
-    assert_eq!(press(&mut pane, PanelHit::StopChild("child_a".into(), 42)), Some(PanelEvent::Redraw));
+    assert_eq!(press(&mut pane, PanelHit::StopChild("task_b".into(), 42)), Some(PanelEvent::Redraw));
     render_at(&mut pane, true, 1800., 1.);
     let r = pane.panel.hits.iter().find(|(_, hit)| matches!(hit, PanelHit::EndChild(_, 42))).unwrap().0;
-    Arc::make_mut(&mut pane.status.panels.children)[0].started = 43;
+    Arc::make_mut(&mut pane.status.panels.children)[1].started = 43;
     assert_eq!(click_panel(&mut pane, r.cx(), r.cy()), Some(PanelEvent::Redraw));
 }
 
