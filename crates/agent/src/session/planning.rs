@@ -52,6 +52,7 @@ impl Session {
             prompt: self.mask_text(&text).into(),
             own: true,
             pastes: Vec::new(),
+            queued: false,
             tells: Vec::new(),
             after_goal: None,
         };

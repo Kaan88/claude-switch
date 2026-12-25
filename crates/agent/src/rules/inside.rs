@@ -213,21 +213,46 @@ fn joined_lists(script: &str) -> String {
     out
 }
 
+/// Whether a script gives a variable a value that begins with `-`, by an assignment or a loop.
+fn gives_option(script: &str) -> bool {
+    let dash = |value: &str| value.trim_start_matches(['$', '"', '\'']).starts_with('-');
+    let split = |c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '{' | '}');
+    let (mut before, mut last, mut looping) = ("", "", false);
+    for word in script.split(split).filter(|w| !w.is_empty()) {
+        if word == "in" && before == "for" {
+            looping = true;
+        } else if word == "do" {
+            looping = false;
+        } else if looping && dash(word) {
+            return true;
+        }
+        if let Some((name, value)) = word.split_once('=')
+            && !name.is_empty()
+            && name.chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '+'))
+            && dash(value)
+        {
+            return true;
+        }
+        (before, last) = (last, word);
+    }
+    false
+}
+
 /// An expansion may supply options until the explicit end of options: an unquoted one always, a
-/// quoted one where it begins the word and is a command's output, or where the script itself
-/// gives a variable a value that begins with `-`.
+/// quoted one where it begins the word and is a command's output, a list or the script's own
+/// arguments, or where the script gives a variable a value that begins with `-`.
 /// The analysis has already replaced variables whose values are known.
 fn unresolved_option(script: &str, command: &AnalyzedCommand) -> bool {
-    let gives_option = ["=-", "=\"-", "='-", ":--"].iter().any(|value| script.contains(value));
+    let gives_option = gives_option(script);
     command.words.iter().zip(&command.raw_words).skip(1).take_while(|(word, _)| *word != "--").any(|(word, raw)| {
         if !word.contains(['$', '`']) {
             return false;
         }
-        if word.starts_with('-')
-            || raw.starts_with("\"$(")
-            || raw.starts_with("\"`")
-            || (gives_option && raw.starts_with("\"$"))
-        {
+        let output = (raw.starts_with("\"$(") && !raw.starts_with("\"$(pwd)")) || raw.starts_with("\"`");
+        let list = ["\"$@", "\"$*", "\"${@", "\"${*"].iter().any(|start| raw.starts_with(start))
+            || (raw.starts_with("\"${") && (raw.contains("[@]") || raw.contains("[*]")));
+        let default = raw.starts_with("\"${") && (raw.contains(":--") || raw.contains(":=-"));
+        if word.starts_with('-') || output || list || default || (gives_option && raw.starts_with("\"$")) {
             return true;
         }
         let mut quote = None;
@@ -568,6 +593,10 @@ mod tests {
             "true; rm \"${F:--rf}\" dist",
             "true; rm `echo -rf` dist",
             "true; rm \"$(echo -rf)\" dist",
+            "args=(-rf dist); rm \"${args[@]}\"",
+            "set -- -rf dist; rm \"$@\"",
+            "for o in -rf; do rm \"$o\" dist; done",
+            "[ -d x ] && F=$'-rf'; rm \"$F\" dist",
         ] {
             assert!(asks(&rules, dir.path(), Shell::Bash, command), "{command}");
         }
@@ -577,6 +606,9 @@ mod tests {
             "rm -- $file",
             "rm '$file'",
             "rm \"$file\"",
+            "git log --format='- %s'; rm \"$file\"",
+            "for f in a b; do rm \"$f\"; done",
+            "true; rm \"$(pwd)/output\"",
             "cargo build && rm output",
         ] {
             assert!(!asks(&rules, dir.path(), Shell::Bash, command), "{command}");
