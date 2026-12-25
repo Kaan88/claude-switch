@@ -171,7 +171,7 @@ Enforced in code, per workflow:
 | Agents started (`budget.agents`) | 6 | 24 |
 | Tokens: input not read from a cache, plus output (`budget.tokens`) | 150,000 | 2,000,000 |
 | Agents of one workflow at once (`budget.parallel`) | 4 | 16, and never more than the tab's subagent limit |
-| Model calls of one agent (`max_calls`) | 8 | 40 |
+| Model calls of one agent (`max_calls`) | 8 | 300 |
 
 A plan has at most 40 steps, a loop 5 rounds and a list 200 items; a `read` keeps 60,000 characters
 of a file unless the step says otherwise.

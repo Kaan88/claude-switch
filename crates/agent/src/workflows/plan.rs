@@ -15,7 +15,7 @@ pub const MAX_TOKENS: u64 = 2_000_000;
 pub const DEFAULT_PARALLEL: usize = 4;
 /// Model calls one agent may make.
 pub const DEFAULT_CALLS: u32 = 8;
-pub const MAX_CALLS: u32 = 40;
+pub const MAX_CALLS: u32 = 300;
 const MAX_STEPS: usize = 40;
 const MAX_ROUNDS: u32 = 5;
 const MAX_LIST: usize = 200;
@@ -529,7 +529,7 @@ An agent sees only its prompt: nothing of this conversation, no instruction file
 A workflow pays off for wide work: many files or items, or several independent checks of the same material. Work that fits in a few tool calls is cheaper done here.
 
 Other calls: {"plan":...,"dry_run":true} checks a plan and says what it would start, without starting it. {"id":"flow_...","action":"status"} shows steps, agents and usage; "read" with "step":"id" gives a step's whole output; "stop", "pause" and "resume" do that. {"saved":"name","args":{...}} runs the plan in .claude/switch-workflows/name.json, where {{arg.NAME}} takes an argument.
-Limits: budget.agents at most 24, budget.tokens at most 2000000 (input not read from the cache, plus output). At a limit the run ends and gives what it has."#,
+Limits: budget.agents at most 24, budget.tokens at most 2000000 (input not read from the cache, plus output), max_calls 8 if left out and at most 300: an agent that edits and builds needs 50 or more. At a limit the run ends and gives what it has."#,
     );
     if !models.is_empty() {
         text.push_str(&format!("\nModels: {}. Left out: this chat's.", models.join(", ")));
@@ -585,7 +585,7 @@ mod tests {
             (json!([{"id": "a", "agent": {"prompt": "x", "tools": ["Workflow"]}}]), "cannot have the tool"),
             (json!([{"id": "a", "agent": {"prompt": "{{item}}"}}]), "only for the prompt of an agents step"),
             (json!([{"id": "a", "agents": {"each": ["x"], "prompt": "no place for it"}}]), "must hold {{item}}"),
-            (json!([{"id": "a", "agent": {"prompt": "x", "max_calls": 500}}]), "from 1 to 40"),
+            (json!([{"id": "a", "agent": {"prompt": "x", "max_calls": 500}}]), "from 1 to 300"),
             (json!([{"id": "a", "grep": "("}]), "not a regular expression"),
             (
                 json!([{"id": "l", "repeat": {"max": 2, "until": "x", "steps": [
