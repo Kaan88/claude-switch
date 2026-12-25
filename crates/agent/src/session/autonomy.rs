@@ -317,17 +317,16 @@ impl Session {
         }
         let inner = &self.inner;
         let endpoint = inner.config.endpoint_id.as_deref()?;
-        let enabled =
-            || self.rules().read().unwrap().card_reviewer.as_ref().is_some_and(|(e, m)| e == endpoint && m == model);
-        if model.trim().is_empty() || endpoint.is_empty() || !enabled() {
+        let consent = || {
+            let rules = self.rules().read().ok()?;
+            let (chosen, reviewer) = rules.card_reviewer.as_ref()?;
+            (chosen == endpoint && reviewer == model).then(|| self.rules().revision())
+        };
+        if model.trim().is_empty() || endpoint.is_empty() {
             return None;
         }
-        let mut config = self.loaded_config()?;
-        config.model = model.to_owned();
-        config.effort = None;
-        self.mask_value(&mut data);
-        let prompt = data.to_string();
-        {
+        let revision = consent()?;
+        let pending = || {
             let state = inner.state.lock().unwrap();
             // Only an actual pending call can make an exception to the usual user-wait gate.
             if state.recovered.contains(id)
@@ -337,15 +336,41 @@ impl Session {
             {
                 return None;
             }
-        }
-        inner.calls.allowed().ok()?;
-        if !enabled() {
-            return None;
-        }
-        inner.calls.reserve(Caller::Review, 1).ok()?;
+            Some((state.stop_generation, self.version()))
+        };
+        let card = pending()?;
+        let credentials = || {
+            let keys = inner.keys.try_lock().ok()?;
+            if !inner.calls.credentials.current(&keys) {
+                return None;
+            }
+            // A static Session::open uses its configured key. A live endpoint must
+            // already have a verified credential, never fall back to a replaced one.
+            let key = match (&keys.now, &inner.key_loader) {
+                (Some(key), _) => key,
+                (None, None) => &inner.config.api_key,
+                (None, Some(_)) => return None,
+            };
+            Some((keys.epoch, key.clone()))
+        };
+        let binding = credentials()?;
+        let mut config = inner.config.clone();
+        config.api_key = binding.1.clone();
+        config.model = model.to_owned();
+        config.effort = None;
+        self.mask_value(&mut data);
+        let prompt = data.to_string();
+        let current = || {
+            inner.calls.allowed().is_ok()
+                && consent() == Some(revision)
+                && pending() == Some(card)
+                && credentials().as_ref() == Some(&binding)
+        };
         let (text, usage) = crate::probe::card_verdict(&config, SYSTEM, &prompt, || {
             prepared();
-            true
+            // Building the provider and persisting the reservation may each take time.
+            // Do not hold any card, credential or policy lock while doing either.
+            current() && inner.calls.reserve(Caller::Review, 1).is_ok() && current()
         })?;
         inner.charge_review(&config, &usage);
         match text.trim() {
