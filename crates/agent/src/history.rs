@@ -94,6 +94,8 @@ pub struct History {
     pub(crate) work: Mutex<Vec<Record>>,
     /// Which Task call started which subagent, as the file has it, for the session to take.
     pub(crate) children: Mutex<Vec<ChildRecord>>,
+    /// Shared with the editor and plan tools. Never held during disk access.
+    pub(crate) plan: Arc<Mutex<crate::plan::Plan>>,
     /// None only for a new, empty file.
     pub(crate) opening_limit: Mutex<Option<usize>>,
     /// The newest choice wins, even if an earlier write is still in flight.
@@ -139,6 +141,7 @@ const COST_TYPE: &str = "native-cost";
 /// The type of a record of a subagent (`ChildRecord`); its own for the same reason.
 const CHILD_TYPE: &str = "native-child";
 const LIMIT_TYPE: &str = "native-subagent-limit";
+const PLAN_TYPE: &str = "native-plan";
 
 /// Extra cost not written yet ([`History::queue_cost`]).
 #[derive(Default)]
@@ -1009,6 +1012,7 @@ impl History {
             told,
             cost,
             children,
+            plan,
             limit,
         } = read(&mut file, &mut work, &mut users, &mut calls, &mut digest, path, active)?;
         // The time of what was read, only if it did not move while it was read.
@@ -1036,6 +1040,7 @@ impl History {
             environment,
             work: Mutex::new(work),
             children: Mutex::new(children),
+            plan: Arc::new(Mutex::new(plan)),
             opening_limit: Mutex::new(limit.or((end.len != 0).then_some(crate::subagents::DEFAULT_LIMIT))),
             pending_limit: Mutex::default(),
             unsaved_children: Mutex::default(),
@@ -1140,6 +1145,7 @@ impl History {
         *self.calls.lock().unwrap() = history.calls.into_inner().unwrap();
         *self.work.lock().unwrap() = history.work.into_inner().unwrap();
         *self.children.lock().unwrap() = history.children.into_inner().unwrap();
+        *self.plan.held() = history.plan.held().clone();
         *self.opening_limit.lock().unwrap() = history.opening_limit.into_inner().unwrap();
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
@@ -1166,6 +1172,9 @@ impl History {
         old.writer.check()?;
         self.write_costs(&mut old);
         self.write_children(&mut old);
+        if !self.write_plan(&mut old) {
+            anyhow::bail!("Could not save the plan. Try the model change again.");
+        }
         if self.pending_limit.lock().unwrap().is_some() {
             anyhow::bail!("Could not save the subagent limit. Try the model change again.");
         }
@@ -1206,6 +1215,7 @@ impl History {
         if self.successor.get().is_none() {
             self.write_costs(&mut state);
             self.write_children(&mut state);
+            self.write_plan(&mut state);
         }
         self.closed(&mut state);
     }
@@ -1504,6 +1514,39 @@ impl History {
         self.write_children(&mut state)
     }
 
+    pub(crate) fn queue_plan(self: &Arc<Self>, wake: Option<crate::session::Wake>) {
+        let file = self.clone();
+        crate::runtime::get().spawn_blocking(move || {
+            file.write_plan(&mut file.state.held());
+            if let Some(wake) = wake {
+                wake();
+            }
+        });
+    }
+
+    // The file lock orders saves with each other, model switches and close.
+    // An edit during a write leaves a newer, still-unsaved revision for its worker.
+    fn write_plan(&self, state: &mut State) -> bool {
+        let plan = {
+            let current = self.plan.held();
+            if current.saved {
+                return true;
+            }
+            current.clone()
+        };
+        let record = json!({"type": PLAN_TYPE, "sessionId": self.session_id,
+                            "plan": {"revision": plan.revision, "text": plan.text}});
+        if self.write(state, record, false).is_err() {
+            if state.writer.check().is_ok() {
+                let _ = state.separate_tail();
+            }
+            return false;
+        }
+        let mut current = self.plan.held();
+        current.saved = current.revision == plan.revision;
+        current.saved
+    }
+
     pub(crate) fn queue_limit(self: &Arc<Self>, limit: usize, failed: impl FnOnce() + Send + 'static) {
         *self.pending_limit.lock().unwrap() = Some(limit);
         let file = self.clone();
@@ -1682,6 +1725,7 @@ impl History {
             cost.estimated = true;
         }
         self.write_children(&mut state);
+        self.write_plan(&mut state);
         Ok(())
     }
 
@@ -2030,6 +2074,7 @@ struct LoadedHistory {
     told: Vec<String>,
     cost: RecordedCost,
     children: Vec<ChildRecord>,
+    plan: crate::plan::Plan,
     limit: Option<usize>,
 }
 
@@ -2132,6 +2177,7 @@ fn read<R: Read + Seek>(
     let mut cost = RecordedCost::default();
     let mut children: Vec<ChildRecord> = Vec::new();
     let mut limit = None;
+    let mut plan = crate::plan::Plan::empty();
     loop {
         line.clear();
         let start = offset;
@@ -2195,6 +2241,16 @@ fn read<R: Read + Seek>(
                 item.archive = crate::tools::shells::archive::Archive::open(path, name).ok();
             }
             work.push(item);
+            continue;
+        }
+        if record["type"] == PLAN_TYPE {
+            let document = &record["plan"];
+            if let (Some(revision), Some(text)) = (document["revision"].as_u64(), document["text"].as_str())
+                && revision > plan.revision
+                && text.len() <= crate::plan::MAX_BYTES
+            {
+                plan = crate::plan::Plan { revision, text: text.into(), saved: true };
+            }
             continue;
         }
         if record["type"] == LIMIT_TYPE {
@@ -2352,6 +2408,7 @@ fn read<R: Read + Seek>(
         told,
         cost,
         children,
+        plan,
         limit,
     })
 }
