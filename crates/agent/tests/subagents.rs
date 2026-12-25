@@ -1941,3 +1941,45 @@ fn stop_ends_a_subagents_wait() {
     until(&s, &wake, "stopped", |_, s| !s.is_running());
     s.close();
 }
+
+#[test]
+fn a_child_read_uses_its_own_image_capability_even_when_the_parent_can_see() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=";
+    for supports in [false, true] {
+        let read =
+            |id| fake::anthropic_turn(&[], &[Call(id, "Read", json!({"file_path": "one.png"}))], Tokens::default());
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("task", "Task", json!({"description":"Inspect", "prompt":"Read one.png", "model":"haiku"}))],
+                Tokens::default(),
+            ),
+            read("child-read"),
+            fake::anthropic_turn(&["Checked."], &[], Tokens::default()),
+            read("parent-read"),
+            fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+        ]);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("one.png"), STANDARD.decode(png).unwrap()).unwrap();
+        let (session, wake) = open_with(&model, "image", |config| {
+            config.cwd = dir.path().to_owned();
+            config.model_images.insert("sonnet".into(), true);
+            config.model_images.insert("haiku".into(), supports);
+        });
+        session.send("Delegate and then read one.png yourself.");
+        until(&session, &wake, "both reads finished", idle);
+        let requests = model.model_requests();
+        assert_eq!(requests.len(), 5);
+        let child = requests[2].json();
+        assert_eq!(child["model"], "haiku");
+        let messages = child["messages"].to_string();
+        assert!(messages.contains("child-read"));
+        assert_eq!(messages.contains(png), supports);
+        assert_eq!(messages.contains("image/png"), supports);
+        assert_eq!(messages.contains("no confirmed picture support"), !supports, "{messages}");
+        let parent = requests[4].json();
+        assert_eq!(parent["model"], "sonnet");
+        assert!(parent["messages"].to_string().contains(png));
+    }
+}
