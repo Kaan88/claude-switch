@@ -146,10 +146,13 @@ impl AppState {
     }
 
     pub(crate) fn endpoint_removal_failed(&mut self, message: String) {
-        const TITLE: &str = "The endpoint was not removed";
-        self.error(TITLE, message);
+        self.native_settings_error("The endpoint was not removed", message);
+    }
+
+    pub(crate) fn native_settings_error(&mut self, title: &'static str, message: String) {
+        self.error(title, message);
         // Settings covers the usual message bar, even at the smallest width.
-        self.info_over_dialog.title = Some(TITLE);
+        self.info_over_dialog.title = Some(title);
     }
 
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {

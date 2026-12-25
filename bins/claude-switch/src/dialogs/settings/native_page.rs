@@ -1012,7 +1012,7 @@ fn sign_out(st: &mut AppState, name: &str) -> bool {
             true
         }
         Err(e) => {
-            st.error("Sign-out could not start", e.to_string());
+            st.native_settings_error("Sign-out could not start", e.to_string());
             false
         }
     }
@@ -1730,8 +1730,8 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
                     unconfirmed(st);
                 }
             }
-            Some(Err(why)) => st.error("Sign-out did not finish", why),
-            None => st.error("Sign-out did not finish", "Try signing out again.".into()),
+            Some(Err(why)) => st.native_settings_error("Sign-out did not finish", why),
+            None => st.native_settings_error("Sign-out did not finish", "Try signing out again.".into()),
         }
         refresh(st);
         revoked = true;

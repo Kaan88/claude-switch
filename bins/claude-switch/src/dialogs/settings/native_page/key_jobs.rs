@@ -176,7 +176,7 @@ pub(in super::super) fn remove(st: &mut AppState, name: &str, then: Option<Endpo
     if let Source::Real(roots) = &st.source
         && let Err(e) = secret::queue_remove(roots, name)
     {
-        st.error("The key removal was not kept", e.to_string());
+        st.native_settings_error("The key removal was not kept", e.to_string());
         return false;
     }
     enqueue(st, Action::Remove { name: name.to_owned(), then });
@@ -241,7 +241,7 @@ fn next(st: &mut AppState) {
                 if saving {
                     st.native_page.credentials.refused.insert(name, format!("The key could not be saved: {e}"));
                 }
-                st.error("The credential store could not be opened", e.to_string());
+                st.native_settings_error("The credential store could not be opened", e.to_string());
             }
         }
     }
@@ -329,13 +329,13 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
             if typed.is_some() {
                 st.native_page.credentials.refused.insert(name, e.to_string());
             }
-            st.error(title, e.to_string());
+            st.native_settings_error(title, e.to_string());
         }
         None => {
             if st.native_page.credentials.saving {
                 st.native_page.credentials.refused.insert(name, "The credential store did not answer.".into());
             }
-            st.error("The credential store did not answer", "Try again.".into());
+            st.native_settings_error("The credential store did not answer", "Try again.".into());
         }
     }
     next(st);
