@@ -610,7 +610,7 @@ pub struct Prompt {
 }
 
 pub(crate) struct Submission {
-    own: bool,
+    pub(crate) own: bool,
     id: String,
     pub(crate) prompt: Prompt,
     pub(crate) pastes: Vec<std::ops::Range<usize>>,
@@ -629,6 +629,8 @@ enum When {
     },
     Always,
     Idle,
+    /// Only at idle, with a wake event for the receiving pane.
+    FromTab,
     /// No turn has ended that [`Session::drain`] has not told of yet.
     EndsRead,
 }
@@ -3153,18 +3155,18 @@ impl Session {
     }
 
     pub fn send_if_idle(&self, prompt: impl Into<Prompt>) -> bool {
-        self.automatic_prompt(format!("msg_{}", uuid::Uuid::new_v4()), prompt.into())
+        self.automatic_prompt(When::Idle, format!("msg_{}", uuid::Uuid::new_v4()), prompt.into())
     }
 
     /// Give a returned tab message a distinct identity so the recipient can recover it.
     pub fn send_from_tab_if_idle(&self, text: String) -> bool {
-        self.automatic_prompt(format!("tab-message-{}", uuid::Uuid::new_v4()), text.into())
+        self.automatic_prompt(When::FromTab, format!("tab-message-{}", uuid::Uuid::new_v4()), text.into())
     }
 
-    fn automatic_prompt(&self, id: String, mut prompt: Prompt) -> bool {
+    fn automatic_prompt(&self, when: When, id: String, mut prompt: Prompt) -> bool {
         prompt.text = self.mask_text(&prompt.text);
         let submission = Submission { id, prompt, own: false, pastes: Vec::new(), after_goal: None, tells: Vec::new() };
-        self.submit_inner(submission, None, When::Idle).is_ok_and(Option::unwrap_or_default)
+        self.submit_inner(submission, None, when).is_ok_and(Option::unwrap_or_default)
     }
 
     pub(crate) fn used_keys(&self) -> crate::redact::Redactor {
@@ -3248,9 +3250,8 @@ impl Session {
         {
             return Ok(None);
         }
-        if state.closed
-            || state.selection_invalid
-            || (when == When::Idle && (state.running || !self.inner.may_continue(&state)))
+        let idle_only = matches!(when, When::Idle | When::FromTab);
+        if state.closed || state.selection_invalid || (idle_only && (state.running || !self.inner.may_continue(&state)))
         {
             return Ok(Some(false));
         }
@@ -3278,7 +3279,7 @@ impl Session {
         }
         // A permission card pauses the turn. A new prompt dismisses that card, but
         // cannot overtake the messages already waiting behind the paused step.
-        let submission = if when == When::Idle && state.pending_goals > 0 {
+        let submission = if idle_only && state.pending_goals > 0 {
             submission
         } else if let Some(first) = state.queue.pop_front() {
             state.queue.push_back(submission);
@@ -3289,6 +3290,9 @@ impl Session {
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.answered = false;
         state.quiet = false;
+        if when == When::FromTab {
+            self.inner.events.queue(Event::Woke);
+        }
         let cancel = state.start();
         drop(state);
         let inner = self.inner.clone();

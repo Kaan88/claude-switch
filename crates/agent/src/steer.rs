@@ -17,6 +17,7 @@ use oi_kit_provider_types::conversation::message::Message;
 use oi_kit_provider_types::conversation::{Conversation, EffectiveRole};
 
 const OPEN: &str = "<system-reminder>\nThe user sent this while you were working. Read it before you go on:\n\n";
+const RELAYED: &str = "<system-reminder>\nThis arrived while you were working. Read it before you go on:\n\n";
 const CLOSE: &str = "\n</system-reminder>";
 
 /// The text the model reads for a message sent while it worked.
@@ -26,7 +27,7 @@ pub fn wrap(text: &str) -> String {
 
 /// The user's own words of a stored message: a steered one unwrapped, any other as it is.
 pub fn unwrap(text: &str) -> &str {
-    text.strip_prefix(OPEN).and_then(|t| t.strip_suffix(CLOSE)).unwrap_or(text)
+    text.strip_prefix(OPEN).or_else(|| text.strip_prefix(RELAYED)).and_then(|t| t.strip_suffix(CLOSE)).unwrap_or(text)
 }
 
 /// Takes the messages waiting behind the turn.
@@ -73,7 +74,13 @@ where
             return not_applicable();
         }
         let words = |p: &crate::session::Submission| {
-            if self.wrapped { wrap(&p.prompt.text) } else { p.prompt.text.clone() }
+            if !self.wrapped {
+                p.prompt.text.clone()
+            } else if p.own {
+                wrap(&p.prompt.text)
+            } else {
+                format!("{RELAYED}{}{CLOSE}", p.prompt.text)
+            }
         };
         let mut messages: Vec<E> = news
             .into_iter()
@@ -94,6 +101,7 @@ mod tests {
     #[test]
     fn a_steered_message_unwraps_to_the_users_words() {
         assert_eq!(unwrap(&wrap("stop and use cargo")), "stop and use cargo");
+        assert_eq!(unwrap(&format!("{RELAYED}check again{CLOSE}")), "check again");
         assert_eq!(unwrap("plain"), "plain");
         assert!(wrap("x").starts_with("<system-reminder>") && wrap("x").ends_with("</system-reminder>"));
     }

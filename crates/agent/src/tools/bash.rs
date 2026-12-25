@@ -97,6 +97,23 @@ pub fn schema(wake: bool) -> Value {
     })
 }
 
+fn command_timeout(local_command: bool, requested_ms: Option<u64>) -> Duration {
+    Duration::from_millis(if local_command {
+        MAX_TIMEOUT_MS
+    } else {
+        requested_ms.unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS)
+    })
+}
+
+#[test]
+fn typed_commands_get_ten_minutes_and_model_commands_keep_their_timeout_limits() {
+    assert_eq!(command_timeout(true, None), Duration::from_secs(600));
+    assert_eq!(command_timeout(false, None), Duration::from_secs(120));
+    assert_eq!(command_timeout(false, Some(0)), Duration::from_secs(1));
+    assert_eq!(command_timeout(false, Some(30_000)), Duration::from_secs(30));
+    assert_eq!(command_timeout(false, Some(u64::MAX)), Duration::from_secs(600));
+}
+
 /// Runs the command. Dropping the future ends the process tree.
 pub async fn run(
     cx: &Context,
@@ -128,8 +145,11 @@ pub(crate) async fn run_in_step(
     let cwd = grant.cwd.clone();
     let sandbox = grant.sandbox.clone();
     let background = super::flag(input, "run_in_background") == Some(true);
-    let timeout =
-        Duration::from_millis(number(input, "timeout").unwrap_or(DEFAULT_TIMEOUT_MS).clamp(1_000, MAX_TIMEOUT_MS));
+    // A typed command has no model waiting for a background report. Give it the
+    // full foreground allowance, then stop it instead of promoting it.
+    use oi_kit_agent::machine::MachineSession as _;
+    let local_command = step.and_then(|s| s.conversation()).is_some_and(crate::session::command::command_turn);
+    let timeout = command_timeout(local_command, number(input, "timeout"));
     let deadline = tokio::time::Instant::now() + timeout;
 
     // F21: acquire a slot from the application-wide sandbox budget (memory, processes, concurrency).
@@ -213,10 +233,8 @@ pub(crate) async fn run_in_step(
     let shell = super::shells::spawn(cx, request_id, &command, about, prepared.command, sandbox_run, &gate)?;
     // Ends the command when this future is dropped (the turn was stopped).
     let mut end_on_drop = EndOnDrop(Some(shell.clone()));
-    // A command typed by the user has no model waiting for a later report.
-    use oi_kit_agent::machine::MachineSession as _;
-    let wake = cx.wake && !step.and_then(|s| s.conversation()).is_some_and(crate::session::command::command_turn);
-    let mut foreground = wake.then(|| cx.shells.foreground());
+    let wake = cx.wake && !local_command;
+    let mut foreground = wake.then(|| cx.shells.foreground(step.and_then(|s| s.conversation())));
     let (in_time, waited) = match &mut foreground {
         Some(wait) => tokio::select! {
             biased;

@@ -951,7 +951,7 @@ impl Subagents {
         if let Some(work) = child.background.get() {
             return Ok(format!("{STARTED}{}. Subagent ID: {}. {WILL_HEAR}", work.id(), child.id));
         }
-        let mut request = self.config.wake.then(|| self.shells.foreground());
+        let mut request = self.config.wake.then(|| self.shells.foreground(conversation));
         loop {
             let finished = child.finished.notified();
             if let Some(result) = child.run.lock().unwrap().result.clone() {
@@ -1348,6 +1348,10 @@ impl Subagents {
         }
         self.changed();
         let mut missed = false;
+        // A queued note can start another turn before this reader drains the preceding Idle.
+        // Retain the text after the last tool call separately for each completed turn.
+        let mut answers = Vec::new();
+        let mut text = String::new();
         loop {
             let notified = woke.notified();
             let mut end = None;
@@ -1371,7 +1375,15 @@ impl Subagents {
                     }
                     // Settled without this side: nobody answered the card in time.
                     Event::ToolResult { id, .. } => self.card_gone(child, &id),
-                    Event::Idle(e) => end = Some(e),
+                    Event::Text { text: piece, .. } => text.push_str(&piece),
+                    Event::ToolCall { .. } => text.clear(),
+                    Event::Idle(e) => {
+                        if e == End::Done {
+                            answers.push(std::mem::take(&mut text));
+                        }
+                        text.clear();
+                        end = Some(e);
+                    }
                     Event::Unsent(prompts) => {
                         for p in prompts {
                             if p.id.starts_with("child-message-") {
@@ -1407,13 +1419,15 @@ impl Subagents {
             if let Some(end) = end
                 && idle
             {
-                if missed {
-                    return Err("The subagent ended before reading a queued message.".into());
-                }
                 // A workflow's agent that was let make no further model call.
                 let barred = child.lean.as_ref().and_then(|lean| lean.calls.barred());
-                return match (end, barred) {
-                    (End::Done, _) => Ok(last_answer(session)),
+                let result = match (end, barred) {
+                    (End::Done, _) => {
+                        // The final turn is still in the transcript, including its full formatting.
+                        answers.pop();
+                        answers.push(last_answer(session));
+                        Ok(())
+                    }
                     (End::Stopped, _) => Err("The subagent was stopped.".into()),
                     (End::TurnLimit, Some(why)) => Err(format!("{why} What it had: {}", last_answer(session))),
                     (End::TurnLimit, None) => Err(format!(
@@ -1424,6 +1438,15 @@ impl Subagents {
                     )),
                     (End::Failed { message, .. }, _) => Err(format!("The subagent failed: {message}")),
                 };
+                let failed = result.is_err();
+                if let Err(reason) = result {
+                    answers.push(reason);
+                }
+                if missed {
+                    answers.push("The subagent ended before reading a queued message.".into());
+                }
+                let report = answers.join("\n\n");
+                return if failed || missed { Err(report) } else { Ok(report) };
             }
             if session.is_closed() && !session.is_running() {
                 return Err("The subagent was stopped.".into());
