@@ -196,7 +196,7 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   the other protected names, `.env` files and private places still ask, and links are followed again
   just before the write. A saved folder that leads elsewhere by now, through a link, is left out.
 - **Links to files.** Write and Edit change the file a link leads to, and the link stays; Undo puts
-  that file back. What counts is where the file really is: a link to an ordinary file inside the
+  that file back.   Undo records the exact destination when a folder link resolves to a name that cannot be displayed uniquely. A file link whose target path cannot be saved in the log is refused before writing. What counts is where the file really is: a link to an ordinary file inside the
   folder is written without a question where such a file is. One that leads out of the folder, to a
   protected file or to nothing, or that has a protected name itself, asks. A card for a link names the
   file that will change. The answer holds for the file the link led to when the card came, also after
@@ -337,6 +337,8 @@ and subagents registered in this session by their Task call ID. It takes no file
 asks for permission. Search and read return only model-visible text with the endpoint key redacted. Undo removes access to discarded subagents. Retrieved text is untrusted data.
 
 ## Background work
+
+A wake probe first checks for pending news. Without news it skips file verification. With news it still checks the saved history and all other admission conditions.
 
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.

@@ -429,6 +429,11 @@ impl Undo {
     /// Before a tool changes `path` in the turn of prompt `anchor`: the file as it is, the first
     /// time only. The caller holds `edits`, so no other tool and no undo changes files meanwhile.
     pub fn before_change(&self, anchor: &str, path: &Path) -> Result<(), String> {
+        // A link can lead to a name that the JSON log cannot represent. Reject it before
+        // recording a copy or serializing the path while holding the state lock.
+        if path.to_str().is_none() {
+            return Err("Undo cannot save this file because its path is not UTF-8. No file was changed.".into());
+        }
         #[cfg(test)]
         self.run_meanwhile(path);
         // Read before the state is taken: a drive may not answer for long, and a closing chat and a
@@ -836,6 +841,12 @@ fn prune_blobs(dir: &Path, state: &State) {
 fn leads(path: &Path) -> String {
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return folded(path) };
     let file = crate::path_policy::resolve_path(Path::new(""), folder).join(name);
+    // A folder link can resolve to a non-UTF-8 path even when the tool's path is UTF-8.
+    // Keep the exact bytes apart from normal paths (which cannot contain NUL) and from
+    // older logs that replaced invalid bytes with U+FFFD. A mismatch leaves the file alone.
+    if file.to_str().is_none_or(|s| s.contains('\u{fffd}')) {
+        return format!("\0{:x?}", file.as_os_str().as_encoded_bytes());
+    }
     if ignores_case() { folded_but(&file, heeds_case) } else { folded(&file) }
 }
 
@@ -1299,6 +1310,41 @@ pub(crate) mod tests {
             let changes: Vec<_> = staged.files.iter().map(|f| f.change).collect();
             assert_eq!(changes, [FileChange::Restored; 2], "older: {older}");
             assert_eq!((read(&fa).as_deref(), read(&fb).as_deref()), (Some("a0"), Some("b0")));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_distinguishes_folders_whose_names_look_the_same_after_lossy_conversion() {
+        use std::os::unix::ffi::OsStrExt as _;
+        for redo in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let a = dir.path().join(std::ffi::OsStr::from_bytes(b"folder-\xff"));
+            let b = dir.path().join(std::ffi::OsStr::from_bytes(b"folder-\xfe"));
+            std::fs::create_dir(&a).unwrap();
+            std::fs::create_dir(&b).unwrap();
+            let alias = dir.path().join("alias");
+            link(&alias, &a);
+            let file = alias.join("file");
+            std::fs::write(&file, "old").unwrap();
+            let log = dir.path().join("u");
+            let undo = Undo::open(log.clone());
+            agent(&undo, "A", &file, "new");
+            if redo {
+                undo.stage("A", &["A".into()], true).unwrap();
+            }
+            drop(undo);
+            unlink(&alias);
+            link(&alias, &b);
+            let mine = if redo { "old" } else { "new" };
+            std::fs::write(&file, mine).unwrap();
+            let reopened = Undo::open(log);
+            if redo {
+                assert_eq!(reopened.redo(true).unwrap(), std::slice::from_ref(&file));
+            } else {
+                assert_eq!(reopened.stage("A", &["A".into()], true).unwrap().files[0].change, FileChange::Kept);
+            }
+            assert_eq!(read(&file).as_deref(), Some(mine));
         }
     }
 
@@ -1801,6 +1847,26 @@ pub(crate) mod tests {
             assert!(why.contains("changed since it was read"), "{why}");
             assert!(is_link(&f), "edit: {edit}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_non_utf8_name_does_not_break_undo() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link");
+        let target = dir.path().join(std::ffi::OsStr::from_bytes(b"target-\xff"));
+        assert!(file_link(&link, &target));
+        let cx = tools(dir.path(), 0);
+        let why = call(&cx, false, &link, "", "agent").unwrap_err();
+        assert!(why.contains("UTF-8"), "{why}");
+        assert!(is_link(&link));
+        assert!(!target.try_exists().unwrap());
+
+        let other = dir.path().join("other");
+        call(&cx, false, &other, "", "agent").unwrap();
+        cx.undo.as_ref().unwrap().stage("A", &["A".into()], true).unwrap();
+        assert!(!other.try_exists().unwrap());
     }
 
     /// Write and Edit change the file a link leads to, and Undo and Redo that same file. The link stays.

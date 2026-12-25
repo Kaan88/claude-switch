@@ -231,6 +231,10 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 
 ## Completed follow-ups
 
+- Native wake probes skip history verification without news. Covered with a real saved session and a verification counter. No Windows window trial.
+
+- Native Undo now distinguishes non-Unicode link destinations and refuses unrecordable names before writing. Tested on Unix. Windows window testing remains open.
+
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live
   provider, real cache expiry or running Windows window check.
