@@ -113,9 +113,9 @@ impl Size {
 
     pub fn take(&mut self, selected: Option<&Path>) -> bool {
         let Some((path, job)) = &self.worker else { return false };
-        let Some(result) = job.take().or_else(|| (!job.running()).then_some(ResultKind::Unavailable)) else {
-            return false;
-        };
+        // A count can finish between checking for a result and checking the running flag.
+        let Some(result) = job.finished() else { return false };
+        let result = result.unwrap_or(ResultKind::Unavailable);
         if selected == Some(path.as_path()) {
             // A count again of a growing file races its appends and gives nothing: the counts
             // shown stay, marked stale to be made again later.
