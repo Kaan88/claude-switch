@@ -187,8 +187,7 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
     agent picks it only when the user or an agent file asks for it.
   - The subagent's card shows that it ran fast, also after a restart and a resume.
   - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
-- **Plan mode with a plan both sides can edit, and workflows ("ultracode")** (owner, 2026-12-22), not started. Workflows begin with
-  a measurement: one real task in a single chat, with subagents and as a workflow. Low usage is a requirement.
+- **Plan mode with a plan both sides can edit** (owner, 2026-12-22), not started.
 - **Pictures through the gateway, and models that take none:** #186.
 - **Remote mode: native tabs from the phone. PUT OFF by the owner** (2026-12-24: "it's pretty useless right now ... defer this
   feature"). Start nothing here until he asks. R1, read only, is in main (#201), off by default. #213 with six more fixes stays an
@@ -215,6 +214,13 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - 32. Font choices (interface, conversation, terminal and code fonts with sizes): needs toolkit work first (rows CS16 and CS17 of markdown-shared-rs's roadmap).
 - 62. Dark outline on dim glyphs in a translucent terminal: app side done; needs the toolkit's uniform default background under `BackgroundOpacity` (row CS26 of markdown-shared-rs's roadmap).
 - Turning an MCP server off per folder, and an "Artifacts tools" switch per tab: not built; needs one logged run of Claude Code first, to pick `--disallowedTools` or the connector setting.
+
+## Ideas, not planned
+
+The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing here until he asks.
+
+- **Voice input:** either transcription into the message box or a live voice chat.
+- **A computer control skill,** with which the agent operates the computer.
 
 ## Belongs elsewhere
 
@@ -254,6 +260,12 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   worktree markers, handover notes, active sessions and cancellation after the bin check. Linux Trash names
   are claimed without replacement. Tests use temporary projects and a test bin. Nobody tried this revision
   in a running Windows window or with the system Recycle Bin.
+
+- **Workflows in native tabs** (owner, 2026-12-22 and 24; `feat/workflows`): the Workflow tool, its engine, limits, progress in
+  the Agents tab, pause, stop and resume, and the **Workflows** choice in the effort menu ([NATIVE-WORKFLOWS.md](NATIVE-WORKFLOWS.md),
+  with the measurement it began with). Tested against the fake endpoint (`crates/agent/tests/workflows.rs`) and measured with the
+  headless program on a real endpoint. Not tried in a running window. Left out on purpose, listed in the document: waiting out a
+  usage limit, saving a run's plan from its card, stopping a single agent.
 
 - Context windows keep overrides, endpoint reports and cleared bounds separately. Settings, chats and
   subagents look up catalogue and base values when needed. Tests cover both kinds of names through

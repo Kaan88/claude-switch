@@ -315,6 +315,7 @@ fn the_model_reads_a_file_and_answers() {
             "Edit",
             "Bash",
             "Task",
+            "Workflow",
             "Grep",
             "Glob",
             "WebFetch",
