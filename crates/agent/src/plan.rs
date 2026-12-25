@@ -56,6 +56,22 @@ impl Document {
         plan
     }
 
+    /// The destination session is idle and locked until the handover finishes.
+    /// Install the plan only once its record has been accepted by the writer.
+    pub(crate) fn inherit(&self, plan: Plan) -> Result<(), String> {
+        if self.current.held().revision != 0 {
+            return Err("The destination already has a plan.".into());
+        }
+        if plan.text.len() > MAX_BYTES {
+            return Err("The masked plan exceeds 64 KiB.".into());
+        }
+        if let Some(file) = &self.file {
+            file.save_inherited_plan(&plan).map_err(|e| format!("Could not save the plan: {e}"))?;
+        }
+        *self.current.held() = plan;
+        Ok(())
+    }
+
     pub(crate) fn edit(&self, revision: u64, mut text: String) -> Result<Plan, String> {
         // Mask the complete result too: joining two harmless fragments can make a key.
         self.mask(&mut text);
@@ -249,5 +265,81 @@ mod tests {
         assert!(!doc.snapshot().text.contains(key));
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.contains("native-plan") && !saved.contains(key));
+    }
+
+    #[test]
+    fn plan_copy_fork_keeps_only_the_saved_revision_before_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("source.jsonl");
+        let target = dir.path().join("fork.jsonl");
+        let source = Arc::new(History::open(&path, "source", dir.path(), "one", Default::default()).unwrap().0);
+        let doc = Document::new(Some(&source));
+        let (tx, rx) = std::sync::mpsc::channel();
+        doc.set_wake(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        for (revision, title) in ["obsolete", "at fork", "later"].into_iter().enumerate() {
+            doc.edit(revision as u64, title.into()).unwrap();
+            for _ in 0..2 {
+                rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
+            }
+            assert!(doc.snapshot().saved);
+            source.message(&Message::user().with_id(title).with_text("question"), None).unwrap();
+        }
+        source.close_writer();
+        History::fork_before(&path, &target, "fork", "at fork").unwrap();
+        let fork = History::open(&target, "fork", dir.path(), "one", Default::default()).unwrap().0;
+        assert_eq!(*fork.plan.held(), Plan { revision: 2, text: "at fork".into(), saved: true });
+        let raw = std::fs::read_to_string(target).unwrap();
+        assert_eq!(raw.matches("native-plan").count(), 1);
+        assert!(!raw.contains("later"));
+        assert!(!raw.contains("source"));
+    }
+
+    #[test]
+    fn plan_copy_handover_saves_the_revision_before_the_first_prompt() {
+        use crate::{Config, Format, Secret, Session};
+        let dir = tempfile::tempdir().unwrap();
+        let open = |name: &str, key: &str| {
+            let mut cfg = Config::new(Format::Anthropic, "http://127.0.0.1", Secret::new(key), "sonnet");
+            cfg.cwd = dir.path().to_owned();
+            cfg.claude_home = None;
+            cfg.rules.write().unwrap().plan = true;
+            Session::open_file(name, cfg, &dir.path().join(format!("{name}.jsonl")), Arc::new(|| {})).unwrap()
+        };
+        let source = open("source", "source-secret");
+        source.edit_plan(0, "obsolete".into()).unwrap();
+        source.edit_plan(1, "read next-secret".into()).unwrap();
+        let limit = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !source.current_plan().unwrap().saved {
+            assert!(std::time::Instant::now() < limit);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let preview = open("preview", "preview-secret");
+        source.copy_plan_to(&preview).unwrap();
+        assert_eq!(source.current_plan(), preview.current_plan());
+        assert!(source.copy_plan_to(&preview).is_err());
+        assert!(!source.is_closed());
+        preview.close();
+        let path = dir.path().join("preview.jsonl");
+        let reopened = open("reopened", "other-secret");
+        assert!(reopened.copy_plan_from_history(&path, "another").is_err());
+        reopened.copy_plan_from_history(&path, "preview").unwrap();
+        assert_eq!(source.current_plan(), reopened.current_plan());
+
+        let failed = open("failed", "failed-secret");
+        failed.fail_history_on(Some("native-plan"));
+        assert!(source.handover_to(source.version(), &failed).is_err());
+        assert!(!source.is_closed());
+        assert_eq!(source.current_plan().unwrap().text, "read next-secret");
+        assert_eq!(failed.current_plan().unwrap(), Plan::empty());
+        let next = open("next", "next-secret");
+        source.handover_to(source.version(), &next).unwrap();
+        let expected = Plan { revision: 2, text: "read [key removed]".into(), saved: true };
+        assert_eq!(next.current_plan().unwrap(), expected);
+        assert!(next.shown().is_empty());
+        next.close();
+        assert!(!std::fs::read_to_string(dir.path().join("next.jsonl")).unwrap().contains("next-secret"));
+        assert_eq!(open("next", "next-secret").current_plan().unwrap(), expected);
     }
 }

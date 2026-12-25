@@ -143,6 +143,20 @@ const CHILD_TYPE: &str = "native-child";
 const LIMIT_TYPE: &str = "native-subagent-limit";
 const PLAN_TYPE: &str = "native-plan";
 
+fn read_plan(record: &Value, plan: &mut crate::plan::Plan) {
+    let document = &record["plan"];
+    if let (Some(revision), Some(text)) = (document["revision"].as_u64(), document["text"].as_str())
+        && revision > plan.revision
+        && text.len() <= crate::plan::MAX_BYTES
+    {
+        *plan = crate::plan::Plan { revision, text: text.into(), saved: true };
+    }
+}
+
+fn plan_record(session: &str, plan: &crate::plan::Plan) -> Value {
+    json!({"type": PLAN_TYPE, "sessionId": session, "plan": {"revision": plan.revision, "text": plan.text}})
+}
+
 /// Extra cost not written yet ([`History::queue_cost`]).
 #[derive(Default)]
 struct CostQueue {
@@ -826,6 +840,7 @@ impl History {
         let result = (|| {
             let mut line = Vec::new();
             let mut offset = 0;
+            let mut plan = crate::plan::Plan::empty();
             loop {
                 line.clear();
                 let read = input.read_until(b'\n', &mut line)? as u64;
@@ -838,6 +853,12 @@ impl History {
                 let kind = record["type"].as_str();
                 if kind == Some("user") && record["native"]["id"].as_str() == Some(prompt) {
                     break;
+                }
+                if kind == Some(PLAN_TYPE) {
+                    if claude_switch_core::transcript::native_record_at(&record, at) {
+                        read_plan(&record, &mut plan);
+                    }
+                    continue;
                 }
                 if !matches!(kind, Some("user" | "assistant" | OWN_TYPE)) {
                     continue;
@@ -857,6 +878,10 @@ impl History {
                 }
                 record["sessionId"] = json!(session);
                 serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
+                output.write_all(b"\n")?;
+            }
+            if plan.revision != 0 {
+                serde_json::to_writer(&mut output, &plan_record(session, &plan)).map_err(io::Error::other)?;
                 output.write_all(b"\n")?;
             }
             serde_json::to_writer(&mut output, &json!({"type": OWN_TYPE, "op": FORK_PREFIX, "sessionId": session}))
@@ -1514,6 +1539,34 @@ impl History {
         self.write_children(&mut state)
     }
 
+    /// Read a closed source without taking its writer or repairing a torn tail.
+    pub(crate) fn saved_plan(path: &Path, source_id: &str) -> io::Result<crate::plan::Plan> {
+        let mut input = BufReader::new(File::open(path)?);
+        let mut line = Vec::new();
+        let mut offset = 0;
+        let mut plan = crate::plan::Plan::empty();
+        loop {
+            line.clear();
+            let start = offset;
+            offset += input.read_until(b'\n', &mut line)? as u64;
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            let Ok(record) = serde_json::from_slice::<Value>(&line) else { continue };
+            if record["type"] == PLAN_TYPE && claude_switch_core::transcript::native_record_at(&record, start) {
+                if record["sessionId"] != source_id {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "The plan belongs to another session."));
+                }
+                read_plan(&record, &mut plan);
+            }
+        }
+        Ok(plan)
+    }
+
+    pub(crate) fn save_inherited_plan(&self, plan: &crate::plan::Plan) -> io::Result<()> {
+        self.write(&mut self.state.held(), plan_record(&self.session_id, plan), false)
+    }
+
     pub(crate) fn queue_plan(self: &Arc<Self>, wake: Option<crate::session::Wake>) {
         let file = self.clone();
         crate::runtime::get().spawn_blocking(move || {
@@ -1534,8 +1587,7 @@ impl History {
             }
             current.clone()
         };
-        let record = json!({"type": PLAN_TYPE, "sessionId": self.session_id,
-                            "plan": {"revision": plan.revision, "text": plan.text}});
+        let record = plan_record(&self.session_id, &plan);
         if self.write(state, record, false).is_err() {
             if state.writer.check().is_ok() {
                 let _ = state.separate_tail();
@@ -2251,13 +2303,7 @@ fn read<R: Read + Seek>(
             continue;
         }
         if record["type"] == PLAN_TYPE {
-            let document = &record["plan"];
-            if let (Some(revision), Some(text)) = (document["revision"].as_u64(), document["text"].as_str())
-                && revision > plan.revision
-                && text.len() <= crate::plan::MAX_BYTES
-            {
-                plan = crate::plan::Plan { revision, text: text.into(), saved: true };
-            }
+            read_plan(&record, &mut plan);
             continue;
         }
         if record["type"] == LIMIT_TYPE {
