@@ -939,14 +939,28 @@ mod tests {
 
     #[test]
     fn signed_out_mcp_allow_refuses_before_approval_or_model_switch_and_keeps_the_goal() {
+        check_mcp_refusal(false, "Signed out of ChatGPT");
+    }
+
+    #[test]
+    fn mcp_allow_after_changing_accounts_requires_a_model_choice_before_approval() {
+        check_mcp_refusal(true, "Choose a model in this tab");
+    }
+
+    fn check_mcp_refusal(other_account: bool, expected: &str) {
         use claude_switch_core::{config, secret};
-        let (mut st, roots, _scratch, ep, tab) = active_plan("signed-out-mcp", KNOWN);
+        let tag = if other_account { "other-account-mcp" } else { "signed-out-mcp" };
+        let (mut st, roots, _scratch, ep, tab) = active_plan(tag, KNOWN);
         let folder = st.tabs.get(tab).unwrap().folder.clone().unwrap();
         std::fs::write(folder.join(".mcp.json"), r#"{"mcpServers":{"fixture":{"command":"stand-in"}}}"#).unwrap();
         let server = config::project_mcp(&folder).pop().unwrap();
         assert!(st.set_native_goal(tab, "Finish this task"));
         secret::remove_long(&roots, &config::chatgpt_secret(&ep.name)).unwrap();
         assert!(crate::chatgpt_login::read(&roots, &ep.name).unwrap().is_none());
+        if other_account {
+            crate::chatgpt_login::tests::save_account_as(&roots, &ep.name, Some("other"), KNOWN.1, "app_next");
+            assert!(crate::chatgpt_login::read(&roots, &ep.name).unwrap().is_some());
+        }
         st.native_lives[&tab].meter.allow_mcp.lock().unwrap().push((server.name.clone(), server.fingerprint()));
 
         st.allow_native_mcp();
@@ -957,7 +971,10 @@ mod tests {
         assert!(meter.switch_key.lock().unwrap().is_none());
         assert!(st.native_goal_active(tab));
         assert!(st.config.native_agent.mcp_allowed.is_empty());
-        assert!(st.info.as_ref().is_some_and(|i| i.message().contains("Signed out of ChatGPT")));
+        if other_account {
+            secret::remove_long(&roots, &config::chatgpt_secret(&ep.name)).unwrap();
+        }
+        assert!(st.info.as_ref().is_some_and(|i| i.message().contains(expected)), "expected {expected}");
     }
 
     #[test]
