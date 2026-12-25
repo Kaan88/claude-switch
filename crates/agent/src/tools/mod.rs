@@ -710,6 +710,7 @@ pub struct McpOffer {
 enum BoundCall {
     Mcp(Option<(crate::mcp::OfferedServer, String)>),
     Search(String, std::sync::Weak<()>),
+    UnkeyedSearch(Arc<dyn Handler>),
 }
 
 /// The tools as an oi-kit tool provider.
@@ -927,6 +928,10 @@ impl Tools {
     fn search_handler(&self, id: &str, name: &str) -> Option<SearchHandler> {
         let bound = self.bound_calls.lock().unwrap().remove(id);
         let generation = match bound {
+            Some(BoundCall::UnkeyedSearch(handler)) if name == search::NAME && self.search_allowed(name) => {
+                let slot = self.search.lock().unwrap();
+                return Some((handler, slot.as_ref()?.generation()));
+            }
             Some(BoundCall::Search(tool, generation)) if tool == name => generation,
             Some(_) => return None,
             None => {
@@ -949,7 +954,26 @@ impl Tools {
     pub(crate) fn bind_and_check_quiet(&self, call_id: &str, call_name: &str, input: Option<&JsonObject>) -> bool {
         let snap = self.offered.lock().unwrap().clone();
         if matches!(call_name, search::NAME | research::NAME) {
-            let bound = BoundCall::Search(call_name.to_owned(), self.search_generation(&snap));
+            let generation = self.search_generation(&snap);
+            // A pending call stays on the server it named when neither it nor its fallback
+            // has a key. Never keep a handler that could retain a removed credential.
+            let unkeyed = {
+                let slot = self.search.lock().unwrap();
+                slot.as_ref()
+                    .filter(|active| {
+                        call_name == search::NAME
+                            && active.provider.kind == SearchKind::SearXng
+                            && active.provider.key.is_none()
+                            && generation.ptr_eq(&active.generation())
+                            && search::plan(&active.provider, &active.more).web_fallback.is_none()
+                    })
+                    .and_then(|active| active.handlers.iter().find(|h| h.name() == call_name))
+                    .cloned()
+            };
+            let bound = match unkeyed {
+                Some(handler) => BoundCall::UnkeyedSearch(handler),
+                None => BoundCall::Search(call_name.to_owned(), generation),
+            };
             self.bound_calls.lock().unwrap().insert(call_id.to_owned(), bound);
             return false;
         }
