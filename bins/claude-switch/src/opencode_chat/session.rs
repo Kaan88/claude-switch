@@ -3003,6 +3003,8 @@ impl Chat {
             }
             // Its server's cards wait for ever.
             Command::AsksShown | Command::KeepAsks => {}
+            // A native chat's: OpenCode runs no workflows of Switch's.
+            Command::Workflow { .. } | Command::Workflows(_) => {}
             Command::RefreshDiff => {
                 if self.connected && self.session.is_some() {
                     let actions = PanelActions { fetch_diff: true, ..PanelActions::default() };
@@ -3709,6 +3711,7 @@ impl Chat {
             models: self.models.clone(),
             commands: self.actions.commands.clone(),
             native_limit: None,
+            native_workflows: None,
             ask_deadlines: Vec::new(),
             native_goal: None,
             next_prompt: None,
