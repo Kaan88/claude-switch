@@ -270,7 +270,7 @@ pub fn format_messages_with_options(
     let mut tool_call_turn_reasoning = String::new();
     let mut saw_tool_response = false;
 
-    for message in messages {
+    for (index, message) in messages.iter().enumerate() {
         if options.preserve_thinking_context && message.role != Role::Assistant {
             pending_assistant_reasoning.clear();
         }
@@ -542,6 +542,15 @@ pub fn format_messages_with_options(
             if has_tool_calls {
                 if reasoning_text.is_empty() {
                     reasoning_text = tool_call_turn_reasoning.clone();
+                    // A composer command has no model reasoning to replay. Give
+                    // strict endpoints the actual source of this local call.
+                    if reasoning_text.is_empty()
+                        && index > 0
+                        && messages[index - 1].metadata.operation_note("native", "local_bash")
+                            .and_then(Value::as_bool) == Some(true)
+                    {
+                        reasoning_text = "The user requested this shell command directly.".into();
+                    }
                 } else {
                     tool_call_turn_reasoning = reasoning_text.clone();
                 }
