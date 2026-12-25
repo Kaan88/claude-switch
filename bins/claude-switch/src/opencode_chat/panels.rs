@@ -1071,6 +1071,13 @@ pub struct FlowRun {
     pub cached: u64,
     /// Agents counted against its limit, and the limit.
     pub agents: (u32, u32),
+    /// What the run under way is expected to take at the least: the agents its steps would start
+    /// with what they found, the most its plan can start, and tokens of the kind its limit
+    /// counts. None until the run was sized, and once it is over.
+    pub expected: Option<(u32, u32, u64)>,
+    /// It ended because a step is sized above its whole limit of tokens: Resume would end the
+    /// same way.
+    pub too_large: bool,
 }
 
 /// A job of the workers bridge that a call in this chat started: `cliworkers.run` inside a Code

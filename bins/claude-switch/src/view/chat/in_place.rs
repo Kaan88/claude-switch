@@ -2837,6 +2837,9 @@ Continue.",
         // and pending Read between moving the highlight and pressing Enter.
         catch_up(&mut r.st, r.id);
         let pane = r.tab().pane.as_mut().unwrap();
+        // Keep the transcript worker from replacing the conversation built by hand here.
+        pane.model = crate::view::model::Model::new(pane.transcript_source.clone(), pane.cwd.clone(), || {});
+        pane.next = Some(now + std::time::Duration::from_secs(60));
         pane.model.items.insert(
             ItemId { offset: 1, block: 0 },
             Item {

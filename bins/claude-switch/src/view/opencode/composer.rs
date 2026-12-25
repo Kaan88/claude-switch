@@ -3057,8 +3057,11 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
                 format!("{n} {word} waiting · {why}")
             });
             if status.native_switch_waiting {
+                let paused = crate::opencode_chat::panels::FlowRunState::Paused;
                 let detail = if status.native_writing {
                     crate::native_chat::WAITS_FOR_SUMMARY
+                } else if status.panels.flows.iter().any(|f| f.state == paused) {
+                    crate::native_chat::WAITS_FOR_PAUSED_WORKFLOW
                 } else if status.panels.children.iter().any(|c| c.state.active()) {
                     crate::native_chat::WAITS_FOR_CHILDREN
                 } else {
@@ -3144,8 +3147,11 @@ pub(super) fn state_infobar(status: &Status, native: bool) -> Option<InfoBar> {
             }
             if status.native_handover_waiting {
                 let has_children = status.panels.children.iter().any(|c| c.state.active());
+                let paused = crate::opencode_chat::panels::FlowRunState::Paused;
                 let detail = if !status.native_line.is_empty() {
                     crate::native_chat::HANDOVER_WAITS_FOR_SENDS
+                } else if status.panels.flows.iter().any(|f| f.state == paused) {
+                    crate::native_chat::HANDOVER_WAITS_FOR_PAUSED_WORKFLOW
                 } else if has_children {
                     crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN
                 } else {

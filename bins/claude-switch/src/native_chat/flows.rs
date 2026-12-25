@@ -2,6 +2,8 @@
 //! Code's own workflows in (`claude_switch_core::transcript::WorkflowRun`), a phase for every step
 //! of the plan, so that both kinds of tab draw the same card and the same rows.
 
+#[cfg(test)]
+use claude_switch_agent::workflows::Expected;
 use claude_switch_agent::workflows::{AgentInfo, FlowInfo, FlowState, StepInfo, StepState};
 use claude_switch_core::transcript::{AgentRun, ItemId, WorkflowAgent, WorkflowEnd, WorkflowPhase, WorkflowRun};
 
@@ -82,6 +84,8 @@ pub(super) fn rows(list: &[FlowInfo], mask: &dyn Fn(&str) -> String) -> Vec<Flow
                 limit: flow.limit_tokens,
                 cached: flow.usage.cache_read.unwrap_or(0),
                 agents: (flow.counted_agents, flow.limit_agents),
+                expected: flow.expected.map(|e| (e.agents, e.most_agents, e.tokens)),
+                too_large: flow.too_large,
             }
         })
         .collect()
@@ -123,6 +127,8 @@ mod tests {
             agents: 2,
             counted_agents: 2,
             limit_agents: 6,
+            expected: Some(Expected { agents: 3, most_agents: 6, tokens: 4_200 }),
+            too_large: false,
             phases: vec![
                 vec![step("files", "glob", StepState::Done, "2 items, 10 characters", Vec::new())],
                 vec![step(
@@ -144,6 +150,7 @@ mod tests {
             (row.state, row.spent, row.limit, row.cached, row.agents),
             (FlowRunState::Limit, 3_400, 3_000, 2_000, (2, 6))
         );
+        assert_eq!((row.expected, row.too_large), (Some((3, 6, 4_200)), false));
         assert_eq!((row.run.run_id.as_str(), row.run.name.as_str()), ("flow_1", "review [key]"));
         assert_eq!((row.run.start_ms, row.run.end_ms, row.run.end), (Some(10), Some(90), Some(WorkflowEnd::Stopped)));
         let phases: Vec<_> = row.run.phases.iter().map(|p| (p.title.as_str(), p.detail.as_deref())).collect();
