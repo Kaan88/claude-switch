@@ -226,7 +226,10 @@ fn request(
         }
         .map_err(|e| clean_error(&e.to_string()))?;
         if let Some(budget) = &config.summary_budget {
-            budget.usage(&usage);
+            budget.usage(&usage, || {
+                crate::compaction::fixed_tokens(system, &[])
+                    + messages.iter().map(crate::compaction::message_tokens).sum::<u64>()
+            });
         }
         Ok((reply.as_concat_text(), crate::Usage::from_provider(&usage, 1)))
     })

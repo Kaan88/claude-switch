@@ -237,6 +237,32 @@ pub struct StepInfo {
     /// What it gave or why it failed, in a few words.
     pub detail: String,
     pub agents: Vec<AgentInfo>,
+    /// The agents it started before those: in an earlier round of its loop, or in a run that
+    /// ended before the one that goes on. They are the run's all the same, each with a session to
+    /// open, and none of them is among `agents` too.
+    pub earlier: Vec<AgentInfo>,
+}
+
+impl StepInfo {
+    /// The agents it has are of a round or a run that is over: those that started stay with it
+    /// as earlier ones, as they ended.
+    fn retire(&mut self) {
+        for mut agent in std::mem::take(&mut self.agents) {
+            let known = |a: &AgentInfo| a.child.is_some() && a.child == agent.child;
+            if agent.child.is_none() || self.earlier.iter().any(known) {
+                continue;
+            }
+            if matches!(agent.state, StepState::Waiting | StepState::Running) {
+                agent.state = StepState::Stopped;
+            }
+            self.earlier.push(agent);
+        }
+    }
+
+    /// The agent with the session `child` is one of those it has now, and so no earlier one.
+    fn has_again(&mut self, child: &str) {
+        self.earlier.retain(|a| a.child.as_deref() != Some(child));
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -305,6 +331,19 @@ struct Saved {
     model: String,
 }
 
+/// An agent that started, as the state file keeps it for the run's card: one that gave no reply
+/// to keep, or gave it in an earlier round, has no other place there.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct Seen {
+    step: String,
+    child: String,
+    label: String,
+    #[serde(default)]
+    model: String,
+    /// [`StepState::word`].
+    state: String,
+}
+
 #[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct SavedUsage {
     input: u64,
@@ -360,6 +399,9 @@ struct File {
     counted: u32,
     #[serde(default)]
     done: HashMap<String, Saved>,
+    /// Every agent that started. A file from before this was kept has none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    seen: Vec<Seen>,
     #[serde(default)]
     result: Option<String>,
     /// "stopped" or "paused": the user's own word on its card ([`Held`]).
@@ -516,6 +558,7 @@ fn view_of(phases: &[Phase], depth: u8, into: &mut Vec<StepInfo>) {
             depth,
             detail: String::new(),
             agents: Vec::new(),
+            earlier: Vec::new(),
         });
         if let Kind::Repeat { phases, .. } = &step.kind {
             view_of(phases, depth + 1, into);
@@ -693,9 +736,12 @@ impl Flow {
         }
     }
 
-    /// Takes an agent's model calls that ended without token counts for what they sent, `sent`
-    /// being the size of each one's request, and a reply each: what was taken for the agent
-    /// before is put right, up or down. Whether the run is over its limit with that.
+    /// Takes an agent's model calls that ended without token counts for what they sent, and a
+    /// reply each: what was taken for the agent before is put right, up or down. `sent` has for
+    /// each call what its request held that the agent's request before it had not, since the
+    /// rest is taken to be read from the cache, as it is where the endpoint counts; the whole
+    /// request where there is no such start ([`Lean::goes_on`]). Whether the run is over its
+    /// limit with that.
     fn guess(&self, key: &str, sent: &[u64]) -> bool {
         let mut inner = self.inner.lock().unwrap();
         let taken: Vec<u64> = sent.iter().map(|request| request + REPLY_TOKENS).collect();
@@ -859,6 +905,7 @@ impl Workflows {
                 spent: inner.spent,
                 counted: inner.agents,
                 done: inner.done.clone(),
+                seen: seen(&inner.view),
                 result: inner.result.clone(),
                 held: inner.held.map(|held| if held == Held::Paused { "paused" } else { "stopped" }.to_owned()),
                 too_large: inner.too_large,
@@ -932,7 +979,7 @@ impl Workflows {
                     None => None,
                 };
                 inner.too_large = file.too_large && inner.state == FlowState::Limit;
-                kept_view(&flow.plan, &mut inner);
+                kept_view(&flow.plan, &mut inner, &file.seen);
             }
             found.push(Arc::new(flow));
         }
@@ -952,8 +999,9 @@ impl Workflows {
 
     /// The turns of `prompts` are undone: a run that one of them let go on ends with them, as
     /// what a turn started does. Its call is of an earlier turn, so the run itself stays, stopped.
-    /// Its agents of those turns end with what they left in the background, also those that had
-    /// finished and where the run itself is over: no command of an undone turn runs on.
+    /// Its agents of those turns end too, also where the run itself is over. What they left in
+    /// the background the session ends by the turn it was started in
+    /// ([`crate::tools::shells::Shells::kill_undone_turns`]): no command of an undone turn runs on.
     pub(crate) fn undone_turns(&self, prompts: &[String]) {
         let went_on: Vec<Arc<Flow>> = {
             let flows = self.flows.lock().unwrap();
@@ -1029,6 +1077,18 @@ impl Workflows {
             self.flows.lock().unwrap().iter().filter(|f| f.inner.lock().unwrap().running).cloned().collect();
         for flow in &running {
             self.halt(flow, Halt::Closing);
+        }
+    }
+
+    /// Waits, at most `limit`, until the runs that [`Self::close`] ended have written their
+    /// state: the last save has what the limits counted of an agent that was cut off, and the
+    /// next session on the file would else read the run as it stood before. Not on a thread of
+    /// the runtime, which the runs end on.
+    pub(crate) fn wait_closed(&self, limit: Duration) {
+        let deadline = std::time::Instant::now() + limit;
+        let running = || self.flows.lock().unwrap().iter().any(|f| f.inner.lock().unwrap().running);
+        while running() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
         }
     }
 
@@ -1212,7 +1272,15 @@ impl Workflows {
         {
             let mut inner = flow.inner.lock().unwrap();
             if again {
-                inner.view = view(&flow.plan);
+                // The agents of the run that ended stay with their steps, as earlier ones: one
+                // whose reply was kept is among a step's agents again when that step runs.
+                let mut before = std::mem::replace(&mut inner.view, view(&flow.plan));
+                for old in before.iter_mut().flatten() {
+                    old.retire();
+                    if let Some(step) = inner.view.iter_mut().flatten().find(|s| s.id == old.id) {
+                        step.earlier = std::mem::take(&mut old.earlier);
+                    }
+                }
                 inner.outs.clear();
                 inner.failures.clear();
                 if fresh {
@@ -1306,11 +1374,13 @@ impl Workflows {
                 // It stays a run under way in its file, with what it has used: the next session on
                 // it lets the run go on.
                 let mut inner = flow.inner.lock().unwrap();
-                inner.running = false;
                 inner.state = FlowState::Interrupted;
                 inner.work = None;
                 drop(inner);
+                // Written before it is no longer running: the closing session waits for that
+                // ([`Self::wait_closed`]), so the next one on the file reads this and not less.
                 self.save(&flow);
+                flow.inner.lock().unwrap().running = false;
                 flow.ended.notify_waiters();
                 return;
             }
@@ -1404,7 +1474,8 @@ impl Workflows {
         flow.step(&step.id, |s| {
             s.state = StepState::Running;
             s.detail = if round > 0 { format!("round {round}") } else { String::new() };
-            s.agents.clear();
+            // Those of the round before stay reachable from the run's card.
+            s.retire();
         });
         self.changed();
         // For the card: what it reads hangs on a reply that is not there yet, so what it gives
@@ -1746,6 +1817,7 @@ impl Workflows {
                 (a.state, a.kept) = (StepState::Done, true);
                 (a.child, a.model) = (Some(kept.child.clone()), kept.model.clone());
             });
+            flow.step(step, |s| s.has_again(&kept.child));
             self.changed();
             return Ok(kept.out);
         }
@@ -1766,8 +1838,9 @@ impl Workflows {
         // Counted before it runs: a run that is cut off has started it all the same.
         self.save(flow);
         // A model call of this agent for which the endpoint gives no counts is taken for what it
-        // sent ([`Flow::guess`]): the size of its own request, which grows with every tool call's
-        // result, and a reply. Else such calls would be free, and the limit would never act.
+        // sent ([`Flow::guess`]): what its request has that the one before had not, which is
+        // every tool call's result once, and a reply. Else such calls would be free, and the
+        // limit would never act.
         let usage = {
             let (this, flow, step, key) = (Arc::downgrade(self), flow.clone(), step.to_owned(), key.to_owned());
             Arc::new(move |used: Usage| {
@@ -1824,11 +1897,13 @@ impl Workflows {
             goes_on: {
                 let (this, flow, key) = (Arc::downgrade(self), flow.clone(), key.to_owned());
                 Arc::new(move |uncounted: &[u64]| {
+                    // Its calls so far that gave no counts are counted now, before the next is
+                    // sent: also in a run that has ended, which they were sent in all the same.
+                    let over = flow.guess(&key, uncounted);
                     if flow.halted().is_some() {
                         return false;
                     }
-                    // Its calls so far that gave no counts are counted now, before the next is sent.
-                    if !flow.guess(&key, uncounted) {
+                    if !over {
                         return true;
                     }
                     if let Some(this) = this.upgrade() {
@@ -1886,6 +1961,8 @@ impl Workflows {
         // It is running once it has a place among the tab's subagents ([`Lean::started`]): one
         // that waits for a place, or for its paused run to go on, still waits.
         flow.agent(step, index, |a| (a.child, a.model) = (Some(run.id().to_owned()), run.model().to_owned()));
+        // With its session: the run's card has it from here on, also after a restart.
+        self.save(flow);
         self.changed();
         let reply = match run.wait().await {
             // No reply is nothing to keep or to hand on: it failed, and a later run asks it again.
@@ -1893,12 +1970,16 @@ impl Workflows {
             other => other,
         };
         flow.inner.lock().unwrap().active.retain(|r| !Arc::ptr_eq(r, &run));
+        // It was stopped, or its run ended under it (at a limit it is let make no further model
+        // call): by the run itself, else from outside, when the tab closes or the user stops all.
+        let cut = run.stopped() || flow.halted().is_some();
+        // Its last call too, where that gave no counts, and whether or not it came to a reply: one
+        // that was stopped or failed sent its request all the same.
+        if flow.guess(key, &run.uncounted_calls()) && flow.halted().is_none() {
+            self.halt(flow, Halt::Limit);
+        }
         match reply {
             Ok(text) => {
-                // Its last call too, where that gave no counts.
-                if flow.guess(key, &run.uncounted_calls()) && flow.halted().is_none() {
-                    self.halt(flow, Halt::Limit);
-                }
                 let out = steps::cut(text, REPLY_MAX);
                 let saved = Saved {
                     hash: asked.to_owned(),
@@ -1912,9 +1993,7 @@ impl Workflows {
                 self.changed();
                 Ok(out)
             }
-            // It was stopped, or its run ended under it (at a limit it is let make no further model
-            // call): by the run itself, else from outside, when the tab closes or the user stops all.
-            Err(_) if run.stopped() || flow.halted().is_some() => {
+            Err(_) if cut => {
                 let halt =
                     flow.halted().unwrap_or(if self.subagents.is_closing() { Halt::Closing } else { Halt::Stop });
                 self.halt(flow, halt);
@@ -2225,33 +2304,77 @@ fn dry_text(flow: &Flow) -> String {
     text
 }
 
-/// The view of a run that does not run: its steps as the plan has them, and the agents whose
-/// replies were kept.
-fn kept_view(plan: &Plan, inner: &mut Inner) {
+/// The agents of `view` that started, for the state file.
+fn seen(view: &[Vec<StepInfo>]) -> Vec<Seen> {
+    let of = |step: &StepInfo, agent: &AgentInfo| {
+        Some(Seen {
+            step: step.id.clone(),
+            child: agent.child.clone()?,
+            label: agent.label.clone(),
+            model: agent.model.clone(),
+            state: agent.state.word().to_owned(),
+        })
+    };
+    view.iter()
+        .flatten()
+        .flat_map(|step| step.agents.iter().chain(&step.earlier).filter_map(move |agent| of(step, agent)))
+        .collect()
+}
+
+/// The view of a run that does not run: its steps as the plan has them, with the agents whose
+/// replies were kept (of a loop, those of its last round) and, as earlier ones, every other agent
+/// that started (`seen`, and the kept replies of the rounds before).
+fn kept_view(plan: &Plan, inner: &mut Inner, seen: &[Seen]) {
     inner.view = view(plan);
     let done = inner.done.clone();
     for step in inner.view.iter_mut().flatten() {
-        let mut kept: Vec<(usize, &Saved)> = done
+        let mut kept: Vec<(usize, u32, &Saved)> = done
             .iter()
             .filter_map(|(key, saved)| {
                 let (id, rest) = key.split_once('#')?;
-                let index = rest.split_once('.')?.1.parse().ok()?;
-                (id == step.id).then_some((index, saved))
+                let (round, index) = rest.split_once('.')?;
+                (id == step.id).then_some((index.parse().ok()?, round.parse().ok()?, saved))
             })
             .collect();
-        kept.sort_by_key(|(index, _)| *index);
-        kept.dedup_by_key(|(index, _)| *index);
-        step.agents = kept
-            .into_iter()
-            .map(|(index, saved)| AgentInfo {
-                child: Some(saved.child.clone()),
-                label: format!("{}", index + 1),
-                model: saved.model.clone(),
-                state: StepState::Done,
+        // The newest round first for each place.
+        kept.sort_by_key(|(index, round, _)| (*index, std::cmp::Reverse(*round)));
+        let agent = |label: String, saved: &Saved| AgentInfo {
+            child: Some(saved.child.clone()),
+            label,
+            model: saved.model.clone(),
+            state: StepState::Done,
+            usage: Usage::default(),
+            kept: true,
+        };
+        let mut place = None;
+        for (index, _, saved) in kept {
+            let label = format!("{}", index + 1);
+            if place.replace(index) == Some(index) {
+                step.earlier.push(agent(label, saved));
+            } else {
+                step.agents.push(agent(label, saved));
+            }
+        }
+        for one in seen.iter().filter(|one| one.step == step.id) {
+            let known = |a: &AgentInfo| a.child.as_deref() == Some(one.child.as_str());
+            if step.agents.iter().any(known) {
+                continue;
+            }
+            // What the file says of it is newer than a reply kept from before.
+            step.earlier.retain(|a| !known(a));
+            step.earlier.push(AgentInfo {
+                child: Some(one.child.clone()),
+                label: one.label.clone(),
+                model: one.model.clone(),
+                state: match one.state.as_str() {
+                    "done" => StepState::Done,
+                    "failed" => StepState::Failed,
+                    _ => StepState::Stopped,
+                },
                 usage: Usage::default(),
-                kept: true,
-            })
-            .collect();
+                kept: false,
+            });
+        }
         if !step.agents.is_empty() {
             step.detail = format!("{} answered", step.agents.len());
         }

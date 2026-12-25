@@ -82,6 +82,9 @@ pub struct Shells {
     /// Launch identities whose prompts were staged-undone; late child registrations for them are
     /// refused and ended immediately.
     undone_launches: Mutex<std::collections::HashSet<String>>,
+    /// The prompts whose turns were staged-undone: what a subagent that ran in one of them starts
+    /// late is refused and ended too ([`Background::turn`]).
+    undone_turns: Mutex<std::collections::HashSet<String>>,
     list: Mutex<Vec<Arc<Background>>>,
     next: AtomicU64,
     /// Told when something starts or ends.
@@ -177,6 +180,11 @@ pub(crate) struct Background {
     imported: AtomicBool,
     /// True when started by a subagent on its parent's ledger; undo of the launching prompt ends it.
     from_child: AtomicBool,
+    /// For such work, the parent's prompt in whose turn the subagent ran when it started this.
+    /// Undo of that turn ends it. A workflow's agent that ran in a turn its run went on in is
+    /// found by nothing else: its launch is the run's call, of an earlier turn that stands. It
+    /// stays with the work, so that it is found after a model change, which keeps no child.
+    turn: OnceLock<String>,
     transferred_read: AtomicUsize,
     /// Number of saved user submissions required to lift Stop for this run.
     resume_at: AtomicU64,
@@ -457,6 +465,7 @@ impl Background {
             destination: Mutex::default(),
             imported: AtomicBool::new(false),
             from_child: AtomicBool::new(false),
+            turn: OnceLock::new(),
             transferred_read: AtomicUsize::new(0),
             resume_at: AtomicU64::new(0),
             spawn_epoch: 0,
@@ -1969,7 +1978,8 @@ impl Shells {
         }
         let launch = explicit_launch.or_else(|| self.store.get().and_then(|s| s.launch_message(shell.call())));
         if shell.from_child.load(Ordering::Acquire)
-            && launch.as_ref().is_some_and(|l| self.undone_launches.held().contains(l))
+            && (launch.as_ref().is_some_and(|l| self.undone_launches.held().contains(l))
+                || shell.turn.get().is_some_and(|turn| self.undone_turns.held().contains(turn)))
         {
             drop(gate);
             close_items(vec![shell.clone()], true);
@@ -2126,6 +2136,9 @@ impl Shells {
         let shell = spawn(cx, effective_call, command, description, cmd, sandbox_run, &start_gate)?;
         if from_child {
             shell.from_child.store(true, Ordering::Release);
+            if let Some(turn) = cx.parent_anchor.lock().unwrap().clone() {
+                let _ = shell.turn.set(turn);
+            }
         }
         #[cfg(any(test, feature = "fake"))]
         run_before_listed(cx.session_id());
@@ -2366,9 +2379,10 @@ impl Shells {
         self.list.held().iter().filter(|b| b.ending().is_none() && !b.draining()).cloned().collect()
     }
 
-    /// Clears remembered undone launch identities when a staged undo is redone.
+    /// Clears remembered undone launch identities and turns when a staged undo is redone.
     pub(crate) fn clear_undone_launches(&self) {
         self.undone_launches.held().clear();
+        self.undone_turns.held().clear();
     }
 
     /// Ends running background shells started by subagents whose launching prompt is being undone,
@@ -2421,22 +2435,36 @@ impl Shells {
         close_items(doomed, true);
     }
 
-    /// Ends the running background work that the subagent sessions `owners` started, whose turn
-    /// is being undone. For the agents of a workflow that went on in an undone turn: they are of
+    /// Ends the running background work that subagents started in the turns of `prompts`, which
+    /// are being undone. For the agents of a workflow that went on in such a turn: they are of
     /// their run's call, which is of an earlier turn and stands, so
-    /// [`Self::kill_undone_child_shells`] does not find what they started by its launch.
-    pub(crate) fn kill_undone_owners(&self, owners: &[String]) {
+    /// [`Self::kill_undone_child_shells`] does not find what they started by its launch. The work
+    /// itself says which turn it is of, so nothing needs the agent to be there still: it may have
+    /// finished, or a model change replaced the session that started it. Serializes with
+    /// `register` via `sealed`, as that does: what an agent still under way lists a moment later
+    /// is refused and ended there.
+    pub(crate) fn kill_undone_turns(&self, prompts: &[String]) {
+        if prompts.is_empty() {
+            return;
+        }
+        let gate = self.sealed.held();
+        self.undone_turns.held().extend(prompts.iter().cloned());
         let doomed: Vec<Arc<Background>> = self
             .list
             .held()
             .iter()
             .filter(|b| {
-                !b.imported.load(Ordering::Acquire)
+                b.from_child.load(Ordering::Acquire)
+                    && !b.imported.load(Ordering::Acquire)
                     && b.ending().is_none()
-                    && owners.iter().any(|owner| b.visible_to(Some(owner)))
+                    && b.turn.get().is_some_and(|turn| prompts.contains(turn))
             })
             .cloned()
             .collect();
+        drop(gate);
+        if doomed.is_empty() {
+            return;
+        }
         for b in &doomed {
             b.killed.store(true, Ordering::SeqCst);
         }
@@ -3505,6 +3533,25 @@ mod tests {
         let after_redo = shells.unlisted_fixture(false);
         after_redo.from_child.store(true, Ordering::Release);
         assert!(shells.add_with_launch(&after_redo, None, Some(undone_launch), None).is_some());
+
+        // 4. The same by the turn a child ran in when it started the work: a workflow's agent in a
+        //    turn its run went on in has a launch of an earlier turn, which stands.
+        let child_work = |turn: &str| {
+            let work = shells.unlisted_fixture(false);
+            work.from_child.store(true, Ordering::Release);
+            let _ = work.turn.set(turn.to_owned());
+            work
+        };
+        let (of_turn, of_another) = (child_work("prompt_2"), child_work("prompt_1"));
+        assert!(shells.add(&of_turn, None).is_some() && shells.add(&of_another, None).is_some());
+        shells.kill_undone_turns(&["prompt_2".to_owned()]);
+        assert!(of_turn.killed.load(Ordering::SeqCst), "the work of an undone turn ends");
+        assert!(!of_another.killed.load(Ordering::SeqCst), "that of a turn that stands goes on");
+        // What an agent that was still under way lists a moment after the undo is refused.
+        let late = child_work("prompt_2");
+        assert!(shells.add(&late, None).is_none() && late.killed.load(Ordering::SeqCst));
+        shells.clear_undone_launches();
+        assert!(shells.add(&child_work("prompt_2"), None).is_some(), "a redo lets the turn's work start again");
     }
 
     #[test]

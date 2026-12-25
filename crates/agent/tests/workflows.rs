@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_agent::fake::{self, Call, FakeModel, Reply, Tokens};
 use claude_switch_agent::subagents::ChildState;
-use claude_switch_agent::workflows::{FlowState, StepState};
+use claude_switch_agent::workflows::{FlowInfo, FlowState, StepState};
 use claude_switch_agent::{Answer, Config, Effort, Event, Format, Secret, Session};
 use oi_kit_provider_types::conversation::Conversation;
 use serde_json::{Value, json};
@@ -945,8 +945,13 @@ fn a_run_cut_off_goes_on_in_the_next_session_without_asking_finished_agents_agai
         assert!(!again.has_active_children(), "{how}: nothing runs by itself after a restart");
         let kept: Vec<_> = flow.phases[1][0].agents.iter().map(|a| (a.kept, a.state)).collect();
         assert_eq!(kept, [(true, StepState::Done)], "{how}: the reply it had is in its file");
-        // And what its limits had counted: the agent that was cut off had started.
-        assert_eq!((flow.counted_agents, flow.spent), (2, 1_700), "{how}");
+        // And what its limits had counted: the agent that was cut off had started. Where the
+        // session closed, that agent ended with its request out and no counts for it: the request
+        // is taken for its size and a reply. A crash leaves the file as it was before that.
+        assert_eq!(flow.counted_agents, 2, "{how}");
+        let cut_off = flow.spent.saturating_sub(1_700);
+        let taken = if how == "crash" { 0..1 } else { 700..1_500 };
+        assert!(flow.spent >= 1_700 && taken.contains(&cut_off), "{how}: {} tokens counted", flow.spent);
         again.resume_workflow(&id).unwrap();
         until(&again, &wake, "done", |_, s| s.workflows()[0].state == FlowState::Done && !s.is_running());
         assert_eq!((asked_about(&model, "Check one"), asked_about(&model, "Check two")), (1, 2), "{how}");
@@ -1552,7 +1557,7 @@ fn stopping_the_subagents_holds_a_run_as_stop_on_its_card_does() {
 }
 
 #[test]
-fn calls_that_give_no_counts_are_taken_for_the_whole_request_they_sent() {
+fn calls_that_give_no_counts_are_taken_for_what_their_requests_held() {
     let dir = scratch("no-counts-grow");
     // Twelve files of about 12,000 characters: each call reads one more, and the agent's
     // conversation grows by it.
@@ -1576,16 +1581,231 @@ fn calls_that_give_no_counts_are_taken_for_the_whole_request_they_sent() {
     let events = until(&s, &wake, "idle", idle);
     let (text, is_error) = result_of(&events, "w1");
     // Its first request is small and each one after it carries every file read so far. Taken for
-    // the first one's size, all twelve calls would fit the limit; taken for what each sent, the
-    // run is over it after a few.
+    // the first one's size, all twelve calls would fit the limit; taken for what each sent that
+    // the one before had not, a file each, the run is over it after a few.
     assert!(is_error && text.contains("ended at a limit") && text.contains("counted by size"), "{text}");
     let flow = s.workflows().remove(0);
     assert_eq!(flow.state, FlowState::Limit, "{text}");
     let (_, agents) = requests(&model);
     assert!((3..=6).contains(&agents.len()), "{} calls were made", agents.len());
-    // What the limit counted is no less than what was sent, at four characters a token.
-    let sent: usize = agents.iter().map(|r| asked(r).len()).sum();
+    // What the limit counted is no less than all that was sent, each part of it once (the last
+    // request holds it all), at four characters a token.
+    let sent = asked(agents.last().unwrap()).len();
     assert!(flow.spent >= sent as u64 / 4, "{} counted for {sent} characters sent", flow.spent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Text that is sized at a token a character: single digits with a space between them.
+fn heavy(tokens: usize) -> String {
+    "7 ".repeat(tokens / 2)
+}
+
+/// How many tokens of such text a request carries.
+fn heavy_in(body: &Value) -> u64 {
+    asked(body).matches("7 ").count() as u64 * 2
+}
+
+#[test]
+fn a_long_agent_without_counts_is_taken_for_what_each_call_adds() {
+    let dir = scratch("no-counts-long");
+    std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+    // A prompt of about 12,000 tokens, which every request of the agent carries again.
+    let prompt = format!("Build it. {}", heavy(12_000));
+    let plan = json!({"steps": [
+        {"id": "build", "agent": {"prompt": prompt, "tools": ["Read"], "max_calls": 30}}
+    ]});
+    // An endpoint that counts nothing: twenty-four calls that read a small file, then the reply.
+    let calls = Mutex::new(0);
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("Done.")], move |_| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 25 {
+            return say("It is built.");
+        }
+        let id = format!("read{calls}");
+        fake::anthropic_turn(&["Next."], &[Call(&id, "Read", json!({"file_path": "a.rs"}))], Tokens::default())
+    });
+    let (s, wake) = open(&model, &dir, |_| {});
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    // Taken for its whole request each time, the agent would be past the default limit of 150,000
+    // tokens with its twelfth call. What a call sent before is read from the cache where an
+    // endpoint counts, and is taken to be here: the prompt counts once.
+    assert!(!is_error && text.contains("It is built."), "{text}");
+    let flow = s.workflows().remove(0);
+    assert_eq!((flow.state, requests(&model).1.len()), (FlowState::Done, 25), "{text}");
+    assert!((12_000..60_000).contains(&flow.spent), "{} tokens counted", flow.spent);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A chat whose agents on haiku are summarised by the session's own writer once their conversation
+/// takes 16,000 tokens, half of their window. The chat itself has room.
+fn summarised_agents(config: &mut Config) {
+    use claude_switch_core::compact::{HardPoint, Preferences};
+    config.subagent_windows.insert("haiku".into(), 32_000);
+    let prefs = Preferences { auto_point: HardPoint::Percent(50), ..Default::default() };
+    config.compaction = Some(claude_switch_agent::compaction::Policy::local(prefs));
+}
+
+/// A run of one agent on haiku whose prompt alone takes 18,000 tokens: after its first tool call
+/// a summary is due. The endpoint counts nothing. The agent reads a file, and then replies.
+fn summarised_run(dir: &Path, tokens: Option<u64>) -> FakeModel {
+    std::fs::write(dir.join("a.rs"), "fn a() {}\n").unwrap();
+    let prompt = format!("Read the notes. {}", heavy(18_000));
+    let mut plan = json!({"steps": [
+        {"id": "read", "agent": {"prompt": prompt, "model": "haiku", "tools": ["Read"], "max_calls": 6}}
+    ]});
+    if let Some(tokens) = tokens {
+        plan["budget"] = json!({"tokens": tokens});
+    }
+    let chat = Mutex::new(VecDeque::from([workflow("w1", json!({"plan": plan})), say("Done.")]));
+    let calls = Mutex::new(0);
+    FakeModel::start_dynamic(move |request| {
+        let body = request.json();
+        if is_summary(&body) {
+            let summary = json!({"findings": "The notes were read."}).to_string();
+            return fake::anthropic_turn(&[&summary], &[], Tokens::default());
+        }
+        if !is_agent(&body) {
+            return chat.lock().unwrap().pop_front().unwrap_or_else(|| say("Nothing more."));
+        }
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        if *calls == 1 {
+            fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path": "a.rs"}))], Tokens::default())
+        } else {
+            say("The notes are read.")
+        }
+    })
+}
+
+/// A request of the summary writer.
+fn is_summary(body: &Value) -> bool {
+    asked(body).contains("Write a checkpoint")
+}
+
+#[test]
+fn an_agents_summary_asks_its_run_first() {
+    let dir = scratch("summary-limit");
+    // The step is sized within the limit, at four characters a token. The request itself takes
+    // more: the run is over its limit once the agent's first call is counted.
+    let model = summarised_run(&dir, Some(12_000));
+    let (s, wake) = open_saved(&model, &dir, summarised_agents);
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    assert!(is_error && text.contains("ended at a limit"), "{text}");
+    assert_eq!(s.workflows()[0].state, FlowState::Limit, "{text}");
+    // The summary that is due is a model call like the agent's own: the run is asked before it,
+    // counts what the agent has sent, and lets it make none.
+    let made: Vec<Value> = model.model_requests().iter().map(|r| r.json()).filter(is_agent).collect();
+    assert!(!made.iter().any(is_summary), "a run at its limit paid for a summary");
+    assert_eq!(made.len(), 1);
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_agents_summary_without_counts_is_taken_for_its_size() {
+    let dir = scratch("summary-size");
+    let model = summarised_run(&dir, None);
+    let (s, wake) = open_saved(&model, &dir, summarised_agents);
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    assert!(!is_error && text.contains("The notes are read."), "{text}");
+    let made: Vec<Value> = model.model_requests().iter().map(|r| r.json()).filter(is_agent).collect();
+    assert_eq!(made.iter().filter(|r| is_summary(r)).count(), 1, "{} requests", made.len());
+    // Three requests went out without counts: the agent's first, the summary's, which carries the
+    // conversation again, and the first after the summary, whose start is new. Each counts whole.
+    let sent: u64 = made.iter().map(heavy_in).sum();
+    let flow = s.workflows().remove(0);
+    assert!(sent >= 36_000, "the prompt went out twice: {sent}");
+    assert!(flow.spent >= sent, "{} tokens counted of {sent} sent", flow.spent);
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_last_call_of_an_agent_that_is_stopped_counts_too() {
+    let dir = scratch("no-counts-cut");
+    // A file of about 4,000 tokens.
+    std::fs::write(dir.join("big.txt"), format!("{}\n", heavy(100)).repeat(40)).unwrap();
+    let plan = json!({"steps": [
+        {"id": "look", "agent": {"prompt": "Look around.", "tools": ["Read"], "max_calls": 5}}
+    ]});
+    // An endpoint that counts nothing. The agent's second call, which carries the file, never
+    // comes to an answer.
+    let (open_gate, gate) = gate();
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("It runs."), say("Done.")], move |body| {
+        if asked(body).contains("tool_result") {
+            held(&gate, say("never read"))
+        } else {
+            fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path": "big.txt"}))], Tokens::default())
+        }
+    });
+    let (s, wake) = open(&model, &dir, no_wait);
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    until(&s, &wake, "the second call is out", |_, _| requests(&model).1.len() == 2);
+    let id = s.workflows()[0].id.clone();
+    assert!(s.stop_workflow(&id));
+    until(&s, &wake, "stopped", |_, s| s.workflows()[0].state == FlowState::Stopped && !s.has_active_children());
+    // The first call was counted when the second was let through. The second was sent too, and
+    // nothing asks for a third: it counts when the agent ends.
+    let sent = heavy_in(&requests(&model).1[1]);
+    assert!(sent >= 3_000, "the file went out with the second call: {sent}");
+    let flow = s.workflows().remove(0);
+    assert!(flow.spent >= sent, "{} tokens counted of {sent} sent", flow.spent);
+    drop(open_gate);
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_request_the_endpoint_refused_is_not_counted() {
+    // An endpoint that counts nothing. It refuses the agent's first request: nobody paid for
+    // anything, so the run failed and counted nothing by size.
+    let dir = scratch("refused-first");
+    let plan = json!({"steps": [{"id": "look", "agent": {"prompt": "Look around."}}]});
+    let refuses = model(vec![workflow("w1", json!({"plan": plan})), say("It failed.")], |_| {
+        refused(429, "rate_limit_error", "no more runs today")
+    });
+    let (s, wake) = open(&refuses, &dir, |_| {});
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, is_error) = result_of(&events, "w1");
+    let flow = s.workflows().remove(0);
+    assert!(is_error && !text.contains("counted by size"), "{text}");
+    assert_eq!((flow.state, flow.spent), (FlowState::Failed, 0), "{text}");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // It refuses the second request, the one that carries a file of about 4,000 tokens. The call
+    // before it was answered without counts and is taken for its size all the same.
+    let dir = scratch("refused-second");
+    std::fs::write(dir.join("big.txt"), format!("{}\n", heavy(100)).repeat(40)).unwrap();
+    let plan = json!({"steps": [{"id": "look", "agent": {"prompt": "Look around.", "tools": ["Read"]}}]});
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("It failed.")], |body| {
+        if asked(body).contains("tool_result") {
+            refused(429, "rate_limit_error", "no more runs today")
+        } else {
+            fake::anthropic_turn(&[], &[Call("read", "Read", json!({"file_path": "big.txt"}))], Tokens::default())
+        }
+    });
+    let (s, wake) = open(&model, &dir, |_| {});
+    s.send("go");
+    let events = until(&s, &wake, "idle", idle);
+    let (text, _) = result_of(&events, "w1");
+    let sent = heavy_in(&requests(&model).1[1]);
+    assert!(sent >= 3_000, "the file went out with the refused request: {sent}");
+    let flow = s.workflows().remove(0);
+    assert_eq!(flow.state, FlowState::Failed, "{text}");
+    assert!((700..sent).contains(&flow.spent), "{} tokens counted, {sent} were refused", flow.spent);
+    drop(s);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1646,6 +1866,177 @@ fn undoing_the_turn_a_run_went_on_in_ends_what_its_finished_agents_left_running(
     assert!(!dir.join("escaped").exists(), "the command was not ended");
     assert_eq!((s.workflows()[0].id.as_str(), s.workflows()[0].state), (id.as_str(), FlowState::Done));
     drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undoing_such_a_turn_after_a_model_change_ends_the_command_too() {
+    let dir = scratch("undo-switched");
+    let command = if cfg!(windows) {
+        "Set-Content -Path 'started' -Value '1'; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 50 }; Set-Content -Path 'escaped' -Value '1'"
+    } else {
+        "touch started; while [ ! -f release ]; do sleep 0.05; done; touch escaped"
+    };
+    let plan = json!({"steps": [{"id": "watch", "agent": {"prompt": "Start the watcher.", "tools": ["Bash"]}}]});
+    // As above: the run fails in the first turn, and goes on in the second, where its agent
+    // starts a command in the background and ends.
+    let calls = Mutex::new(0);
+    let model = model(
+        vec![workflow("w1", json!({"plan": plan})), say("It failed."), say("Second."), say("It is done.")],
+        move |body| {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
+                refused(429, "rate_limit_error", "no more runs today")
+            } else if asked(body).contains("tool_result") {
+                say("The watcher runs.")
+            } else {
+                let input = json!({"command": command, "run_in_background": true, "description": "watcher"});
+                fake::anthropic_turn(&[], &[Call("bg", "Bash", input)], Tokens::default())
+            }
+        },
+    );
+    let (notify, wake) = waker();
+    let s = Session::open_file("parent", config(&model, &dir), &dir.join("parent.jsonl"), notify.clone()).unwrap();
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    let id = s.workflows()[0].id.clone();
+    s.send("second");
+    until(&s, &wake, "second idle", idle);
+    s.resume_workflow(&id).unwrap();
+    until(&s, &wake, "the run is over and its command runs on", |events, s| {
+        for child in s.children() {
+            for ask in &child.asks {
+                s.answer_child(&child.id, &ask.id, Answer::Once);
+            }
+        }
+        told(events, s) && dir.join("started").exists()
+    });
+    let second = prompt_id(&s, "second");
+    // A model change: the session that follows has the command, and no agent that started it.
+    let mut next = config(&model, &dir);
+    next.model = "haiku".into();
+    let changed = s.reopen_file(next, notify, None).unwrap();
+    assert!(changed.shells().iter().any(|shell| shell.ended.is_none()), "{:?}", changed.shells());
+    // The command itself says which turn it was started in, and that turn is undone.
+    changed.stage_undo(&second, false).unwrap();
+    let ended = soon(&changed, &wake, |s| s.shells().iter().all(|shell| shell.ended.is_some()));
+    assert!(ended, "the command of an undone turn runs on after a model change: {:?}", changed.shells());
+    claude_switch_agent::tools::shells::wait_closing(Duration::from_secs(5));
+    std::fs::write(dir.join("release"), "1").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!dir.join("escaped").exists(), "the command was not ended");
+    drop(s);
+    changed.close();
+    drop(changed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_run_that_goes_on_beside_a_staged_undo_is_of_the_last_turn_that_stands() {
+    let dir = scratch("resume-staged");
+    let command = if cfg!(windows) {
+        "Set-Content -Path 'started' -Value '1'; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 50 }; Set-Content -Path 'escaped' -Value '1'"
+    } else {
+        "touch started; while [ ! -f release ]; do sleep 0.05; done; touch escaped"
+    };
+    let plan = json!({"steps": [{"id": "watch", "agent": {"prompt": "Start the watcher.", "tools": ["Bash"]}}]});
+    // The run fails in the first turn. When it goes on, its agent starts a command in the
+    // background and ends.
+    let calls = Mutex::new(0);
+    let model = model(
+        vec![workflow("w1", json!({"plan": plan})), say("It failed."), say("Second."), say("It is done.")],
+        move |body| {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
+                refused(429, "rate_limit_error", "no more runs today")
+            } else if asked(body).contains("tool_result") {
+                say("The watcher runs.")
+            } else {
+                let input = json!({"command": command, "run_in_background": true, "description": "watcher"});
+                fake::anthropic_turn(&[], &[Call("bg", "Bash", input)], Tokens::default())
+            }
+        },
+    );
+    let (s, wake) = open_saved(&model, &dir, |_| {});
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    let id = s.workflows()[0].id.clone();
+    s.send("second");
+    until(&s, &wake, "second idle", idle);
+    // The second turn is undone, and the user lets the run go on while that undo is staged.
+    s.stage_undo(&prompt_id(&s, "second"), false).unwrap();
+    s.resume_workflow(&id).unwrap();
+    until(&s, &wake, "the run is over", |_, s| {
+        for child in s.children() {
+            for ask in &child.asks {
+                s.answer_child(&child.id, &ask.id, Answer::Once);
+            }
+        }
+        s.workflows()[0].state == FlowState::Done && !s.has_active_children()
+    });
+    // Its agent ran in the first turn, the last that stands. Taken for the undone one, its
+    // command would be ended as it is listed, as the work of an undone turn is.
+    assert!(s.shells().iter().any(|shell| shell.ended.is_none()), "the command was ended: {:?}", s.shells());
+    std::fs::write(dir.join("release"), "1").unwrap();
+    assert!(soon(&s, &wake, |_| dir.join("escaped").exists()), "the command did not run to its end");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// How often the card of `flow` has the agent whose session is `child`, by all that the run lists
+/// of its steps.
+fn on_card(flow: &FlowInfo, child: &str) -> usize {
+    format!("{:?}", flow.phases).matches(child).count()
+}
+
+#[test]
+fn every_agent_of_a_run_stays_on_its_card_once() {
+    let dir = scratch("earlier");
+    // A loop of two rounds with an agent in each, then an agent whose first request is refused.
+    let plan = json!({"steps": [
+        {"id": "loop", "repeat": {"max": 2, "until": "fix", "steps": [{"id": "fix", "agent": {"prompt": "Fix it."}}]}},
+        {"id": "sum", "agent": {"prompt": "Sum up."}}
+    ]});
+    let sums = Mutex::new(0);
+    let model = model(vec![workflow("w1", json!({"plan": plan})), say("It failed."), say("Done.")], move |body| {
+        if !asked(body).contains("Sum up.") {
+            return say("Still broken.");
+        }
+        let mut sums = sums.lock().unwrap();
+        *sums += 1;
+        if *sums == 1 { refused(429, "rate_limit_error", "no more runs today") } else { say("All fixed.") }
+    });
+    let (s, wake) = open_saved(&model, &dir, |_| {});
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    let every_child_once = |s: &Session, when: &str| {
+        let flow = s.workflows().remove(0);
+        let children: Vec<String> = s.children().into_iter().map(|child| child.id).collect();
+        for child in &children {
+            assert_eq!(on_card(&flow, child), 1, "{when}: {child} in {:?}", flow.phases);
+        }
+        children.len()
+    };
+    // The agent of the first round is no longer the one its step has, and is the run's all the
+    // same: an agent the card does not have is listed as if it were nobody's.
+    let flow = s.workflows().remove(0);
+    assert_eq!(flow.state, FlowState::Failed, "{}", flow.note);
+    assert_eq!(every_child_once(&s, "after two rounds"), 3);
+    // The run goes on: the replies of both rounds are kept, and the last step's agent runs again.
+    // The one that failed stays too.
+    s.resume_workflow(&flow.id).unwrap();
+    until(&s, &wake, "told", told);
+    assert_eq!(s.workflows()[0].state, FlowState::Done);
+    assert_eq!(every_child_once(&s, "after it went on"), 4);
+    // And in the session that follows, which has the run from its file.
+    s.close();
+    drop(s);
+    let (again, _wake) = open_saved(&model, &dir, |_| {});
+    assert!(every_child_once(&again, "after a restart") >= 3);
+    again.close();
+    drop(again);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

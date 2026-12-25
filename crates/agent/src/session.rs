@@ -903,6 +903,8 @@ pub(crate) struct Budget {
     denied: AtomicBool,
     pub(crate) background_deferred: AtomicBool,
     pub(crate) weak: std::sync::atomic::AtomicU32,
+    /// A workflow's agent: its run is asked before each model call the turn makes.
+    gate: Option<crate::config::CallGate>,
 }
 
 impl std::fmt::Debug for Budget {
@@ -912,13 +914,14 @@ impl std::fmt::Debug for Budget {
 }
 
 impl Budget {
-    fn new(events: Events, state: Arc<Mutex<State>>) -> Self {
+    fn new(events: Events, state: Arc<Mutex<State>>, gate: Option<crate::config::CallGate>) -> Self {
         Self {
             events,
             state,
             denied: Default::default(),
             background_deferred: Default::default(),
             weak: Default::default(),
+            gate,
         }
     }
 
@@ -945,16 +948,11 @@ impl Budget {
         Ok(())
     }
 
-    /// `size` works out what the request about to be sent takes, in tokens; asked only for a gate.
-    fn calling(
-        &self,
-        who: Caller,
-        gate: Option<&crate::config::CallGate>,
-        size: &dyn Fn() -> u64,
-    ) -> anyhow::Result<()> {
+    /// `parts` works out what the request about to be sent holds; asked only for a gate.
+    fn calling(&self, who: Caller, parts: crate::machine::RequestParts<'_>) -> anyhow::Result<()> {
         // A workflow's agent: its own limits first, so that a call they refuse is not counted.
-        if let Some(gate) = gate
-            && let Err(why) = (gate.0)(self.events.counted_calls.load(Ordering::Relaxed), size())
+        if let Some(gate) = &self.gate
+            && let Err(why) = gate.0.call(self.events.counted_calls.load(Ordering::Relaxed), parts)
         {
             self.denied.store(true, Ordering::Release);
             anyhow::bail!(why);
@@ -970,7 +968,45 @@ impl Budget {
         Ok(())
     }
 
-    pub(crate) fn usage(&self, usage: &ProviderUsage) {
+    /// The call just made came to no answer at all: its request was refused, or the endpoint was
+    /// not reached. A workflow's run does not count it.
+    pub(crate) fn refused(&self) {
+        if let Some(gate) = &self.gate {
+            gate.0.refused();
+        }
+    }
+
+    /// Before a request of the summary writer. A workflow's agent asks its run first, as before a
+    /// call of its own: a summary is a model call too, and a run at its limit makes none.
+    pub(crate) fn summary_call(&self) -> Result<(), String> {
+        let Some(gate) = &self.gate else { return Ok(()) };
+        gate.0.aside(self.events.counted_calls.load(Ordering::Relaxed))
+    }
+
+    /// The same before the turn's own summary, without which it cannot go on: a refusal ends the
+    /// turn as a refused call of its own does.
+    pub(crate) fn summarizing(&self) -> anyhow::Result<()> {
+        if let Err(why) = self.summary_call() {
+            self.denied.store(true, Ordering::Release);
+            anyhow::bail!(why);
+        }
+        Ok(())
+    }
+
+    /// What a request of the summary writer used. `sent` works out its size in tokens: a workflow's
+    /// agent is taken that much for one that gave no counts.
+    pub(crate) fn usage(&self, usage: &ProviderUsage, sent: impl FnOnce() -> u64) {
+        if let Some(gate) = &self.gate
+            && !event::counted(usage)
+        {
+            gate.0.aside_uncounted(sent());
+        }
+        self.rejected(usage);
+    }
+
+    /// What a call of the conversation used whose answer is not kept (its request was too large).
+    /// A workflow's run has it among the agent's own calls already.
+    pub(crate) fn rejected(&self, usage: &ProviderUsage) {
         self.events.push([Event::OtherUsage(Usage::from_provider(usage, 1))]);
     }
 
@@ -1723,6 +1759,7 @@ impl Session {
         } else {
             OpeningContext::default()
         };
+        let call_gate = config.call_gate.clone();
         let inner = Arc::new(Inner {
             opening_context,
             id,
@@ -1738,7 +1775,10 @@ impl Session {
             used,
             store,
             tools,
-            turn: Mutex::new(Turn { budget: Arc::new(Budget::new(events.clone(), state.clone())), verified: None }),
+            turn: Mutex::new(Turn {
+                budget: Arc::new(Budget::new(events.clone(), state.clone(), call_gate)),
+                verified: None,
+            }),
             events,
             state,
             close_cancel: CancellationToken::new(),
@@ -1911,7 +1951,11 @@ impl Session {
             if let Some(children) = &self.inner.subagents {
                 children.discard_from(at, false);
             }
-            self.inner.tools.context().shells.kill_undone_child_shells(&messages[at..]);
+            let shells = &self.inner.tools.context().shells;
+            shells.kill_undone_child_shells(&messages[at..]);
+            // And what the agents of a run that went on in these turns left: its call is of an
+            // earlier turn, so only the turn they ran in says that it is of these.
+            shells.kill_undone_turns(&prompts);
         }
         Ok(staged)
     }
@@ -2634,10 +2678,18 @@ impl Session {
         // An action of the user's, as a message is: a window that only read the chat takes it
         // over first, and then has the run as its file has it now ([`Workflows::restore`]).
         drop(self.action_state().map_err(|e| e.to_string())?);
-        let anchor = crate::shown::shown(&self.inner.store.snapshot()).into_iter().rev().find_map(|s| match s.kind {
-            crate::shown::ShownKind::Prompt(_) => s.message_id,
-            _ => None,
-        });
+        // The run goes on in the last turn that stands. While an undo is staged that is the one
+        // before it: what the agents did would else be of an undone turn, and the background
+        // commands they start are ended as such when they are listed.
+        let undone = self.inner.undo.staged_message_id();
+        let anchor = crate::shown::shown(&self.inner.store.snapshot())
+            .into_iter()
+            .filter_map(|s| match s.kind {
+                crate::shown::ShownKind::Prompt(_) => s.message_id,
+                _ => None,
+            })
+            .take_while(|prompt| Some(prompt) != undone.as_ref())
+            .last();
         let said = workflows.resume(id, anchor)?;
         // Their own word, as a message of theirs is: the run's end is told when it comes, also
         // where the session waited for the user (after a restart, or a turn that failed).
@@ -4126,6 +4178,12 @@ impl Session {
         }
         let inner = self.inner.clone();
         let finish = move || {
+            // The runs that were under way write where they stand, with what was counted of the
+            // agents this close cut off, before the next session on the file reads them. Never
+            // on the window's thread.
+            if background && let Some(w) = &inner.workflows {
+                let _ = panics::caught_now(|| w.wait_closed(RUNS_CLOSE_WAIT));
+            }
             let closed = panics::caught_now(|| inner.finish_close(was_running, had_asks));
             // The next session on the file can write it, whatever became of the rest.
             if closed.is_err()
@@ -4178,6 +4236,8 @@ const TURN_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Maximum time close waits for OS process-tree termination before proceeding to seal and release
 /// the history writer, so a stuck process end never holds the writer indefinitely.
 const KILL_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// How long a closing session waits for its workflows to write their last state.
+const RUNS_CLOSE_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 fn interrupt_bounded(items: Vec<Arc<crate::tools::shells::Background>>, limit: std::time::Duration) {
     let mut commands = Vec::new();
@@ -4482,8 +4542,9 @@ impl Inner {
                     self.calls.reset();
                 }
                 // Per-turn compaction state survives permission pauses but not a new submission.
+                let gate = self.config.call_gate.clone();
                 *self.turn.lock().unwrap() =
-                    Turn { budget: Arc::new(Budget::new(self.events.clone(), self.state.clone())), verified };
+                    Turn { budget: Arc::new(Budget::new(self.events.clone(), self.state.clone(), gate)), verified };
                 self.events.uncounted.store(0, Ordering::Relaxed);
                 if let Some(routing) = &self.config.chatgpt_turn {
                     routing.clear();
@@ -4906,8 +4967,7 @@ impl Inner {
                     calling: {
                         let budget = budget.clone();
                         let who = self.caller;
-                        let gate = self.config.call_gate.clone();
-                        Box::new(move |size: &dyn Fn() -> u64| budget.calling(who, gate.as_ref(), size))
+                        Box::new(move |parts: crate::machine::RequestParts<'_>| budget.calling(who, parts))
                     },
                 },
             ));
@@ -4942,6 +5002,10 @@ impl Inner {
                 overflow_recoveries: Default::default(),
                 effective_window: self.effective_window.clone(),
             })),
+            // A workflow's agent: its run hears of a request that came to no answer.
+            _ if self.config.call_gate.is_some() => {
+                Step::Inference(Arc::new(crate::machine::Counted { runner, budget: budget.clone() }))
+            }
             _ => Step::Inference(Arc::new(runner)),
         };
         let tools: ToolOperation<Loaded> = ToolOperation::new().with_provider(self.tools.clone());
