@@ -1921,6 +1921,11 @@ impl Rules {
         match name {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return Vec::new() };
+                // A saved rule cannot answer a Sandbox card that asks about a delete.
+                // Do not scan the target tree again while preparing the card.
+                if self.auto && self.sandbox_mode && inside::hides_a_delete(shell, script, cwd, &env) {
+                    return Vec::new();
+                }
                 let checked = command_safety::check(shell, script);
                 let Some(commands) = checked.commands.filter(|_| !checked.dangerous) else { return Vec::new() };
                 // Without the `cd`s. Where one leads to a folder that is not approved, or a part

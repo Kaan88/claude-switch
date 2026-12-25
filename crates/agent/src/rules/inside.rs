@@ -122,6 +122,18 @@ impl Rules {
         let project = path_policy::resolve_path(Path::new(""), cwd);
         let mut roots = vec![project.clone()];
         roots.extend(self.auto_writable.iter().filter(|p| crate::sandbox::unchanged_extra(p)).cloned());
+        // Plain, absolute rm operands may name sandbox scratch files. Do not expand
+        // the scope of forced deletes, relative paths or a compound command.
+        if shell == Shell::Bash
+            && all.len() == 1
+            && program_name(&command.words[0]) == "rm"
+            && targets.iter().all(|word| Path::new(word).is_absolute())
+            && command.words[1..]
+                .iter()
+                .all(|word| matches!(word.as_str(), "-i" | "--") || Path::new(word).is_absolute())
+        {
+            roots.extend(crate::sandbox::Sandbox::for_folder(cwd, false).writable.into_iter().skip(1));
+        }
         targets.iter().all(|target| {
             let Some(target) = place(folder, target).filter(|_| relative || Path::new(target).is_absolute()) else {
                 return false;
@@ -192,7 +204,9 @@ fn joined_lists(script: &str) -> String {
 
 fn needs_check(shell: Shell, command: &AnalyzedCommand) -> bool {
     command_safety::script::is_dangerous(shell, command)
-        || super::is_deletion(&command.words)
+        // A direct removal still needs checking when its particular options cannot
+        // be parsed. Package and build subcommands belong only to the saved-rule policy.
+        || command.words.first().is_some_and(|word| super::DELETERS.contains(&program_name(word).as_str()))
         || (command.words.first().is_some_and(|w| program_name(w) == "find")
             && command.words.iter().any(|w| w == "-delete"))
 }
@@ -225,14 +239,20 @@ fn targets(shell: Shell, words: &[String]) -> Option<Vec<String>> {
     let (program, args) = words.split_first()?;
     let mut out = Vec::new();
     if shell == Shell::Bash {
-        if program_name(program) != "rm" {
+        let program = program_name(program);
+        if !matches!(program.as_str(), "rm" | "rmdir") {
             return None;
         }
         let mut options = true;
         for word in args {
             match word.as_str() {
                 "--" if options => options = false,
-                _ if options && word.len() > 1 && word.starts_with('-') => {}
+                _ if options && word.len() > 1 && word.starts_with('-') => {
+                    // rmdir -p also removes ancestors not named by the operands.
+                    if program == "rmdir" {
+                        return None;
+                    }
+                }
                 _ => out.push(word.clone()),
             }
         }
@@ -474,6 +494,71 @@ mod tests {
         ] {
             assert!(asks(&rules, &cwd, Shell::Bash, script), "{script}");
         }
+    }
+
+    #[test]
+    fn package_and_build_operations_are_not_direct_file_removals() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        for script in [
+            "make clean",
+            "cargo clean",
+            "mvn clean install",
+            "npm uninstall example",
+            "pip uninstall example",
+            "rmdir build",
+        ] {
+            assert!(!asks(&sandbox_mode(), dir.path(), Shell::Bash, script), "{script}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_plain_absolute_removal_can_use_the_sandbox_temp_folder() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let temporary = dir.path().join("result.txt");
+        std::fs::write(&temporary, "test").unwrap();
+        let path = temporary.display();
+        assert!(!asks(&sandbox_mode(), work.path(), Shell::Bash, &format!("rm '{path}'")));
+        assert!(asks(&sandbox_mode(), work.path(), Shell::Bash, &format!("rm -f '{path}'")));
+        for flags in ["--", "-i", "-i --"] {
+            assert!(!asks(&sandbox_mode(), work.path(), Shell::Bash, &format!("rm {flags} '{path}'")));
+        }
+        for flags in ["--force", "-if", "-rf", "-- -i"] {
+            assert!(asks(&sandbox_mode(), work.path(), Shell::Bash, &format!("rm {flags} '{path}'")));
+        }
+    }
+
+    #[test]
+    fn direct_removals_ask_when_the_targets_are_unknown_or_outside() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        for (shell, script) in [
+            (Shell::Bash, "unlink ../other"),
+            (Shell::Bash, "shred ../other"),
+            (Shell::Bash, "trash ../other"),
+            (Shell::Bash, "rmdir ../other"),
+            (Shell::Bash, "rmdir -p build/sub"),
+            (Shell::PowerShell, "Remove-Item -WhatIf ../other"),
+            (Shell::PowerShell, "Remove-Item -Filter *.txt ../other"),
+        ] {
+            let rules = sandbox_mode();
+            assert!(asks(&rules, dir.path(), shell, script), "{script}");
+            assert!(rules.would_save(dir.path(), shell, "Bash", &json!({"command":script})).is_empty());
+        }
+        assert!(!asks(&sandbox_mode(), dir.path(), Shell::Bash, "rmdir -- build"));
+    }
+
+    #[test]
+    fn an_unbounded_delete_cannot_offer_always() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let rules = sandbox_mode();
+        let input = json!({"command":"rm ../other"});
+        assert!(!rules.allows(dir.path(), Shell::Bash, "Bash", &input));
+        assert!(rules.would_save(dir.path(), Shell::Bash, "Bash", &input).is_empty());
     }
 
     #[test]

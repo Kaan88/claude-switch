@@ -52,7 +52,8 @@ pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
     for root in &out.roots {
         // A previous command or another program can have created protected files since
         // the last launch. No earlier directory listing can authorize this command.
-        let found = scan::look(root).map_err(|why| format!("what is protected in it could not be found: {why}"))?;
+        let found =
+            scan::look(root).map_err(|why| format!("what is protected in {root:?} could not be found: {why}"))?;
         for bare in found.bare {
             // A bare repository is its own Git directory. A writable root at or inside
             // it would grant back access to its metadata.
@@ -88,18 +89,39 @@ pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
     }
     readonly.retain(|p| inside(p).is_some());
     readonly.sort();
+    let mut counts = std::collections::BTreeMap::new();
+    let mut total = 0;
+    let mut count = |path: &Path| -> Result<(), String> {
+        if let Some(root) = inside(path) {
+            *counts.entry(root).or_insert(0usize) += 1;
+        }
+        total += 1;
+        if total > MAX_PLACES {
+            let largest = counts
+                .iter()
+                .max_by_key(|(_, count)| **count)
+                .map_or_else(String::new, |(root, n)| format!(" {root:?} accounts for at least {n}."));
+            return Err(format!(
+                "The writable folders hold too many repositories and protected files (limit {MAX_PLACES}).{largest}"
+            ));
+        }
+        Ok(())
+    };
     for path in readonly {
         // Sorted, so what holds a path came before it. A root inside a kept folder is writable again,
         // so what is in that root stays by itself.
         if !out.readonly.iter().any(|r| path.starts_with(r) && inside(r) == inside(&path)) {
+            count(&path)?;
             out.readonly.push(path);
         }
     }
     out.absent.sort();
     out.absent.dedup();
-    out.absent.retain(|a| !out.readonly.iter().any(|r| a.starts_with(r) && inside(r) == inside(a)));
-    if out.readonly.len() + out.absent.len() > MAX_PLACES {
-        return Err("it holds too many repositories and protected files".into());
+    for path in std::mem::take(&mut out.absent) {
+        if !out.readonly.iter().any(|r| path.starts_with(r) && inside(r) == inside(&path)) {
+            count(&path)?;
+            out.absent.push(path);
+        }
     }
     let mut above = Vec::new();
     for path in out.readonly.iter().chain(&out.absent) {
@@ -114,6 +136,20 @@ pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_the_overfull_extra_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("project");
+        let extra = tmp.path().canonicalize().unwrap().join("many-folders");
+        std::fs::create_dir(&project).unwrap();
+        for i in 0..=MAX_PLACES {
+            std::fs::create_dir_all(extra.join(i.to_string()).join(".vscode")).unwrap();
+        }
+        let sandbox = Sandbox::for_folder_with_extra(&project, false, &[extra]).guarding(true);
+        let reason = kept(&sandbox).unwrap_err();
+        assert!(reason.contains("many-folders") && reason.contains("too many"), "{reason}");
+    }
 
     #[test]
     fn all_that_is_between_two_projects_stays_where_it_is() {

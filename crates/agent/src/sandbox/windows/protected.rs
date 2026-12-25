@@ -232,11 +232,10 @@ fn collect_with_bounds(cwd: &Path, bounds: WalkBounds) -> std::result::Result<(V
         }
     }
 
-    let mut visited = 0usize;
-    let mut nested_added = 0usize;
+    let mut count = WalkCount::default();
     let mut visited_dirs = HashSet::new();
     visited_dirs.insert(cwd.to_path_buf());
-    walk_nested(cwd, &cwd_norm, 0, bounds, &mut visited, &mut nested_added, &mut visited_dirs, &mut stamps, &mut push)?;
+    walk_nested(cwd, &cwd_norm, 0, bounds, false, &mut count, &mut visited_dirs, &mut stamps, &mut push)?;
     Ok((out, stamps))
 }
 
@@ -254,14 +253,21 @@ fn git_places(root: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+#[derive(Default)]
+struct WalkCount {
+    project: usize,
+    protected: usize,
+    nested: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn walk_nested(
     dir: &Path,
     cwd_norm: &str,
     depth: usize,
     bounds: WalkBounds,
-    visited: &mut usize,
-    nested_added: &mut usize,
+    inside_protected: bool,
+    count: &mut WalkCount,
     visited_dirs: &mut HashSet<PathBuf>,
     stamps: &mut Vec<(PathBuf, Option<SystemTime>)>,
     push: &mut impl FnMut(&Path) -> std::result::Result<(), String>,
@@ -272,28 +278,38 @@ fn walk_nested(
     let entries = fs::read_dir(dir).map_err(|_| format!("Cannot read project directory '{}'.", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|_| format!("Cannot list entries in '{}'.", dir.display()))?;
-        if *visited >= bounds.max_entries {
+        // A large .claude or .git tree is already read-only. Its contents have a
+        // separate bound so finding pointers there cannot exhaust the project budget.
+        let (visited, limit) = if inside_protected {
+            (&mut count.protected, crate::sandbox::scan::MAX_ENTRIES)
+        } else {
+            (&mut count.project, bounds.max_entries)
+        };
+        if *visited >= limit {
             return Err(format!(
-                "Project folder exceeds the scan limit ({} entries); cannot confirm all protected files.",
-                bounds.max_entries
+                "Project folder exceeds the scan limit ({limit} entries); cannot confirm all protected files."
             ));
         }
         *visited += 1;
         let kind =
             entry.file_type().map_err(|_| format!("Cannot determine file type for '{}'.", entry.path().display()))?;
         let name = entry.file_name();
+        if inside_protected && kind.is_file() && !name.eq_ignore_ascii_case(".git") {
+            continue;
+        }
         let path = entry.path();
+        let protected = is_protected_name(&name);
         // A worktree under a protected directory can point to metadata elsewhere in the
-        // project. Keep scanning with the same limits even inside read-only directories.
-        if is_protected_name(&name) && depth > 0 {
-            if *nested_added >= bounds.max_nested_paths {
+        // project. Only its pointer needs extra protection inside a read-only directory.
+        if protected && depth > 0 && (!inside_protected || name.eq_ignore_ascii_case(".git")) {
+            if count.nested >= bounds.max_nested_paths {
                 return Err(format!(
                     "Project folder exceeds the protected-path limit ({} nested entries).",
                     bounds.max_nested_paths
                 ));
             }
             push(&path)?;
-            *nested_added += 1;
+            count.nested += 1;
             if name.eq_ignore_ascii_case(".git") {
                 protect_git_targets(&path, cwd_norm, stamps, push)?;
             }
@@ -313,7 +329,7 @@ fn walk_nested(
                         bounds.max_depth
                     ));
                 }
-                walk_nested(&target, cwd_norm, depth + 1, bounds, visited, nested_added, visited_dirs, stamps, push)?;
+                walk_nested(&target, cwd_norm, depth + 1, bounds, false, count, visited_dirs, stamps, push)?;
             }
             continue;
         }
@@ -327,7 +343,17 @@ fn walk_nested(
             if let Ok(canon) = fs::canonicalize(&path) {
                 visited_dirs.insert(canon);
             }
-            walk_nested(&path, cwd_norm, depth + 1, bounds, visited, nested_added, visited_dirs, stamps, push)?;
+            walk_nested(
+                &path,
+                cwd_norm,
+                depth + 1,
+                bounds,
+                inside_protected || protected,
+                count,
+                visited_dirs,
+                stamps,
+                push,
+            )?;
         }
     }
     Ok(())

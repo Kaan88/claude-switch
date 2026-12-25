@@ -368,14 +368,14 @@ impl Context {
         let (cwd, sandbox) =
             scope.clone().execution_checked(&self.cwd, &Value::Object(input.clone()), current, by_rule)?;
         let seen = approvals.held().git.remove(request_id).unwrap_or_default();
-        let grant = BashExecutionGrant {
+        // Approval inspected the repositories already. Carry the warning through preparation
+        // and scan again only at LaunchGate::check_before_run, immediately before execution.
+        Ok(BashExecutionGrant {
             cwd,
             sandbox,
             scope: Some((scope, by_rule)),
             accepted_incomplete: !by_rule && seen.not_whole.is_some(),
-        };
-        self.recheck_git(&grant, input)?;
-        Ok(grant)
+        })
     }
 
     /// A command in the sandbox can create a repository both while a card waits and while
@@ -1735,6 +1735,14 @@ mod git_launch_tests {
         let input = input.as_object().unwrap().clone();
         let grant = cx.bash_execution("call", &input).unwrap();
         (cx, grant, input)
+    }
+
+    #[test]
+    fn preparing_the_grant_does_not_repeat_the_repository_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        // Approval already inspected the project. Only the final launch gate needs a new scan.
+        let (cx, grant, input) = crate::sandbox::scan::without_looks(|| approved(dir.path(), false));
+        assert!(cx.recheck_git(&grant, &input).is_ok());
     }
 
     #[test]
