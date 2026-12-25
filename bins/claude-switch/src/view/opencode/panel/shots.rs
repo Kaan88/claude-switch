@@ -1311,6 +1311,7 @@ fn flow_pane(state: crate::opencode_chat::panels::FlowRunState) -> OpenCodePane 
     use crate::opencode_chat::panels::{Child, ChildState, FlowRun};
     use claude_switch_core::transcript::{AgentRun, WorkflowAgent, WorkflowPhase, WorkflowRun};
     let mut pane = sample_pane();
+    pane.set_native();
     pane.drain();
     pane.set_panel_open(true);
     pane.panel.side = Some(Side::Agents);
