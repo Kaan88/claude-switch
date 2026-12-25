@@ -52,8 +52,12 @@ fn reserve(meter: &Meter) -> bool {
     meter.card_reviews.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LIMIT).then_some(n + 1)).is_ok()
 }
 
-fn log_ready(_meter: &Meter, folder: &std::path::Path) -> bool {
-    review_log::ready(folder)
+fn log_ready(meter: &Meter, folder: &std::path::Path) -> bool {
+    let ready = review_log::ready(folder);
+    if !ready {
+        meter.card_reviews.fetch_sub(1, Ordering::Relaxed);
+    }
+    ready
 }
 
 pub(super) fn observe(
@@ -85,6 +89,9 @@ pub(super) fn observe(
             }
             let verdict = session.review_card(&id, &model, data);
             worker.finish(|pair| pair.verdict = Some(verdict));
+        })
+        .inspect_err(|_| {
+            meter.card_reviews.fetch_sub(1, Ordering::Relaxed);
         })
         .ok()?;
     Some(comparison)
