@@ -222,6 +222,55 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_unreadable_approval_list_is_not_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("approved.json");
+        let damaged = b"{\"other\":";
+        std::fs::write(&file, damaged).unwrap();
+        save(&file, Marks::from([(key(dir.path()), "new".into())]));
+        assert_eq!(std::fs::read(&file).unwrap(), damaged);
+    }
+
+    #[test]
+    fn simultaneous_windows_keep_both_sets_of_approvals() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("approved.json");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            for repository in [&first, &second] {
+                let start = &start;
+                let file = &file;
+                scope.spawn(move || {
+                    start.wait();
+                    save(file, Marks::from([(key(repository), "approved".into())]));
+                });
+            }
+        });
+        let actual: Marks = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(actual, Marks::from([(key(&first), "approved".into()), (key(&second), "approved".into())]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_missing_repository_is_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("approved.json");
+        let missing = key(&dir.path().join("gone"));
+        // Metadata for an overlong component fails for a reason other than NotFound.
+        let unreadable = key(&dir.path().join("x".repeat(5000)));
+        let old = Marks::from([(missing.clone(), "old".into()), (unreadable.clone(), "keep".into())]);
+        std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        save(&file, Marks::from([(key(dir.path()), "new".into())]));
+        let actual: Marks = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert!(!actual.contains_key(&missing));
+        assert_eq!(actual[&unreadable], "keep");
+    }
+
+    #[test]
     fn a_slow_save_leaves_the_next_card_free_and_writes_the_last_answer() {
         let store = Mutex::new(Approvals::default());
         let file = Path::new("approved.json");
