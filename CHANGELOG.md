@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Native Sandbox mode protects Git metadata, worktrees and project settings. It asks before Git runs outside against new repositories and before deletes whose scope is uncertain. You can grant a build cache separately.
+- On macOS, sandboxed commands with full network access off can reach known package and Git sites and up to 64 exact hosts you add. Linux keeps the network off in that mode. Windows Sandbox mode stays locked.
+
 - A SearXNG search can fall back to Brave. WebResearch searches and reads pages in one call with its own permission. Removing the Brave key updates open native tabs.
 - Native tabs and subagents use the endpoint’s picture support for each model. Text-only models receive a note in place of image data.
 

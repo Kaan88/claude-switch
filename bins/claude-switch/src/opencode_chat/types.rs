@@ -563,6 +563,9 @@ pub struct Covers {
     pub session: Option<SessionCommand>,
     /// Beside `save`: the entry is matched as that exact command only.
     pub exact: Vec<bool>,
+    /// The build cache this command could not write to in the sandbox: the user may allow the
+    /// folder, and the agent then runs the command there again (`Decision::AlwaysWide`).
+    pub cache: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SessionCommand {

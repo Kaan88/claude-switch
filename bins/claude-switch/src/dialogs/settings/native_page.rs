@@ -89,6 +89,13 @@ pub(super) const AUTO_NETWORK_TAB: u32 = 15099;
 pub(super) const AUTO_WRITABLE_ADD: u32 = 15420;
 pub(super) const AUTO_WRITABLE_REMOVE: u32 = 15421;
 const SHOWN_AUTO_WRITABLE: usize = 64;
+const AUTO_WRITABLE_CACHE: u32 = AUTO_WRITABLE_REMOVE + SHOWN_AUTO_WRITABLE as u32;
+const SHOWN_CACHES: usize = 15;
+/// The user's own sites for the sandbox: what is typed, Add, and each one's Remove.
+pub(super) const AUTO_EXTRA_SITE_INPUT: u32 = 15800;
+pub(super) const AUTO_EXTRA_SITE_ADD: u32 = 15801;
+const AUTO_EXTRA_SITE_REMOVE: u32 = 15810;
+const SHOWN_AUTO_EXTRA_SITES: usize = claude_switch_agent::sandbox::allowlist::MAX_EXTRA_SITES;
 const SHOWN_ALLOWED: usize = 300;
 
 /// A search provider's rows (M5 L9): `SEARCH_FIRST + place * SEARCH_STRIDE + part`.
@@ -190,6 +197,8 @@ pub(crate) struct Read {
     new_search_url: String,
     /// The other global instructions file as typed, until it is used.
     pub(super) instructions_file: Option<String>,
+    /// Extra sites as typed, until Add.
+    pub(super) typed_extra_sites: String,
     /// The global instructions part's files: what a job last found and the job running.
     pub(super) files: native_instructions::Files,
     /// The running read or test: the endpoint's name and its job.
@@ -197,6 +206,8 @@ pub(crate) struct Read {
     /// Background auto-mode availability and folder preflight check (tied to tab + folder; B7).
     pub(crate) auto_check: Option<AutoCheckJob>,
     pub(crate) auto_check_generation: u64,
+    caches: Vec<claude_switch_agent::sandbox::caches::Cache>,
+    cache_job: Option<Job<Vec<claude_switch_agent::sandbox::caches::Cache>>>,
     signing_in: Option<String>,
     revoking: Vec<(String, Job<Result<bool, String>>)>,
     model_job_endpoint: Option<(Endpoint, usize, u64)>,
@@ -255,7 +266,9 @@ pub(super) fn owns(id: u32) -> bool {
         || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
-        || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB)
+        || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB | AUTO_EXTRA_SITE_INPUT | AUTO_EXTRA_SITE_ADD)
+        || (AUTO_WRITABLE_ADD..AUTO_WRITABLE_CACHE + SHOWN_CACHES as u32).contains(&id)
+        || (AUTO_EXTRA_SITE_REMOVE..AUTO_EXTRA_SITE_REMOVE + SHOWN_AUTO_EXTRA_SITES as u32).contains(&id)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
         || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
         || native_instructions::owns(id)
@@ -1043,6 +1056,33 @@ fn auto_mode_rows(st: &AppState, auto_offered: bool) -> Vec<Row> {
         active,
     );
     rows.extend(auto_writable_rows_for(&st.config.native_agent.auto_writable, auto_offered));
+    if auto_offered {
+        rows.extend(cache_rows(&st.native_page.caches, &st.config.native_agent.auto_writable));
+    }
+    if claude_switch_agent::sandbox::SITE_LIST {
+        let page = &st.native_page;
+        rows.extend(extra_site_rows(&st.config.native_agent.auto_extra_sites, &page.typed_extra_sites, auto_offered));
+    }
+    rows
+}
+
+fn extra_site_rows(sites: &[String], typed: &str, offered: bool) -> Vec<Row> {
+    if !offered && sites.is_empty() {
+        return Vec::new();
+    }
+    let mut rows = vec![Row::header("Extra sites that sandboxed commands may reach")];
+    for (i, site) in sites.iter().enumerate().take(SHOWN_AUTO_EXTRA_SITES) {
+        let label = claude_switch_agent::sandbox::allowlist::validate_site_entry(site)
+            .unwrap_or_else(|_| "Invalid site (blocked)".into());
+        rows.push(Row::action(AUTO_EXTRA_SITE_REMOVE + i as u32, label, "Remove"));
+    }
+    if offered {
+        rows.push(Row::text(AUTO_EXTRA_SITE_INPUT, "Site", typed).placeholder("registry.example.com").help(
+            "Each name allows just that host. Commands can send data there too. Local and \
+                 private addresses stay blocked.",
+        ));
+        rows.push(Row::action(AUTO_EXTRA_SITE_ADD, "Add to the known package and Git sites", "Add site"));
+    }
     rows
 }
 
@@ -1069,6 +1109,44 @@ fn auto_writable_rows_for(folders: &[String], offered: bool) -> Vec<Row> {
     rows
 }
 
+/// Offers each build cache that is not allowed yet.
+fn cache_rows(caches: &[claude_switch_agent::sandbox::caches::Cache], allowed: &[String]) -> Vec<Row> {
+    let key = claude_switch_core::sessions::folder_key;
+    let allowed: Vec<_> = allowed.iter().map(|f| key(std::path::Path::new(f))).collect();
+    let mut rows = Vec::new();
+    for (i, cache) in caches.iter().enumerate().take(SHOWN_CACHES) {
+        if allowed.contains(&key(&cache.path)) {
+            continue;
+        }
+        if rows.is_empty() {
+            rows.push(Row::header(format!(
+                "Build caches on this computer. {}",
+                claude_switch_agent::sandbox::caches::SHARED
+            )));
+        }
+        rows.push(Row::action(AUTO_WRITABLE_CACHE + i as u32, cache.name, "Allow").help(cache.path.to_string_lossy()));
+    }
+    rows
+}
+
+const SANDBOX_HELP: &str = if cfg!(windows) {
+    "Commands can write only to the project, container temp, and allowed cache folders; project config (.git, .claude, \
+     .mcp.json, .vscode, .cargo) stays read-only and listed credentials, browsers, SSH and Switch folders are blocked. \
+     Existing hard links in the project or extra writable folders pointing outside are not blocked."
+} else {
+    "Commands can read almost all local files (including browser profiles, SSH files, and Switch settings) and write in \
+     the project and shared temporary folders; project config (.git, .claude, .mcp.json, .vscode, .cargo) stays \
+     read-only."
+};
+
+const NETWORK_HELP: &str = if claude_switch_agent::sandbox::SITE_LIST {
+    "Off: commands reach only known package registries, Git hosts and your extra sites. On: the whole network and \
+     localhost, and web tools run unasked."
+} else {
+    "Off: commands have no network; on Linux there is no list of known sites. On: the whole network and localhost, and \
+     web tools run unasked."
+};
+
 fn auto_mode_rows_for(
     availability: claude_switch_agent::sandbox::Availability,
     checking: bool,
@@ -1090,12 +1168,9 @@ fn auto_mode_rows_for(
         }
         Availability::Unchecked => match active_native {
             Some((auto, _)) => {
-                let help = if cfg!(windows) {
-                    "Off by default and off after restore. Switching it on runs a one-time sandbox check. \
-                     Existing hard links in the project or extra writable folders pointing outside are not blocked."
-                } else {
-                    "Off by default and off after restore. Switching it on runs a one-time sandbox check."
-                };
+                let help = format!(
+                    "Off by default and off after restore. Switching it on runs a one-time sandbox check. {SANDBOX_HELP}"
+                );
                 rows.push(Row::toggle(AUTO_TAB, "Auto mode for this tab", auto).help(help));
             }
             None => {
@@ -1104,17 +1179,13 @@ fn auto_mode_rows_for(
         },
         Availability::Ready => match active_native {
             Some((auto, network)) => {
-                let help = if cfg!(windows) {
-                    "Runs commands in a sandbox without asking. Off by default and off after restore. \
-                     Existing hard links in the project or extra writable folders pointing outside are not blocked."
-                } else {
-                    "Runs commands in a sandbox without asking. Off by default and off after restore."
-                };
+                let help = format!(
+                    "Runs commands in a sandbox without asking. Off by default and off after restore. {SANDBOX_HELP}"
+                );
                 rows.push(Row::toggle(AUTO_TAB, "Auto mode for this tab", auto).help(help));
                 if auto {
                     rows.push(
-                        Row::toggle(AUTO_NETWORK_TAB, "Allow network access in auto mode", network)
-                            .help("Lets sandboxed commands connect to the network and localhost."),
+                        Row::toggle(AUTO_NETWORK_TAB, "Allow network access in auto mode", network).help(NETWORK_HELP),
                     );
                 }
             }
@@ -1213,6 +1284,13 @@ pub(super) fn load(st: &mut AppState) {
     key_jobs::load(st);
     st.native_page.instructions_file = None;
     native_instructions::load(st);
+    st.native_page.caches.clear();
+    st.native_page.cache_job = match st.source {
+        crate::source::Source::Real(_) if auto_mode_offered() => {
+            Job::start(st.wake_fn(), |_, _| claude_switch_agent::sandbox::caches::build_caches()).ok()
+        }
+        _ => None,
+    };
 }
 
 /// A change or a press on the page. After one that changed the endpoints, the open native tabs'
@@ -1275,6 +1353,32 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (id, None) if (AUTO_WRITABLE_REMOVE..AUTO_WRITABLE_REMOVE + SHOWN_AUTO_WRITABLE as u32).contains(&id) => {
             st.remove_auto_writable_folder((id - AUTO_WRITABLE_REMOVE) as usize);
             refresh(st);
+            return;
+        }
+        (AUTO_EXTRA_SITE_INPUT, Some(Value::Text(t))) => {
+            st.native_page.typed_extra_sites = t;
+            return;
+        }
+        (AUTO_EXTRA_SITE_ADD, None) => {
+            let typed = st.native_page.typed_extra_sites.clone();
+            if st.add_auto_extra_sites(&typed) {
+                st.native_page.typed_extra_sites.clear();
+                refresh(st);
+            }
+            return;
+        }
+        (id, None)
+            if (AUTO_EXTRA_SITE_REMOVE..AUTO_EXTRA_SITE_REMOVE + SHOWN_AUTO_EXTRA_SITES as u32).contains(&id) =>
+        {
+            st.remove_auto_extra_site((id - AUTO_EXTRA_SITE_REMOVE) as usize);
+            refresh(st);
+            return;
+        }
+        (id, None) if (AUTO_WRITABLE_CACHE..AUTO_WRITABLE_CACHE + SHOWN_CACHES as u32).contains(&id) => {
+            if let Some(cache) = st.native_page.caches.get((id - AUTO_WRITABLE_CACHE) as usize).cloned() {
+                st.keep_build_cache(&cache.path);
+                refresh(st);
+            }
             return;
         }
         (id, value) if (native_providers::PICK..native_providers::ADD_ROWS_END).contains(&id) => {
@@ -1733,7 +1837,14 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         refresh(st);
         revoked = true;
     }
-    let changed = revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st);
+    let caches = st.native_page.cache_job.as_ref().and_then(|job| job.finished());
+    let loaded = caches.is_some();
+    if let Some(caches) = caches {
+        st.native_page.cache_job = None;
+        st.native_page.caches = caches.unwrap_or_default();
+        refresh(st);
+    }
+    let changed = loaded | revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st);
     st.read_reset_windows();
     changed
 }
@@ -3153,6 +3264,37 @@ mod tests {
     }
 
     #[test]
+    fn extra_sites_are_added_whole_and_removed() {
+        let has = |rows: &[Row], id| rows.iter().any(|r| r.id() == Some(id));
+        assert!(owns(AUTO_EXTRA_SITE_INPUT) && owns(AUTO_EXTRA_SITE_ADD) && owns(AUTO_EXTRA_SITE_REMOVE));
+        assert!(extra_site_rows(&[], "", false).is_empty());
+        let invalid = extra_site_rows(&["user:password@invalid.example".into()], "", true);
+        assert!(matches!(&invalid[1], Row::Action { label, .. } if label == "Invalid site (blocked)"));
+        let locked = extra_site_rows(&["registry.corp.example".into()], "", false);
+        assert!(has(&locked, AUTO_EXTRA_SITE_REMOVE) && !has(&locked, AUTO_EXTRA_SITE_ADD));
+        assert!(has(&extra_site_rows(&[], "", true), AUTO_EXTRA_SITE_INPUT));
+
+        let mut st = demo();
+        let add = |st: &mut AppState, text: &str| {
+            apply(st, AUTO_EXTRA_SITE_INPUT, Some(Value::Text(text.into())));
+            apply(st, AUTO_EXTRA_SITE_ADD, None);
+        };
+        add(&mut st, "good.example.com https://bad.example.com");
+        assert!(st.config.native_agent.auto_extra_sites.is_empty());
+        assert_eq!(st.native_page.typed_extra_sites, "good.example.com https://bad.example.com", "kept to correct");
+        add(&mut st, "*.corp.example.com");
+        assert!(st.config.native_agent.auto_extra_sites.is_empty());
+        add(&mut st, "mirror.corp.example.com");
+        assert_eq!(st.config.native_agent.auto_extra_sites, ["mirror.corp.example.com"]);
+        assert!(st.native_page.typed_extra_sites.is_empty());
+        let many: Vec<String> = (0..SHOWN_AUTO_EXTRA_SITES).map(|i| format!("s{i}.example.org")).collect();
+        add(&mut st, &many.join(" "));
+        assert_eq!(st.config.native_agent.auto_extra_sites.len(), 1, "one too many: none is added");
+        apply(&mut st, AUTO_EXTRA_SITE_REMOVE, None);
+        assert!(st.config.native_agent.auto_extra_sites.is_empty());
+    }
+
+    #[test]
     fn auto_writable_and_outside_rules_hide_when_locked_unless_entries_are_saved() {
         // Locked (not offered) with no saved entries: neither section is shown.
         assert!(auto_writable_rows_for(&[], false).is_empty());
@@ -3236,6 +3378,74 @@ mod tests {
                 let dir = std::path::PathBuf::from(dir);
                 let _ = std::fs::create_dir_all(&dir);
                 bmp.write_png(&dir.join(format!("settings-brave-{theme}.png"))).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_found_build_cache_is_allowed_with_one_click_and_no_longer_offered() {
+        use claude_switch_agent::sandbox::caches::Cache;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cargo-build");
+        std::fs::create_dir(&path).unwrap();
+        // As `build_caches` gives it: on a Mac the temporary folder is behind a link.
+        let path = claude_switch_agent::sandbox::validate_extra_writable_folder(&path).unwrap();
+        let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
+        st.native_page.caches = vec![Cache { name: "Cargo builds", path }];
+        let offered = |st: &AppState| {
+            let rows = cache_rows(&st.native_page.caches, &st.config.native_agent.auto_writable);
+            rows.iter().any(|r| r.id() == Some(AUTO_WRITABLE_CACHE))
+        };
+        assert!(owns(AUTO_WRITABLE_ADD) && owns(AUTO_WRITABLE_REMOVE) && owns(AUTO_WRITABLE_CACHE));
+        assert!(offered(&st));
+        apply(&mut st, AUTO_WRITABLE_CACHE, None);
+        assert_eq!(st.config.native_agent.auto_writable.len(), 1);
+        assert!(!offered(&st) && cache_rows(&st.native_page.caches, &st.config.native_agent.auto_writable).is_empty());
+        // Nothing is offered where auto mode is not.
+        assert!(rows_with_auto_offered(&st, false).iter().all(|r| r.id() != Some(AUTO_WRITABLE_CACHE)));
+    }
+
+    #[test]
+    fn build_cache_rows_fit_their_page() {
+        use claude_switch_agent::sandbox::caches::Cache;
+        use mdshared_text::Bitmap;
+        use mdshared_ui::gfx::{Face, Gfx, Painter, Rect};
+        let shots = std::env::var_os("CS_SANDBOX_SHOTS").map(std::path::PathBuf::from);
+        let caches = [
+            ("Cargo builds", "D:\\cargo-build"),
+            ("Cargo downloads from Git", "C:\\Users\\someone\\.cargo\\git"),
+            ("npm downloads", "C:\\Users\\someone\\AppData\\Local\\npm-cache\\_cacache"),
+        ];
+        let caches = caches.map(|(name, path)| Cache { name, path: path.into() });
+        let index = super::super::pages().iter().position(|(n, _)| *n == NATIVE_AGENT).unwrap();
+        let mut gfx = Gfx::new();
+        for dark in [true, false] {
+            let mut st = AppState::new(crate::source::Source::Demo, Some(dark), Default::default());
+            st.config.native_agent.auto_writable = vec!["D:\\other-cache".into()];
+            let mut page = super::super::Settings::new(&st, index);
+            st.native_page.caches = caches.to_vec();
+            page.form = mdshared_ui::settings::Form::new(NATIVE_AGENT, rows_with_auto_offered(&st, true)).single_page();
+            for (w, h) in [(760.0, 480.0), (1280.0, 800.0)] {
+                let win = Rect::new(0.0, 0.0, w, h);
+                let mut bmp = Bitmap::new(w as u32, h as u32);
+                let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
+                let mut anim = mdshared_ui::anim::Animator::new();
+                anim.begin_frame(std::time::Instant::now());
+                page.draw(&mut p, &st, win, 1.0, &mut anim);
+                page.form.focus_row(AUTO_WRITABLE_CACHE + 2);
+                page.draw(&mut p, &st, win, 1.0, &mut anim);
+                for (row, item) in page.form.rows().iter().enumerate() {
+                    let Row::Action { id, label, .. } = item else { continue };
+                    if !(AUTO_WRITABLE_CACHE..AUTO_WRITABLE_CACHE + 3).contains(id) {
+                        continue;
+                    }
+                    let room = page.form.control_rect(row).x - page.form.rect_of_row(row).x - 28.0;
+                    assert!(p.measure(Face::Ui, 13.5, label) <= room, "{w}: {label}");
+                }
+                if let Some(dir) = &shots {
+                    let theme = if dark { "dark" } else { "light" };
+                    p.bmp.write_png(&dir.join(format!("build-caches-{theme}-{w}.png"))).unwrap();
+                }
             }
         }
     }

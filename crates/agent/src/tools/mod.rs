@@ -163,6 +163,8 @@ pub(crate) struct BashExecutionGrant {
     pub(crate) cwd: PathBuf,
     pub(crate) sandbox: Option<crate::sandbox::Sandbox>,
     scope: Option<(crate::bash_approval::Scope, bool)>,
+    /// The user saw an incomplete-scan warning on this call's card.
+    accepted_incomplete: bool,
 }
 
 impl Context {
@@ -348,7 +350,12 @@ impl Context {
         input: &JsonObject,
     ) -> std::result::Result<BashExecutionGrant, String> {
         let Some(approvals) = &self.bash_approvals else {
-            return Ok(BashExecutionGrant { cwd: self.cwd.clone(), sandbox: None, scope: None });
+            return Ok(BashExecutionGrant {
+                cwd: self.cwd.clone(),
+                sandbox: None,
+                scope: None,
+                accepted_incomplete: false,
+            });
         };
         // B7: clone snapshot and drop shared rules lock before running execution_checked.
         let rules_snapshot = self.bash_rules.as_ref().map(|rules| (rules.read().unwrap().clone(), rules.revision()));
@@ -360,7 +367,32 @@ impl Context {
         let current = rules_snapshot.as_ref().map(|(r, rev)| (r, *rev));
         let (cwd, sandbox) =
             scope.clone().execution_checked(&self.cwd, &Value::Object(input.clone()), current, by_rule)?;
-        Ok(BashExecutionGrant { cwd, sandbox, scope: Some((scope, by_rule)) })
+        let seen = approvals.held().git.remove(request_id).unwrap_or_default();
+        let grant = BashExecutionGrant {
+            cwd,
+            sandbox,
+            scope: Some((scope, by_rule)),
+            accepted_incomplete: !by_rule && seen.not_whole.is_some(),
+        };
+        self.recheck_git(&grant, input)?;
+        Ok(grant)
+    }
+
+    /// A command in the sandbox can create a repository both while a card waits and while
+    /// the approved command is being prepared. Run off the runtime with no shared lock held.
+    fn recheck_git(&self, grant: &BashExecutionGrant, input: &JsonObject) -> std::result::Result<(), String> {
+        if grant.scope.is_some()
+            && grant.sandbox.is_none()
+            && let Some(rules) = &self.bash_rules
+        {
+            let rules = rules.read().unwrap().clone();
+            if let Some(git) = crate::approval::look_before_git(&grant.cwd, &rules, &Value::Object(input.clone()))
+                && (!git.repositories.is_empty() || (git.not_whole.is_some() && !grant.accepted_incomplete))
+            {
+                return Err(format!("{} Ask again to run the command outside the sandbox.", git.reason(&grant.cwd)));
+            }
+        }
+        Ok(())
     }
 
     /// Revalidates an already-authorized [`BashExecutionGrant`] at launch commitment time
@@ -1677,6 +1709,55 @@ mod search_tests {
             let stopped = Until::within(SEARCH_LIMIT);
             stopped.cancel.cancel();
             assert!(search(&stopped).unwrap().contains("incomplete: it was stopped"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod git_launch_tests {
+    use super::*;
+
+    fn approved(cwd: &Path, incomplete: bool) -> (Context, BashExecutionGrant, JsonObject) {
+        let mut rules = crate::rules::Rules::default();
+        rules.auto = true;
+        rules.sandbox_mode = true;
+        let mut cx = Context::new(cwd.to_owned()).require_bash_approval();
+        let input = serde_json::json!({"command":"git --version", "outside_sandbox":true});
+        let scope = crate::bash_approval::Scope::new(cwd, &rules, &input).unwrap();
+        cx.bash_rules = Some(rules.shared());
+        {
+            let mut approvals = cx.bash_approvals.as_ref().unwrap().held();
+            approvals.ready.insert("call".into(), crate::bash_approval::Ready::ByAnswer(scope));
+            if incomplete {
+                approvals.git.entry("call".into()).or_default().not_whole = Some("scan incomplete".into());
+            }
+        }
+        let input = input.as_object().unwrap().clone();
+        let grant = cx.bash_execution("call", &input).unwrap();
+        (cx, grant, input)
+    }
+
+    #[test]
+    fn a_repository_planted_during_preparation_stops_git_at_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (cx, grant, input) = approved(dir.path(), false);
+        let gate = shells::LaunchGate::new(&cx, cx.shells.stop_epoch(), None, Some((&grant, &input)), None);
+        gate.check().unwrap();
+        std::fs::create_dir_all(dir.path().join("new/.git")).unwrap();
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("--version").current_dir(dir.path());
+        let outcome = shells::spawn(&cx, "call", "git --version", None, cmd, None, &gate);
+        let reason = outcome.err().expect("Git ran with a new repository");
+        assert!(reason.contains("new") && reason.contains("Ask again"), "{reason}");
+    }
+
+    #[test]
+    fn only_the_call_that_showed_an_incomplete_scan_warning_can_continue_after_one() {
+        let dir = tempfile::tempdir().unwrap();
+        for incomplete in [true, false] {
+            let (cx, grant, input) = approved(dir.path(), incomplete);
+            let result = crate::sandbox::scan::without_looks(|| cx.recheck_git(&grant, &input));
+            assert_eq!(result.is_ok(), incomplete, "{result:?}");
         }
     }
 }

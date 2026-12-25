@@ -142,6 +142,8 @@ pub(crate) struct SandboxRun {
     pub cwd: std::path::PathBuf,
     pub command: String,
     pub budget_lease: Option<super::sandbox_budget::BudgetLease>,
+    /// Ends with the command: this is what holds it.
+    pub proxy: Option<crate::sandbox::proxy::SiteProxy>,
 }
 
 impl SandboxRun {
@@ -523,6 +525,8 @@ impl Background {
     }
 
     fn record_sandbox_outcome(&self, code: i32, approvals: Option<&Weak<Mutex<crate::bash_approval::Approvals>>>) {
+        use crate::sandbox::{SandboxHint, SandboxRefusal};
+
         let mut run = self.sandbox_run.held();
         let Some(run) = run.as_mut() else { return };
         let launcher_err = run.take_launcher_error();
@@ -530,9 +534,22 @@ impl Background {
             return;
         }
         let text = self.output();
-        if let Some(refusal) = bash::classify_sandbox_exit(run.platform, run.network, code, &text, launcher_err) {
+        let mut refusal = bash::classify_sandbox_exit(run.platform, run.network, code, &text, launcher_err);
+        // What the proxy knows for certain comes before a guess about the network.
+        if let None | Some(SandboxRefusal::PossibleHint { category: SandboxHint::NetworkOff }) = refusal
+            && let Some(hosts) = run.proxy.as_ref().map(|p| p.blocked()).filter(|hosts| !hosts.is_empty())
+        {
+            refusal = Some(SandboxRefusal::SitesBlocked { hosts });
+        }
+        if let Some(refusal) = refusal {
             let repeated =
                 approvals.and_then(Weak::upgrade).is_some_and(|a| a.held().record_refusal(&run.cwd, &run.command));
+            if let SandboxRefusal::PossibleHint { category: SandboxHint::FilesystemAccess { folder: Some(folder) } } =
+                &refusal
+                && let Some(approvals) = approvals.and_then(Weak::upgrade)
+            {
+                approvals.held().note_refused_folder(&run.cwd, &run.command, folder);
+            }
             let rendered = refusal.render(run.platform, run.network, run.unattended, repeated);
             *self.sandbox_refusal.held() = Some((refusal, rendered));
         }
@@ -850,6 +867,7 @@ impl Background {
         // outside `Shells::sealed`.
         if let Some(run) = self.sandbox_run.held().as_mut() {
             run.budget_lease = None;
+            run.proxy = None;
         }
         if killed {
             self.release_capture();
@@ -891,6 +909,7 @@ impl Background {
         }
         if let Some(run) = self.sandbox_run.held().as_mut() {
             run.budget_lease = None;
+            run.proxy = None;
         }
         self.ended.notify_waiters();
         self.published.notify_all();
@@ -1151,6 +1170,19 @@ impl<'a> LaunchGate<'a> {
         Ok(())
     }
 
+    // Only at the last gate. A repository scan can take seconds, so check Stop and policy
+    // again afterwards before letting the process run.
+    fn check_before_run(&self) -> Result<(), String> {
+        if let Some((grant, input)) = self.grant {
+            self.cx.recheck_git(grant, input)?;
+        }
+        self.check()?;
+        if self.until.is_some_and(|until| Instant::now() >= until) {
+            return Err("The command reached its time limit before launch.".into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn check(&self) -> Result<(), String> {
         self.check_lifecycle()?;
         if let Some((grant, input)) = self.grant {
@@ -1172,6 +1204,9 @@ fn started(cmd: Command, sandboxed: bool, gate: &LaunchGate<'_>) -> Result<tree:
     use std::sync::mpsc::RecvTimeoutError;
     let failed = |e: std::io::Error| format!("Cannot start the shell: {e}");
     let (made, arrives) = std::sync::mpsc::channel();
+    // Unix starts immediately. Windows creates a suspended process.
+    #[cfg(unix)]
+    gate.check_before_run()?;
     bash::create_apart(cmd, sandboxed, move |created| {
         let _ = made.send(created);
     })
@@ -1188,6 +1223,9 @@ fn started(cmd: Command, sandboxed: bool, gate: &LaunchGate<'_>) -> Result<tree:
             }
         }
     };
+    #[cfg(windows)]
+    gate.check_before_run()?;
+    #[cfg(unix)]
     gate.check()?;
     created.resume().map(|(tree, _)| tree).map_err(failed)
 }
@@ -3284,6 +3322,7 @@ mod tests {
             cwd: dir.path().to_path_buf(),
             command: "git commit -m test".into(),
             budget_lease: None,
+            proxy: None,
         });
         b.record_sandbox_outcome(125, None);
         b.finish(Ending::Exit(125), &Arc::downgrade(&shells));
@@ -3298,6 +3337,55 @@ mod tests {
         plain.record_sandbox_outcome(128, None);
         plain.finish(Ending::Exit(128), &Arc::downgrade(&shells2));
         assert!(plain.sandbox_refusal_note().is_none());
+    }
+
+    #[test]
+    fn a_refused_site_is_named_and_the_proxy_ends_with_its_command() {
+        use base64::Engine as _;
+        use std::io::{Read as _, Write as _};
+
+        for panics in [false, true] {
+            let (shells, b, _) = running();
+            let sites = crate::sandbox::allowlist::Allowlist::from_patterns(&["crates.io"]).unwrap();
+            let proxy = crate::sandbox::proxy::SiteProxy::start(sites).unwrap();
+            let port = proxy.address().port();
+            let url = proxy.address().url();
+            let secret = url.strip_prefix("http://").unwrap().split_once('@').unwrap().0;
+            let secret = base64::engine::general_purpose::STANDARD.encode(secret);
+            let mut asking = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            write!(asking, "CONNECT evil.example:443 HTTP/1.1\r\nProxy-Authorization: Basic {secret}\r\n\r\n").unwrap();
+            let mut said = String::new();
+            asking.read_to_string(&mut said).unwrap();
+            assert!(said.starts_with("HTTP/1.1 403"), "{said}");
+            *b.sandbox_run.lock().unwrap() = Some(SandboxRun {
+                platform: crate::sandbox::SandboxPlatform::Windows,
+                network: false,
+                launcher_status: None,
+                container_record: None,
+                unattended: false,
+                cwd: std::env::temp_dir(),
+                command: "tool".into(),
+                budget_lease: None,
+                proxy: Some(proxy),
+            });
+            // What curl and Git print names no host.
+            b.collect(b"curl: (56) CONNECT tunnel failed, response 403");
+            b.record_sandbox_outcome(56, None);
+            let note = b.sandbox_refusal_note().unwrap();
+            assert!(note.contains("refused evil.example") && note.contains("outside_sandbox"), "{note}");
+            if panics {
+                b.publishing(&Arc::downgrade(&shells), || panic!("on purpose"));
+            } else {
+                b.finish(Ending::Exit(56), &Arc::downgrade(&shells));
+            }
+            assert!(b.sandbox_run.lock().unwrap().as_ref().unwrap().proxy.is_none());
+            // The port closes a moment later, on the proxy's own thread.
+            let until = Instant::now() + Duration::from_secs(5);
+            while std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                assert!(Instant::now() < until, "the proxy outlived its command");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
     }
 
     #[test]

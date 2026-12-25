@@ -172,6 +172,32 @@ fn nested_repos_worktree_gitdirs_and_auto_run_configs_are_protected() {
 }
 
 #[test]
+fn worktree_inside_protected_folder_keeps_its_git_store_read_only() {
+    let project = tempfile::tempdir().unwrap();
+    let work = project.path().join(".claude/worktrees/one");
+    let store = project.path().join("metadata/one");
+    let common = project.path().join("shared");
+    for dir in [&work, &store, &common] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(work.join(".git"), format!("gitdir: {}\n", store.display())).unwrap();
+    std::fs::write(store.join("commondir"), "../../shared").unwrap();
+    let protected::ProtectedCollection::Complete(paths) = protected::collect_protected_paths_cached(project.path())
+    else {
+        panic!("expected complete protected scan");
+    };
+    for target in [store, common] {
+        let expected = private::normalize_plain_path(&target.canonicalize().unwrap()).unwrap();
+        assert!(paths.iter().any(|path| path.eq_ignore_ascii_case(&expected)), "{expected} missing from {paths:?}");
+    }
+    let bounded = protected::collect_protected_paths_with_bounds(
+        project.path(),
+        protected::WalkBounds { max_depth: 3, max_entries: 100, max_nested_paths: 64 },
+    );
+    assert!(matches!(bounded, protected::ProtectedCollection::Incomplete(_)), "{bounded:?}");
+}
+
+#[test]
 fn incomplete_protected_scan_fails_closed_and_cache_revalidates_changes() {
     protected::clear_cache();
     let root = tempfile::tempdir().unwrap();
@@ -1546,6 +1572,7 @@ fn parent_denied_snapshot_survives_env_filtering_and_launcher_only_tightens() {
     let req = policy_with_parent_snapshot(
         &proj_local,
         false,
+        None,
         &["cmd.exe".into(), "/d".into(), "/c".into(), "echo ok".into()],
         &disc_env,
         child_env,
@@ -1947,4 +1974,83 @@ fn inject_sandbox_git_safe_directories_validates_inherited_git_config_count() {
         assert!(env.iter().any(|(k, v)| k == "GIT_CONFIG_KEY_0" && v == "safe.directory"));
         assert!(!env.iter().any(|(_, v)| v == "user.name"), "broken inherited key must be dropped for {bad}");
     }
+}
+
+#[test]
+fn the_site_proxy_is_the_only_way_out_and_only_without_the_whole_network() {
+    let temp = tempfile::tempdir().unwrap();
+    let cwd = temp.path().join("proj");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let request = |sandbox: &Sandbox| -> (LauncherRequest, Option<Address>) {
+        let mut cmd = Command::new("pwsh.exe");
+        cmd.args(["-Command", "echo ok"]).current_dir(&cwd);
+        let prepared = prepare_command(sandbox, cmd).unwrap();
+        let json = prepared.command.get_envs().find(|(k, _)| *k == REQUEST).unwrap().1.unwrap().to_str().unwrap();
+        (serde_json::from_str(json).unwrap(), prepared.proxy.as_ref().map(|p| p.address().clone()))
+    };
+    let own = ["*.internal.example.com".to_owned()];
+
+    // Without a site list, or with the whole network, there is no proxy.
+    for sandbox in [
+        Sandbox::for_folder(&cwd, false),
+        Sandbox::for_folder(&cwd, true),
+        Sandbox::for_folder(&cwd, true).with_sites(&own),
+        Sandbox { sites: Some(own.to_vec()), ..Sandbox::for_folder(&cwd, true) },
+    ] {
+        let (request, proxy) = request(&sandbox);
+        assert!(proxy.is_none() && request.site_proxy.is_none(), "{sandbox:?}");
+        assert!(!request.argv.join(" ").contains(SITE_PROXY));
+    }
+    let limited = Sandbox::for_folder(&cwd, false).with_sites(&own);
+    let (first, address) = request(&limited);
+    let address = address.expect("a site list needs the proxy");
+    assert!(first.site_proxy.as_ref() == Some(&address), "the launcher has this command's proxy");
+    assert!(request(&limited).1.unwrap() != address, "each command has a proxy of its own");
+    let script = first.argv.last().unwrap();
+    assert!(script.contains(PS_SITE_PROXY) && script.ends_with("echo ok"), "{script}");
+    assert!(!script.contains(&address.url()), "the secret is in no command line");
+    let bad = Sandbox::for_folder(&cwd, false).with_sites(&["https://bad.example.com".into()]);
+    let mut cmd = Command::new("pwsh.exe");
+    cmd.args(["-Command", "echo ok"]).current_dir(&cwd);
+    assert!(prepare_command(&bad, cmd).is_err());
+
+    // What Windows is asked for.
+    let env = || {
+        vec![
+            ("TEMP".into(), std::env::temp_dir().to_string_lossy().into_owned()),
+            ("switch_site_proxy".into(), "http://stale:1".into()),
+            ("cargo_http_check_revoke".into(), "true".into()),
+        ]
+    };
+    let build = |network, proxy: Option<&Address>| {
+        build_container_request(&cwd, network, proxy, &first.argv, env(), Vec::new(), Vec::new())
+    };
+    let made = build(false, Some(&address)).unwrap();
+    let net = made.network.unwrap();
+    let egress = net.egress.unwrap();
+    assert_eq!(egress.default, Some(NetworkAction::Deny));
+    assert!(egress.allow.is_none() && egress.deny.is_none());
+    let endpoint = net.runtime_config.unwrap().network_proxy.unwrap();
+    assert_eq!(endpoint, format!("http://127.0.0.1:{}", address.port()), "without the secret");
+    let env_of = |env: &[(String, String)], name: &str| -> Vec<String> {
+        env.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone()).collect()
+    };
+    let env = made.environment.unwrap();
+    assert_eq!(env_of(&env, SITE_PROXY), [address.url()]);
+    assert_eq!(env_of(&env, "CARGO_HTTP_CHECK_REVOKE"), ["false"]);
+    let last = env_of(&env, "GIT_CONFIG_COUNT")[0].parse::<usize>().unwrap() - 1;
+    assert_eq!(env_of(&env, &format!("GIT_CONFIG_KEY_{last}")), ["http.schannelCheckRevoke"]);
+    assert_eq!(env_of(&env, &format!("GIT_CONFIG_VALUE_{last}")), ["false"]);
+
+    for (network, action) in [(false, NetworkAction::Deny), (true, NetworkAction::Allow)] {
+        let made = build(network, None).unwrap();
+        let net = made.network.unwrap();
+        assert!(net.runtime_config.is_none());
+        assert_eq!(net.egress.unwrap().default, Some(action));
+        let ingress = net.ingress.unwrap();
+        assert_eq!((ingress.default, ingress.host_loopback), (Some(action), Some(action)));
+        let env = made.environment.unwrap();
+        assert!(!env.iter().any(|(_, v)| *v == address.url() || v == "http.schannelCheckRevoke"));
+    }
+    assert!(build(true, Some(&address)).is_err());
 }

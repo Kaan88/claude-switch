@@ -222,6 +222,15 @@ fn collect_with_bounds(cwd: &Path, bounds: WalkBounds) -> std::result::Result<(V
             protect_git_targets(&entry, &cwd_norm, &mut stamps, &mut push)?;
         }
     }
+    for path in git_places(cwd) {
+        push(&path)?;
+    }
+    for file in ["config", "index"] {
+        let path = cwd.join(".git").join(file);
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            stamps.push((path, meta.modified().ok()));
+        }
+    }
 
     let mut visited = 0usize;
     let mut nested_added = 0usize;
@@ -229,6 +238,20 @@ fn collect_with_bounds(cwd: &Path, bounds: WalkBounds) -> std::result::Result<(V
     visited_dirs.insert(cwd.to_path_buf());
     walk_nested(cwd, &cwd_norm, 0, bounds, &mut visited, &mut nested_added, &mut visited_dirs, &mut stamps, &mut push)?;
     Ok((out, stamps))
+}
+
+/// The hooks folder, included config files and submodules of the repository at `root` that are
+/// inside `root`, there or not. For one whose folder is missing too, the topmost missing folder.
+fn git_places(root: &Path) -> Vec<PathBuf> {
+    let root = crate::path_policy::strip_verbatim(root.to_path_buf());
+    let places = crate::sandbox::git::places(&root);
+    let all = places.git.into_iter().chain(places.hooks).chain(places.config);
+    all.filter(|p| *p != root && crate::path_policy::path_contains(&root, p))
+        .map(|path| {
+            let missing = path.ancestors().take_while(|p| fs::symlink_metadata(p).is_err()).last();
+            missing.map_or_else(|| path.clone(), Path::to_path_buf)
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -260,22 +283,20 @@ fn walk_nested(
             entry.file_type().map_err(|_| format!("Cannot determine file type for '{}'.", entry.path().display()))?;
         let name = entry.file_name();
         let path = entry.path();
-        if is_protected_name(&name) {
-            if depth > 0 {
-                if *nested_added >= bounds.max_nested_paths {
-                    return Err(format!(
-                        "Project folder exceeds the protected-path limit ({} nested entries).",
-                        bounds.max_nested_paths
-                    ));
-                }
-                push(&path)?;
-                *nested_added += 1;
-                if name.eq_ignore_ascii_case(".git") {
-                    protect_git_targets(&path, cwd_norm, stamps, push)?;
-                }
+        // A worktree under a protected directory can point to metadata elsewhere in the
+        // project. Keep scanning with the same limits even inside read-only directories.
+        if is_protected_name(&name) && depth > 0 {
+            if *nested_added >= bounds.max_nested_paths {
+                return Err(format!(
+                    "Project folder exceeds the protected-path limit ({} nested entries).",
+                    bounds.max_nested_paths
+                ));
             }
-            // Do not descend into a directory already marked read-only as a whole.
-            continue;
+            push(&path)?;
+            *nested_added += 1;
+            if name.eq_ignore_ascii_case(".git") {
+                protect_git_targets(&path, cwd_norm, stamps, push)?;
+            }
         }
         if kind.is_symlink() {
             // A symlink/junction directory pointing outside cwd is already read-only under the

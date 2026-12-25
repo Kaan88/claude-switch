@@ -28,27 +28,45 @@ fn auto_menu_explains_permissions_before_opt_in() {
     for state in [Availability::Unchecked, Availability::Ready] {
         for auto in [false, true] {
             let rows = auto_menu(state.clone(), false, auto, false);
+            for row in &rows {
+                assert!(
+                    row.label.chars().count() <= 55,
+                    "menu line too long ({} chars): {:?}",
+                    row.label.chars().count(),
+                    row.label
+                );
+            }
             let text = rows.iter().map(|row| row.label.as_str()).collect::<Vec<_>>().join(" ");
             if cfg!(windows) {
-                for warning in [
-                    "project, container temp, and allowed cache folders",
-                    "Other local files stay readable, except listed credentials, browsers, SSH and Switch",
-                    ".git, .claude, .mcp.json, .vscode, .cargo",
-                    "Existing hard links in the project or extra writable folders pointing outside are not blocked",
-                    "send what they read and accept connections",
+                for expected in [
+                    "Writes: project, container temp, allowed caches.",
+                    "Reads local files except listed private folders.",
+                    "Hard links can allow writes outside these folders.",
+                    "Project config (.git, .claude, etc.) is read-only.",
+                    "Allow all network (no site list)",
+                    "Off: known sites and your extra sites only.",
                 ] {
-                    assert!(text.contains(warning), "{text}");
+                    assert!(text.contains(expected), "{text}");
+                }
+            } else if cfg!(target_os = "macos") {
+                for expected in [
+                    "Writes: project and shared temporary folders.",
+                    "Reads almost all local files, including secrets.",
+                    "Allow all network (no site list)",
+                    "Off: known sites and your extra sites only.",
+                ] {
+                    assert!(text.contains(expected), "{text}");
                 }
             } else {
-                for warning in [
-                    "read almost all your files",
-                    "browser profiles, SSH files, Switch settings and sessions",
-                    "write in the project and shared temporary folders",
-                    "send what they read and accept connections",
+                for expected in [
+                    "Writes: project and shared temporary folders.",
+                    "Reads almost all local files, including secrets.",
+                    "Off: no network. On: all of it.",
                 ] {
-                    assert!(text.contains(warning), "{text}");
+                    assert!(text.contains(expected), "{text}");
                 }
             }
+            assert!(text.contains("commands can send files and accept connections"));
             assert_eq!(rows.iter().find(|row| row.id == NATIVE_NETWORK).unwrap().enabled, auto);
         }
     }
@@ -5715,10 +5733,52 @@ fn extra_writable_folders_default_empty_validate_and_sync_to_live_tabs() {
     assert_eq!(st.config.native_agent.auto_writable.len(), 1);
     assert_eq!(st.native_lives[&id].rules.read().unwrap().auto_writable.len(), 1);
 
+    // A linked replacement must not grant access to a different folder on the next sync.
+    #[cfg(unix)]
+    {
+        let replacement = folder("extra-writable-replacement");
+        std::fs::remove_dir(&cache).unwrap();
+        std::os::unix::fs::symlink(&replacement, &cache).unwrap();
+        st.sync_native_rules(RulesFrom::Settings);
+        assert!(st.native_lives[&id].rules.read().unwrap().auto_writable.is_empty());
+        st.keep_build_cache(&cache);
+        assert_eq!(st.config.native_agent.auto_writable.len(), 1);
+    }
+
     // Removing removes it from live rules too.
     st.remove_auto_writable_folder(0);
     assert!(st.config.native_agent.auto_writable.is_empty());
     assert!(st.native_lives[&id].rules.read().unwrap().auto_writable.is_empty());
+}
+
+#[test]
+fn extra_auto_sites_validate_save_and_sync_to_live_tabs() {
+    let _sb = claude_switch_agent::sandbox::testing::SandboxOverride::availability(
+        claude_switch_agent::sandbox::Availability::Ready,
+    );
+    let model = FakeModel::start(Vec::new());
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    assert!(st.config.native_agent.auto_extra_sites.is_empty());
+
+    let dir = folder("extra-sites-tab");
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+
+    for bad in ["https://example.com", "127.0.0.1", "", "good.example.com\n*", "*.mirror.example.org"] {
+        assert!(!st.add_auto_extra_sites(bad), "must reject {bad:?}");
+    }
+    assert!(st.config.native_agent.auto_extra_sites.is_empty());
+
+    assert!(st.add_auto_extra_sites("Registry.Corp.Example\nmirror.example.org\n"));
+    assert_eq!(st.config.native_agent.auto_extra_sites, vec!["registry.corp.example", "mirror.example.org"]);
+    assert_eq!(
+        st.native_lives[&id].rules.read().unwrap().auto_extra_sites,
+        vec!["registry.corp.example", "mirror.example.org"]
+    );
+
+    st.remove_auto_extra_site(0);
+    assert_eq!(st.config.native_agent.auto_extra_sites, vec!["mirror.example.org"]);
+    assert_eq!(st.native_lives[&id].rules.read().unwrap().auto_extra_sites, vec!["mirror.example.org"]);
 }
 
 #[test]
