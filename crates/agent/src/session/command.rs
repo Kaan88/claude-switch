@@ -60,14 +60,17 @@ impl Session {
         drop(state);
         let inner = self.inner.clone();
         crate::runtime::get().spawn(async move {
-            let lost = event::Unsent { id: id.clone(), text: inner.redactor().text(&text).into_owned() };
-            match panics::caught_now(|| inner.prepare_command(id, text)) {
+            // Preparing a command can load a saved key for the first time. Only construct
+            // the returned message after preparation has updated the session's masks.
+            let lost = || event::Unsent { id: id.clone(), text: inner.redactor().text(&text).into_owned() };
+            match panics::caught_now(|| inner.prepare_command(&id, &text)) {
                 Ok(Ok(())) => inner.run(cancel).await,
                 Ok(Err(message)) => {
-                    let lost = (!inner.store.has_submission(&lost.id)).then_some(lost);
+                    let lost = (!inner.store.has_submission(&id)).then(lost);
+                    let message = inner.redactor().text(&message).into_owned();
                     inner.finish(End::Failed { kind: event::Failure::Other, message }, lost);
                 }
-                Err(fault) => inner.abandon(Some(lost), &fault),
+                Err(fault) => inner.abandon(Some(lost()), &fault),
             }
         });
         Ok(true)
@@ -75,11 +78,11 @@ impl Session {
 }
 
 impl Inner {
-    fn prepare_command(&self, id: String, text: String) -> Result<(), String> {
+    fn prepare_command(&self, id: &str, text: &str) -> Result<(), String> {
         if self.key_loader.is_some() {
             self.own_config()?;
         }
-        if self.redactor().text(&text) != text || text.contains("[key removed]") {
+        if self.redactor().text(text) != text || text.contains("[key removed]") {
             return Err("Remove the saved key from the command before running it.".into());
         }
         let command = text[1..].trim_start();
@@ -88,10 +91,10 @@ impl Inner {
         let call_id = format!("cmd_{}", uuid::Uuid::new_v4().simple());
         let request = Message::assistant().with_tool_request(&call_id, Ok(call)).with_generated_id_if_missing();
         let mut prompt = Message::user().with_text(text);
-        prompt.id = Some(id.clone());
+        prompt.id = Some(id.to_owned());
         prompt.metadata.set_operation_note("native", "local_bash", json!(true));
         self.store.append(prompt).map_err(|e| format!("Could not save the command: {e}"))?;
-        self.events.push([Event::Taken(id)]);
+        self.events.push([Event::Taken(id.to_owned())]);
         let mut events = Vec::new();
         event::from_message(&request, &mut events);
         self.store.append(request).map_err(|e| format!("Could not save the Bash call: {e}"))?;
