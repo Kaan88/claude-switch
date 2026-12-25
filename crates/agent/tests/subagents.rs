@@ -1983,3 +1983,48 @@ fn a_child_read_uses_its_own_image_capability_even_when_the_parent_can_see() {
         assert!(parent["messages"].to_string().contains(png));
     }
 }
+
+#[test]
+fn refreshing_image_support_reaches_running_and_future_children() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=";
+    let (release, gate) = mpsc::channel();
+    let task = |id| {
+        fake::anthropic_turn(
+            &[],
+            &[Call(id, "Task", json!({"prompt":"Read one.png", "model":"haiku"}))],
+            Tokens::default(),
+        )
+    };
+    let read = |id| fake::anthropic_turn(&[], &[Call(id, "Read", json!({"file_path":"one.png"}))], Tokens::default());
+    let done = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        task("first"),
+        Reply::Gate(gate, Box::new(read("running-read"))),
+        done(),
+        task("second"),
+        read("future-read"),
+        done(),
+        done(),
+    ]);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("one.png"), STANDARD.decode(png).unwrap()).unwrap();
+    let (session, wake) = open_with(&model, "live-image", |config| {
+        config.cwd = dir.path().to_owned();
+        config.model_images.insert("haiku".into(), true);
+    });
+    session.send("Have two children read one.png in sequence.");
+    until(&session, &wake, "first child request", |_, _| model.model_requests().len() == 2);
+    session.set_model_images(std::collections::HashMap::from([("haiku".into(), false)]));
+    release.send(()).unwrap();
+    until(&session, &wake, "both children finished", idle);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 7);
+    for (index, id) in [(2, "running-read"), (5, "future-read")] {
+        let child = requests[index].json();
+        assert_eq!(child["model"], "haiku");
+        let messages = child["messages"].to_string();
+        assert!(messages.contains(id) && messages.contains("no confirmed picture support"), "{messages}");
+        assert!(!messages.contains(png) && !messages.contains("image/png"));
+    }
+}
