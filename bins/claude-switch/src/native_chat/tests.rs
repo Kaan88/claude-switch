@@ -4806,3 +4806,75 @@ fn a_takeover_reads_the_size_again() {
     assert_eq!(reader.status.panels.context.percent, Some(65));
     assert_eq!(model.model_requests().len(), 2);
 }
+
+#[test]
+fn tell_returns_drafts_and_cannot_confirm_another_message_or_tab() {
+    let model = FakeModel::start(vec![]);
+    let dir = crate::testing::Scratch::created("tell-tab-refusal");
+    let mut sender = open(&model, &dir);
+    let receiver = open(&model, &dir);
+    let sender_meter = sender.port.inner.lock().unwrap().meter.clone();
+    let receiver_meter = receiver.port.inner.lock().unwrap().meter.clone();
+    let mut refused = |operation: u64, text: &str| {
+        let raw = format!("/tell {text}");
+        assert!(sender.port.send(Command::Slash {
+            operation,
+            id: format!("msg-{operation}"),
+            name: "tell".into(),
+            text: text.to_owned(),
+            raw: raw.clone(),
+        }));
+        sender.drain();
+        assert_eq!(sender.put_back.pop(), Some(raw));
+    };
+    refused(1, "2 keep if closed");
+    sender_meter.peers.lock().unwrap().refresh(1, &[(2, Arc::downgrade(&receiver_meter))]);
+    refused(2, "2 original");
+    refused(3, "confirm 2 changed");
+    let replacement = open(&model, &dir);
+    let replacement_meter = replacement.port.inner.lock().unwrap().meter.clone();
+    sender_meter.peers.lock().unwrap().refresh(1, &[(2, Arc::downgrade(&replacement_meter))]);
+    refused(4, "confirm 2 original");
+    assert!(model.model_requests().is_empty());
+}
+
+#[test]
+fn tell_that_fails_to_load_is_a_notice_and_never_a_user_command() {
+    let model = FakeModel::start(vec![]);
+    let dir = crate::testing::Scratch::created("tell-tab-unsent");
+    let (tx, woke) = mpsc::channel();
+    let wake: Wake = Arc::new(move || {
+        let _ = tx.send(());
+    });
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::default(), "sonnet");
+    config.cwd = dir.to_path_buf();
+    config.claude_home = None;
+    let session = Session::open_tab(
+        "recipient".into(),
+        config,
+        None,
+        wake.clone(),
+        Some(Arc::new(|| Err("Key store unavailable".into()))),
+    )
+    .unwrap();
+    let meter = Arc::new(Meter::default());
+    let model_ref = ModelRef { provider: "Claude".into(), id: "sonnet".into(), variant: None };
+    let port = NativePort::new(session, model_ref, None, meter.clone(), wake);
+    let mut receiver =
+        Pane { port, woke, items: BTreeMap::new(), status: Status::default(), put_back: vec![], resets: 0 };
+    let mut sender = open(&model, &dir);
+    sender.port.inner.lock().unwrap().meter.peers.lock().unwrap().refresh(1, &[(2, Arc::downgrade(&meter))]);
+    for (operation, text) in [(1, "2 !echo keep-me"), (2, "confirm 2 !echo keep-me")] {
+        assert!(sender.port.send(Command::Slash {
+            operation,
+            id: format!("msg-{operation}"),
+            name: "tell".into(),
+            text: text.into(),
+            raw: format!("/tell {text}"),
+        }));
+        sender.drain();
+    }
+    receiver.until("failed tab message", |_| meter.instruction_notices().iter().any(|n| n.contains("!echo keep-me")));
+    assert!(receiver.put_back.is_empty() && receiver.status.outgoing.is_empty());
+    assert!(model.model_requests().is_empty());
+}
