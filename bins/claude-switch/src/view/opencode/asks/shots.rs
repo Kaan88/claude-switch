@@ -491,7 +491,19 @@ fn opencode_asks_shots() {
                 subagent: None,
                 action: "edit".into(),
                 resources: vec!["src/cache.rs".into()],
-                preview: Arc::new(vec!["− let limit = 100;".into(), "+ let limit = 500;".into()]),
+                preview: Arc::new(vec![
+                    "−     let limit = 100;".into(),
+                    r#"−     log("loading");"#.into(),
+                    "+     let limit = 500;".into(),
+                    r#"+     let path = r"cache\index";"#.into(),
+                    "+     if refresh {".into(),
+                    r#"+         log("refreshing");"#.into(),
+                    "+         clear(path)?;".into(),
+                    "+     }".into(),
+                    "+     for item in items.take(limit) {".into(),
+                    "+         save(path, item)?;".into(),
+                    "+     }".into(),
+                ]),
                 save: vec![],
                 message: None,
                 native_scope: None,
@@ -500,6 +512,7 @@ fn opencode_asks_shots() {
                 incomplete: false,
             })]);
             let edit = render_asks_card(&mut change, pal, card_w);
+            edit.0.write_png(&dir.join(format!("indented-code-{theme_name}-{size_name}.png"))).unwrap();
             let grid = compose_grid(
                 pal,
                 &[
