@@ -4416,6 +4416,41 @@ fn settings_search_and_mcp_changes_apply_to_open_native_tab_on_next_request() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn search_key_read_error_retries_on_the_next_tab_but_absence_is_cached() {
+    use claude_switch_core::config::{SearchKind, SearchProvider};
+    let model = FakeModel::start(vec![]);
+    let scratch = crate::testing::Scratch::created("cs-search-retry");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = claude_switch_core::config::search_secret("Brave");
+    let store = roots.config_file().with_file_name("native-agent-keys.json");
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.source = Source::Real(roots.clone());
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    st.config.native_agent.search.push(SearchProvider {
+        name: "Brave".into(),
+        kind: SearchKind::Brave,
+        ..Default::default()
+    });
+    assert!(matches!(load_search_keys(&st.source, &st.config.native_agent).get(&name), Some(None)));
+    // A directory in place of the private file makes the read fail even as root.
+    std::fs::create_dir(&store).unwrap();
+    st.open_native_agent_tab(&dir, None, None).unwrap();
+    wait(&mut st, "failed read completes without immediately retrying", |st| st.search_key_job.is_none());
+    assert!(!st.search_key_cache.as_ref().unwrap().contains_key(&name), "a read error is not an absent key");
+    std::fs::remove_dir(store).unwrap();
+    claude_switch_core::secret::save_at(&roots, &name, None, "retried-key").unwrap();
+    let next = st.open_native_agent_tab(&dir, None, None).unwrap();
+    wait(&mut st, "next tab reads the restored store", |st| {
+        st.search_key_job.is_none() && st.native_lives[&next].meter.idle.load(Ordering::Relaxed)
+    });
+    assert!(matches!(st.search_key_cache.as_ref().unwrap().get(&name), Some(Some(_))));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn saved_brave_key_reaches_a_new_direct_tab_after_restart() {
     use claude_switch_core::config::{SearchKind, SearchProvider};
     let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);

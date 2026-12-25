@@ -49,11 +49,24 @@ impl Comparison {
 }
 
 fn reserve(meter: &Meter) -> bool {
-    meter.card_reviews.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LIMIT).then_some(n + 1)).is_ok()
+    meter
+        .card_reviews
+        .lock()
+        .unwrap()
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LIMIT).then_some(n + 1))
+        .is_ok()
+}
+
+fn log_ready(meter: &Meter, folder: &std::path::Path) -> bool {
+    let ready = review_log::ready(folder);
+    if !ready {
+        meter.card_reviews.lock().unwrap().fetch_sub(1, Ordering::Relaxed);
+    }
+    ready
 }
 
 pub(super) fn observe(
-    meter: &Meter,
+    meter: &Arc<Meter>,
     session: Arc<Session>,
     id: &str,
     name: &str,
@@ -71,15 +84,19 @@ pub(super) fn observe(
     let (category, data) = facts(name, input, child);
     let comparison = Comparison { started: std::time::SystemTime::now(), folder, category, pair: Arc::default() };
     let worker = comparison.clone();
+    let budget = meter.clone();
     let id = id.to_owned();
     std::thread::Builder::new()
         .name("permission-review".into())
         .spawn(move || {
-            if !review_log::ready(&worker.folder) {
+            if !log_ready(&budget, &worker.folder) {
                 return;
             }
             let verdict = session.review_card(&id, &model, data);
             worker.finish(|pair| pair.verdict = Some(verdict));
+        })
+        .inspect_err(|_| {
+            meter.card_reviews.lock().unwrap().fetch_sub(1, Ordering::Relaxed);
         })
         .ok()?;
     Some(comparison)
@@ -172,6 +189,28 @@ mod tests {
         assert_eq!(pair.completed(), None);
         pair.verdict = Some(None);
         assert_eq!(pair.completed(), Some((None, true)));
+    }
+
+    #[test]
+    fn paused_reviews_leave_the_full_tab_budget_after_log_deletion() {
+        let dir = tempfile::tempdir().unwrap();
+        let meter = Meter::default();
+        std::fs::write(dir.path().join("review-comparisons.json"), "damaged").unwrap();
+        for _ in 0..LIMIT {
+            assert!(reserve(&meter));
+            assert!(!log_ready(&meter, dir.path()));
+        }
+        assert!(reserve(&meter));
+        let replacement = Meter::default();
+        meter.transfer_to(&replacement, super::super::ReplaceKind::Clear);
+        assert!(!log_ready(&meter, dir.path()));
+        let meter = replacement;
+        review_log::clear(dir.path());
+        for _ in 0..LIMIT {
+            assert!(reserve(&meter));
+            assert!(log_ready(&meter, dir.path()));
+        }
+        assert!(!reserve(&meter));
     }
 
     #[test]

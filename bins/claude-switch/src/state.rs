@@ -312,6 +312,8 @@ pub struct AppState {
     pub(crate) config_job: Option<recovery::ConfigJob>,
     /// The settings file as `follow_native_settings` last read it.
     config_seen: Option<crate::auto_handover::Stamp>,
+    reviewer_seen: Option<crate::auto_handover::Stamp>,
+    reviewer_read: Option<crate::save_queue::Ticket<bool>>,
     pub desktop_job: Option<mdshared_app::job::Job<Result<String, String>>>,
     pub(crate) desktop_approval: Option<crate::actions::DesktopApproval>,
     pub desktop_folder_open: Option<(std::path::PathBuf, String, claude_switch_core::App, bool)>,
@@ -608,6 +610,8 @@ impl AppState {
             config_damaged,
             config_job: None,
             config_seen: None,
+            reviewer_seen: None,
+            reviewer_read: None,
             desktop_job: None,
             desktop_approval: None,
             desktop_folder_open: None,

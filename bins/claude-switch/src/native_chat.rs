@@ -148,7 +148,7 @@ pub type PendingRule = (NativeRuleKind, Vec<(String, NativeCommandMatch)>, Optio
 
 #[derive(Default)]
 pub struct Meter {
-    card_reviews: std::sync::atomic::AtomicUsize,
+    card_reviews: Mutex<Arc<std::sync::atomic::AtomicUsize>>,
     pub(crate) peers: Mutex<peers::Peers>,
     pub(crate) limit: Mutex<limit::Limit>,
     pub(crate) goal: Mutex<Option<goal::Goal>>,
@@ -323,7 +323,8 @@ impl Meter {
             compaction_outcome: _, // waited for on switches/handovers; dropped on Clear
             notices: _,            // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
         } = self;
-        next.card_reviews.store(card_reviews.load(Ordering::Relaxed), Ordering::Relaxed);
+        // A log check can refund a reservation after this replacement.
+        *next.card_reviews.lock().unwrap() = card_reviews.lock().unwrap().clone();
 
         // Carry pending selection and invalid-selection gate under the unified switch -> session lock order.
         let (pending_switch, pending_key, old_destinations, invalid) = if matches!(kind, ReplaceKind::Clear) {
