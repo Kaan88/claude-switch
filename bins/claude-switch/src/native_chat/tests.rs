@@ -1003,6 +1003,7 @@ fn an_edit_asks_shows_its_card_and_runs_once_allowed() {
     pane.until("asked", |p| !p.status.asks.is_empty());
     let Ask::Permission(ask) = &pane.status.asks[0] else { panic!("a permission ask") };
     assert_eq!((ask.action.as_str(), ask.resources.clone()), ("edit", vec![path.clone()]));
+    assert_eq!(ask.preview.as_slice(), ["− two", "+ three"]);
     let edit = pane.items.values().find(|i| matches!(&i.kind, ItemKind::Tool { name, .. } if name == "Edit")).unwrap();
     assert!(matches!(&edit.kind, ItemKind::Tool { card: Some(ToolCard::Edit { added: 1, removed: 1, .. }), .. }));
     let key = ask.key.clone();
@@ -1052,7 +1053,11 @@ fn a_rejected_edit_leaves_the_file_and_the_turn_ends() {
 fn a_reject_with_a_reason_leaves_the_call_unrun_and_gives_the_reason_as_its_result() {
     let dir = tempfile_dir("reason");
     let model = FakeModel::start(vec![
-        fake::anthropic_turn(&[], &[Call("b1", "Bash", json!({"command": "rm -rf build"}))], Tokens::default()),
+        fake::anthropic_turn(
+            &[],
+            &[Call("b1", "Bash", json!({"command": "rm -rf build", "timeout": 9000}))],
+            Tokens::default(),
+        ),
         answer("Understood, I'll leave the build folder."),
     ]);
     let mut pane = open(&model, &dir);
@@ -1060,6 +1065,7 @@ fn a_reject_with_a_reason_leaves_the_call_unrun_and_gives_the_reason_as_its_resu
     pane.until("asked", |p| !p.status.asks.is_empty());
     let Ask::Permission(ask) = pane.status.asks[0].clone() else { panic!() };
     assert_eq!((ask.action.as_str(), ask.resources.clone()), ("bash", vec!["rm -rf build".to_owned()]));
+    assert_eq!(ask.preview.as_slice(), [r#""timeout": 9000"#]);
     let reason = Some("Keep the build folder".to_owned());
     assert!(pane.port.send(Command::Permission { key: ask.key, decision: Decision::Reject, message: reason }));
     pane.until("answered", |p| {
@@ -1308,7 +1314,7 @@ fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
     let dir = tempfile_dir("form");
     let input = json!({"questions": [
         {"question": "Which database?", "header": "Database", "multiSelect": false,
-         "options": [{"label": "SQLite", "description": "a file"}, {"label": "Postgres", "description": "a server"}]},
+         "options": [{"label": "SQLite", "description": "a file", "preview":"CREATE TABLE tiles"}, {"label": "Postgres", "description": "a server"}]},
         {"question": "Which parts?", "header": "Parts", "multiSelect": true,
          "options": [{"label": "API", "description": ""}, {"label": "UI", "description": ""}]}
     ]});
@@ -1327,6 +1333,8 @@ fn questions_show_as_a_form_and_the_answers_go_back_to_the_model() {
     assert_eq!(fields.len(), 2);
     assert_eq!((fields[0].title.as_str(), fields[0].description.as_str()), ("Database", "Which database?"));
     assert!(matches!(&fields[0].kind, FieldKind::One { options, custom: true } if options[1].value == "Postgres"));
+    assert!(matches!(&fields[0].kind, FieldKind::One { options, .. }
+        if options[0].description == "a file\nPreview\nCREATE TABLE tiles" && options[0].value == "SQLite"));
     assert!(matches!(&fields[1].kind, FieldKind::Many { custom: true, .. }));
     let mut reply = serde_json::Map::new();
     reply.insert("q0".into(), json!("SQLite"));
@@ -4808,4 +4816,32 @@ fn a_takeover_reads_the_size_again() {
     reader.until("the size read again", |p| p.status.panels.context.tokens == Some(130_005));
     assert_eq!(reader.status.panels.context.percent, Some(65));
     assert_eq!(model.model_requests().len(), 2);
+}
+
+#[test]
+fn a_new_file_card_shows_the_proposed_lines_and_masks_new_keys() {
+    let dir = tempfile_dir("write-preview");
+    let path = dir.join("output.txt");
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("w1", "Write", json!({"file_path":path,"content":"first\nfixture-later\n"}))],
+            Tokens::default(),
+        ),
+        answer("Stopped."),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.send(1, "msg-1", "Write the example");
+    pane.until("asked", |p| !p.status.asks.is_empty());
+    let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
+    assert_eq!(ask.preview.as_slice(), ["+ first", "+ fixture-later", "+ "]);
+    assert!(!path.exists());
+    pane.port.inner.lock().unwrap().session.protect_key(&Secret::new("fixture-later"));
+    pane.drain();
+    let Ask::Permission(ask) = &pane.status.asks[0] else { panic!() };
+    assert!(!ask.preview.join("").contains("fixture-later"));
+    assert_eq!(ask.preview[0], "+ first");
+    assert!(pane.port.send(Command::Permission { key: ask.key.clone(), decision: Decision::Reject, message: None }));
+    pane.until("done", |p| p.status.run == RunState::Idle);
+    assert!(!path.exists());
 }

@@ -348,6 +348,7 @@ fn a_waiting_permission_disables_it_and_its_tip_says_why() {
     let now = Instant::now();
     let mut st = queued(RunState::Running, false);
     st.asks = vec![Ask::Permission(PermissionAsk {
+        preview: Default::default(),
         key: crate::opencode_chat::types::AskKey { session: "ses_01".into(), id: "p1".into(), revision: 1 },
         subagent: None,
         action: "bash".into(),

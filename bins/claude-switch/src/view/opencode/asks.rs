@@ -1,4 +1,4 @@
-//! Permission and question cards above the OpenCode message box.
+//! Permission and question cards above the native message box.
 //!
 //! Styled to match Claude's Chat cards (`view::chat::question::cards`), showing the oldest
 //! pending request with `"1 of N"` when more wait and a subagent badge when a subagent asks.
@@ -8,7 +8,6 @@
 //! ```ignore
 //! pub enum AskEvent {
 //!     Command(Command),
-//!     Terminal,
 //!     Redraw,
 //! }
 //!
@@ -67,7 +66,6 @@ const SLOW_REPLY_DELAY: Duration = Duration::from_secs(8);
 #[derive(Clone, Debug, PartialEq)]
 pub enum AskEvent {
     Command(Command),
-    Terminal,
     Redraw,
 }
 
@@ -86,7 +84,6 @@ pub(super) enum Hit {
     FieldText(usize),
     FieldYesNo(usize, bool),
     SendAnswer,
-    OpenTerminal,
     Dismiss,
 }
 
@@ -106,7 +103,6 @@ pub(super) enum FocusTarget {
     FieldYesNo(usize, bool),
     Dismiss,
     SendAnswer,
-    OpenTerminal,
 }
 
 impl FocusTarget {
@@ -125,7 +121,6 @@ impl FocusTarget {
             Self::FieldYesNo(field, yes) => Hit::FieldYesNo(field, yes),
             Self::Dismiss => Hit::Dismiss,
             Self::SendAnswer => Hit::SendAnswer,
-            Self::OpenTerminal => Hit::OpenTerminal,
         })
     }
 
@@ -543,7 +538,7 @@ pub struct Asks {
     pub(super) asks: Vec<Ask>,
     pub(super) drafts: HashMap<AskDraftKey, FormDraft>,
     pub(super) reject_fields: HashMap<AskDraftKey, TextEntry>,
-    /// A native agent tab's asks: the reason field names the agent, not OpenCode.
+    /// Use native agent wording for the question and reason field.
     pub(super) native: bool,
     card_gen: u64,
     painted_gen: Option<u64>,
@@ -574,6 +569,24 @@ pub struct Asks {
 }
 
 impl Asks {
+    /// Match only the call on the visible card. Another session can reuse a tool id.
+    pub(super) fn awaited(
+        &self,
+        model: &crate::view::model::Model,
+        parent: Option<&str>,
+    ) -> Option<claude_switch_core::transcript::ItemId> {
+        use claude_switch_core::transcript::{ItemKind, ToolState};
+
+        let ask = self.asks.first()?;
+        if self.is_pending() || model.agent.as_deref().or(parent)? != ask.session() {
+            return None;
+        }
+        model.items.iter().rev().find_map(|(at, item)| match &item.kind {
+            ItemKind::Tool { id, state: ToolState::Running, .. } if id == ask.id() => Some(*at),
+            _ => None,
+        })
+    }
+
     pub(crate) fn has_drafts(&self) -> bool {
         !self.history.retained.is_empty()
             || self.history.awaiting_result().next().is_some()
@@ -1723,7 +1736,9 @@ impl Asks {
                     }
                 }
                 stops.push(FocusTarget::Dismiss);
-                stops.push(if form.fields.is_some() { FocusTarget::SendAnswer } else { FocusTarget::OpenTerminal });
+                if form.fields.is_some() {
+                    stops.push(FocusTarget::SendAnswer);
+                }
             }
         }
         stops.retain(|target| self.focus_reachable(*target));
@@ -1777,7 +1792,7 @@ impl Asks {
 
     fn visible_hit(&self, hit: Hit) -> bool {
         self.painted.key.as_ref() == self.front_key()
-            && (matches!(hit, Hit::Dismiss | Hit::OpenTerminal | Hit::SendAnswer)
+            && (matches!(hit, Hit::Dismiss | Hit::SendAnswer)
                 || (self.card_scroll == self.painted.card_scroll && self.well_scroll == self.painted.well_scroll))
             && self.painted.hits.iter().any(|(_, visible)| *visible == hit)
     }
@@ -1905,7 +1920,6 @@ impl Asks {
             }
             (Ask::Permission(_), Hit::Reject | Hit::Close) => self.send_permission(key, Decision::Reject, None, now),
             (Ask::Permission(_), Hit::RejectSend) => self.submit_reject_reason(key, now),
-            (Ask::Form(_), Hit::OpenTerminal) => Some(AskEvent::Terminal),
             (Ask::Form(_), Hit::Dismiss | Hit::Close) => {
                 self.mark_pending(key.clone(), now);
                 Some(AskEvent::Command(Command::FormCancel { key }))

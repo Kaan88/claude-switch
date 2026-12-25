@@ -1,4 +1,4 @@
-//! Painting for OpenCode permission and question cards, matching Claude Switch's Chat card style.
+//! Painting for native permission and question cards, matching Claude Switch's Chat card style.
 //!
 //! Draws the outer raised box, header (with queue badge, subagent badge and close button),
 //! scrollable body (monospace resource well or multi-field form), pinned footer/actions,
@@ -16,7 +16,7 @@ use crate::view::look;
 use super::layout::{
     self, BODY_SIZE, BOTTOM_PAD, BUTTON_GAP, BUTTON_H, CHIP_SIZE, CHOICE_MIN_H, CHOICE_NOTE_GAP, CHOICE_PAD_Y,
     CHOICE_SIZE, FIELD_GAP, FIELD_H, FOOT_H, HEAD_GAP, HEAD_H, INCOMPLETE_SCOPE_TEXT, INSET, MONO_SIZE, NOTE_SIZE,
-    STATUS_H, SUBAGENT_GAP, SUBAGENT_H, TERMINAL_ONLY_TEXT, TITLE_SIZE, TOP_PAD, WELL_BAR_H, WELL_GAP, WELL_LINE,
+    STATUS_H, SUBAGENT_GAP, SUBAGENT_H, TITLE_SIZE, TOP_PAD, UNAVAILABLE_TEXT, WELL_BAR_H, WELL_GAP, WELL_LINE,
     WELL_PAD_X, WELL_PAD_Y, YESNO_H,
 };
 use super::{AskDraftKey, Asks, FieldDraft, FocusTarget, Hit, PaintedLayout, draft_key};
@@ -156,10 +156,11 @@ impl Asks {
                 pal.text,
                 (w - 90.0).max(0.0),
             );
-            self.draw_pill_button(p, pal, reject, "Reject", false, enabled, Hit::Reject, FocusTarget::Reject, painted);
+            self.draw_pill_button(p, pal, reject, "No", false, enabled, Hit::Reject, FocusTarget::Reject, painted);
             return;
         }
-        let mut well = (!perm.resources.is_empty()).then(|| layout::measure_well(perm, w, self.well_expanded, p));
+        let mut well = (!perm.resources.is_empty() || !perm.preview.is_empty())
+            .then(|| layout::measure_well(perm, w, self.well_expanded, p));
         // In a short card use a single scroll coordinate for heading, resources
         // and choices so the resource list can use the full body height.
         if minimum > area.h
@@ -266,8 +267,7 @@ impl Asks {
             row_top += warn_layout.height().ceil() + 8.0;
         }
 
-        let prompt_layout =
-            layout::text_layout("Do you want to allow this?", pal, pal.text, scale, w, CHOICE_SIZE, true);
+        let prompt_layout = layout::text_layout("Do you want to proceed?", pal, pal.text, scale, w, CHOICE_SIZE, true);
         prompt_layout.draw(p, x, origin + row_top, None, pal);
         row_top += prompt_layout.height().ceil() + 8.0;
 
@@ -407,6 +407,7 @@ impl Asks {
         let first_line = ((self.well_scroll + (visible.y - text_view.y)) / WELL_LINE).floor().max(0.0) as usize;
         let visible_lines = (visible.h / WELL_LINE).ceil() as usize + 2;
         let end_line = (first_line + visible_lines).min(well.lines.len());
+        let diff = look::Diff::fallback(pal).on(ground);
         let sep_color = mix(ground, pal.text, if pal.dark { 0.08 } else { 0.09 });
 
         for (i, line) in well.lines[first_line.min(end_line)..end_line].iter().enumerate() {
@@ -416,7 +417,12 @@ impl Asks {
                 p.fill(Rect::new(rect.x + 8.0, top, (rect.w - 16.0).max(0.0), p.px()), sep_color);
             }
             let cy = top + WELL_LINE / 2.0;
-            p.text(Face::Mono, MONO_SIZE, text_x, cy, &line.text, pal.text, text_w);
+            let ink = match line.change {
+                Some('+') => diff.add,
+                Some('−') => diff.del,
+                _ => pal.text,
+            };
+            p.text(Face::Mono, MONO_SIZE, text_x, cy, &line.text, ink, text_w);
             if review_clip.is_some_and(|clip| contains_rect(clip, Rect::new(text_x, top, text_w, WELL_LINE))) {
                 self.permission_review.resources.record(line.content.clone());
             }
@@ -521,7 +527,7 @@ impl Asks {
             p,
             pal,
             Rect::new(x, head_y, w, HEAD_H),
-            if self.native { "Agent asks" } else { "OpenCode asks" },
+            if self.native { "Agent asks" } else { "Question" },
             ("", ""),
             total_asks,
             enabled,
@@ -532,7 +538,7 @@ impl Asks {
             draw_subagent_badge(p, pal, Rect::new(x, head_y + HEAD_H + HEAD_GAP, w, SUBAGENT_H), sub);
         }
 
-        // Scrollable body area (title + fields or terminal-only notice).
+        // Scrollable body area (title + fields or unavailable question).
         let body_rect = if needs_scroll {
             Rect::new(area.x, scroll_top, area.w, scroll_room)
         } else {
@@ -563,7 +569,7 @@ impl Asks {
 
         match &form.fields {
             None => {
-                let ml = layout::text_layout(TERMINAL_ONLY_TEXT, pal, look::soft(pal), scale, body_w, BODY_SIZE, false);
+                let ml = layout::text_layout(UNAVAILABLE_TEXT, pal, look::soft(pal), scale, body_w, BODY_SIZE, false);
                 ml.draw(p, x, y, None, pal);
             }
             Some(fields) => {
@@ -605,7 +611,7 @@ impl Asks {
             self.record_form_review(painted, body_w, scale, intro_fits);
         }
 
-        // Pinned footer (status notice + Dismiss + Send answer / Open in terminal).
+        // Pinned footer (status notice + Dismiss + Send answer).
         let mut fy = foot_top;
         if let Some((text, warn)) = status {
             let ink = if *warn { pal.warn } else { pal.muted };
@@ -614,11 +620,22 @@ impl Asks {
             fy += sl.height().ceil().max(STATUS_H) + 6.0;
         }
 
-        let (primary_label, primary_hit, primary_focus) = if form.fields.is_some() {
-            ("Send answer", Hit::SendAnswer, FocusTarget::SendAnswer)
-        } else {
-            ("Open in terminal", Hit::OpenTerminal, FocusTarget::OpenTerminal)
-        };
+        if form.fields.is_none() {
+            let width = (p.measure(Face::Semibold, 12.5, "Dismiss") + 28.0).min(w);
+            self.draw_pill_button(
+                p,
+                pal,
+                Rect::new(x + w - width, fy, width, BUTTON_H),
+                "Dismiss",
+                false,
+                enabled,
+                Hit::Dismiss,
+                FocusTarget::Dismiss,
+                painted,
+            );
+            return;
+        }
+        let primary_label = "Send answer";
         let secondary_label = "Dismiss";
         let pw = (p.measure(Face::Semibold, 12.5, primary_label) + 28.0).min(w);
         let sw = (p.measure(Face::Semibold, 12.5, secondary_label) + 28.0).min(w);
@@ -640,8 +657,6 @@ impl Asks {
             }
         }
 
-        // Open in terminal remains clickable even if a dismiss is not pending; buttons disable on pending.
-        let primary_enabled = enabled;
         self.draw_pill_button(
             p,
             pal,
@@ -659,9 +674,9 @@ impl Asks {
             primary_rect,
             primary_label,
             true,
-            primary_enabled,
-            primary_hit,
-            primary_focus,
+            enabled,
+            Hit::SendAnswer,
+            FocusTarget::SendAnswer,
             painted,
         );
     }
@@ -1008,11 +1023,7 @@ impl Asks {
                 rect,
                 field_frame,
                 text_rect,
-                if self.native {
-                    "No, and tell the agent what to do instead…"
-                } else {
-                    "No, and tell OpenCode what to do instead…"
-                },
+                if self.native { "No, and tell the agent what to do instead…" } else { "No, and explain why…" },
                 enabled,
                 focused,
                 body_clip,

@@ -37,6 +37,7 @@ use claude_switch_core::config::{NativeCommandMatch, NativeRuleKind};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+mod cards;
 mod notices;
 
 use notices::Notice;
@@ -1877,11 +1878,7 @@ impl Inner {
         if let Some(why) = &reason {
             self.ask_reason.insert((key.session.clone(), key.id.clone()), why.clone());
         }
-        let resources = ["command", "file_path", "path", "url", "query"]
-            .iter()
-            .find_map(|k| input[*k].as_str())
-            .map(|s| vec![s.to_owned()])
-            .unwrap_or_default();
+        let (resources, preview) = cards::details(&name, &input);
         if self.status.asks.is_empty() {
             self.rules_version = self.session.rules().version();
         }
@@ -1899,9 +1896,9 @@ impl Inner {
         let message = compose_permission_message(policy, reason.as_deref()).or_else(|| {
             (is_command && offer.card.for_session).then(|| {
                 if claude_switch_agent::tools::bash::outside(&input) {
-                    "Auto mode needs your approval to run this command outside the sandbox.".into()
+                    "Sandbox mode needs your approval to run this command outside the sandbox.".into()
                 } else {
-                    "Auto mode needs your approval before running this command.".into()
+                    "Sandbox mode needs your approval before running this command.".into()
                 }
             })
         });
@@ -1911,6 +1908,7 @@ impl Inner {
             native_scope: offer.card.native_scope,
             action: if name.starts_with(claude_switch_agent::mcp::PREFIX) { name } else { name.to_lowercase() },
             resources,
+            preview: Arc::new(preview),
             save: offer.card.save,
             for_session: offer.card.for_session,
             covers: offer.card.covers,
@@ -3312,6 +3310,13 @@ impl Inner {
                     form.fields = form_ask(form.key.clone(), questions).fields;
                 }
                 if let Ask::Permission(card) = ask {
+                    // A newly registered key may span several preview lines.
+                    if let Some((name, original)) = self.ask_calls.get(&(card.key.session.clone(), card.key.id.clone()))
+                    {
+                        let mut masked = original.clone();
+                        self.session.mask_value(&mut masked);
+                        card.preview = Arc::new(cards::details(name, &masked).1);
+                    }
                     for resource in &mut card.resources {
                         if let std::borrow::Cow::Owned(clean) = self.session.masked(resource) {
                             *resource = clean;
@@ -4332,7 +4337,7 @@ fn form_ask(key: AskKey, questions: &[Question]) -> FormAsk {
         subagent: None,
         title: if n == 1 { "A question for you".into() } else { format!("{n} questions for you") },
         description: String::new(),
-        fields: Some(fields),
+        fields: (n > 0).then_some(fields),
     }
 }
 
