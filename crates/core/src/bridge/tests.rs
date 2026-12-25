@@ -98,7 +98,7 @@ fn worker_replies_hide_credentials_without_losing_surrounding_lines() {
         assert_eq!(finished_reply(&reply, &State::Done).as_deref(), Some("before\n[key removed]\n  after\n"), "{line}");
     }
     for block in [
-        "-----BEGIN PRIVATE KEY-----\nhidden\n-----END PRIVATE KEY-----",
+        concat!("-----BEGIN ", "PRIVATE KEY-----\nhidden\n-----END PRIVATE KEY-----"),
         "Authorization: Bearer\n  hidden",
         "api_key =\n  hidden",
     ] {

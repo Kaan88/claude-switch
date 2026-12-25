@@ -1129,7 +1129,7 @@ fn native_attach_distinguishes_pictures_from_files_folders_and_spaces() {
     assert!(text.full.contains(&format!("\"{}\"", folder.display())), "spaced folder quoted: {}", text.full);
     assert!(text.full.ends_with("please check these"), "draft text preserved: {}", text.full);
 
-    // Removing a file chip drops only that path.
+    // Removing a file chip drops only that path. The files stand in the order their checks ended.
     crate::opencode_chat_tab::ChatPane::attach_pictures(&mut pane, &[zip.clone(), spaced.clone()]);
     let deadline = Instant::now() + std::time::Duration::from_secs(5);
     while pane.composer.unsaved_pictures() {
@@ -1140,8 +1140,8 @@ fn native_attach_distinguishes_pictures_from_files_folders_and_spaces() {
     draw_at(&mut pane, 1100, 640, true);
     let rm0 = pane.composer.hit_rect(ToolbarHit::RemoveFile(0)).unwrap();
     let _ = click(&mut pane, rm0);
-    assert!(!pane.composer.prompt().full.contains("archive.zip"));
-    assert!(pane.composer.prompt().full.contains("my notes file.txt"));
+    let left = pane.composer.prompt().full;
+    assert!(left.contains("archive.zip") != left.contains("my notes file.txt"), "one of the two stays: {left}");
 }
 
 #[test]
