@@ -162,6 +162,7 @@ type AutoCheckJob = (AutoCheckRequest, Job<Result<(), AutoCheckError>>);
 pub(crate) struct Read {
     panel: layout::Panel,
     targets: std::cell::RefCell<removal::Targets>,
+    pending_search_keys: Vec<(String, bool)>,
     browse_installed: bool,
     pub(super) endpoint_slots: HashMap<String, usize>,
     pub(super) origin_binding_failed: bool,
@@ -667,10 +668,10 @@ fn search_change(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
                     st.sync_native_search();
                 }
                 (S_REMOVE, None) => {
-                    if !remove_own_key(st, &secret, p.kind != SearchKind::SearXng) {
+                    if st.config_damaged {
                         return false;
                     }
-                    st.native_page.typed_keys.remove(&secret);
+                    st.native_page.pending_search_keys.push((secret, p.kind != SearchKind::SearXng));
                     let agent = &mut st.config.native_agent;
                     agent.search.remove(i);
                     if agent.search_default.as_deref() == Some(p.name.as_str()) {
@@ -1685,17 +1686,18 @@ pub(super) fn remove_key(st: &mut AppState, name: &str) -> bool {
     key_jobs::remove(st, name, None)
 }
 
-/// Removes the key of an endpoint or search provider that goes, where it has one (`keyed`) that no
-/// other uses: names given before [`same_name`] was asked may share an entry of the store.
-fn remove_own_key(st: &mut AppState, name: &str, keyed: bool) -> bool {
-    let agent = &st.config.native_agent;
+/// Count every owner because older configurations may have names differing only by case.
+fn key_users(agent: &claude_switch_core::config::NativeAgent, name: &str) -> usize {
     let endpoints = agent.endpoints.iter().filter(|e| !e.chatgpt).map(Endpoint::secret);
     let search = agent.search.iter().filter(|p| p.kind != SearchKind::SearXng);
-    let used = endpoints
+    endpoints
         .chain(search.map(|p| claude_switch_core::config::search_secret(&p.name)))
         .filter(|other| claude_switch_core::secret::same_entry(other, name))
-        .count();
-    !keyed || used > 1 || remove_key(st, name)
+        .count()
+}
+
+fn remove_own_key(st: &mut AppState, name: &str, keyed: bool) -> bool {
+    !keyed || key_users(&st.config.native_agent, name) > 1 || remove_key(st, name)
 }
 
 /// Reads the models (`models`) or tests the endpoint on a worker thread.
@@ -2056,6 +2058,7 @@ pub(super) fn sync_endpoint_rows(st: &mut AppState) {
 }
 
 pub(super) fn refresh_after_save(st: &mut AppState, before: &[Endpoint]) {
+    removal::finish_search_keys(st);
     if st.config.native_agent.endpoints == before {
         return;
     }

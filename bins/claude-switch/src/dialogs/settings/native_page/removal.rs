@@ -96,8 +96,67 @@ pub(super) fn resolve(st: &mut AppState, row: u32) -> Option<u32> {
     }
     resolved
 }
+/// A competing edit can refuse the save after Remove was pressed. Keep the
+/// shared key until the writer confirms that neither window's config uses it.
+pub(super) fn finish_search_keys(st: &mut AppState) {
+    if st.config_job.is_some() {
+        return;
+    }
+    for (key, keyed) in std::mem::take(&mut st.native_page.pending_search_keys) {
+        if st.config_damaged
+            || key_users(&st.saved_config().native_agent, &key) > 0
+            || key_users(&st.config.native_agent, &key) > 0
+        {
+            continue;
+        }
+        st.native_page.typed_keys.remove(&key);
+        if keyed {
+            remove_key(st, &key);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_search_removal_refused_by_the_writer_keeps_the_key() {
+        let scratch = crate::testing::Scratch::created("cs-settings-search-conflict");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = claude_switch_core::secret::testing::Keys::new(&roots);
+        let name = keys.endpoint("provider");
+        let secret = config::search_secret(&name);
+        let mut file = config::load(&roots);
+        file.native_agent.search.push(SearchProvider {
+            name: name.clone(),
+            kind: SearchKind::Brave,
+            ..Default::default()
+        });
+        config::save(&roots, &file).unwrap();
+        let mut a = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        a.dialog = Some(super::super::super::settings_page(&mut a, Some(TOOLS)));
+        let Some(Dialog::Settings(s)) = &a.dialog else { panic!() };
+        let open = s
+            .form
+            .rows()
+            .iter()
+            .find_map(|r| match r {
+                Row::Action { id, label, .. } if label == &name => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+        apply(&mut a, open, None);
+        let hold = key_jobs::tests::hold(&mut a);
+        file.native_agent.search[0].key_env = Some("OTHER_WINDOW".into());
+        config::save(&roots, &file).unwrap();
+        apply(&mut a, SEARCH_FIRST + S_REMOVE, None);
+        a.drain_config();
+        let scheduled = claude_switch_core::secret::removal_pending(&roots, &secret);
+        a.source = Source::Demo;
+        drop(hold);
+        assert_eq!(config::load(&roots).native_agent.search, file.native_agent.search);
+        assert!(!scheduled, "a refused settings save cannot delete a retained provider's key");
+    }
     use super::super::*;
     use crate::source::Source;
     use claude_switch_core::{Roots, config};
