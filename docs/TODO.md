@@ -225,6 +225,8 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 
 ## Completed follow-ups
 
+- Native wake probes skip history verification without news. Covered with a real saved session and a verification counter. No Windows window trial.
+
 - Native Undo now distinguishes non-Unicode link destinations and refuses unrecordable names before writing. Tested on Unix. Windows window testing remains open.
 
 - Restored native context, the shared Claude idle warning and native subagent effort cards.

@@ -338,6 +338,8 @@ asks for permission. Search and read return only model-visible text with the end
 
 ## Background work
 
+A wake probe first checks for pending news. Without news it skips file verification. With news it still checks the saved history and all other admission conditions.
+
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.
 

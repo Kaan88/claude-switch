@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Idle native tabs skip the history check when no background news is waiting.
+
 - Native Undo and Redo leave a redirected folder alone even when two names look identical. Writes to a link whose target name cannot be saved now stop safely.
 
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
