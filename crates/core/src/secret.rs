@@ -353,6 +353,9 @@ mod file {
     /// still between two saves.
     #[cfg(windows)]
     pub fn save_dated(roots: &crate::Roots, target: &str, key: &str) -> io::Result<()> {
+        if key.len() > 2560 {
+            return Err(io::Error::other("Credential Manager takes no entry as long as this."));
+        }
         let mut keys = load(roots)?;
         let last = keys.values().filter_map(|kept| dated(kept)).map(|(date, _)| date).max().unwrap_or(0);
         keys.insert(target.to_owned(), format!("{} {key}", super::entry::clock().max(last + 1)));
@@ -737,7 +740,10 @@ pub mod testing {
                 let _ = super::remove_long(&self.roots, &name);
             }
             for name in std::mem::take(&mut *self.named.lock().unwrap_or_else(|e| e.into_inner())) {
-                let _ = super::remove_long(&self.roots, &crate::config::chatgpt_secret(&name));
+                let sign_in = crate::config::chatgpt_secret(&name);
+                if !matches!(super::entry::read(&self.roots, &super::count(&sign_in)), Ok(None)) {
+                    let _ = super::remove_long(&self.roots, &sign_in);
+                }
             }
         }
     }
@@ -824,18 +830,61 @@ mod tests {
         assert_eq!(super::read(&roots, "GPT").unwrap().as_deref(), Some("sk-two"));
     }
 
-    /// The runner has Credential Manager: a real save, read and remove under a test's name.
+    /// The one test on Credential Manager itself: what a [`testing::Keys`] saves goes to a file.
+    /// Its names are fixed and cleared first too, so a killed run leaves a few entries, not more
+    /// each time. The turn among processes is held throughout: another run uses the same names.
     #[cfg(windows)]
     #[test]
     fn a_key_is_saved_read_and_removed_in_credential_manager() {
+        use std::time::{Duration, Instant};
+
+        use super::entry;
+        const NAME: &str = "fixture of the tests of Switch";
+        struct Clear<'a>(&'a crate::Roots);
+        impl Drop for Clear<'_> {
+            fn drop(&mut self) {
+                let _ = entry::remove(self.0, &super::target(NAME));
+                let _ = super::remove_pieces(self.0, NAME);
+            }
+        }
         let t = crate::util::testing::TempDir::new("native-keys");
         let roots = t.roots();
-        let keys = super::testing::Keys::new(&roots);
-        keys.save("A", "sk-win").unwrap();
-        assert_eq!(keys.read("A").unwrap().as_deref(), Some("sk-win"));
-        keys.queue_remove("A").unwrap();
-        keys.remove_queued("A").unwrap();
-        assert_eq!(keys.read("A").unwrap(), None);
+        let turn = super::writing(&roots);
+        assert!(turn._across.is_some(), "another process kept the store");
+        drop(Clear(&roots));
+        let _clear = Clear(&roots);
+        let target = super::target(NAME);
+        assert!(!super::imp::of_a_test(&target));
+        // Until the store itself shows it, without what this process remembers of its changes.
+        let shows = |value: Option<&str>| {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                let shown = entry::shown(&roots, &target).unwrap();
+                if shown.as_ref().map(|shown| shown.value.as_str()) == value {
+                    return shown;
+                }
+                assert!(Instant::now() < until, "the store does not show {value:?}");
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+        let began = entry::clock();
+        entry::save(&roots, &target, "sk-one").unwrap();
+        let one = shows(Some("sk-one")).unwrap().written.unwrap();
+        entry::save(&roots, &target, "sk-two").unwrap();
+        let two = shows(Some("sk-two")).unwrap().written.unwrap();
+        // The clocks may differ by a step.
+        assert!(one + 1_000_000 > began && two >= one, "{began} {one} {two}");
+        assert!(super::imp::in_credential_manager(&target).unwrap());
+        assert!(entry::save(&roots, &target, &"k".repeat(2561)).is_err(), "the file store refuses it too");
+        entry::remove(&roots, &target).unwrap();
+        shows(None);
+
+        let long: String = ('a'..='z').cycle().take(super::PIECE * 2 + 100).collect();
+        super::save_pieces(&roots, NAME, &long).unwrap();
+        assert!(super::read_long(&roots, NAME).unwrap().as_deref() == Some(long.as_str()));
+        super::remove_pieces(&roots, NAME).unwrap();
+        assert!(super::read_long(&roots, NAME).unwrap().is_none());
     }
 
     /// A test's keys are under names of its guard's own, never one another's, and are gone when

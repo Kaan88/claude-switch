@@ -103,7 +103,7 @@ fn fixture_with(
     let b = FakeModel::start(replies_b);
     let origin = |url: &str| claude_switch_agent::providers::origin(url).unwrap();
     let (origin_a, origin_b) = (origin(&a.url), origin(&b.url));
-    // Under names of the guard's own: on Windows and macOS the store is the user's own, where
+    // Under names of the guard's own: on macOS the store is the user's own, where
     // parallel tests under one name would overwrite each other's key, or a real endpoint's.
     let keys = secret::testing::Keys::new(&roots);
     let (a_name, b_name) = (keys.endpoint("Keys fixture A"), keys.endpoint("Keys fixture B"));
