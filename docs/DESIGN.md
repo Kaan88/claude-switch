@@ -1879,7 +1879,9 @@ the review leaves it in the strip, also with Cancel or Esc while its text is bei
 Desktop is opening. The save then still ends but starts nothing. An opening of Claude Desktop goes on.
 When it succeeds, the review closes for good only if its text and name are still the ones handed over
 and nothing else of it runs; otherwise it stays, says that Desktop opened with the earlier text, and
-its edits are saved as a new unopened handover. When it fails the review says why. ✕ in the strip
+its edits are saved as an unopened handover, in the file of one saved since or in its place. When it
+fails the review says why. Until then a second opening of Claude Desktop is refused and leaves the
+first one's text on the clipboard. ✕ in the strip
 discards its copy. A handover written again replaces the unopened copy of
 the one before only after the replacement is saved. Canceling that writing, or dismissing its
 failure, in the strip puts the earlier review back there with its edits. Only a file of the handover folder that
@@ -4651,8 +4653,13 @@ marks file cannot be written) it opens through the terminal and the status says 
 **New session** keeps the editable path, recent-folder search and Browse together. Alongside (or
 below on a narrow window), choose Claude, Native or Codex. The existing commands open the same
 picker with the requested destination selected. Claude shows the folder's remembered account and
-lets you override it for the launch. Desktop chooses its own folder. Native shows configured
-endpoint models, or takes you to endpoint setup and returns to the same draft when Settings closes
+lets you override it for the launch. Desktop chooses its own folder. Native offers what a native
+tab's own picker does (`NativeChoices`, also behind Review handover's native list and the model a
+tab starts with when none is named): gateway models with their backend, each faster version after
+its model with what the list says of its speed and usage, and floating Claude aliases only when
+the user picked one before **Read models** named its backend, or when nothing else is listed. The
+first model is preselected. Without an endpoint it takes you to endpoint setup and returns to the
+same draft when Settings closes
 (the draft is dropped when another window replaces Settings); Codex uses your CLI
 setup without a Claude account. A folder changes the account, and the app only when it has a saved
 default for the CLI; otherwise the app chosen stays.

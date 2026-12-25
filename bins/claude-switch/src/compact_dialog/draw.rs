@@ -230,8 +230,8 @@ impl Compact {
                 Choice::NativeTarget => "Choose a native agent model",
                 _ => "Choose an account",
             };
-            p.text(Face::Ui, FONT, body.x, body.y + 18.0, title, d.pal.text, body.w);
-            self.draw_options(d, p, body, body.y + 38.0);
+            p.text(Face::Ui, FONT, body.x, body.y + 34.0, title, d.pal.text, body.w);
+            self.draw_options(d, p, body, body.y + 50.0);
             d.footer(p, footer, &[("‹ Back", false, BACK)]);
             return;
         }
@@ -338,10 +338,9 @@ impl Compact {
             y += step;
         }
         if native {
-            let label = self.native_targets.get(self.native_target).map_or_else(
-                || "No model available".into(),
-                |(endpoint, model)| format!("Model: {model} · {endpoint}  ▾"),
-            );
+            let label = self
+                .native_label(self.native_targets.at)
+                .map_or_else(|| "No model available".into(), |(model, _)| format!("Model: {model}  ▾"));
             d.button(p, line(y), &label, false, NATIVE_MODEL);
             y += step;
         }
@@ -417,6 +416,12 @@ impl Compact {
         }
     }
 
+    /// A native model of the list as shown, and what its list says of its speed.
+    pub(super) fn native_label(&self, i: usize) -> Option<(String, Option<&str>)> {
+        let model = self.native_targets.list.get(i)?;
+        Some((format!("{} · {}", model.shown_name(), model.provider), model.note.as_deref()))
+    }
+
     /// The line under the choices: what continuing there means.
     fn review_note(&self) -> String {
         if self.claude_cli() {
@@ -428,7 +433,10 @@ impl Compact {
         } else if self.destination == CLAUDE_DESTINATION {
             "Paste the copied summary into Claude Desktop. The original is kept.".into()
         } else {
-            "Opens a new tab and keeps the original.".into()
+            let speed = self.native_targets.current().filter(|_| self.destination == NATIVE_DESTINATION);
+            let speed = speed.and_then(|model| model.note.as_deref());
+            let speed = speed.map_or_else(String::new, |note| format!("{}. ", note.trim_end_matches('.')));
+            format!("{speed}Opens a new tab and keeps the original.")
         }
     }
 
@@ -464,8 +472,11 @@ impl Compact {
                     (self.account_label(i), selected == i)
                 }
                 Some(Choice::NativeTarget) => {
-                    let (ep, model) = &self.native_targets[i];
-                    (format!("{model} · {ep}").into(), self.native_target_focus == i)
+                    let (model, note) = self.native_label(i).unwrap_or_default();
+                    let noted = note.map(|note| format!("{model} · {note}"));
+                    // What the list says of its speed, where the row has the room.
+                    let noted = noted.filter(|label| p.measure(Face::Semibold, 13.0, label) <= row.w - 20.0);
+                    (noted.unwrap_or(model).into(), self.native_target_focus == i)
                 }
                 Some(Choice::Agent) => unreachable!(),
                 None => (self.history[i].file_name().and_then(|n| n.to_str()).unwrap_or("Handover").into(), false),

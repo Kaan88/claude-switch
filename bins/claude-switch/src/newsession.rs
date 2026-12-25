@@ -15,6 +15,7 @@ use mdshared_ui::textfield::{FieldColors, FieldHit, TextField};
 
 use super::{CANCEL, Dialog, Draw, FIELD, OK};
 use crate::folder_defaults::{CLI, DESKTOP, draw_app};
+use crate::native_chat_tab::choices::NativeChoices;
 use crate::recent_folders::clean;
 use crate::state::{AppState, PollJob, Target, poll_job};
 
@@ -51,6 +52,8 @@ const WORKTREE_NOTE_H: f32 = 21.0;
 const LABEL_UP: f32 = 13.0;
 /// From the folder field's bottom to the recent folders, with their label.
 const LIST_LABEL_H: f32 = 28.0;
+/// Between the native model and what its list says of its speed.
+const NOTE_UP: f32 = 6.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -158,8 +161,7 @@ pub struct NewSession {
     /// relative input is refused with [`FULL_PATH`].
     base: Option<PathBuf>,
     kind: Kind,
-    models: Vec<(String, String)>,
-    model: usize,
+    native: NativeChoices,
     worktree: bool,
     launch_error: Option<String>,
     /// Start found this folder missing and offered to create it: Start again with the same path
@@ -500,8 +502,7 @@ impl NewSession {
             error: None,
             base,
             kind: Kind::Claude,
-            models: crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None),
-            model: 0,
+            native: NativeChoices::new(&st.config.native_agent.endpoints),
             worktree: false,
             launch_error: None,
             create: None,
@@ -533,8 +534,7 @@ impl NewSession {
     }
 
     pub(super) fn refresh_native_models(&mut self, st: &AppState) {
-        self.models = crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None);
-        self.model = self.model.min(self.models.len().saturating_sub(1));
+        self.native.refresh(&st.config.native_agent.endpoints);
     }
 
     fn set_kind(&mut self, kind: Kind) {
@@ -589,9 +589,21 @@ impl NewSession {
         };
         // The kinds, then the account and its label, the app, the ticks and the worktree's line.
         let rows = if claude { 3 + usize::from(self.json_offered) } else { 1 };
-        let options_h =
-            button_h + account_gap(pitch) + rows as f32 * pitch + if claude { WORKTREE_NOTE_H } else { 0.0 };
         let folder_h = button_h + LIST_LABEL_H;
+        // The room under them, for the longest note, so that stepping through the models moves nothing.
+        let note_h = if claude {
+            WORKTREE_NOTE_H
+        } else if self.kind == Kind::Native {
+            let w = dialog_card(680.0, h, w, h).w - 2.0 * DIALOG_PAD;
+            let w = if wide { (w - 24.0) / 2.0 } else { w };
+            let notes = self.native.list.iter().filter_map(|m| m.note.as_deref());
+            notes
+                .map(|note| NOTE_UP + p.paragraph_height_wrapped(Face::Ui, 12.0, w, note, Wrap::Words))
+                .fold(0.0, f32::max)
+        } else {
+            0.0
+        };
+        let options_h = button_h + account_gap(pitch) + rows as f32 * pitch + note_h;
         // `dialog_card` keeps 48 of the window's height clear.
         let available = h - 48.0 - head - bottom - DIALOG_FOOTER;
         let list_height = self.list.height(available - folder_h - if wide { 0.0 } else { gap + options_h });
@@ -623,9 +635,14 @@ impl NewSession {
         }
     }
 
+    /// The selected model's name and endpoint as shown, and what its list says of its speed.
+    fn native_shown(&self) -> Option<(&str, &str, Option<&str>)> {
+        self.native.current().map(|m| (m.shown_name(), m.provider.as_str(), m.note.as_deref()))
+    }
+
     /// The main button's label.
     pub(crate) fn start_label(&self) -> &'static str {
-        if self.kind == Kind::Native && self.models.is_empty() {
+        if self.kind == Kind::Native && self.native.list.is_empty() {
             "Set up endpoint…"
         } else if self.checking.is_some() {
             "Checking…"
@@ -705,7 +722,7 @@ impl NewSession {
                 );
                 return;
             }
-            Kind::Native if self.models.is_empty() => {
+            Kind::Native if self.native.list.is_empty() => {
                 p.paragraph_wrapped(
                     Face::Ui,
                     12.0,
@@ -720,24 +737,21 @@ impl NewSession {
             }
             _ => {}
         }
-        let (label, name, count) = if self.kind == Kind::Native {
-            let (endpoint, model) = &self.models[self.model];
-            ("Native model", format!("{model} · {endpoint}"), self.models.len())
+        let native = self.native_shown().filter(|_| self.kind == Kind::Native);
+        let (label, name, count) = if let Some((name, endpoint, _)) = native {
+            (format!("Native model · {endpoint}"), name, self.native.list.len())
         } else {
             let name = self.accounts.get(self.account).map_or("No account", |(_, name)| name);
-            (
-                if self.remembered { "Claude account · remembered for this folder" } else { "Claude account" },
-                name.to_owned(),
-                self.accounts.len(),
-            )
+            let remembered = if self.remembered { " · remembered for this folder" } else { "" };
+            (format!("Claude account{remembered}"), name, self.accounts.len())
         };
-        p.text(Face::Ui, 12.0, row.x, row.y - 11.0, label, pal.muted, row.w);
+        p.text(Face::Ui, 12.0, row.x, row.y - 11.0, &label, pal.muted, row.w);
         p.frame(row, 5.0, pal.field, if self.focus == ACCOUNT { pal.accent } else { pal.line });
         p.text_center(
             Face::Semibold,
             13.0,
             Rect::new(row.x + 39.0, row.y, (row.w - 78.0).max(1.0), row.h),
-            &name,
+            name,
             pal.text,
         );
         if count > 1 {
@@ -745,6 +759,9 @@ impl NewSession {
             d.button(p, Rect::new(row.right() - 35.0, row.y + 2.0, 33.0, row.h - 4.0), "›", false, NEXT);
         }
         if self.kind != Kind::Claude {
+            if let Some((_, _, Some(note))) = native {
+                p.paragraph_wrapped(Face::Ui, 12.0, row.x, row.bottom() + NOTE_UP, row.w, note, pal.muted, Wrap::Words);
+            }
             return;
         }
         row.y += pitch;
@@ -787,11 +804,11 @@ impl NewSession {
     }
 
     fn step_account(&mut self, forward: bool) {
-        let n = if self.kind == Kind::Native { self.models.len() } else { self.accounts.len() };
+        let n = if self.kind == Kind::Native { self.native.list.len() } else { self.accounts.len() };
         if n > 1 {
             if self.kind == Kind::Native {
                 self.cancel_check();
-                self.model = (self.model + if forward { 1 } else { n - 1 }) % n;
+                self.native.pick((self.native.at + if forward { 1 } else { n - 1 }) % n);
                 return;
             }
             self.cancel_check();
@@ -850,7 +867,7 @@ impl NewSession {
         }
         let result = match self.kind {
             Kind::Native => {
-                let Some((endpoint, model)) = self.models.get(self.model).cloned() else { return true };
+                let Some((endpoint, model)) = self.native.target() else { return true };
                 let tab = crate::native_chat_tab::NativeTab {
                     scheduled: None,
                     session: crate::opencode_chat::new_session_id(),
@@ -918,7 +935,7 @@ impl NewSession {
         }
         match id {
             CANCEL => return false,
-            OK if self.kind == Kind::Native && self.models.is_empty() => {
+            OK if self.kind == Kind::Native && self.native.list.is_empty() => {
                 // `dialogs::click` parks this picker while Settings is open.
                 st.dialog = Some(super::settings_page(st, Some(super::NATIVE_AGENT)));
                 return true;
@@ -1045,7 +1062,7 @@ impl NewSession {
             return;
         }
         let mut stops = vec![FOLDER, BROWSE_FOCUS, KIND];
-        if self.kind == Kind::Claude || self.kind == Kind::Native && !self.models.is_empty() {
+        if self.kind == Kind::Claude || self.kind == Kind::Native && !self.native.list.is_empty() {
             stops.push(ACCOUNT);
         }
         if self.kind == Kind::Claude {

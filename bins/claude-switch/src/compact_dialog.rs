@@ -8,6 +8,7 @@ mod save_reply;
 use crate::compact_open::{self, names};
 use crate::compact_runner as runner;
 use crate::dialogs::{CANCEL, Dialog, OK};
+use crate::native_chat_tab::choices::NativeChoices;
 use crate::source::Source;
 use crate::state::{AppState, PollJob, Target, poll_job};
 use claude_switch_core::{Session, compact};
@@ -214,7 +215,7 @@ pub struct Compact {
     /// An endpoint of Settings › Native agent has a model: "In native agent" is offered.
     pub(crate) native: bool,
     /// Configured `(endpoint, model)` targets offered by "In native agent".
-    pub(crate) native_targets: Vec<(String, String)>,
+    pub(crate) native_targets: NativeChoices,
     /// Claude Desktop is available as a handover destination ("In Claude Desktop").
     pub(crate) desktop: bool,
     /// Claude was picked in the writer list by the user.
@@ -254,7 +255,6 @@ pub struct Compact {
     review_stops: Vec<u32>,
     destination: u32,
     use_desktop: bool,
-    native_target: usize,
     review_busy: bool,
     review_write: Option<ReviewWrite>,
     /// What Claude Desktop is being opened with, until that ended. The review may be left,
@@ -662,8 +662,7 @@ impl Compact {
         // skip it completely for native sessions (L11).
         let session_agent =
             if session.is_native() { None } else { claude_switch_core::sessions::agent_setting(&session.file) };
-        let native_targets: Vec<(String, String)> =
-            crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None);
+        let native_targets = NativeChoices::new(&st.config.native_agent.endpoints);
         let is_native_source = session.is_native();
         let desktop = if st.source.is_demo() { is_native_source } else { cfg!(windows) && !st.desktop_missing() };
         let mut this = Self {
@@ -696,7 +695,7 @@ impl Compact {
             model: 0,
             tried_opencode: false,
             offers: if st.source.is_demo() { Default::default() } else { st.compact.offers.unwrap_or_default() },
-            native: !native_targets.is_empty(),
+            native: !native_targets.list.is_empty(),
             native_targets,
             desktop,
             claude_chosen: false,
@@ -713,7 +712,6 @@ impl Compact {
             review_stops: Vec::new(),
             destination: CLAUDE_DESTINATION,
             use_desktop: false,
-            native_target: 0,
             review_busy: false,
             review_write: None,
             handed: None,
@@ -1912,8 +1910,8 @@ impl Compact {
             }
             self.desktop = cfg!(windows) && !st.desktop_missing();
         }
-        self.native_targets = crate::native_chat_tab::endpoint_choices(&st.config.native_agent.endpoints, None);
-        self.native = !self.native_targets.is_empty();
+        self.native_targets.refresh(&st.config.native_agent.endpoints);
+        self.native = !self.native_targets.list.is_empty();
         self.refresh_paid(st);
         self.choice = None;
         self.settle_until = settle_from.map(|at| at + crate::handover_jobs::SETTLE);
@@ -1923,7 +1921,6 @@ impl Compact {
         if !self.destination_available(self.destination) {
             self.destination = CLAUDE_DESTINATION;
         }
-        self.native_target = self.native_target.min(self.native_targets.len().saturating_sub(1));
         self.review_focus = None;
         self.unfocused = settle_from.is_some();
         if self.unfocused {

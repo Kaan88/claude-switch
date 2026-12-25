@@ -3308,10 +3308,7 @@ fn build_sessions_cascade(anchor: Rect, status: &Status, list: Option<&SessionLi
 }
 
 pub(super) fn picker_models(status: &Status) -> impl Iterator<Item = &crate::opencode_chat::types::ModelInfo> {
-    status.models.iter().filter(|model| {
-        !model.hidden_alias
-            || status.model.as_ref().is_some_and(|cur| cur.provider == model.provider && cur.id == model.id)
-    })
+    status.models.iter().filter(|model| model.offered(status.model.as_ref()))
 }
 
 fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
@@ -3344,7 +3341,7 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
         }
         for info in visible().filter(|m| m.provider == *provider) {
             let is_cur = status.model.as_ref().is_some_and(|m| m.provider == info.provider && m.id == info.id);
-            let label = if info.name.is_empty() { info.id.clone() } else { info.name.clone() };
+            let label = info.shown_name().to_owned();
             if is_cur && status.native_model_unlisted {
                 let cur = status.model.as_ref().unwrap().clone();
                 let unlisted_label = match cur.variant.as_deref().filter(|v| !v.is_empty()) {

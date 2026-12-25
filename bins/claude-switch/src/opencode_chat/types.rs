@@ -45,6 +45,22 @@ pub struct ModelInfo {
     pub images: Option<bool>,
 }
 
+impl ModelInfo {
+    pub fn is(&self, model: &ModelRef) -> bool {
+        self.provider == model.provider && self.id == model.id
+    }
+
+    /// Whether a list of models has it, `current` being the one chosen: a floating alias is there
+    /// only then.
+    pub fn offered(&self, current: Option<&ModelRef>) -> bool {
+        !self.hidden_alias || current.is_some_and(|model| self.is(model))
+    }
+
+    pub fn shown_name(&self) -> &str {
+        if self.name.is_empty() { &self.id } else { &self.name }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentInfo {
     pub id: String,

@@ -171,6 +171,84 @@ fn every_kind_and_a_long_reason_fit_the_smallest_window() {
     }
 }
 
+/// Finding: New session's Native list named gateway models without their backend, offered (and
+/// began with) floating aliases, and had no faster versions, unlike a native tab's own picker.
+#[test]
+fn the_native_list_is_the_one_of_a_native_tabs_picker() {
+    let mut st = state_with(&numbered(16));
+    st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+    st.dialog = Some(super::super::new_native_dialog(&st));
+    let own = |v: (&str, &str, Option<&str>)| (v.0.to_owned(), v.1.to_owned(), v.2.map(str::to_owned));
+    let mut shown = Vec::new();
+    for _ in 0..4 {
+        shown.push(own(picker(&st).native_shown().unwrap()));
+        dialogs::click(&mut st, Instant::now(), NEXT, 0.0);
+    }
+    let row = |name: &str, endpoint: &str, note: Option<&str>| {
+        (name.to_owned(), endpoint.to_owned(), note.map(str::to_owned))
+    };
+    let want = [
+        row("claude-opus-4-8 · Claude", "Gateway", None),
+        row("gpt-6-luna · Codex", "Gateway", None),
+        row("gpt-6.2-sol", "ChatGPT plan", None),
+        row("gpt-6.2-sol-fast", "ChatGPT plan", Some("2x speed, increased usage")),
+    ];
+    assert_eq!(shown, want);
+    assert_eq!(own(picker(&st).native_shown().unwrap()), want[0], "then the first again");
+    let tabs = st.native_models().into_iter().map(|m| m.2).filter(|m| !m.hidden_alias);
+    assert_eq!(tabs.map(|m| (m.name, m.provider, m.note)).collect::<Vec<_>>(), want);
+
+    // The faster version, in both themes, with room and without, and the session it starts.
+    dialogs::click(&mut st, Instant::now(), PREVIOUS, 0.0);
+    let shots = std::env::var_os("CS_DIALOG_TEST_SHOTS").map(PathBuf::from);
+    for (theme, pal) in [("light", theme::LIGHT), ("dark", theme::DARK)] {
+        for (width, size) in [("", (680.0, 480.0)), ("-narrow", (368.0, 480.0))] {
+            let (bitmap, hits) = paint_theme(&mut st, size, 1.0, pal);
+            let (model, start) = (hit(&hits, NEXT).unwrap(), hit(&hits, OK).unwrap());
+            assert!(model.bottom() + 20.0 <= start.y - 20.0, "{theme}{width}: no room for the note");
+            if let Some(folder) = &shots {
+                bitmap.write_png(&folder.join(format!("new-session-{theme}-native-models{width}.png"))).unwrap();
+            }
+        }
+    }
+    let scratch = crate::testing::Scratch::created("cs-new-native-fast");
+    // No sign-in in a test: the same endpoint without one, with the model already chosen.
+    st.config.native_agent.endpoints[1].chatgpt = false;
+    let Some(Dialog::NewSession(mut open)) = st.dialog.take() else { panic!() };
+    assert!(!open.launch(&mut st, Instant::now(), &scratch), "{:?}", open.launch_error);
+    let native = st.tabs.shown().unwrap().native.as_ref().unwrap();
+    assert_eq!(
+        (native.endpoint.as_str(), native.model.as_str()),
+        ("ChatGPT plan", crate::native_chat_tab::LISTED_FAST)
+    );
+}
+
+/// "Read models" says which backend a model has: an alias that was only the first of the old list
+/// is not preselected any more, one the user picked stays.
+#[test]
+fn reading_the_models_keeps_an_alias_only_when_it_was_picked() {
+    for picked in [false, true] {
+        let mut st = state_with(&numbered(3));
+        st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+        let read = st.config.native_agent.endpoints.clone();
+        st.config.native_agent.endpoints.truncate(1);
+        for model in &mut st.config.native_agent.endpoints[0].models {
+            model.gateway_provider = None;
+        }
+        st.dialog = Some(super::super::new_native_dialog(&st));
+        if picked {
+            dialogs::click(&mut st, Instant::now(), NEXT, 0.0);
+            dialogs::click(&mut st, Instant::now(), PREVIOUS, 0.0);
+        }
+        assert_eq!(picker(&st).native_shown().unwrap().0, "opus");
+        st.config.native_agent.endpoints = read;
+        let Some(Dialog::NewSession(mut open)) = st.dialog.take() else { panic!() };
+        open.refresh_native_models(&st);
+        let want = if picked { "opus · Claude" } else { "claude-opus-4-8 · Claude" };
+        assert_eq!(open.native_shown().unwrap().0, want);
+    }
+}
+
 fn row_hits(hits: &[(Rect, Target)]) -> Vec<(Rect, usize)> {
     hits.iter()
         .filter_map(|(r, t)| match t {

@@ -98,7 +98,7 @@ impl Compact {
             Some(Choice::Model) => self.models.len(),
             Some(Choice::Account) => self.accounts.len(),
             Some(Choice::Agent) => 1 + self.agents.len(),
-            Some(Choice::NativeTarget) => self.native_targets.len(),
+            Some(Choice::NativeTarget) => self.native_targets.list.len(),
             None => self.history.len(),
         }
     }
@@ -117,7 +117,7 @@ impl Compact {
             self.load_agents(st);
         }
         if choice == Choice::NativeTarget {
-            self.native_target_focus = self.native_target;
+            self.native_target_focus = self.native_targets.at;
         }
         if choice == Choice::Account && self.phase == Phase::Preview {
             self.native_target_focus = if self.account < self.accounts.len() { self.account } else { 0 };
@@ -127,7 +127,7 @@ impl Compact {
             Choice::Account if self.account < self.accounts.len() => self.account,
             Choice::Account => 0,
             Choice::Agent => self.agent,
-            Choice::NativeTarget => self.native_target,
+            Choice::NativeTarget => self.native_targets.at,
         }
         .min(self.count().saturating_sub(PAGE));
     }
@@ -202,7 +202,7 @@ impl Compact {
                 self.set_account(st, i);
             }
             Some(Choice::Agent) if i <= self.agents.len() => self.agent = i,
-            Some(Choice::NativeTarget) if i < self.native_targets.len() => self.native_target = i,
+            Some(Choice::NativeTarget) => self.native_targets.pick(i),
             _ => {}
         }
         true

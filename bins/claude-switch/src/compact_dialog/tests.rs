@@ -997,12 +997,57 @@ fn signed_out_plan_is_not_a_handover_writer() {
     assert_eq!(dialog.models, [CLAUDE_ENTRY, "native:gateway\tlocal"]);
 }
 
+fn native_ids(dialog: &Compact) -> Vec<String> {
+    dialog.native_targets.list.iter().map(|m| format!("{}/{}", m.provider, m.id)).collect()
+}
+
 #[test]
 fn signed_out_plan_is_not_a_handover_target() {
     let mut st = app();
     st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
     let dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
-    assert_eq!(dialog.native_targets, [("gateway".into(), "local".into())]);
+    assert_eq!(native_ids(&dialog), ["gateway/local"]);
+}
+
+/// Finding: the review's native list named gateway models without their backend, offered floating
+/// aliases, and had no faster versions.
+#[test]
+fn the_native_targets_are_the_ones_of_a_native_tabs_picker() {
+    use mdshared_ui::theme::{DARK, LIGHT};
+    let mut st = app();
+    st.config.native_agent.endpoints = crate::native_chat_tab::listed_endpoints();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nFix the export.".into())));
+    let shown: Vec<_> = (0..dialog.native_targets.list.len()).filter_map(|i| dialog.native_label(i)).collect();
+    let want = [
+        ("claude-opus-4-8 · Claude · Gateway".to_owned(), None),
+        ("gpt-6-luna · Codex · Gateway".to_owned(), None),
+        ("gpt-6.2-sol · ChatGPT plan".to_owned(), None),
+        ("gpt-6.2-sol-fast · ChatGPT plan".to_owned(), Some("2x speed, increased usage")),
+    ];
+    assert_eq!(shown, want);
+
+    let now = Instant::now();
+    dialog.select_destination(NATIVE_DESTINATION);
+    for (theme, pal) in [("light", LIGHT), ("dark", DARK)] {
+        for (width, w, h) in [("", 680.0, 607.0), ("-narrow", 368.0, 480.0)] {
+            dialog.click(&mut st, now, NATIVE_MODEL, 0.0);
+            let list = format!("review-handover-{theme}-native-list{width}");
+            let hits = paint_review(&mut dialog, w, h, 1.0, Some(&list), pal);
+            let first = hits.iter().find(|(_, t)| *t == Target::Dialog(OPTION)).unwrap().0;
+            let title = 24.0 + 51.0;
+            assert!(first.y >= title + 50.0, "{list}: the heading runs into the session's name");
+            dialog.click(&mut st, now, OPTION + 3, 0.0);
+            paint_review(&mut dialog, w, h, 1.0, Some(&format!("review-handover-{theme}-native-fast{width}")), pal);
+        }
+    }
+    // Another endpoint before it does not move the choice; a model that is gone is no choice.
+    st.config.native_agent.endpoints.reverse();
+    dialog.reopened(&st, None);
+    assert_eq!(dialog.native_label(dialog.native_targets.at).unwrap().0, want[3].0);
+    st.config.native_agent.endpoints.remove(0);
+    dialog.reopened(&st, None);
+    assert_eq!(dialog.native_label(dialog.native_targets.at).unwrap().0, want[0].0);
 }
 
 #[test]
@@ -1011,7 +1056,7 @@ fn signed_out_plan_is_not_a_reopened_handover_target() {
     let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
     st.config.native_agent.endpoints = crate::native_chat_tab::signed_out_first();
     dialog.reopened(&st, None);
-    assert_eq!(dialog.native_targets, [("gateway".into(), "local".into())]);
+    assert_eq!(native_ids(&dialog), ["gateway/local"]);
 }
 
 #[test]
@@ -1196,7 +1241,8 @@ fn a_review_saved_again_while_claude_desktop_opens_leaves_one_unopened_copy() {
         dialog.edit_for_test(" Edited.");
         dialog.desktop = true;
         dialog.native = true;
-        dialog.native_targets = vec![("gone".into(), "model".into())];
+        dialog.native_targets.list.clear();
+        st.config.native_agent.endpoints.clear();
         let mut release = None;
         match way {
             "desktop again" | "another place fails" => {

@@ -153,7 +153,7 @@ impl Compact {
         let result = match target {
             OK => self.open(st, now).map(|()| (true, true)),
             NATIVE => {
-                let model = self.native_targets.get(self.native_target).cloned();
+                let model = self.native_targets.target();
                 self.open_in_native(st, model).map(|()| (true, true))
             }
             DESKTOP => self.open_in_desktop(st, now).map(|ready| (ready, ready)),
