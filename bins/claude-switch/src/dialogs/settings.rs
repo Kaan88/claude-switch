@@ -1139,12 +1139,26 @@ mod tests {
 
     #[test]
     fn review_native_pages_defer_external_refresh_as_one_group() {
-        let mut st = AppState::new(Source::Demo, None, Default::default());
+        let scratch = crate::testing::Scratch::created("cs-native-group");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        let mut other = AppState::new(Source::Real(roots), None, Default::default());
         st.dialog = Some(settings_page(&mut st, Some(NATIVE_AGENT)));
-        for name in [NATIVE_AGENT,native_page::PERMISSIONS,native_page::TOOLS,native_page::INSTRUCTIONS,GENERAL] {
+        let old = st.config.native_agent.mcp_imported;
+        other.config.native_agent.mcp_imported = !old;
+        other.save_config();
+        other.drain_config();
+        for name in [NATIVE_AGENT,native_page::PERMISSIONS,native_page::TOOLS,native_page::INSTRUCTIONS] {
             settings_event(&mut st, SettingsEvent::Page(page_index(name)));
-            assert_eq!(st.native_settings_open(), name != GENERAL, "{name}");
+            st.follow_native_settings();
+            st.drain_config();
+            assert_eq!(st.config.native_agent.mcp_imported,old,"{name}");
+            assert!(st.native_settings_open(),"{name}");
         }
+        settings_event(&mut st, SettingsEvent::Page(page_index(GENERAL)));
+        st.drain_config();
+        assert_eq!(st.config.native_agent.mcp_imported,!old);
     }
 
     #[test]
