@@ -2,7 +2,7 @@
 //! work and answers with the child's last message. A child runs on the tab's model unless the
 //! call names another (a higher or lower one on the same endpoint), with the tab's folder, rules
 //! and tools but no Task of its own. At most `limit` children run at once (4 unless the tab sets
-//! another); the rest wait for a place. A child's questions and permission asks go to the user
+//! another); only workflows wait for a place. A child's questions and permission asks go to the user
 //! through the parent's session. Calls run one at a time in a step, so the first Task call of a
 //! step starts every Task call of that step, and each waits for its own child.
 //!
@@ -26,13 +26,13 @@ use crate::event::{End, Event};
 use crate::panics::{self, Held as _, Mutex};
 use crate::session::{Answer, Session};
 
-use crate::tools::shells::{Background, Shells, WILL_HEAR};
+use crate::tools::shells::{Background, Shells, WILL_HEAR, WaitingFor};
 
 pub(crate) const STARTED: &str = "Subagent running in the background with ID: ";
 
 pub const NAME: &str = "Task";
-pub const DEFAULT_LIMIT: usize = 4;
-pub const MAX_LIMIT: usize = 16;
+pub const DEFAULT_LIMIT: usize = claude_switch_core::config::NativeAgent::DEFAULT_SUBAGENTS;
+pub const MAX_LIMIT: usize = claude_switch_core::config::NativeAgent::MAX_SUBAGENTS;
 
 const CHILD_PROMPT: &str = "\n\nYou are a subagent: another agent started you for the one task \
 below. Do it with your tools, then end with a reply that holds everything that agent needs, \
@@ -180,6 +180,8 @@ impl ChildRecord {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChildInfo {
     pub id: String,
+    /// A live workflow controls this child, even before its step has published the child ID.
+    pub workflow_managed: bool,
     /// The Task call that started it.
     pub call: String,
     pub kind: String,
@@ -213,7 +215,7 @@ struct Child {
     anchor: Option<String>,
     session: Arc<OnceLock<Arc<Session>>>,
     woke: Arc<tokio::sync::Notify>,
-    background: Option<Arc<Background>>,
+    background: OnceLock<Arc<Background>>,
     run: Mutex<Run>,
     stop: AtomicBool,
     finished: tokio::sync::Notify,
@@ -417,6 +419,8 @@ impl LeanRun {
 }
 
 struct Run {
+    finishing: bool,
+    report_stop: bool,
     state: ChildState,
     ended_ms: Option<i64>,
     asks: Vec<ChildAsk>,
@@ -429,11 +433,11 @@ const FAULT: &str = "The subagent ended because of an internal fault in Switch."
 pub(crate) const NO_REPLY: &str = "(The subagent ended without a reply.)";
 
 /// One of the places for children that run at once; the next child takes it when this goes.
-struct Place<'a>(&'a Subagents);
+struct Place(Arc<Subagents>, Arc<str>);
 
-impl Drop for Place<'_> {
+impl Drop for Place {
     fn drop(&mut self) {
-        *self.0.running.lock().unwrap() -= 1;
+        self.0.running.lock().unwrap().retain(|name| !Arc::ptr_eq(name, &self.1));
         self.0.place.notify_waiters();
     }
 }
@@ -469,7 +473,7 @@ pub struct Subagents {
     dir: Option<PathBuf>,
     undo: Arc<crate::undo::Undo>,
     limit: Mutex<usize>,
-    running: Mutex<usize>,
+    running: Mutex<Vec<Arc<str>>>,
     place: tokio::sync::Notify,
     children: Mutex<Vec<Arc<Child>>>,
     /// The Task calls with a child, oldest first. Locked after `children` where both are. A child
@@ -526,7 +530,7 @@ impl Subagents {
             dir,
             undo,
             limit: Mutex::new(DEFAULT_LIMIT),
-            running: Mutex::new(0),
+            running: Mutex::default(),
             place: tokio::sync::Notify::new(),
             children: Mutex::default(),
             calls: Mutex::default(),
@@ -606,7 +610,7 @@ impl Subagents {
         }
     }
 
-    /// Starts a workflow's agent. It waits for a place like a Task's child.
+    /// Starts a workflow's agent. Unlike Task, it waits for a place.
     pub(crate) fn start_lean(self: &Arc<Self>, lean: Lean) -> Result<LeanRun, NoStart> {
         let mut children = self.children.lock().unwrap();
         if self.is_closing() {
@@ -624,7 +628,7 @@ impl Subagents {
         let child = Arc::new(Child {
             position: lean.position,
             id: format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple()),
-            background: None,
+            background: OnceLock::new(),
             call: lean.call,
             launch: lean.launch,
             kind: "workflow".into(),
@@ -639,6 +643,8 @@ impl Subagents {
             session: Arc::default(),
             woke: Arc::default(),
             run: Mutex::new(Run {
+                finishing: false,
+                report_stop: false,
                 state: ChildState::Waiting,
                 ended_ms: None,
                 asks: Vec::new(),
@@ -674,7 +680,7 @@ impl Subagents {
         });
         self.calls.lock().unwrap().extend(record.clone());
         drop(children);
-        self.launch(child.clone(), record);
+        self.launch(child.clone(), record, None);
         self.changed();
         Ok(LeanRun(child))
     }
@@ -942,6 +948,7 @@ impl Subagents {
             list.retain(|old| old.id != c.id);
             list.push(ChildInfo {
                 id: c.id.clone(),
+                workflow_managed: false,
                 call: c.call.clone(),
                 kind: c.kind.clone(),
                 title: c.title.clone(),
@@ -958,6 +965,7 @@ impl Subagents {
             let run = c.run.lock().unwrap();
             ChildInfo {
                 id: c.id.clone(),
+                workflow_managed: c.lean.is_some(),
                 call: c.call.clone(),
                 kind: c.kind.clone(),
                 title: c.title.clone(),
@@ -1026,7 +1034,8 @@ impl Subagents {
             if c.position < at {
                 return true;
             }
-            let _run = c.run.lock().unwrap();
+            let mut run = c.run.lock().unwrap();
+            run.report_stop = false;
             c.stop.store(true, Ordering::SeqCst);
             if let Some(s) = c.session.get() {
                 s.discard_child();
@@ -1048,7 +1057,8 @@ impl Subagents {
     /// Stops every child that has not ended, and those still waiting for a place.
     pub fn stop_all(&self) {
         for c in self.children.lock().unwrap().iter() {
-            let _run = c.run.lock().unwrap();
+            let mut run = c.run.lock().unwrap();
+            run.report_stop = false;
             c.stop.store(true, Ordering::SeqCst);
             if let Some(s) = c.session.get() {
                 s.stop();
@@ -1062,7 +1072,8 @@ impl Subagents {
     pub fn close_all(&self, background: bool) {
         self.closing.store(true, Ordering::SeqCst);
         for c in self.children.lock().unwrap().iter() {
-            let _run = c.run.lock().unwrap();
+            let mut run = c.run.lock().unwrap();
+            run.report_stop = false;
             c.stop.store(true, Ordering::SeqCst);
             if let Some(s) = c.session.get() {
                 s.close_child(background);
@@ -1111,9 +1122,10 @@ impl Subagents {
             }
             step.calls.get(call_id).cloned().ok_or("The subagent could not be started.")??
         };
-        if let Some(work) = &child.background {
+        if let Some(work) = child.background.get() {
             return Ok(format!("{STARTED}{}. Subagent ID: {}. {WILL_HEAR}", work.id(), child.id));
         }
+        let mut request = self.config.wake.then(|| self.shells.foreground(WaitingFor::Task, conversation));
         loop {
             let finished = child.finished.notified();
             if let Some(result) = child.run.lock().unwrap().result.clone() {
@@ -1122,8 +1134,69 @@ impl Subagents {
                 }
                 return result.map(|text| format!("Subagent ID: {}\n\n{text}", child.id));
             }
-            finished.await;
+            let Some(signal) = &mut request else {
+                finished.await;
+                continue;
+            };
+            tokio::select! {
+                biased;
+                () = finished => {},
+                Ok(()) = signal.changed() => {
+                    // Publication and promotion have one winner. Never register a
+                    // background job after its answer has already been published.
+                    let run = child.run.lock().unwrap();
+                    if !run.finishing {
+                        let work = child.background.get_or_init(|| self.shells.agent(child.title.clone(), &child.call, child.launch.clone()));
+                        return Ok(format!("{STARTED}{}. Subagent ID: {}. {WILL_HEAR}", work.id(), child.id));
+                    }
+                }
+            }
         }
+    }
+
+    fn task(&self, id: &str) -> Option<Arc<Child>> {
+        self.children
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.lean.is_none() && (c.id == id || c.background.get().is_some_and(|b| b.id() == id)))
+            .cloned()
+    }
+
+    pub(crate) fn stop_one(&self, id: &str) -> bool {
+        let Some(child) = self.task(id) else { return false };
+        let mut run = child.run.lock().unwrap();
+        if run.finishing || child.stop.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        run.report_stop = true;
+        if let Some(session) = child.session.get() {
+            session.stop();
+        }
+        true
+    }
+
+    pub(crate) fn message(&self, id: &str, text: &str, user: bool) -> bool {
+        let Some(child) = self.task(id) else { return false };
+        let run = child.run.lock().unwrap();
+        !run.finishing
+            && !child.stop.load(Ordering::SeqCst)
+            && child.session.get().is_some_and(|session| session.queue_child_message(&self.masked(text), user))
+    }
+
+    fn reserve(self: &Arc<Self>, title: &str) -> Result<Place, String> {
+        let mut running = self.running.lock().unwrap();
+        let limit = self.limit();
+        if running.len() >= limit {
+            let names = running.join(", ");
+            return Err(format!(
+                "Not started: {} of {limit} subagents are running. Wait for one to end, then call Task again. Running: {names}.",
+                running.len()
+            ));
+        }
+        let name: Arc<str> = if title.is_empty() { "untitled" } else { title }.into();
+        running.push(name.clone());
+        Ok(Place(self.clone(), name))
     }
 
     fn start(
@@ -1143,9 +1216,14 @@ impl Subagents {
             calls.allowed()?;
         }
         let text = |k: &str| input.get(k).and_then(Value::as_str).map(str::trim).unwrap_or_default().to_owned();
+        // Reserve before removing a resumed child or registering background work.
+        let place = self.reserve(&text("description"))?;
         let resume = text("resume");
         let previous = if self.config.wake && input.get("resume").is_some_and(|id| !id.is_null()) {
-            let old = children.iter().position(|c| c.id == resume).ok_or("Unknown subagent ID in this session.")?;
+            let old = children
+                .iter()
+                .position(|c| c.lean.is_none() && c.id == resume)
+                .ok_or("Unknown subagent ID in this session.")?;
             if children[old].run.lock().unwrap().result.is_none() {
                 return Err("That subagent is still working.".into());
             }
@@ -1203,7 +1281,9 @@ impl Subagents {
                 .map(|c| c.id.clone())
                 .unwrap_or_else(|| format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple())),
             background: (self.config.wake && input.get("run_in_background").and_then(Value::as_bool) == Some(true))
-                .then(|| self.shells.agent(text("description"), call, launch.clone())),
+                .then(|| self.shells.agent(text("description"), call, launch.clone()))
+                .map(OnceLock::from)
+                .unwrap_or_default(),
             call: call.to_owned(),
             launch,
             kind,
@@ -1218,6 +1298,8 @@ impl Subagents {
             session: previous.as_ref().map(|c| c.session.clone()).unwrap_or_default(),
             woke: previous.as_ref().map(|c| c.woke.clone()).unwrap_or_default(),
             run: Mutex::new(Run {
+                finishing: false,
+                report_stop: false,
                 state: ChildState::Waiting,
                 ended_ms: None,
                 asks: Vec::new(),
@@ -1248,19 +1330,19 @@ impl Subagents {
             });
         self.calls.lock().unwrap().extend(record.clone());
         drop(children);
-        self.launch(child.clone(), record);
+        self.launch(child.clone(), record, Some(place));
         self.changed();
         Ok(child)
     }
 
     /// Runs `child` to its end on the runtime, and records how it ended.
-    fn launch(self: &Arc<Self>, child: Arc<Child>, record: Option<ChildRecord>) {
+    fn launch(self: &Arc<Self>, child: Arc<Child>, record: Option<ChildRecord>, place: Option<Place>) {
         let this = self.clone();
         crate::runtime::get().spawn(async move {
             if let Some(record) = &record {
                 this.write(record);
             }
-            let result = panics::caught(this.drive(&child)).await.unwrap_or_else(|fault| {
+            let result = panics::caught(this.drive(&child, place)).await.unwrap_or_else(|fault| {
                 // Its turn may still run, with nobody left to read it.
                 if let Some(session) = child.session.get() {
                     let _ = panics::caught_now(|| session.stop());
@@ -1277,8 +1359,13 @@ impl Subagents {
             // Publishing the ending briefly borrows the parent (and its writer).
             // Finish that callback before a reader sees the child as stopped
             // and can close and immediately reopen the session.
-            if let Some(work) = &child.background {
-                this.shells.answered(work, &result, child.stop.load(Ordering::SeqCst));
+            let suppress = {
+                let mut run = child.run.lock().unwrap();
+                run.finishing = true;
+                child.stop.load(Ordering::SeqCst) && !run.report_stop
+            };
+            if let Some(work) = child.background.get() {
+                this.shells.answered(work, &result, suppress);
             }
             let state = match &result {
                 Ok(_) => ChildState::Done,
@@ -1300,29 +1387,29 @@ impl Subagents {
     }
 
     /// Waits for a place, runs the child to its end and gives its last message.
-    async fn drive(&self, child: &Child) -> Result<String, String> {
+    async fn drive(self: &Arc<Self>, child: &Child, place: Option<Place>) -> Result<String, String> {
         if let Some(why) = &child.refused {
             return Err(why.clone());
         }
         if child.prompt.is_empty() {
             return Err("prompt is required.".into());
         }
-        loop {
-            let place = self.place.notified();
-            if child.stop.load(Ordering::SeqCst) {
-                return Err("The subagent was stopped before it started.".into());
-            }
-            // A paused workflow's agent leaves the place to others until its run goes on.
-            if child.lean.as_ref().is_none_or(|lean| (lean.may_start)()) {
-                let mut running = self.running.lock().unwrap();
-                if *running < self.limit() {
-                    *running += 1;
-                    break;
+        let _place = match place {
+            Some(place) => place,
+            None => loop {
+                let ready = self.place.notified();
+                if child.stop.load(Ordering::SeqCst) {
+                    return Err("The subagent was stopped before it started.".into());
                 }
-            }
-            place.await;
-        }
-        let _place = Place(self);
+                // Paused workflows leave every free place available to other work.
+                if child.lean.as_ref().is_none_or(|lean| (lean.may_start)())
+                    && let Ok(place) = self.reserve(&child.title)
+                {
+                    break place;
+                }
+                ready.await;
+            },
+        };
         if let Some(lean) = &child.lean {
             (lean.started)();
         }
@@ -1438,10 +1525,15 @@ impl Subagents {
             session.send(session.mask_text(&child.prompt));
         }
         self.changed();
+        let mut missed = false;
+        // A queued note can start another turn before this reader drains the preceding Idle.
+        // Retain the text after the last tool call separately for each completed turn.
+        let mut answers = Vec::new();
+        let mut text = String::new();
         loop {
             let notified = woke.notified();
             let mut end = None;
-            let events = session.drain();
+            let (events, idle) = session.drain_child();
             // Anything new: the parent's window may be showing this child.
             let mut changed = !events.is_empty();
             for e in events {
@@ -1461,7 +1553,28 @@ impl Subagents {
                     }
                     // Settled without this side: nobody answered the card in time.
                     Event::ToolResult { id, .. } => self.card_gone(child, &id),
-                    Event::Idle(e) => end = Some(e),
+                    Event::Text { text: piece, .. } => text.push_str(&piece),
+                    Event::ToolCall { .. } => text.clear(),
+                    Event::Idle(e) => {
+                        if e == End::Done {
+                            answers.push(std::mem::take(&mut text));
+                        }
+                        text.clear();
+                        end = Some(e);
+                    }
+                    Event::Unsent(prompts) => {
+                        for p in prompts {
+                            if p.id.starts_with("child-message-") {
+                                if let Some(relay) = self.relay.get() {
+                                    relay(Event::Warning(format!(
+                                        "Subagent ended without reading: {}",
+                                        self.masked(&p.text)
+                                    )));
+                                }
+                                missed = true;
+                            }
+                        }
+                    }
                     Event::Busy(wait) => child.run.lock().unwrap().busy = wait,
                     Event::Declined { id, name, input, .. } => {
                         if let Some(relay) = self.relay.get() {
@@ -1480,13 +1593,19 @@ impl Subagents {
             if changed {
                 self.changed();
             }
-            // The child has one prompt and cannot wake from background work. Its Idle event
-            // completes that prompt, including when a separate pane is reading the session.
-            if let Some(end) = end {
+            // An earlier Idle can precede a queued follow-up, including a permission pause.
+            if let Some(end) = end
+                && idle
+            {
                 // A workflow's agent that was let make no further model call.
                 let barred = child.lean.as_ref().and_then(|lean| lean.calls.barred());
-                return match (end, barred) {
-                    (End::Done, _) => Ok(last_answer(session)),
+                let result = match (end, barred) {
+                    (End::Done, _) => {
+                        // The final turn is still in the transcript, including its full formatting.
+                        answers.pop();
+                        answers.push(last_answer(session));
+                        Ok(())
+                    }
                     (End::Stopped, _) => Err("The subagent was stopped.".into()),
                     (End::TurnLimit, Some(why)) => Err(format!("{why} What it had: {}", last_answer(session))),
                     (End::TurnLimit, None) => Err(format!(
@@ -1497,6 +1616,15 @@ impl Subagents {
                     )),
                     (End::Failed { message, .. }, _) => Err(format!("The subagent failed: {message}")),
                 };
+                let failed = result.is_err();
+                if let Err(reason) = result {
+                    answers.push(reason);
+                }
+                if missed {
+                    answers.push("The subagent ended before reading a queued message.".into());
+                }
+                let report = answers.join("\n\n");
+                return if failed || missed { Err(report) } else { Ok(report) };
             }
             if session.is_closed() && !session.is_running() {
                 return Err("The subagent was stopped.".into());

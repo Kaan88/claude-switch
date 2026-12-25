@@ -542,6 +542,17 @@ pub fn format_messages_with_options(
             if has_tool_calls {
                 if reasoning_text.is_empty() {
                     reasoning_text = tool_call_turn_reasoning.clone();
+                    // A composer command has no model reasoning to replay. Give
+                    // strict endpoints the actual source of this local call.
+                    if reasoning_text.is_empty()
+                        && matches!(converted.tool_calls.as_deref(), Some([call])
+                            if call.function.name == "Bash"
+                                && call.id.starts_with("cmd_")
+                                && message.metadata.operation_note("native", "local_bash")
+                                    .and_then(Value::as_str) == Some(call.id.as_str()))
+                    {
+                        reasoning_text = "The user requested this shell command directly.".into();
+                    }
                 } else {
                     tool_call_turn_reasoning = reasoning_text.clone();
                 }

@@ -1406,6 +1406,7 @@ mod tests {
                 native_page::NEW_URL,
                 native_page::ADD,
                 native_page::ADD_CHATGPT,
+                native_page::SUBAGENT_LIMIT,
                 native_page::GOAL_REVIEWER,
                 native_page::CARD_REVIEWER,
                 native_page::AUTO_TAB,

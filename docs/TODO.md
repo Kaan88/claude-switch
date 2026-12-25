@@ -51,12 +51,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - **The scrollbar of the model picker cannot be dragged** (owner, 2026-12-22). It is the toolkit's: its menu draws one and takes no
   press on it. The toolkit branch `menu-scrollbar` is unfinished. The wheel's direction is fixed (#206).
 
-- **The `/subagents` limit is lost when a chat is closed** (native tabs; owner, 2026-12-24). To see it: set `/subagents 10`,
-  close the chat and open it again: the limit is 4. Cause: only the command calls `set_subagent_limit` (`native_chat.rs`), and
-  every session starts at `DEFAULT_LIMIT` (`crates/agent/src/subagents.rs`). To do:
-  - Save the limit with the chat and restore it on reopening, before any subagent starts.
-  - Add a setting for the default in new chats.
-  - Test: set 10, close, reopen, still 10.
 
 ### Asked for by the owner
 
@@ -86,18 +80,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   started alone. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what applies to Claude
   tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
   search, rules, MCP servers, instructions, skills, waits).
-
-- **Steer a native tab without cutting off its work** (owner, 2026-12-23: "if possible, non distruptive steering support").
-  A message sent during a turn already reaches the model between two steps. While a long tool runs it waits for that tool,
-  and the only way past it, "Stop and send now", ends the tool: the owner's question cut off a trial of several minutes, whose
-  result came back as "Tool call was interrupted before completing". To do:
-  - Offer "Send without stopping" on a waiting message, before "Stop and send now". It moves the running command to the
-    background, as a command that reaches its timeout is moved already. The model gets that as the call's result, reads
-    the message in the next step and is told when the command ends. Claude Code does the same (Ctrl+X Ctrl+S).
-  - Do the same for a subagent the turn waits for. A call that cannot go to the background keeps running, and the
-    button says that the message waits for it.
-  - Say on "Stop and send now" what it will end.
-  - Test: the command finishes, its result arrives once, and the message arrives once and in order.
 
 - **Jump lines: animate on hover and show a glimpse of the message** (owner, 2026-12-23, for later). The marks at the right
   edge of a chat, one per message of the user's (`view/ui/jump_lines.rs`). To do:
@@ -134,9 +116,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
   - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
     `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
-- **Subagents** (owner, 2026-12-22 and 23), not started: message a running subagent, which reads it after its current step; stop one;
-  message another open tab. With no free place a new subagent is refused at once instead of waiting in a queue
-  (`crates/agent/src/subagents.rs`).
 - **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25), not started. Switch sends no
   service tier today. To do:
   - Find out from the signed-in model list, or from Codex's source, which models have a fast tier, how a request asks for it
@@ -210,6 +189,11 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
   endpoint removal conflicts, updates automatic titles locally and reads history for model changes
   on a worker. The original report of a returning endpoint was not reproduced exactly. No live
   ChatGPT account, Windows window or release was used.
+
+- Native subagent limits survive reopen. Full tabs refuse new Tasks while workflows wait.
+  Stop or message one Task, move a foreground wait into the background, send a confirmed
+  message to another idle tab, or run a command with `!`. Checked with scripted models
+  and session files. No live provider or interactive Windows check.
 
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live

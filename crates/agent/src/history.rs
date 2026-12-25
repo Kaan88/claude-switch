@@ -127,6 +127,10 @@ pub struct History {
     pub(crate) work: Mutex<Vec<Record>>,
     /// Which Task call started which subagent, as the file has it, for the session to take.
     pub(crate) children: Mutex<Vec<ChildRecord>>,
+    /// None only for a new, empty file.
+    pub(crate) opening_limit: Mutex<Option<usize>>,
+    /// The newest choice wins, even if an earlier write is still in flight.
+    pending_limit: Mutex<Option<usize>>,
     /// Records of subagents that could not be written yet ([`Self::child`]).
     unsaved_children: Mutex<Vec<ChildRecord>>,
     /// Whether there are such, to ask without waiting for a write under way.
@@ -167,6 +171,7 @@ const COST_TYPE: &str = "native-cost";
 
 /// The type of a record of a subagent (`ChildRecord`); its own for the same reason.
 const CHILD_TYPE: &str = "native-child";
+const LIMIT_TYPE: &str = "native-subagent-limit";
 
 /// Extra cost not written yet ([`History::queue_cost`]).
 #[derive(Default)]
@@ -1088,6 +1093,7 @@ impl History {
             told,
             cost,
             children,
+            limit,
         } = loaded;
         let mut state = State {
             writer,
@@ -1115,6 +1121,8 @@ impl History {
             environment,
             work: Mutex::new(work),
             children: Mutex::new(children),
+            opening_limit: Mutex::new(limit.or((end.len != 0).then_some(crate::subagents::DEFAULT_LIMIT))),
+            pending_limit: Mutex::default(),
             unsaved_children: Mutex::default(),
             children_unsaved: false.into(),
             users: users.into(),
@@ -1217,6 +1225,7 @@ impl History {
         *self.calls.lock().unwrap() = history.calls.into_inner().unwrap();
         *self.work.lock().unwrap() = history.work.into_inner().unwrap();
         *self.children.lock().unwrap() = history.children.into_inner().unwrap();
+        *self.opening_limit.lock().unwrap() = history.opening_limit.into_inner().unwrap();
         *old = history.state.into_inner().unwrap();
         *self.title.lock().unwrap() = history.title.into_inner().unwrap();
         *self.told.lock().unwrap() = history.told.into_inner().unwrap();
@@ -1286,6 +1295,9 @@ impl History {
         old.writer.check()?;
         self.write_costs(&mut old);
         self.write_children(&mut old);
+        if self.pending_limit.lock().unwrap().is_some() {
+            anyhow::bail!("Could not save the subagent limit. Try the model change again.");
+        }
         #[cfg(any(test, feature = "fake"))]
         if self.broken.lock().unwrap().as_deref() == Some("reopen") {
             return Err(anyhow::anyhow!("simulated reopen failure"));
@@ -1642,7 +1654,29 @@ impl History {
         self.write_children(&mut state)
     }
 
+    pub(crate) fn queue_limit(self: &Arc<Self>, limit: usize, failed: impl FnOnce() + Send + 'static) {
+        *self.pending_limit.lock().unwrap() = Some(limit);
+        let file = self.clone();
+        crate::runtime::get().spawn_blocking(move || {
+            let saved = file.write_children(&mut file.state.lock().unwrap());
+            if !saved {
+                failed();
+            }
+        });
+    }
+
     fn write_children(&self, state: &mut State) -> bool {
+        // Close and model switch also come through here, possibly before the worker.
+        let pending = self.pending_limit.lock().unwrap().take();
+        let mut saved = true;
+        if let Some(limit) = pending {
+            let record = json!({"type": LIMIT_TYPE, "sessionId": self.session_id, "limit": limit});
+            if self.write(state, record, false).is_err() {
+                self.pending_limit.lock().unwrap().get_or_insert(limit);
+                let _ = state.separate_tail();
+                saved = false;
+            }
+        }
         let mut waiting = self.unsaved_children.lock().unwrap();
         waiting.retain(|child| {
             let record = json!({"type": CHILD_TYPE, "sessionId": self.session_id, "child": child});
@@ -1654,8 +1688,9 @@ impl History {
             }
             failed
         });
-        self.children_unsaved.store(!waiting.is_empty(), std::sync::atomic::Ordering::Release);
-        waiting.is_empty()
+        saved &= waiting.is_empty();
+        self.children_unsaved.store(!saved, std::sync::atomic::Ordering::Release);
+        saved
     }
 
     pub(crate) fn children_unsaved(&self) -> bool {
@@ -2179,6 +2214,7 @@ struct LoadedHistory {
     told: Vec<String>,
     cost: RecordedCost,
     children: Vec<ChildRecord>,
+    limit: Option<usize>,
 }
 
 /// The conversation of a session file nobody writes any more (an ended subagent's), read without
@@ -2287,6 +2323,7 @@ fn read<R: Read + Seek>(
     let mut told: Vec<String> = Vec::new();
     let mut cost = RecordedCost::default();
     let mut children: Vec<ChildRecord> = Vec::new();
+    let mut limit = None;
     loop {
         line.clear();
         let start = offset;
@@ -2346,6 +2383,14 @@ fn read<R: Read + Seek>(
             work.push(work_record(&record["item"], path));
             continue;
         }
+        if record["type"] == LIMIT_TYPE {
+            if let Some(n) = record["limit"].as_u64()
+                && (1..=crate::subagents::MAX_LIMIT as u64).contains(&n)
+            {
+                limit = Some(n as usize);
+            }
+            continue;
+        }
         if record["type"] == CHILD_TYPE {
             children.extend(<ChildRecord as serde::Deserialize>::deserialize(&record["child"]).ok());
             continue;
@@ -2396,6 +2441,7 @@ fn read<R: Read + Seek>(
                 if has_count && m.metadata.operation_note("native", "context").is_none() {
                     m.metadata.set_operation_note("native", "context", Value::Null);
                 }
+                crate::session::command::restore_local_call(conversation.messages().last(), &mut m);
                 counted.push(has_count);
                 conversation.push(m);
                 if record["type"] == "assistant" {
@@ -2493,6 +2539,7 @@ fn read<R: Read + Seek>(
         told,
         cost,
         children,
+        limit,
     })
 }
 

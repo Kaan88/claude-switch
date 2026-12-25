@@ -2426,6 +2426,7 @@ fn opencode_preserves_background_running_slash_catalog_and_ctrl_shift_c() {
         model: None,
         id: "c1".into(),
         parent: "sess-bg".into(),
+        workflow_managed: false,
         name: "general".into(),
         title: "helper".into(),
         state: ChildState::Running,

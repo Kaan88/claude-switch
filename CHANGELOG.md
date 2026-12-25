@@ -20,6 +20,9 @@
 - Crowded tabs stay clear of the view buttons. Very narrow tabs show a status dot.
 - Signing out hides ChatGPT models until you sign back in. Settings reports a failed endpoint removal.
 - A native chat can update its automatic title when the subject changes. Choosing a different model reads long conversations in the background.
+- Native chats remember their subagent limit. Set the default in Settings, stop or message
+  one Task, and send a queued message while a command or Task continues in the background.
+  Use `/tell` to message another open tab and `!` to run a command with the usual permissions.
 
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
 

@@ -122,14 +122,21 @@ fn idle_offer_holds_the_whole_draft_and_continue_rearms_after_an_answer() {
     assert!(enter(&mut st, id));
     st.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap().tag_staged_ops(1);
     dispatch_send(&mut st, id);
-    wait(&mut st, "sent", |s| {
-        model.model_requests().len() >= 2 && s.native_lives[&id].meter.idle.load(Ordering::Relaxed)
+    // A title event can still reach the pane after the meter reports idle.
+    // Keep the observed offer instead of racing another event on a second read.
+    let next = std::cell::Cell::new(None);
+    wait(&mut st, "the next idle offer after the answer", |s| {
+        if model.model_requests().len() < 2 {
+            return false;
+        }
+        let offer = s.tab_idle_offer(s.tabs.get(id).unwrap(), now, now_ms() as i64 + 7_200_000);
+        next.set(offer.map(|o| o.usage_ms));
+        next.get().is_some()
     });
     assert!(model.model_requests()[1].json()["messages"].to_string().contains("Compare the notes"));
     assert!(!model.model_requests()[1].json().to_string().contains("Write a checkpoint"));
     assert!(st.shown_idle_offer(now).is_none());
-    let next = st.tab_idle_offer(st.tabs.get(id).unwrap(), now, now_ms() as i64 + 7_200_000).unwrap();
-    assert!(next.usage_ms > then);
+    assert!(next.get().unwrap() > then);
 }
 
 #[test]

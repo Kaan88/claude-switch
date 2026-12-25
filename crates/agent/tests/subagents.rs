@@ -230,7 +230,7 @@ fn the_task_calls_of_one_step_run_at_once_up_to_the_limit() {
 }
 
 #[test]
-fn with_a_limit_of_one_the_second_child_waits_for_the_first() {
+fn subagent_limit_refuses_the_second_child_and_releases_the_slot_for_retry() {
     let (open_gate, gate) = mpsc::channel();
     let model = FakeModel::start(vec![
         fake::anthropic_turn(
@@ -242,6 +242,11 @@ fn with_a_limit_of_one_the_second_child_waits_for_the_first() {
             Tokens::default(),
         ),
         Reply::Gate(gate, Box::new(fake::anthropic_turn(&["answer A"], &[], Tokens::default()))),
+        fake::anthropic_turn(
+            &[],
+            &[Call("retry", "Task", json!({"description": "Two", "prompt": "second job"}))],
+            Tokens::default(),
+        ),
         fake::anthropic_turn(&["answer B"], &[], Tokens::default()),
         fake::anthropic_turn(&["Both done."], &[], Tokens::default()),
     ]);
@@ -255,14 +260,23 @@ fn with_a_limit_of_one_the_second_child_waits_for_the_first() {
         assert!(Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(20));
     }
-    std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(model.model_requests().len(), 2, "the second waits for a place");
-    let mut states: Vec<_> = s.children().iter().map(|c| format!("{:?}", c.state)).collect();
-    states.sort();
-    assert_eq!(states, ["Running", "Waiting"], "either may take the place first");
+    let children = s.children();
+    assert_eq!(children.len(), 1, "the second call must not enter a queue: {children:?}");
+    assert_eq!(children[0].title, "One");
+    assert_eq!(children[0].state, ChildState::Running);
     open_gate.send(()).unwrap();
     until(&s, &wake, "idle", idle);
-    assert!(s.children().iter().all(|c| c.state == ChildState::Done));
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 5);
+    let result = requests[2].json()["messages"].to_string();
+    assert!(result.contains("answer A"), "{result}");
+    let refusal = result.split_once("Not started: 1 of 1").expect("the parent sees a refusal").1;
+    assert!(refusal.contains("One"), "{refusal}");
+    assert!(requests[4].json()["messages"].to_string().contains("answer B"));
+    let children = s.children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[1].call, "retry");
+    assert!(children.iter().all(|c| c.state == ChildState::Done));
 }
 
 #[test]
@@ -2027,4 +2041,341 @@ fn refreshing_image_support_reaches_running_and_future_children() {
         assert!(messages.contains(id) && messages.contains("no confirmed picture support"), "{messages}");
         assert!(!messages.contains(png) && !messages.contains("image/png"));
     }
+}
+
+#[test]
+fn subagent_limit_survives_immediate_close_and_model_change() {
+    let model = FakeModel::start(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let (chat, _) = open_saved(&model, dir.path());
+    chat.set_subagent_limit(2);
+    chat.set_subagent_limit(10);
+    chat.close();
+    drop(chat);
+    let (chat, _) = open_saved(&model, dir.path());
+    assert_eq!(chat.subagent_limit(), 10);
+    assert_eq!(chat.set_subagent_limit(99), 16);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "opus");
+    config.cwd = dir.path().to_path_buf();
+    let switched = chat.reopen_file(config, Arc::new(|| {}), None).unwrap();
+    assert_eq!(switched.subagent_limit(), 16);
+}
+
+#[test]
+fn subagent_limit_uses_the_setting_only_for_new_chats() {
+    let model = FakeModel::start(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let open = |name: &str, limit: usize| {
+        let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+        config.cwd = dir.path().to_path_buf();
+        config.subagent_limit = limit;
+        Session::open_file(name, config, &dir.path().join(format!("{name}.jsonl")), Arc::new(|| {})).unwrap()
+    };
+    assert_eq!(open("new", 12).subagent_limit(), 12);
+    assert_eq!(open("new", 3).subagent_limit(), 12);
+    // The original default needs no new record. An existing chat without one keeps four.
+    assert_eq!(open("old", 4).subagent_limit(), 4);
+    assert_eq!(open("old", 3).subagent_limit(), 4);
+}
+
+#[test]
+fn subagent_limit_warns_on_failed_write_and_retries_on_close() {
+    let model = FakeModel::start(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let (chat, wake) = open_saved(&model, dir.path());
+    chat.fail_history_on(Some("native-subagent-limit"));
+    chat.set_subagent_limit(10);
+    until(&chat, &wake, "failed limit save", |_, s| s.children_unsaved());
+    chat.fail_history_on(None);
+    drop(chat);
+    let (chat, _) = open_saved(&model, dir.path());
+    assert_eq!(chat.subagent_limit(), 10);
+}
+
+#[test]
+fn subagent_limit_reload_on_writer_takeover() {
+    let model = FakeModel::start(vec![]);
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, _) = open_saved(&model, dir.path());
+    let (reader, _) = open_saved(&model, dir.path());
+    assert!(reader.is_read_only());
+    assert_eq!(reader.set_subagent_limit(14), 4);
+    owner.set_subagent_limit(7);
+    drop(owner);
+    reader.prepare_action().unwrap();
+    assert_eq!(reader.subagent_limit(), 7);
+}
+
+#[test]
+fn subagent_limit_refuses_background_and_resume_without_changing_the_original() {
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("old", "Task", json!({"description":"Old","prompt":"first job"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["first result"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "limit-resume");
+    s.set_subagent_limit(1);
+    s.send("start");
+    until(&s, &wake, "idle", idle);
+    let old = s.children()[0].clone();
+    model.push(fake::anthropic_turn(
+        &[],
+        &[
+            Call("busy", "Task", json!({"description":"Busy","prompt":"second job"})),
+            Call("bg", "Task", json!({"description":"Later","prompt":"more","run_in_background":true})),
+            Call("resume", "Task", json!({"description":"Resume","prompt":"again","resume":old.id})),
+        ],
+        Tokens::default(),
+    ));
+    model.push(Reply::Gate(gate, Box::new(fake::anthropic_turn(&["second result"], &[], Tokens::default()))));
+    model.push(fake::anthropic_turn(&["done"], &[], Tokens::default()));
+    s.send("continue");
+    until(&s, &wake, "second job", |_, _| model.model_requests().len() >= 5);
+    let children = s.children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0], old);
+    assert_eq!(children[1].call, "busy");
+    release.send(()).unwrap();
+    until(&s, &wake, "idle", idle);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 6);
+    assert_eq!(requests[5].json()["messages"].to_string().matches("Not started: 1 of 1").count(), 2);
+    assert_eq!(s.children()[0], old);
+}
+
+#[test]
+fn a_promoted_task_reads_parent_and_user_messages_once() {
+    let (release, gate) = mpsc::channel();
+    let say = |text| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(say("first reply"))),
+    ]);
+    let (s, wake) = open(&model, "promote");
+    s.send("go");
+    until(&s, &wake, "child started", |_, s| s.can_move_foreground() && model.model_requests().len() == 2);
+    let id = s.children()[0].id.clone();
+    model.push(fake::anthropic_turn(
+        &[],
+        &[Call("m", "SendMessage", json!({"id":id,"message":"parent-note-1"}))],
+        Tokens::default(),
+    ));
+    model.push(say("waiting"));
+    let queued = s.send("change course");
+    assert!(s.move_foreground(&queued));
+    until(&s, &wake, "parent idle", idle);
+    assert!(model.model_requests()[3].json()["messages"].to_string().contains("Message queued"));
+    assert!(s.message_child(&id, "user-note-2"));
+    model.push(say("parent note received"));
+    model.push(say("child-finished-3"));
+    model.push(say("done"));
+    release.send(()).unwrap();
+    until(&s, &wake, "one report", |_, s| {
+        !s.has_active_children() && !s.is_running() && model.model_requests().len() >= 7
+    });
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 7);
+    let child = requests[5].json()["messages"].to_string();
+    assert_eq!(child.matches("parent-note-1").count(), 1);
+    assert_eq!(child.matches("user-note-2").count(), 1);
+    assert!(child.contains("not user approval"));
+    assert_eq!(requests[6].json()["messages"].to_string().matches("child-finished-3").count(), 1);
+    assert!(!s.message_child(&id, "late"));
+    assert!(!s.stop_child(&id));
+}
+
+#[test]
+fn stopping_one_background_task_reports_its_end_once() {
+    let (_release, gate) = mpsc::channel();
+    let say = |text| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(say("too late"))),
+        say("waiting"),
+        say("done"),
+    ]);
+    let (s, wake) = open(&model, "stop-one");
+    s.send("go");
+    until(&s, &wake, "child started", |_, s| s.can_move_foreground() && model.model_requests().len() == 2);
+    let queued = s.send("do something else");
+    assert!(s.move_foreground(&queued));
+    until(&s, &wake, "parent idle", idle);
+    let id = s.children()[0].id.clone();
+    assert!(s.stop_child(&id));
+    assert!(!s.stop_child(&id));
+    until(&s, &wake, "child ended", |_, s| !s.has_active_children());
+    assert_eq!(s.children()[0].state, ChildState::Stopped);
+    assert!(s.has_pending_news() || model.model_requests().len() == 4 || s.is_running(), "missing stop notification");
+    until(&s, &wake, "one stop report", |_, s| !s.is_running() && model.model_requests().len() == 4);
+    assert!(!s.has_pending_news());
+}
+
+#[test]
+fn a_child_message_that_needs_permission_keeps_the_slot() {
+    let (release, gate) = mpsc::channel();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(fake::anthropic_turn(&["first complete reply"], &[], Tokens::default()))),
+        fake::anthropic_turn(&[], &[Call("ask", "Bash", json!({"command":"echo hello"}))], Tokens::default()),
+        fake::anthropic_turn(&["second reply"], &[], Tokens::default()),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "queued-ask");
+    s.send("go");
+    until(&s, &wake, "first child turn", |_, _| model.model_requests().len() == 2);
+    let id = s.children()[0].id.clone();
+    assert!(s.message_child(&id, "check the greeting"));
+    release.send(()).unwrap();
+    until(&s, &wake, "permission", |_, s| s.children()[0].state == ChildState::Asking);
+    assert!(s.has_active_children());
+    s.answer_child(&id, "ask", Answer::Once);
+    until(&s, &wake, "idle", idle);
+    assert!(model.model_requests()[4].json()["messages"].to_string().contains("second reply"));
+    assert!(model.model_requests()[4].json()["messages"].to_string().contains("first complete reply"));
+}
+
+#[test]
+fn parent_kill_shell_stops_a_promoted_task_by_subagent_id() {
+    let (_release, gate) = mpsc::channel();
+    let say = |text| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("task", "Task", json!({"description":"Review","prompt":"work"}))],
+            Tokens::default(),
+        ),
+        Reply::Gate(gate, Box::new(say("too late"))),
+    ]);
+    let (s, wake) = open(&model, "parent-kill");
+    s.send("review");
+    until(&s, &wake, "child started", |_, s| s.can_move_foreground() && model.model_requests().len() == 2);
+    let id = s.children()[0].id.clone();
+    model.push(fake::anthropic_turn(&[], &[Call("kill", "KillShell", json!({"shell_id":id}))], Tokens::default()));
+    model.push(say("stopped"));
+    // A stop report may arrive during the turn or wake the parent after it.
+    model.push(say("acknowledged"));
+    let queued = s.send("stop that review");
+    assert!(s.move_foreground(&queued));
+    let events = until(&s, &wake, "parent stopped the child", |events, s| idle(events, s) && !s.has_active_children());
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult {id, output, is_error:false}
+        if id == "kill" && output.contains("Stop requested"))));
+    assert_eq!(s.children()[0].state, ChildState::Stopped);
+    assert!(!s.stop_child(&id));
+}
+
+#[test]
+fn task_cannot_resume_a_finished_workflow_agent() {
+    let say = |text| fake::anthropic_turn(&[text], &[], Tokens::default());
+    let plan = json!({"steps":[{"id":"review","agent":{"prompt":"Review this."}}]});
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("flow", "Workflow", json!({"plan":plan}))], Tokens::default()),
+        say("reviewed"),
+        say("done"),
+    ]);
+    let (s, wake) = open_with(&model, "workflow-resume", |config| config.workflows = true);
+    s.send("run the workflow");
+    until(&s, &wake, "workflow done", idle);
+    let agents = s.children();
+    assert_eq!(agents.len(), 1);
+    assert_eq!(agents[0].kind, "workflow");
+    assert!(!s.has_active_children());
+    assert!(!s.message_child(&agents[0].id, "more"));
+    model.push(fake::anthropic_turn(
+        &[],
+        &[Call(
+            "resume",
+            "Task",
+            json!({
+                "description":"Resume", "prompt":"more", "resume":agents[0].id
+            }),
+        )],
+        Tokens::default(),
+    ));
+    model.push(say("done"));
+    s.send("continue");
+    let events = until(&s, &wake, "resume refused", idle);
+    assert!(events.iter().any(|e| matches!(e, Event::ToolResult {id, output, is_error:true}
+        if id == "resume" && output.contains("Unknown subagent ID"))));
+    assert_eq!(s.children(), agents);
+    assert_eq!(model.model_requests().len(), 5);
+}
+
+#[test]
+fn unread_message_preserves_the_child_exit_reason() {
+    for stopped in [false, true] {
+        let (release, gate) = mpsc::channel();
+        let model = FakeModel::start(vec![
+            fake::anthropic_turn(
+                &[],
+                &[Call("t", "Task", json!({"description":"Check","prompt":"work"}))],
+                Tokens::default(),
+            ),
+            Reply::Gate(gate, Box::new(fake::error(true, 401, "authentication_error", "invalid key"))),
+            fake::anthropic_turn(&["done"], &[], Tokens::default()),
+        ]);
+        let (s, wake) = open(&model, if stopped { "miss-stop" } else { "miss-fail" });
+        s.send("go");
+        until(&s, &wake, "child started", |_, _| model.model_requests().len() == 2);
+        let id = s.children()[0].id.clone();
+        assert!(s.message_child(&id, "queued-note"));
+        if stopped {
+            assert!(s.stop_child(&id));
+        } else {
+            release.send(()).unwrap();
+        }
+        let events = until(&s, &wake, "end reported", idle);
+        let reason = if stopped { "was stopped" } else { "failed" };
+        assert!(
+            events.iter().any(|e| matches!(e, Event::ToolResult {id, output, is_error:true}
+            if id == "t" && output.contains(reason) && output.contains("before reading a queued message"))),
+            "{events:?}"
+        );
+    }
+}
+
+#[test]
+fn one_press_moves_all_tasks_of_this_step_only() {
+    let (_a, a) = mpsc::channel();
+    let (_b, b) = mpsc::channel();
+    let (next, c) = mpsc::channel();
+    let task = |id| Call(id, "Task", json!({"description":id,"prompt":id}));
+    let held = |gate| Reply::Gate(gate, Box::new(fake::anthropic_turn(&["result"], &[], Tokens::default())));
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[task("first"), task("second")], Tokens::default()),
+        held(a),
+        held(b),
+        fake::anthropic_turn(&[], &[task("next")], Tokens::default()),
+        held(c),
+        fake::anthropic_turn(&["done"], &[], Tokens::default()),
+    ]);
+    let (s, wake) = open(&model, "move-step");
+    s.send("go");
+    until(&s, &wake, "both children started", |_, s| s.can_move_foreground() && model.model_requests().len() == 3);
+    let queued = s.send("change course");
+    assert!(s.move_foreground(&queued));
+    until(&s, &wake, "next foreground step", |_, s| s.can_move_foreground() && model.model_requests().len() == 5);
+    let request = model.model_requests()[3].json()["messages"].to_string();
+    assert_eq!(request.matches("Subagent ID:").count(), 2);
+    assert!(request.contains("change course"));
+    next.send(()).unwrap();
+    until(&s, &wake, "next answer", idle);
+    assert_eq!(s.children().iter().filter(|c| c.state == ChildState::Running).count(), 2);
+    s.stop();
 }

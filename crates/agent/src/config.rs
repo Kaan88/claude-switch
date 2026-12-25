@@ -226,6 +226,8 @@ pub struct Config {
     pub read_files: Option<Vec<PathBuf>>,
     /// What runs without asking; the window adds to them while the session runs.
     pub rules: crate::rules::SharedRules,
+    /// Starting concurrency for a new chat. Saved chats keep their own limit.
+    pub subagent_limit: usize,
     /// Models available to Task on this endpoint, including the current model (E10).
     pub subagent_models: Vec<String>,
     /// Known windows for other models. The current model uses the session's live window.
@@ -351,6 +353,7 @@ impl Config {
             private_folders: Vec::new(),
             read_files: None,
             rules: crate::rules::Rules::default().shared(),
+            subagent_limit: crate::subagents::DEFAULT_LIMIT,
             subagent_models: Vec::new(),
             subagent_windows: Default::default(),
             subagent_efforts: Default::default(),

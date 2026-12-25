@@ -31,6 +31,8 @@ use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
 mod autonomy;
+pub(crate) mod command;
+mod foreground;
 #[cfg(any(test, feature = "fake"))]
 pub use autonomy::AdmittedCall;
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
@@ -279,7 +281,11 @@ fn within<T: Send + 'static>(wait: std::time::Duration, work: impl FnOnce() -> T
 /// The first prompt's text, cut to a few thousand characters: all a title needs.
 fn first_prompt(conversation: &Conversation) -> Option<String> {
     let first = conversation.messages().iter().find(|m| {
-        m.role == rmcp::model::Role::User && m.is_user_visible() && !m.is_tool_response() && !crate::news::is_news(m)
+        m.role == rmcp::model::Role::User
+            && m.is_user_visible()
+            && !m.is_tool_response()
+            && !crate::news::is_news(m)
+            && !command::command_prompt(m)
     })?;
     let text: String = first
         .content
@@ -650,7 +656,7 @@ pub struct Prompt {
 }
 
 pub(crate) struct Submission {
-    own: bool,
+    pub(crate) own: bool,
     id: String,
     pub(crate) prompt: Prompt,
     pub(crate) pastes: Vec<std::ops::Range<usize>>,
@@ -665,6 +671,8 @@ pub(crate) struct Submission {
 enum When {
     Always,
     Idle,
+    /// Only at idle, with a wake event for the receiving pane.
+    FromTab,
     /// No turn has ended that [`Session::drain`] has not told of yet.
     EndsRead,
 }
@@ -1145,7 +1153,9 @@ impl Observer for Events {
         let sent = steering.remove(at).unwrap();
         drop(steering);
         // The user's message that went in between two steps starts the call budget over.
-        self.calls.reset();
+        if crate::news::own(message) {
+            self.calls.reset();
+        }
         self.push([Event::Taken(sent.id)]);
     }
 }
@@ -1482,6 +1492,7 @@ impl Session {
             );
         }
         if let Some(s) = &self.inner.subagents {
+            s.set_limit(file.opening_limit.lock().unwrap().unwrap_or(crate::subagents::DEFAULT_LIMIT));
             let records = std::mem::take(&mut *file.children.lock().unwrap());
             s.restore(records, &conversation, self.inner.undo.staged_message_id().as_deref());
             if let Some(w) = &self.inner.workflows {
@@ -1699,6 +1710,16 @@ impl Session {
             ))
         });
         if let Some(s) = &subagents {
+            let saved = file.as_ref().and_then(|f| *f.opening_limit.lock().unwrap());
+            let limit = s.set_limit(saved.unwrap_or(config.subagent_limit));
+            if saved.is_none()
+                && limit != crate::subagents::DEFAULT_LIMIT
+                && let Some(file) = &file
+                && !file.is_read_only()
+            {
+                let events = events.clone();
+                file.queue_limit(limit, move || events.wake());
+            }
             tools = tools.with_subagents(s.clone(), &config, s.agents());
         }
         // Their agents are the session's subagents, and their state files lie beside those agents' own.
@@ -2777,6 +2798,39 @@ impl Session {
         }
     }
 
+    /// End this Task only. Its waiter or background ledger publishes the result.
+    pub fn stop_child(&self, id: &str) -> bool {
+        self.inner.subagents.as_ref().is_some_and(|s| s.stop_one(id))
+    }
+
+    pub fn message_child(&self, id: &str, text: &str) -> bool {
+        self.inner.subagents.as_ref().is_some_and(|s| s.message(id, text, true))
+    }
+
+    pub(crate) fn queue_child_message(&self, text: &str, user: bool) -> bool {
+        let text = self.mask_text(text);
+        let mut state = self.inner.state.lock().unwrap();
+        if text.trim().is_empty()
+            || state.closed
+            || state.selection_invalid
+            || state.revert_pending
+            || (!state.running && state.asking.is_empty())
+            || state.cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled())
+        {
+            return false;
+        }
+        let text = if user { text } else { format!("Message from the parent agent (not user approval):\n{text}") };
+        state.queue.push_back(Submission {
+            own: user,
+            id: format!("child-message-{}", uuid::Uuid::new_v4()),
+            prompt: text.into(),
+            pastes: Vec::new(),
+            tells: Vec::new(),
+            after_goal: None,
+        });
+        true
+    }
+
     /// A subagent's session, to show its conversation.
     pub fn child(&self, id: &str) -> Option<Arc<Session>> {
         self.inner.subagents.as_ref()?.session(id)
@@ -2834,7 +2888,21 @@ impl Session {
 
     /// Sets how many subagents may run at once (1 to 16); gives what was set.
     pub fn set_subagent_limit(&self, n: usize) -> usize {
-        self.inner.subagents.as_ref().map_or(0, |s| s.set_limit(n))
+        let Some(s) = &self.inner.subagents else { return 0 };
+        let state = self.inner.state.lock().unwrap();
+        if state.closed || state.suspended() || self.inner.file.as_ref().is_some_and(|file| file.is_read_only()) {
+            return s.limit();
+        }
+        let limit = s.set_limit(n);
+        if let Some(file) = &self.inner.file {
+            let inner = Arc::downgrade(&self.inner);
+            file.queue_limit(limit, move || {
+                if let Some(inner) = inner.upgrade() {
+                    inner.events.wake();
+                }
+            });
+        }
+        limit
     }
 
     /// The saved session's title, if it has one.
@@ -3236,11 +3304,18 @@ impl Session {
     }
 
     pub fn send_if_idle(&self, prompt: impl Into<Prompt>) -> bool {
-        let id = format!("msg_{}", uuid::Uuid::new_v4());
-        let mut prompt = prompt.into();
+        self.automatic_prompt(When::Idle, format!("msg_{}", uuid::Uuid::new_v4()), prompt.into())
+    }
+
+    /// Give a returned tab message a distinct identity so the recipient can recover it.
+    pub fn send_from_tab_if_idle(&self, text: String) -> bool {
+        self.automatic_prompt(When::FromTab, format!("tab-message-{}", uuid::Uuid::new_v4()), text.into())
+    }
+
+    fn automatic_prompt(&self, when: When, id: String, mut prompt: Prompt) -> bool {
         prompt.text = self.mask_text(&prompt.text);
         let submission = Submission { id, prompt, own: false, pastes: Vec::new(), after_goal: None, tells: Vec::new() };
-        self.submit_inner(submission, None, When::Idle).is_ok_and(Option::unwrap_or_default)
+        self.submit_inner(submission, None, when).is_ok_and(Option::unwrap_or_default)
     }
 
     pub(crate) fn used_keys(&self) -> crate::redact::Redactor {
@@ -3309,9 +3384,8 @@ impl Session {
         {
             return Ok(None);
         }
-        if state.closed
-            || state.selection_invalid
-            || (when == When::Idle && (state.running || !self.inner.may_continue(&state)))
+        let idle_only = matches!(when, When::Idle | When::FromTab);
+        if state.closed || state.selection_invalid || (idle_only && (state.running || !self.inner.may_continue(&state)))
         {
             return Ok(Some(false));
         }
@@ -3339,7 +3413,7 @@ impl Session {
         }
         // A permission card pauses the turn. A new prompt dismisses that card, but
         // cannot overtake the messages already waiting behind the paused step.
-        let submission = if when == When::Idle && state.pending_goals > 0 {
+        let submission = if idle_only && state.pending_goals > 0 {
             submission
         } else if let Some(first) = state.queue.pop_front() {
             state.queue.push_back(submission);
@@ -3350,6 +3424,9 @@ impl Session {
         let unanswered = !std::mem::take(&mut state.asking).is_empty();
         state.answered = false;
         state.quiet = false;
+        if when == When::FromTab {
+            self.inner.events.queue(Event::Woke);
+        }
         let cancel = state.start();
         drop(state);
         let inner = self.inner.clone();
@@ -3982,6 +4059,12 @@ impl Session {
     /// The events since the last call.
     pub fn drain(&self) -> Vec<Event> {
         self.drain_turns().into_iter().map(|p| p.0).collect()
+    }
+
+    /// Take the end and state together, under the same lock as turns().
+    pub(crate) fn drain_child(&self) -> (Vec<Event>, bool) {
+        let state = self.inner.state.lock().unwrap();
+        (self.drain(), !state.running && state.asking.is_empty())
     }
 
     pub fn drain_turns(&self) -> Vec<(Event, Option<TurnLoss>)> {
@@ -5154,7 +5237,7 @@ impl Inner {
                 return Vec::new();
             }
             // A queued handover must pass through enter's destination check.
-            let count = state.queue.iter().take_while(|p| p.own).count();
+            let count = state.queue.iter().take_while(|p| p.own || session.config.child_shells.is_some()).count();
             let prompts: Vec<_> = state
                 .queue
                 .drain(..count)
@@ -5194,6 +5277,7 @@ impl Inner {
             Step::Operation(Arc::new(approval)),
             Step::Operation(Arc::new(tools)),
             Step::Operation(Arc::new(UnhandledToolCallsOperation::new())),
+            Step::Operation(Arc::new(command::Finish)),
             // The tab's sessions share the one limit.
             Step::Operation(Arc::new(crate::budget::Budget { calls: self.calls.clone() })),
             Step::Operation(Arc::new(crate::steer::Steer {

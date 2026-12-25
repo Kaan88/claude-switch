@@ -804,6 +804,8 @@ pub struct Status {
     /// A "Stop and send now" is on its way: the step is being cut off so that the waiting
     /// messages go in as the next turn.
     pub sending_now: bool,
+    /// A native step can keep its command or subagent running while reading a queued message.
+    pub can_move_foreground: bool,
     /// Oldest first; the pane shows the first and how many wait.
     pub asks: Vec<Ask>,
     pub answers: AnswerProgress,
@@ -949,6 +951,17 @@ pub enum Command {
         id: String,
     },
     Stop,
+    /// Native only. Keep the current work running and send the waiting message between steps.
+    MoveForeground {
+        id: String,
+    },
+    /// Native only. Stop this subagent and leave its siblings running.
+    StopChild(String),
+    /// Native only. Deliver to this subagent between steps.
+    MessageChild {
+        id: String,
+        text: String,
+    },
     /// "Stop and send now" on queued message `id`: cuts off the current step as Stop does, and
     /// OpenCode then starts the next turn with every waiting message. OpenCode has no way to hand
     /// a message to a step that is still running (Claude Code's `chat:sendNow`). For a message held

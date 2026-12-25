@@ -39,10 +39,12 @@ use std::path::{Path, PathBuf};
 
 mod cards;
 mod notices;
+mod peers;
 pub(crate) mod review_log;
 mod reviewed;
 
 use notices::Notice;
+mod command;
 mod flows;
 pub(crate) mod goal;
 mod kept;
@@ -146,6 +148,7 @@ pub type PendingRule = (NativeRuleKind, Vec<(String, NativeCommandMatch)>, Optio
 #[derive(Default)]
 pub struct Meter {
     card_reviews: std::sync::atomic::AtomicUsize,
+    pub(crate) peers: Mutex<peers::Peers>,
     pub(crate) limit: Mutex<limit::Limit>,
     pub(crate) goal: Mutex<Option<goal::Goal>>,
     /// Carry a finished turn's deferred title through a model switch.
@@ -270,6 +273,7 @@ impl Meter {
         use std::sync::atomic::Ordering;
         let Self {
             card_reviews,
+            peers: _,              // consent ends with this pair of live tabs
             limit,                 // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
             goal, // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
             title_waits, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
@@ -1209,7 +1213,17 @@ impl Port for NativePort {
         {
             return false;
         }
-        inner.command(command);
+        if let Command::MessageChild { id, text } = &command {
+            if inner.viewing.as_ref() != Some(id) || inner.changing_endpoint() || !inner.session.message_child(id, text)
+            {
+                inner.notice("Message not sent. Check that the subagent is still running.");
+                drop(inner);
+                (self.wake)();
+                return false;
+            }
+        } else {
+            inner.command(command);
+        }
         drop(inner);
         (self.wake)();
         true
@@ -2182,6 +2196,7 @@ impl Inner {
                 id: c.id.clone(),
                 parent: self.session.id().to_owned(),
                 name: c.kind.clone(),
+                workflow_managed: c.workflow_managed,
                 title: self.session.mask_text(&c.title),
                 state: match c.state {
                     SubState::Waiting => ChildState::Waiting,
@@ -2298,6 +2313,10 @@ impl Inner {
                 }
                 let mut text = text;
                 text.handover |= handover;
+                if !text.handover && text.full.starts_with('!') {
+                    self.box_command(id, text);
+                    return;
+                }
                 // The pane found it bound to this session's model: a pick on the same endpoint
                 // waits until it is through.
                 if handover && !self.hold_after_save.contains(&id) && !self.changing_endpoint() {
@@ -2311,6 +2330,16 @@ impl Inner {
             Command::Resend { operation, id } => {
                 self.ack(operation);
                 self.send_held(&id);
+            }
+            Command::StopChild(id) => {
+                if !self.session.stop_child(&id) {
+                    self.notice("That subagent is no longer running.");
+                }
+            }
+            Command::MoveForeground { id } => {
+                if !self.session.move_foreground(&id) {
+                    self.notice("The message waits for the current step to finish.");
+                }
             }
             Command::SendNow { id } => {
                 if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held) {
@@ -2492,6 +2521,14 @@ impl Inner {
                 self.status.session_check = Some(SessionCheck { request, target });
                 self.status_changed = true;
             }
+            Command::Slash { operation, id, name, text, raw } if name.eq_ignore_ascii_case("tell") => {
+                self.ack(operation);
+                self.tell(id, &text, raw.into());
+            }
+            Command::NativeSlash { operation, id, name, text, prompt } if name.eq_ignore_ascii_case("tell") => {
+                self.ack(operation);
+                self.tell(id, &text, prompt);
+            }
             Command::Slash { operation, id, name, text, .. }
             | Command::NativeSlash { operation, id, name, text, .. }
                 if name.eq_ignore_ascii_case(SUBAGENTS) =>
@@ -2499,6 +2536,7 @@ impl Inner {
                 self.ack(operation);
                 let _ = id;
                 match text.trim().parse::<usize>() {
+                    Ok(_) if self.session.is_read_only() => self.notice("This chat is read-only."),
                     Ok(n) if n > 0 => {
                         let set = self.session.set_subagent_limit(n);
                         self.notice(&format!("Up to {set} subagents run at once in this tab."));
@@ -2539,6 +2577,12 @@ impl Inner {
             }
             Command::SendCommitRevert { operation, id, text, expected } => {
                 self.ack(operation);
+                if !text.handover && text.full.starts_with('!') {
+                    self.sent_behind(&id);
+                    self.notice("Finish Undo or Redo before running a command.");
+                    self.early.push(Update::PutBack { id, text });
+                    return;
+                }
                 if let Some(o) = self.status.outgoing.iter().find(|o| o.id == id)
                     && (!matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_))
                         || o.text != text)
@@ -2715,6 +2759,10 @@ impl Inner {
         }
         let Some(o) = self.status.outgoing.iter().find(|o| o.id == id).cloned() else { return false };
         if matches!(o.state, SendState::Held | SendState::Uncertain | SendState::Failed(_)) {
+            if !o.text.handover && o.text.full.starts_with('!') {
+                self.notice("Take the command back and send it from the message box.");
+                return false;
+            }
             self.send_text(o.id, o.text, None)
         } else {
             false
@@ -2835,6 +2883,14 @@ impl Inner {
         }
     }
 
+    fn transcript_warning(&mut self, text: String) {
+        self.take_instruction_notices();
+        let mut notices = self.meter.notices.lock().unwrap();
+        notices.instructions.get_or_insert_default().push(Notice::new(text));
+        drop(notices);
+        self.notices_changed = true;
+    }
+
     fn turn_event(&mut self, e: Event, loss: Option<claude_switch_agent::session::TurnLoss>) {
         if matches!(e, Event::Text { .. } | Event::Reasoning { .. } | Event::ToolCall { .. } | Event::Idle(End::Done)) {
             self.answers_again();
@@ -2902,13 +2958,7 @@ impl Inner {
                 }
             }
             Event::Declined { .. } => {}
-            Event::Warning(text) => {
-                self.take_instruction_notices();
-                let mut notices = self.meter.notices.lock().unwrap();
-                notices.instructions.get_or_insert_default().push(Notice::new(text));
-                drop(notices);
-                self.notices_changed = true;
-            }
+            Event::Warning(text) => self.transcript_warning(text),
             Event::Usage(u) | Event::OtherUsage(u) => {
                 if matches!(e, Event::Usage(_)) && self.status.retry.take().is_some() {
                     self.status_changed = true;
@@ -2982,6 +3032,13 @@ impl Inner {
                 // The queued messages the turn did not take: held for the user.
                 let mut summary = false;
                 for prompt in prompts {
+                    // A tab message has no outgoing row here. If the turn could not
+                    // save it, show its text without turning it into a user send.
+                    if prompt.id.starts_with("tab-message-") {
+                        let text = self.session.mask_text(&prompt.text);
+                        self.transcript_warning(format!("Could not deliver this message.\n{text}"));
+                        continue;
+                    }
                     if let Some(outgoing) = self.status.outgoing.iter_mut().find(|o| o.id == prompt.id) {
                         outgoing.state = SendState::Held;
                         // In the line it goes again, by Stop and send now.
@@ -3554,9 +3611,14 @@ impl Inner {
         }
         self.refresh_bash_asks();
         self.refresh_ask_deadlines();
+        let movable = self.session.can_move_foreground();
+        if self.status.can_move_foreground != movable {
+            self.status.can_move_foreground = movable;
+            self.status_changed = true;
+        }
         let unsaved = self.session.children_unsaved();
         if unsaved && !self.children_unsaved {
-            self.notice("Could not save a subagent to this chat's history. Switch tries again with the next message.");
+            self.notice("Could not save subagent history or settings. Switch tries again with the next message.");
         }
         self.children_unsaved = unsaved;
         if self.session.take_lost_cost() {
@@ -4027,6 +4089,10 @@ impl Inner {
     fn load_commands(&mut self) {
         self.custom = self.session.commands(self.home.as_deref());
         let mut infos = vec![
+            CommandInfo {
+                name: "tell".into(),
+                description: "Message another open native tab. Type /tell to list tabs.".into(),
+            },
             CommandInfo { name: BTW.into(), description: "Ask a side question".into() },
             CommandInfo {
                 name: MCP.into(),
@@ -4047,7 +4113,12 @@ impl Inner {
         infos.extend(
             self.custom
                 .iter()
-                .filter(|c| c.name != SUBAGENTS && c.name != MCP && !c.name.eq_ignore_ascii_case(BTW))
+                .filter(|c| {
+                    !c.name.eq_ignore_ascii_case("tell")
+                        && c.name != SUBAGENTS
+                        && c.name != MCP
+                        && !c.name.eq_ignore_ascii_case(BTW)
+                })
                 .map(|c| CommandInfo { name: c.name.clone(), description: c.description.clone() }),
         );
         for skill in self.session.skills() {

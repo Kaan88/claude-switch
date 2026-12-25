@@ -1523,12 +1523,20 @@ impl AppState {
         tab.opencode_chat = Some(pane);
         tab.native = Some(native);
         self.native_lives.insert(id, live);
+        self.refresh_tab_addresses();
         if recheck_wake && let Some(session) = next_session {
             session.recheck_wake();
         }
         self.autosave_soon(Instant::now());
         self.opencode_chat_wake()();
         Ok(())
+    }
+
+    fn refresh_tab_addresses(&self) {
+        let open: Vec<_> = self.native_lives.iter().map(|(&id, live)| (id, Arc::downgrade(&live.meter))).collect();
+        for (&id, live) in &self.native_lives {
+            live.meter.peers.lock().unwrap().refresh(id, &open);
+        }
     }
 
     pub(crate) fn native_session(&self, id: u64) -> Option<Arc<claude_switch_agent::Session>> {
@@ -1569,6 +1577,7 @@ impl AppState {
         {
             self.close_native_session_handle(session);
         }
+        self.refresh_tab_addresses();
     }
 
     /// Closes every open native tab's session on app exit or update restart, cancelling in-flight
@@ -2010,6 +2019,7 @@ impl AppState {
             }
         }
         self.native_lives.insert(id, live);
+        self.refresh_tab_addresses();
         Ok(id)
     }
 
@@ -3419,6 +3429,7 @@ impl AppState {
                 }
             };
             config.context_window = effective_window_from(&native_agent_cfg, &endpoint, &nat.model);
+            config.subagent_limit = native_agent_cfg.new_chat_subagent_limit();
             config.subagent_windows = subagent_windows(&native_agent_cfg, &endpoint, &nat.model);
             config.cwd = resolved.folder.clone();
             let (built_rules, uncertain_rules) =
@@ -3886,6 +3897,7 @@ impl AppState {
                     tab.attention.restore_requests(native_requests);
                 }
                 self.native_lives.insert(tab_id, live);
+                self.refresh_tab_addresses();
                 // The rules, too, are current already (reconcile_native_session_before_publish).
                 if !known {
                     self.owe_open_notice();
@@ -4550,6 +4562,7 @@ impl AppState {
             return Err("Choose a model in this tab to use the new ChatGPT sign-in.".into());
         }
         config.context_window = self.effective_window_for(&endpoint, &native.model);
+        config.subagent_limit = self.config.native_agent.new_chat_subagent_limit();
         config.subagent_windows = subagent_windows(&self.config.native_agent, &endpoint, &native.model);
         config.cwd = folder.to_path_buf();
         #[cfg(test)]

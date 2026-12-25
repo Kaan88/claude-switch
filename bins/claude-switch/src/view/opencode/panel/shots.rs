@@ -1318,6 +1318,7 @@ fn flow_pane(state: crate::opencode_chat::panels::FlowRunState) -> OpenCodePane 
     pane.status.panels.children = Arc::new(vec![Child {
         id: "child_a".into(),
         name: "workflow".into(),
+        workflow_managed: true,
         title: "review · a.rs".into(),
         state: ChildState::Running,
         ..Default::default()
