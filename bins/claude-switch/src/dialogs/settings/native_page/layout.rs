@@ -228,6 +228,27 @@ pub(in super::super) fn mark(st: &AppState, name: &str, form: &mut Form) {
     }
 }
 
+// Show only recognized launcher names. A custom executable or even a path segment
+// may itself contain a credential. Never display command arguments here.
+fn executable_label(command: &str) -> &str {
+    let name = command.rsplit(['/', '\\']).next().unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    let base = lower.strip_suffix(".exe").or_else(|| lower.strip_suffix(".cmd")).unwrap_or(&lower);
+    match base {
+        "node" | "npm" | "npx" | "bun" | "bunx" | "deno" | "uv" | "uvx" | "python" | "python3" | "docker"
+        | "podman" | "java" | "ruby" | "pwsh" | "powershell" | "cmd" | "bash" | "sh" | "cargo" | "go" | "dotnet"
+        | "mcp" => name,
+        _ => "Local server",
+    }
+}
+#[test]
+fn mcp_launchers_hide_private_paths_and_unknown_commands() {
+    assert_eq!(executable_label(r"C:\private\npx.cmd"), "npx.cmd");
+    assert_eq!(executable_label("/private/bin/node"), "node");
+    assert_eq!(executable_label("node --token private"), "Local server");
+    assert_eq!(executable_label("/bin/private-value"), "Local server");
+}
+
 fn mark_tools(st: &AppState, form: &mut Form) {
     form.show_as_note(TOOLS_NOTE);
     let agent = &st.config.native_agent;
@@ -243,7 +264,7 @@ fn mark_tools(st: &AppState, form: &mut Form) {
     for (i, server) in agent.mcp.iter().take(SHOWN_MCP).enumerate() {
         let row = mcp_id(i, MCP_ON);
         let (state, action) = if server.enabled { ("On", "Turn off") } else { ("Off", "Turn on") };
-        form.describe_action(row, "Local server");
+        form.describe_action(row, executable_label(&server.command));
         form.show_with_controls(row, RowControls::new().pill(state).button(action).more(&["Remove"]));
     }
     for (i, a) in agent.mcp_allowed.iter().take(SHOWN_ALLOWED).enumerate() {

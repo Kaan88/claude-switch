@@ -26,12 +26,12 @@ use mdshared_app::job::Job;
 
 pub(super) mod key_jobs;
 mod layout;
+#[cfg(test)]
+pub(super) use layout::{BACK, NEW_PROVIDER, SEARCH, SERVER, show_add, show_provider};
 pub(super) use layout::{
     INSTRUCTIONS, PERMISSIONS, TOOLS, index_rows, instructions, is_native, is_note, mark, permissions, reset_panel,
     rows, title, tools,
 };
-#[cfg(test)]
-pub(super) use layout::{show_add, show_provider};
 use mdshared_ui::settings::Value;
 use std::time::{Duration, Instant};
 
