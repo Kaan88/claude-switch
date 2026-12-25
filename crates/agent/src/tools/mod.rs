@@ -164,6 +164,10 @@ pub(crate) struct BashExecutionGrant {
 }
 
 impl Context {
+    fn planning(&self) -> bool {
+        self.bash_rules.as_ref().is_some_and(|rules| rules.read().unwrap().plan)
+    }
+
     pub fn new(cwd: PathBuf) -> Context {
         Context {
             cwd,
@@ -345,6 +349,9 @@ impl Context {
         request_id: &str,
         input: &JsonObject,
     ) -> std::result::Result<BashExecutionGrant, String> {
+        if self.planning() {
+            return Err(crate::rules::PLAN_ONLY.into());
+        }
         let Some(approvals) = &self.bash_approvals else {
             return Ok(BashExecutionGrant { cwd: self.cwd.clone(), sandbox: None, scope: None });
         };
@@ -368,6 +375,9 @@ impl Context {
         grant: &BashExecutionGrant,
         input: &JsonObject,
     ) -> std::result::Result<(), String> {
+        if self.planning() {
+            return Err(crate::rules::PLAN_ONLY.into());
+        }
         let Some((scope, by_rule)) = &grant.scope else {
             return Ok(());
         };
@@ -486,6 +496,9 @@ impl Context {
     /// Revalidates a rule-authorized Write or Edit target right at the actual filesystem boundary,
     /// combining private-location, allowed-folder/temp, protected-file, git-pointer, and symlink checks.
     pub(crate) fn check_write_boundary(&self, rule_authorized: bool, raw_path: &str, resolved_path: &Path) -> Output {
+        if self.planning() {
+            return Err(crate::rules::PLAN_ONLY.into());
+        }
         if !rule_authorized {
             return Ok(String::new());
         }
@@ -713,6 +726,8 @@ pub struct Tools {
     /// The skills the Skill tool loads; none: no Skill tool.
     skills: Vec<crate::skills::SkillFile>,
     subagents: Option<Arc<crate::subagents::Subagents>>,
+    /// Only the parent may offer the document, and only while planning.
+    plan: Option<Arc<crate::plan::Document>>,
     /// The session's workflows; none: no Workflow tool.
     workflows: Option<Arc<crate::workflows::Workflows>>,
     /// Every key the session used, shared with it: what SessionHistory returns hides them.
@@ -766,6 +781,7 @@ impl Tools {
             definitions,
             subagents: None,
             workflows: None,
+            plan: None,
             history_redactor: Default::default(),
             mcp: None,
             only: None,
@@ -798,6 +814,51 @@ impl Tools {
             ],
             Some(env_remove),
         )
+    }
+
+    pub(crate) fn with_plan(mut self, document: Arc<crate::plan::Document>) -> Self {
+        self.plan = Some(document);
+        self
+    }
+
+    fn plan_document(&self, name: &str) -> Option<&crate::plan::Document> {
+        if self.cx.child
+            || self.without.iter().any(|n| n == name)
+            || self.only.as_ref().is_some_and(|names| !names.iter().any(|n| n == name))
+        {
+            return None;
+        }
+        self.plan.as_deref()
+    }
+
+    /// The revision in the offer lets the model notice a user edit between two steps.
+    fn plan_definitions(&self) -> Vec<Tool> {
+        let mut tools: Vec<_> =
+            self.definitions.iter().filter(|t| crate::rules::Rules::permits_in_plan(&t.name)).cloned().collect();
+        if let Some(document) = self.plan_document("PlanRead") {
+            let revision = document.snapshot().revision;
+            let Value::Object(schema) = serde_json::json!({
+                "type":"object", "properties":{}, "additionalProperties":false
+            }) else {
+                unreachable!()
+            };
+            tools.push(Tool::new("PlanRead", format!("Plan mode. Read the shared plan at revision {revision}. Read again after a user edit. Do not execute the plan until the user accepts it."), Arc::new(schema)));
+        }
+        if self.plan_document("PlanEdit").is_some() {
+            let Value::Object(schema) = serde_json::json!({
+                "type":"object",
+                "properties":{
+                    "revision":{"type":"integer","minimum":0},
+                    "old_text":{"type":"string"},
+                    "new_text":{"type":"string"}
+                },
+                "required":["revision","old_text","new_text"],"additionalProperties":false
+            }) else {
+                unreachable!()
+            };
+            tools.push(Tool::new("PlanEdit", "Replace one unique passage of the shared plan. Use the revision from PlanRead and empty old_text only for an empty plan. Preserve user edits. This never approves the plan.", Arc::new(schema)));
+        }
+        tools
     }
 
     pub(crate) fn with_history(mut self, used: Arc<std::sync::Mutex<crate::redact::Redactor>>) -> Self {
@@ -939,6 +1000,9 @@ impl Tools {
     }
 
     pub(crate) fn base_definitions(&self) -> Vec<Tool> {
+        if self.cx.planning() {
+            return self.plan_definitions();
+        }
         let search = self.search.lock().unwrap().clone();
         self.base_definitions_with(search.as_ref())
     }
@@ -1144,6 +1208,11 @@ impl Tools {
 #[async_trait]
 impl ToolProvider<Loaded> for Tools {
     async fn tools(&self, _session: &Loaded) -> Result<Vec<Tool>> {
+        // Even discovery can launch processes. Do not touch configured servers.
+        if self.cx.planning() {
+            *self.offered.lock().unwrap() = OfferedSnapshot::default();
+            return Ok(self.plan_definitions());
+        }
         if let Some(mcp) = &self.mcp {
             // Starts any pending servers; already-started servers and unchanged settings leave
             // the tool list identical from turn to turn. A server keeps its instructions when the
@@ -1188,6 +1257,28 @@ impl Tools {
         emit: &Emitter,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         crate::panics::point(self.cx.session_id(), "tool");
+        // Recheck the live mode even for a previously approved or restored call.
+        let planning = self.cx.planning();
+        if planning && !crate::rules::Rules::permits_in_plan(&call.name) {
+            self.release_bound_call(request_id);
+            return Ok(CallToolResult::error(vec![ContentBlock::text(crate::rules::PLAN_ONLY)]));
+        }
+        if matches!(call.name.as_ref(), "PlanRead" | "PlanEdit") {
+            let Some(document) =
+                self.plan_document(&call.name).filter(|_| planning && !emit.cancel_token().is_cancelled())
+            else {
+                return Ok(CallToolResult::error(vec![ContentBlock::text("No plan is open for this call.")]));
+            };
+            let mut input = Value::Object(call.arguments.unwrap_or_default());
+            self.history_redactor.held().json(&mut input);
+            let Value::Object(input) = input else { unreachable!() };
+            let result = document.call(&call.name, &input);
+            let keys = self.history_redactor.held();
+            return Ok(match result {
+                Ok(text) => CallToolResult::success(vec![ContentBlock::text(keys.text(&text).into_owned())]),
+                Err(text) => CallToolResult::error(vec![ContentBlock::text(keys.text(&text).into_owned())]),
+            });
+        }
         let by_rule = call.name != bash::NAME && self.cx.take_rule_call(request_id);
         let writes = matches!(call.name.as_ref(), "Write" | "Edit");
         let rule_write = by_rule && writes;
@@ -1456,6 +1547,9 @@ impl Tools {
 /// the checks a model's own call meets before it runs. A call that would ask the user is not made;
 /// its reason comes back instead, as nobody is asked on behalf of a plan.
 pub(crate) fn plain(cx: &Context, name: &str, input: &JsonObject, until: &Until) -> Output {
+    if cx.bash_rules.as_ref().is_some_and(|rules| rules.read().unwrap().plan_denies(name)) {
+        return Err(crate::rules::PLAN_ONLY.into());
+    }
     if !cx.unattended
         && let Some(why) = cx.refuses_own_folder(name, Some(input))
     {
