@@ -234,13 +234,22 @@ const COMMAND_LINE: u32 = 0x2000_0000;
 fn command_rows(st: &AppState, name: &str) -> Vec<Row> {
     let Some(server) = st.config.native_agent.mcp.iter().find(|s| s.name == name) else { return Vec::new() };
     let command = masked_command(st, server);
-    command
-        .chars()
-        .collect::<Vec<_>>()
-        .chunks(25)
-        .enumerate()
-        .map(|(i, chunk)| Row::toggle(COMMAND_LINE + i as u32, chunk.iter().collect::<String>(), false))
-        .collect()
+    // Keep arguments together where possible. A long unbroken path still has to
+    // fit the narrowest note row, even at the largest supported text scale.
+    const WIDTH: usize = 25;
+    let chars: Vec<_> = command.chars().collect();
+    let mut rest = chars.as_slice();
+    let mut rows = Vec::new();
+    while !rest.is_empty() {
+        let end = if rest.len() <= WIDTH {
+            rest.len()
+        } else {
+            rest[..WIDTH].iter().rposition(|c| *c == ' ').map_or(WIDTH, |i| i + 1)
+        };
+        rows.push(Row::toggle(COMMAND_LINE + rows.len() as u32, rest[..end].iter().collect::<String>(), false));
+        rest = &rest[end..];
+    }
+    rows
 }
 
 fn credential_name(name: &str) -> bool {

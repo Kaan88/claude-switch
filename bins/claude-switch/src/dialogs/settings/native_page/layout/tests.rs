@@ -91,3 +91,23 @@ fn mcp_command_masks_credentials_in_urls_and_nested_queries() {
     assert!(!text.contains("sentinel"));
     assert!(text.contains("example.test/api") && text.contains("mode=fast") && text.contains("9000"));
 }
+
+#[test]
+fn server_command_keeps_short_paths_together_on_narrow_pages() {
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.mcp.push(NativeMcpServer {
+        name: "Notes".into(),
+        command: "/usr/bin/node".into(),
+        args: vec!["/opt/project/notes.js".into(), "--port".into(), "8081".into()],
+        ..Default::default()
+    });
+    let lines: Vec<_> = command_rows(&st, "Notes")
+        .into_iter()
+        .map(|r| match r {
+            Row::Toggle { label, .. } => label,
+            _ => panic!("expected command text"),
+        })
+        .collect();
+    assert!(lines.iter().any(|line| line.contains("/opt/project/notes.js")));
+    assert_eq!(lines.concat(), "/usr/bin/node /opt/project/notes.js --port 8081");
+}

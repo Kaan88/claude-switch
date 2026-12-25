@@ -811,24 +811,26 @@ mod setting_tests {
         put(&settings, r#"{"model":"opus","permissions":{"defaultMode":"plan"},"theme":null}"#);
         put(&prefs, r#"{"verbose":false,"autoCompactEnabled":true}"#);
         let mut reads = Vec::new();
-        let lookup = snapshot_with(&roots, &config, |file| {
-            reads.push(file.to_owned());
-            read_json_bom(file).map(|(root, _)| root)
-        });
-        for setting in [
-            Setting::Model,
-            Setting::PermissionMode,
-            Setting::Theme,
-            Setting::AutoCompact,
-            Setting::Verbose,
-            Setting::Chrome,
-        ] {
-            assert_eq!(lookup(setting), get(&roots, &config, setting));
+        {
+            let lookup = snapshot_with(&roots, &config, |file| {
+                reads.push(file.to_owned());
+                read_json_bom(file).map(|(root, _)| root)
+            });
+            for setting in [
+                Setting::Model,
+                Setting::PermissionMode,
+                Setting::Theme,
+                Setting::AutoCompact,
+                Setting::Verbose,
+                Setting::Chrome,
+            ] {
+                assert_eq!(lookup(setting), get(&roots, &config, setting));
+            }
+            put(&settings, "{}");
+            put(&prefs, "{}");
+            assert_eq!(lookup(Setting::Model), Some(json!("opus")));
+            assert_eq!(lookup(Setting::Verbose), Some(json!(false)));
         }
-        put(&settings, "{}");
-        put(&prefs, "{}");
-        assert_eq!(lookup(Setting::Model), Some(json!("opus")));
-        assert_eq!(lookup(Setting::Verbose), Some(json!(false)));
         assert_eq!(reads, [settings, prefs]);
         let fresh = snapshot(&roots, &config);
         assert_eq!(fresh(Setting::Model), None);
