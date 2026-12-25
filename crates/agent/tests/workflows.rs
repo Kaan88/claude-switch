@@ -1932,6 +1932,59 @@ fn undoing_such_a_turn_after_a_model_change_ends_the_command_too() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_run_that_goes_on_beside_a_staged_undo_is_of_the_last_turn_that_stands() {
+    let dir = scratch("resume-staged");
+    let command = if cfg!(windows) {
+        "Set-Content -Path 'started' -Value '1'; while (-not (Test-Path 'release')) { Start-Sleep -Milliseconds 50 }; Set-Content -Path 'escaped' -Value '1'"
+    } else {
+        "touch started; while [ ! -f release ]; do sleep 0.05; done; touch escaped"
+    };
+    let plan = json!({"steps": [{"id": "watch", "agent": {"prompt": "Start the watcher.", "tools": ["Bash"]}}]});
+    // The run fails in the first turn. When it goes on, its agent starts a command in the
+    // background and ends.
+    let calls = Mutex::new(0);
+    let model = model(
+        vec![workflow("w1", json!({"plan": plan})), say("It failed."), say("Second."), say("It is done.")],
+        move |body| {
+            let mut calls = calls.lock().unwrap();
+            *calls += 1;
+            if *calls == 1 {
+                refused(429, "rate_limit_error", "no more runs today")
+            } else if asked(body).contains("tool_result") {
+                say("The watcher runs.")
+            } else {
+                let input = json!({"command": command, "run_in_background": true, "description": "watcher"});
+                fake::anthropic_turn(&[], &[Call("bg", "Bash", input)], Tokens::default())
+            }
+        },
+    );
+    let (s, wake) = open_saved(&model, &dir, |_| {});
+    s.send("go");
+    until(&s, &wake, "idle", idle);
+    let id = s.workflows()[0].id.clone();
+    s.send("second");
+    until(&s, &wake, "second idle", idle);
+    // The second turn is undone, and the user lets the run go on while that undo is staged.
+    s.stage_undo(&prompt_id(&s, "second"), false).unwrap();
+    s.resume_workflow(&id).unwrap();
+    until(&s, &wake, "the run is over", |_, s| {
+        for child in s.children() {
+            for ask in &child.asks {
+                s.answer_child(&child.id, &ask.id, Answer::Once);
+            }
+        }
+        s.workflows()[0].state == FlowState::Done && !s.has_active_children()
+    });
+    // Its agent ran in the first turn, the last that stands. Taken for the undone one, its
+    // command would be ended as it is listed, as the work of an undone turn is.
+    assert!(s.shells().iter().any(|shell| shell.ended.is_none()), "the command was ended: {:?}", s.shells());
+    std::fs::write(dir.join("release"), "1").unwrap();
+    assert!(soon(&s, &wake, |_| dir.join("escaped").exists()), "the command did not run to its end");
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// How often the card of `flow` has the agent whose session is `child`, by all that the run lists
 /// of its steps.
 fn on_card(flow: &FlowInfo, child: &str) -> usize {

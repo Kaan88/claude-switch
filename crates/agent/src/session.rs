@@ -2679,10 +2679,18 @@ impl Session {
         // An action of the user's, as a message is: a window that only read the chat takes it
         // over first, and then has the run as its file has it now ([`Workflows::restore`]).
         drop(self.action_state().map_err(|e| e.to_string())?);
-        let anchor = crate::shown::shown(&self.inner.store.snapshot()).into_iter().rev().find_map(|s| match s.kind {
-            crate::shown::ShownKind::Prompt(_) => s.message_id,
-            _ => None,
-        });
+        // The run goes on in the last turn that stands. While an undo is staged that is the one
+        // before it: what the agents did would else be of an undone turn, and the background
+        // commands they start are ended as such when they are listed.
+        let undone = self.inner.undo.staged_message_id();
+        let anchor = crate::shown::shown(&self.inner.store.snapshot())
+            .into_iter()
+            .filter_map(|s| match s.kind {
+                crate::shown::ShownKind::Prompt(_) => s.message_id,
+                _ => None,
+            })
+            .take_while(|prompt| Some(prompt) != undone.as_ref())
+            .last();
         let said = workflows.resume(id, anchor)?;
         // Their own word, as a message of theirs is: the run's end is told when it comes, also
         // where the session waited for the user (after a restart, or a turn that failed).
