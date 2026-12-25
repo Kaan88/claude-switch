@@ -1425,3 +1425,35 @@ fn stop_cancels_in_flight_title_request() {
     t.s.name_itself();
     t.until("title landed after next prompt", |t| t.s.title().as_deref() == Some("Real title"));
 }
+
+#[test]
+fn handover_keeps_a_saved_plan_and_an_unanswered_background_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let model = FakeModel::start(vec![
+        turn(&[start("build", &after("finish", "build complete", 0))]),
+        say("Running."),
+        say("The build finished."),
+    ]);
+    // Eager credentials let the destination save transferred work immediately.
+    let mut source = keyed(&model, dir.path(), "source", "source-fixture-key");
+    source.s.rules().write().unwrap().plan = true;
+    let plan = source.s.edit_plan(0, "Build the project.".into()).unwrap();
+    source.until("saved plan", |t| t.s.review_plan(plan.revision).is_some());
+    source.s.rules().write().unwrap().plan = false;
+    assert!(source.s.start_reviewed_plan(plan.revision, "ask"));
+    source.turns(1);
+    source.s.handing_over(true);
+    source.go("finish");
+    source.ended(1);
+    let basis = source.s.prepare_history_read().unwrap();
+    let mut next = keyed(&model, dir.path(), "next", "next-fixture-key");
+    source.s.handover_to(basis, &next.s).unwrap();
+    drop(source);
+    assert!(next.s.has_plan_document());
+    assert_eq!(model.model_requests().len(), 2);
+    next.s.send("What happened?");
+    next.turns(1);
+    assert!(news(&model, 2).contains("build complete"));
+    next.s.rules().write().unwrap().plan = true;
+    assert_eq!(next.s.current_plan().unwrap().text, plan.text);
+}
