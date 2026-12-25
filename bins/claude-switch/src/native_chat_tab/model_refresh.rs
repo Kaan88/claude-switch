@@ -274,16 +274,21 @@ impl AppState {
     // normal history checkpoint and idle gates, preserving a pending user pick.
     pub(super) fn queue_chatgpt_rebind(&self, id: u64, live: &super::Live) {
         let Some(session) = live.meter.session() else { return };
-        if !session.chatgpt_sign_in_ended() || live.meter.is_selection_invalid() {
+        if !session.chatgpt_sign_in_ended()
+            || live.meter.is_selection_invalid()
+            || live.meter.change_refused().is_some()
+        {
             return;
         }
+        // bound_endpoint compares the old and current user's workspace on ended grants.
         let Ok(endpoint) = self.bound_endpoint(live) else { return };
-        if !endpoint.chatgpt || !matches!(crate::chatgpt_login::cached(&endpoint.name), Ok(Some(_))) {
+        if !endpoint.chatgpt {
             return;
         }
         let Some(native) = self.tabs.get(id).and_then(|t| t.native.as_ref()) else { return };
         let mut pending = live.meter.switch.lock().unwrap();
         if pending.is_none() {
+            *live.meter.picked_sign_in.lock().unwrap() = Default::default();
             *pending = Some(super::ModelRef {
                 provider: endpoint.name.clone(),
                 id: native.model.clone(),

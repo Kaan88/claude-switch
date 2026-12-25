@@ -3707,6 +3707,11 @@ impl Session {
         self.inner.config.signed.as_ref().is_some_and(|s| s.is_ended())
     }
 
+    /// Check an ended sign-in's identity without exposing its account or credentials.
+    pub fn same_chatgpt_account(&self, next: &crate::chatgpt::Signed) -> bool {
+        self.inner.config.signed.as_ref().is_some_and(|old| old.same_account(next))
+    }
+
     /// Whether the selected model can receive pictures.
     pub fn supports_images(&self) -> bool {
         self.inner.client().is_ok_and(|client| client.model.supports_vision == Some(true))
