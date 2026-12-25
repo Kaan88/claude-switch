@@ -553,7 +553,6 @@ impl OpenCodePane {
         for update in updates {
             match update {
                 Update::Items { reset, upsert, remove, message_ids } => {
-                    self.model.native_message_ids = message_ids.clone();
                     self.message_ids = message_ids;
                     if reset {
                         self.ui.motion = Default::default();
@@ -579,6 +578,10 @@ impl OpenCodePane {
                     changed = true;
                 }
                 Update::Status(st) => {
+                    if self.model.native_message_ids != st.native_answers {
+                        self.model.native_message_ids = st.native_answers.clone();
+                        self.model.revision += 1;
+                    }
                     self.model.set_streaming(&st.streaming);
                     let was_running = matches!(self.status.run, RunState::Running | RunState::Stopping)
                         || shows_compaction(&self.status);

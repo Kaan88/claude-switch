@@ -4127,6 +4127,24 @@ impl Inner {
             items.insert(id, item);
         }
         self.pictures.retain(|id, _| known.contains(id));
+        // Live and unsaved blocks may share an offset with a stored prompt.
+        // Only publish the last answer block of a complete, tool-free message.
+        let mut answers = BTreeMap::new();
+        for blocks in shown.chunk_by(|a, b| a.message == b.message) {
+            if let Some(last) = blocks.last()
+                && last.message >= cutoff
+                && undone.is_none_or(|at| last.message < at)
+                && matches!(last.kind, ShownKind::Answer(_))
+                && !blocks.iter().any(|s| matches!(s.kind, ShownKind::Tool { .. }))
+                && let Some(message) = &last.message_id
+            {
+                answers.insert(ItemId { offset: last.message as u64 + 1, block: last.block }, message.clone());
+            }
+        }
+        if *self.status.native_answers != answers {
+            self.status.native_answers = Arc::new(answers);
+            self.status_changed = true;
+        }
         let stored = message_ids.clone();
         // The task list is the newest TodoWrite call's (its input, as Claude Code's).
         let todos = shown.iter().rev().find_map(|s| match &s.kind {

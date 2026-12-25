@@ -483,7 +483,7 @@ pub struct Model {
     answers: Option<(mpsc::Sender<Event>, super::Wake)>,
     /// Some for a native pane, whose host opens child transcripts.
     pub(super) native_children: Option<Arc<Vec<crate::opencode_chat::panels::Child>>>,
-    pub(super) native_message_ids: Arc<BTreeMap<u64, String>>,
+    pub(super) native_message_ids: Arc<BTreeMap<ItemId, String>>,
     in_memory: bool,
     /// The links of a conversation in memory; `None` where there are none (an OpenCode chat).
     links: Option<memory_files::Links>,
@@ -1077,7 +1077,7 @@ impl Model {
                 Some(uuid)
             }
             ItemKind::Assistant { thought: false, .. } => {
-                let message = self.native_message_ids.get(&id.offset)?;
+                let message = self.native_message_ids.get(&id)?;
                 let fallback = message.strip_prefix("native-").is_some_and(|n| n.parse::<u64>().is_ok());
                 (!message.is_empty() && !fallback).then_some(message.as_str())
             }

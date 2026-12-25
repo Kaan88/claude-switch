@@ -864,6 +864,15 @@ impl History {
                 serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
                 output.write_all(b"\n")?;
                 if end_here {
+                    // IDs from providers can be reused after a retry or rewind.
+                    // Never publish a branch at a different occurrence.
+                    for later in std::io::Read::by_ref(&mut input).lines() {
+                        if let Ok(record) = serde_json::from_str::<Value>(&later?)
+                            && record["native"]["id"].as_str() == Some(prompt)
+                        {
+                            return Err(io::Error::other("This message ID occurs more than once."));
+                        }
+                    }
                     break;
                 }
             }

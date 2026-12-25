@@ -766,6 +766,8 @@ pub struct Status {
     pub(crate) ask_deadlines: Vec<AskDeadline>,
     /// Unfinished answer and reasoning parts in the visible transcript.
     pub streaming: Vec<ItemId>,
+    /// Last text block of a stored reply with no pending tool request.
+    pub native_answers: std::sync::Arc<std::collections::BTreeMap<ItemId, String>>,
     pub link: LinkState,
     pub run: RunState,
     /// Present while a failed model request is being retried.
