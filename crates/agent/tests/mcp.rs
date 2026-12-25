@@ -276,7 +276,7 @@ fn a_card_open_while_its_server_is_retried_can_still_be_allowed() {
 }
 
 /// A server that worked, ended and could not reconnect; it could start again now, `slow`ly. The
-/// next turn makes `calls`.
+/// next turn makes `calls`; without any, the test says what the model answers.
 fn a_failed_server(slow: Duration, calls: &[Call]) -> (std::path::PathBuf, FakeModel, Session, mpsc::Receiver<()>) {
     let dir = std::env::temp_dir().join(format!("cs-mcp-retry-turn-{}", uuid::Uuid::new_v4()));
     let jobs = dir.join("jobs");
@@ -284,14 +284,11 @@ fn a_failed_server(slow: Duration, calls: &[Call]) -> (std::path::PathBuf, FakeM
     let echo = |id, text| Call(id, "mcp__fake__echo", json!({"text": text}));
     let turn = |calls: &[Call]| fake::anthropic_turn(&[], calls, Tokens::default());
     let done = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
-    let model = FakeModel::start(vec![
-        turn(&[echo("drop", "drop")]),
-        done(),
-        turn(&[echo("again", "hi")]),
-        done(),
-        turn(calls),
-        done(),
-    ]);
+    let mut script = vec![turn(&[echo("drop", "drop")]), done(), turn(&[echo("again", "hi")]), done()];
+    if !calls.is_empty() {
+        script.extend([turn(calls), done()]);
+    }
+    let model = FakeModel::start(script);
     let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
     let env = [
         ("FAKE_RECONNECT", at("calls")),
@@ -375,6 +372,66 @@ fn retry_waits_for_a_call_that_already_starts_the_server() {
         if id == "late" && output.contains("echo: kept"))),
         "{events:?}"
     );
+    until_ready(&s, &wake);
+    assert_eq!(starts(), 2, "at first, and once by the call");
+    s.close();
+    drop(s);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Finding: a call was starting a failed server again and Retry waited for it, which left the server
+/// pending. A request of the tab's subagent then started it a second time.
+#[test]
+fn a_subagents_request_waits_for_a_call_that_already_starts_the_server() {
+    let (dir, model, s, wake) = a_failed_server(Duration::from_secs(4), &[]);
+    let from_child = |body: &serde_json::Value| body["system"].to_string().contains("You are a subagent");
+    let last = |body: &serde_json::Value| body["messages"].as_array().unwrap().last().unwrap().to_string();
+    model.set_handler(move |request| {
+        let (body, turn) = (request.json(), |call| fake::anthropic_turn(&[], &[call], Tokens::default()));
+        let last = last(&body);
+        match () {
+            () if from_child(&body) && !last.contains("tool_result") => {
+                turn(Call("hold", "mcp__jobs__slow", json!({"file": "watch-cancel"})))
+            }
+            () if last.contains("Do both") => {
+                turn(Call("task", "Task", json!({"description": "t", "prompt": "work", "run_in_background": true})))
+            }
+            () if last.contains(r#""tool_use_id":"task""#) => {
+                turn(Call("late", "mcp__fake__echo", json!({"text": "kept"})))
+            }
+            () => fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+        }
+    });
+    let jobs = dir.join("jobs");
+    let starts = || std::fs::read_to_string(dir.join("starts")).unwrap().lines().count();
+    let until = |what: &str, there: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !there() {
+            assert!(Instant::now() < deadline, "{what}: {:?}", s.children());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    s.send("Do both");
+    until("the subagent's call asks", &|| s.children().iter().any(|c| !c.asks.is_empty()));
+    s.answer_child(&s.children()[0].id, "hold", Answer::Once);
+    until("the subagent's call runs", &|| jobs.join("waiting").exists());
+    until("the tab's own call asks", &|| s.is_asking());
+    assert_eq!(starts(), 1);
+    s.answer("late", Answer::Once);
+    until("that call starts the server", &|| starts() == 2);
+    assert!(s.retry_mcp("fake", Some(s.mcp()[0].generation)));
+    assert_eq!(s.mcp()[0].state, ServerState::Pending, "Retry waits for the call");
+    // The subagent's call ends, and its next request comes while the server still starts.
+    std::fs::write(jobs.join("watch-cancel"), "").unwrap();
+    let events = settle(&s, &wake);
+    assert!(
+        events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: false, .. }
+        if id == "late" && output.contains("echo: kept"))),
+        "{events:?}"
+    );
+    until("the subagent's next request", &|| {
+        model.model_requests().iter().map(|r| r.json()).any(|b| from_child(&b) && last(&b).contains("tool_result"))
+    });
     until_ready(&s, &wake);
     assert_eq!(starts(), 2, "at first, and once by the call");
     s.close();
