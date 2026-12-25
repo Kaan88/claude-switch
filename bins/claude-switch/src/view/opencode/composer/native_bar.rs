@@ -119,8 +119,10 @@ pub(super) fn native_model_label(status: &Status, separate_effort: bool) -> Stri
     let Some(cur) = &status.model else {
         return "Model ▾".into();
     };
-    let (base, backend) = current_model_info(status)
-        .map_or_else(|| short_model_parts(&cur.id, ""), |m| short_model_parts(&m.id, &m.name));
+    let (base, backend) = current_model_info(status).map_or_else(
+        || short_model_parts(&claude_switch_core::config::shown_model(&cur.id), ""),
+        |m| short_model_parts(&m.id, &m.name),
+    );
     if separate_effort {
         format!("{base}{backend} ▾")
     } else {
@@ -583,6 +585,7 @@ mod tests {
         ] {
             status.model = Some(ModelRef { provider: "gw".into(), id: id.into(), variant: None });
             status.models = vec![crate::opencode_chat::types::ModelInfo {
+                note: None,
                 provider: "gw".into(),
                 id: id.into(),
                 name: name.into(),

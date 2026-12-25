@@ -33,7 +33,7 @@ use claude_switch_agent::subagents::ChildState as SubState;
 use claude_switch_agent::tools::question::{self, Question};
 use claude_switch_agent::tools::shells::Ending;
 use claude_switch_agent::undo::{FileChange, Staged};
-use claude_switch_core::config::{NativeCommandMatch, NativeRuleKind};
+use claude_switch_core::config::{NativeCommandMatch, NativeRuleKind, shown_model, split_version};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
@@ -236,6 +236,8 @@ pub struct Meter {
     pub(crate) search_loading: std::sync::atomic::AtomicBool,
     pending_search: Mutex<Option<crate::native_chat_tab::SearchProviders>>,
     pending_images: Mutex<Option<std::collections::HashMap<String, bool>>>,
+    /// The sign-in's list was read again while the tab was still opening.
+    pending_versions: Mutex<Option<Vec<claude_switch_core::config::ModelVersion>>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -320,6 +322,7 @@ impl Meter {
             opening_keys: _, // dropped: already protected on old session and merged into file redactor
             pending_mcp: _, // rebuilt from current settings for destination folder on next
             pending_images: _, // rebuilt for the destination endpoint
+            pending_versions: _, // rebuilt for the destination endpoint
             search_loading: _,
             pending_search: _,     // rebuilt from current settings on next
             idle_since,            // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
@@ -578,6 +581,17 @@ impl Meter {
         };
         drop(pending);
         session.set_model_images(images);
+    }
+
+    /// The faster versions the endpoint's list names now, for the session's next request.
+    pub(crate) fn update_versions(&self, versions: Vec<claude_switch_core::config::ModelVersion>) {
+        let mut pending = self.pending_versions.lock().unwrap();
+        let Some(session) = self.session() else {
+            *pending = Some(versions);
+            return;
+        };
+        drop(pending);
+        session.set_versions(versions);
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
@@ -886,9 +900,10 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
         next.push(ModelInfo {
             provider: cur.provider.clone(),
             id: cur.id.clone(),
-            name: cur.id.clone(),
+            name: shown_model(&cur.id).into_owned(),
             variants: Vec::new(),
             hidden_alias: false,
+            note: None,
             default_variant: None,
             images,
         });
@@ -928,7 +943,9 @@ impl NativePort {
                     lookup
                         .into_iter()
                         .map(|(catalogue, custom, mut model)| {
-                            model.images = claude_switch_agent::probe::picture_support(&catalogue, &model.id, custom);
+                            // A faster version takes what its model takes.
+                            let id = split_version(&model.id).map_or(&*model.id, |(base, _)| base);
+                            model.images = claude_switch_agent::probe::picture_support(&catalogue, id, custom);
                             model
                         })
                         .collect()
@@ -1039,6 +1056,10 @@ impl NativePort {
             let mut pending_mcp = meter.pending_mcp.lock().unwrap();
             let mut pending_search = meter.pending_search.lock().unwrap();
             let mut pending_images = meter.pending_images.lock().unwrap();
+            let mut pending_versions = meter.pending_versions.lock().unwrap();
+            if let Some(versions) = pending_versions.take() {
+                session.set_versions(versions);
+            }
             if let Some(images) = pending_images.take() {
                 session.set_model_images(images);
             }
@@ -1074,9 +1095,10 @@ impl NativePort {
             models: vec![ModelInfo {
                 provider: model.provider.clone(),
                 id: model.id.clone(),
-                name: model.id.clone(),
+                name: shown_model(&model.id).into_owned(),
                 variants: Vec::new(),
                 hidden_alias: false,
+                note: None,
                 default_variant: session.default_effort().map(|e| e.wire().to_owned()),
                 images: None,
             }],
@@ -2237,7 +2259,7 @@ impl Inner {
             .map(|c| Child {
                 model: Some(ModelRef {
                     provider: endpoint.clone(),
-                    id: c.model.clone(),
+                    id: shown_model(&c.model).into_owned(),
                     variant: c.effort.map(|e| e.wire().to_owned()),
                 }),
                 id: c.id.clone(),

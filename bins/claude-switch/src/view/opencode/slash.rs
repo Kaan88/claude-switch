@@ -948,6 +948,7 @@ mod model_choice_tests {
     #[test]
     fn a_shortened_name_keeps_its_whole_version_and_its_backend() {
         let model = |id: &str, name: &str| ModelInfo {
+            note: None,
             provider: "gw".into(),
             id: id.into(),
             name: name.into(),

@@ -5,6 +5,7 @@
 - A compaction summary in a chat is one closed line again. Click it to read the whole summary. Search in the chat finds text inside it and opens it at the match, and right-click copies it.
 - Opening a line at the end of a chat no longer scrolls it away. The chat goes back to the end when you send a message.
 - A copy of a native session keeps what the original spent.
+- With a ChatGPT sign-in, chats and subagents can use the faster versions its model list names, such as `gpt-6.2-sol-fast`. The picker shows what the list says about speed and usage. Switch never picks one itself, and subagents of a fast chat run at normal speed unless one is named for them. OpenAI’s real list names these versions; answers at that speed are not yet tried with a real account.
 - The native model picker labels gateway models by backend and hides floating Claude aliases unless already selected. Use **Read models** to refresh a saved list.
 - Native Details opens on Tasks first when there are tasks and keeps the page you choose. In Shells, background MCP calls are labeled **MCP task**; click a loaded call's name to jump to it.
 - Native tab tooltips say when a compaction or handover summary is being written.

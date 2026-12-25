@@ -1727,9 +1727,9 @@ impl OpenCodePane {
                 .iter()
                 .find(|m| m.provider == cur.provider && m.id == cur.id)
                 .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
-                .unwrap_or(cur.id.as_str());
+                .map_or_else(|| claude_switch_core::config::shown_model(&cur.id), Into::into);
             facts.push_str("  ·  ");
-            facts.push_str(model_name);
+            facts.push_str(&model_name);
             if let Some(v) = &cur.variant
                 && !v.is_empty()
             {
@@ -4379,6 +4379,7 @@ fn picker_models_equal(
                 && x.variants == y.variants
                 && x.default_variant == y.default_variant
                 && x.hidden_alias == y.hidden_alias
+                && x.note == y.note
         })
 }
 

@@ -1723,7 +1723,7 @@ impl Session {
         let subagents = (!config.child).then(|| {
             // Older callers supply only alternatives. A model can also disappear
             // from discovery while its tab remains usable. Keep endpoint order.
-            config.subagent_models.push(config.model.clone());
+            config.subagent_models.push(config.base_model().to_owned());
             let mut seen = std::collections::HashSet::new();
             config.subagent_models.retain(|id| seen.insert(id.clone()));
             let dir = file.as_ref().map(|f| f.path().with_extension("agents"));
@@ -3125,7 +3125,7 @@ impl Session {
                 return;
             }
             panics::point(&inner.id, "title");
-            let Ok(client) = provider::build(&config) else { return };
+            let Ok(client) = provider::build(&config.standard_speed()) else { return };
             let asks = [Message::user().with_text(inner.redactor().text(&prompt).into_owned())];
             drop(inner);
             let reply = tokio::select! {
@@ -3191,7 +3191,7 @@ impl Session {
         let weak = Arc::downgrade(&inner);
         crate::runtime::get().spawn(async move {
             let Ok(config) = inner.own_config() else { return };
-            let Ok(client) = provider::build(&config) else { return };
+            let Ok(client) = provider::build(&config.standard_speed()) else { return };
             let redactor = inner.redactor();
             let ask = Message::user().with_text(format!(
                 "User: {}\n\nAssistant: {}",
@@ -4057,11 +4057,17 @@ impl Session {
     /// Refresh this endpoint's exact route reports for subsequent requests, including children.
     pub fn set_model_images(&self, images: std::collections::HashMap<String, bool>) {
         let config = &self.inner.config;
-        let supported = images.get(&config.model).copied().unwrap_or_else(|| config.catalogue_pictures());
+        let supported = images.get(config.base_model()).copied().unwrap_or_else(|| config.catalogue_pictures());
         self.inner.tools.context().read_images.store(supported, Ordering::Release);
         if let Some(children) = &self.inner.subagents {
             children.set_model_images(images);
         }
+    }
+
+    /// The faster versions the sign-in's list names now, for this session's next request and its
+    /// subagents'.
+    pub fn set_versions(&self, versions: Vec<claude_switch_core::config::ModelVersion>) {
+        self.inner.config.versions.set(versions);
     }
 
     /// The folder its tools run in.

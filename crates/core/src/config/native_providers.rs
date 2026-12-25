@@ -102,6 +102,7 @@ impl NativeAgent {
                 env_origin_unverified,
                 chatgpt: false,
                 models: read_models(&e["models"]),
+                speed_tiers: Default::default(),
                 cold_minutes: read_cold_minutes(&e["coldMinutes"]),
                 provider: Some(Provider {
                     id,

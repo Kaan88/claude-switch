@@ -479,6 +479,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
 
+    mod speed;
+
     /// Tiny HTTP server whose `/v1/models` and `/api/tags` responses can be held in flight on a
     /// channel gate for deterministic race-free tests, while `/v1/messages` answers immediately so
     /// Settings "Test" passes without blocking.
@@ -1772,6 +1774,7 @@ mod tests {
             result: Some(Ok(ModelRead {
                 kept: Vec::new(),
                 base_windows: Default::default(),
+                speed_tiers: Default::default(),
                 models: vec![claude_switch_agent::probe::Listed {
                     id: "static-catalogue-model".into(),
                     window: Some(128_000),
