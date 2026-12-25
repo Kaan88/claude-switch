@@ -439,6 +439,46 @@ mod tests {
     }
 
     #[test]
+    fn a_delete_asks_when_its_scan_does_not_cover_every_target() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        std::fs::create_dir_all(cwd.join("build/.vscode")).unwrap();
+        let rules = sandbox_mode();
+        for script in [
+            "rm -rf build",
+            "rm -rf target; rm ../other",
+            "mv replacement target && rm -rf target/*",
+            r"find target -execdir rm -rf old \;",
+        ] {
+            assert!(asks(&rules, &cwd, Shell::Bash, script), "{script}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_cannot_change_which_tree_a_delete_approves() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("project");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(cwd.join("target")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, cwd.join("target/link")).unwrap();
+        std::os::unix::fs::symlink(cwd.join("target"), dir.path().join("inward")).unwrap();
+        let rules = sandbox_mode();
+        for script in [
+            "rm -rf target/*/old",
+            "rm -rf ../inward",
+            &format!("ln -s ../outside dest && rm -rf '{}/dest/old'", cwd.display()),
+        ] {
+            assert!(asks(&rules, &cwd, Shell::Bash, script), "{script}");
+        }
+        let rules = Rules { auto_writable: vec![cwd.join("target/link")], ..rules };
+        assert!(asks(&rules, &cwd, Shell::Bash, "rm -rf ../outside/old"));
+    }
+
+    #[test]
     fn after_a_change_of_folder_a_delete_runs_unasked_only_where_it_surely_lands() {
         let _sb = SandboxOverride::availability(Availability::Ready);
         let dir = tempfile::tempdir().unwrap();
