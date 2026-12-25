@@ -317,19 +317,26 @@ skills, and the tools of the tab's MCP servers.
     since Linux gives no rights to a new folder once a command runs. `target` and `node_modules` are made
     before a command that runs Cargo or a Node package manager. The same goes for files when a process has
     detached itself on a system that forbids looking into it.
+  - On Linux, Landlock blocks writes to protected file contents but does not block `chmod` inside
+    `.git`. A command can change permission bits, including whether a hook is executable. The Git
+    check includes hook permissions.
   - On Linux no command can run in a project inside `/tmp`.
   - Build caches you allowed, and the temporary folders, are not protected.
 - **Git outside, in Sandbox mode.** A command can still make a new repository in a subfolder, or put the
-  files of one there, and Git would run the programs its config names. Before a Git command runs outside,
+  files of one there, and Git would run the programs its config names. Only in Sandbox mode, before a Git command runs outside,
   Switch looks through the project and the extra folders and names on the card each repository that is new
   or changed since you approved it. Saved and session approvals wait for that answer. The look reads about
   200,000 files a second and happens twice, on asking and before the start; past a million files or ten
   seconds it says so and asks each time. It covers Git, `gh` and scripts that mention Git. It cannot cover
   Git in your own terminal or editor, nor programs that run Git by themselves, such as a build.
-- **Services outside, in Sandbox mode.** On Linux and macOS commands cannot use Unix sockets outside the project (Docker,
-  Podman, D-Bus, `ssh-agent`, `gpg-agent`; on Linux none at all, on macOS those in the project work), and on
-  macOS neither the keychain nor signals to other programs. A command that names such a program asks, and
-  can reach them once approved. Before Linux 6.12 a command can end your other programs.
+- **Local services in Sandbox mode.** Linux blocks creating Unix sockets even for a program’s own
+  use. This can break Python 3.14 multiprocessing, `psql` over a local socket and Nix. Existing
+  socket pairs still work. The network switch does not change this. The Linux filter sees the socket
+  family, not the destination. A general socket grant would also expose Docker, D-Bus and SSH agents.
+  Commands that explicitly name a protected service such as Docker already ask for access and can
+  reach services inside the sandbox once approved. That approval permits other Unix sockets too.
+  On macOS project sockets work, but external services, the keychain and signals to other programs
+  are restricted. Before Linux 6.12 a command can end your other programs.
 - **Build caches.** Settings › Native agent offers the caches it finds (Cargo's build, `registry` and `git`
   folders, npm, pip, Go, Gradle), each with one click. The card for a command that could not write to one
   offers it too, and the agent then runs the command in the sandbox again. It holds for every tab. Code that

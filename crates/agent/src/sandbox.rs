@@ -115,6 +115,10 @@ const ALLOW_FOLDER: &str = " Write inside the working folder instead if the tool
      folder, the user can allow it under Settings › Native agent › Folders that commands may also write to in auto \
      mode, and the command then runs in the sandbox.";
 
+pub(crate) const SOCKET_NOTE: &str = "Linux Sandbox mode blocks Unix sockets by default, even a program's own. \
+    This can break Python 3.14 multiprocessing, psql over a local socket and Nix. Enabling network access does not \
+    change this.";
+
 impl SandboxRefusal {
     /// Formats this structured outcome using the exact policy text of `platform`.
     /// Untrusted command output (`PossibleHint`) never recommends widening permissions.
@@ -122,8 +126,13 @@ impl SandboxRefusal {
         let text = self.text(platform, network, unattended, repeated);
         // Only a tab asks somebody, and only its Sandbox mode closes these folders.
         let access = matches!(self, Self::PossibleHint { category: SandboxHint::FilesystemAccess { .. } });
-        if access && platform == SandboxPlatform::Linux && !unattended {
-            return format!("{text} {TOP_FOLDER_NOTE}");
+        if platform == SandboxPlatform::Linux && !unattended {
+            if access {
+                return format!("{text} {TOP_FOLDER_NOTE} {SOCKET_NOTE}");
+            }
+            if matches!(self, Self::PossibleHint { category: SandboxHint::NetworkOff }) {
+                return format!("{text} {SOCKET_NOTE}");
+            }
         }
         text
     }
