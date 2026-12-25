@@ -105,7 +105,10 @@ impl AppState {
             }
             return;
         }
-        self.reviewer_read = None;
+        // Closing the page must not discard an in-flight revocation.
+        if self.reviewer_read.is_some() {
+            return;
+        }
         self.reviewer_seen = None;
         // `compact` is written at once and does not go through the baseline.
         let saved = Config { compact: self.config.compact.clone(), ..self.config_baseline.clone() };

@@ -49,13 +49,18 @@ impl Comparison {
 }
 
 fn reserve(meter: &Meter) -> bool {
-    meter.card_reviews.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LIMIT).then_some(n + 1)).is_ok()
+    meter
+        .card_reviews
+        .lock()
+        .unwrap()
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < LIMIT).then_some(n + 1))
+        .is_ok()
 }
 
 fn log_ready(meter: &Meter, folder: &std::path::Path) -> bool {
     let ready = review_log::ready(folder);
     if !ready {
-        meter.card_reviews.fetch_sub(1, Ordering::Relaxed);
+        meter.card_reviews.lock().unwrap().fetch_sub(1, Ordering::Relaxed);
     }
     ready
 }
@@ -91,7 +96,7 @@ pub(super) fn observe(
             worker.finish(|pair| pair.verdict = Some(verdict));
         })
         .inspect_err(|_| {
-            meter.card_reviews.fetch_sub(1, Ordering::Relaxed);
+            meter.card_reviews.lock().unwrap().fetch_sub(1, Ordering::Relaxed);
         })
         .ok()?;
     Some(comparison)
@@ -195,6 +200,11 @@ mod tests {
             assert!(reserve(&meter));
             assert!(!log_ready(&meter, dir.path()));
         }
+        assert!(reserve(&meter));
+        let replacement = Meter::default();
+        meter.transfer_to(&replacement, super::super::ReplaceKind::Clear);
+        assert!(!log_ready(&meter, dir.path()));
+        let meter = replacement;
         review_log::clear(dir.path());
         for _ in 0..LIMIT {
             assert!(reserve(&meter));
