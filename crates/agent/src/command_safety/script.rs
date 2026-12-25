@@ -2649,7 +2649,7 @@ fn find_first_kind<'tree>(root: Node<'tree>, kind: &str) -> Option<Node<'tree>> 
         if node.kind() == kind {
             return Some(node);
         }
-        for i in (0..node.named_child_count()).rev() {
+        for i in (0..node.named_child_count() as u32).rev() {
             if let Some(child) = node.named_child(i) {
                 stack.push(child);
             }

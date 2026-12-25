@@ -1,7 +1,32 @@
 //! Claude Code's interactive terminal and transcript conventions. No account,
 //! process or network access. Switch and the Workers bridge pin the same readers.
 pub mod turn;
-pub use vt100::Parser;
+
+/// Preserve the integer dimensions used by the Workers bridge across vt100's
+/// change to non-zero sizes. A terminal has at least one row and column.
+#[derive(Default)]
+pub struct Parser(vt100::Parser);
+
+impl Parser {
+    pub fn new(rows: u16, columns: u16, scrollback: usize) -> Self {
+        use std::num::NonZeroU16;
+        let size = |n| NonZeroU16::new(n).unwrap_or(NonZeroU16::MIN);
+        Self(vt100::Parser::new(size(rows), size(columns), scrollback))
+    }
+}
+
+impl std::ops::Deref for Parser {
+    type Target = vt100::Parser;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for Parser {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
 
 /// Retained by the bridge's diagnostic command. Switch reads the executable
 /// as data; it never runs a command taken from MCP settings.
@@ -42,7 +67,7 @@ pub fn composer(screen: &vt100::Screen, expected: &str) -> bool {
         return false;
     }
     let (_, width) = screen.size();
-    let lines: Vec<_> = screen.rows(0, width).collect();
+    let lines: Vec<_> = screen.rows(0, width.get()).collect();
     let (row, col) = screen.cursor_position();
     // ConPTY can leave a hidden cursor at the last repaint (spinner or
     // footer). In that case require the named editor at the screen bottom.

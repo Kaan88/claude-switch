@@ -79,7 +79,7 @@ fn collect_command_nodes<'tree>(root: Node<'tree>, commands: &mut Vec<Node<'tree
             commands.push(node);
             continue;
         }
-        for child_index in (0..node.named_child_count()).rev() {
+        for child_index in (0..node.named_child_count() as u32).rev() {
             if let Some(child) = node.named_child(child_index) {
                 stack.push(child);
             }
