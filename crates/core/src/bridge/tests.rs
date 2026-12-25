@@ -69,6 +69,47 @@ fn a_text_that_only_names_a_key_is_kept_and_one_with_a_value_is_hidden() {
 }
 
 #[test]
+fn worker_replies_keep_documentation_and_public_urls() {
+    for line in [
+        "Install https://www.npmjs.com/package/@scope/x",
+        "See https://example.org?contact=user@example.com",
+        "See https://example.org#@anchor",
+        "Check the `Authorization:` header, `Bearer` scheme and `password=` option.",
+        "Bearer authentication is optional.",
+        "Authorization:",
+        "The command requires password=",
+    ] {
+        assert_eq!(finished_reply(line, &State::Done).as_deref(), Some(line), "{line}");
+    }
+}
+
+#[test]
+fn worker_replies_hide_credentials_without_losing_surrounding_lines() {
+    for line in [
+        "git clone https://user:pass@example.org/repo",
+        "https://token@example.org",
+        "Authorization: Basic dXNlcjpwYXNz",
+        "Bearer private-token",
+        "password=hidden",
+        "password = 'with spaces'",
+        "api_key=hidden",
+        "sk-private-credential",
+    ] {
+        let reply = format!("before\n{line}\n  after\n");
+        assert_eq!(finished_reply(&reply, &State::Done).as_deref(), Some("before\n[key removed]\n  after\n"), "{line}");
+    }
+    for block in [
+        "-----BEGIN PRIVATE KEY-----\nhidden\n-----END PRIVATE KEY-----",
+        "Authorization: Bearer\n  hidden",
+        "api_key =\n  hidden",
+    ] {
+        let reply = format!("before\n{block}\nafter");
+        let safe = finished_reply(&reply, &State::Done).unwrap();
+        assert!(safe.starts_with("before\n") && safe.ends_with("\nafter") && !safe.contains("hidden"), "{safe}");
+    }
+}
+
+#[test]
 fn the_job_files_texts_are_one_bounded_line_without_control_characters() {
     let t = TempDir::new("bridge-plain");
     let long = format!("C:\\work\\{}", "d".repeat(5_000));
@@ -1396,7 +1437,7 @@ fn only_finished_bridge_jobs_keep_a_bounded_multiline_reply() {
     let text = "λ".repeat(20_000);
     assert_eq!(job("done", json!(text)).reply.as_deref(), Some(text.as_str()));
     let sensitive = job("done", json!("summary\nAuthorization: Bearer hunter"));
-    assert_eq!(sensitive.reply.as_deref(), Some(GONE));
+    assert_eq!(sensitive.reply.as_deref(), Some("summary\n[key removed]"));
     let large = state("job_a_1", "done", json!({"reply":"ok","padding":"x".repeat(MAX_JOB_FILE)}));
     assert!(Job::parse("job_a_1", large.as_bytes(), Path::new("state"), 1).is_none());
 }

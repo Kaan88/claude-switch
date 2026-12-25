@@ -499,6 +499,13 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn worker_output_preserves_safe_lines_and_masks_both_known_and_unknown_keys() {
+        let r = Redactor::new(&Secret::new("fixture-private-secret"));
+        let text = "https://www.npmjs.com/package/@scope/x\nAuthorization: Bearer hunter\nlog fixture-private-secret";
+        assert_eq!(r.worker_text(text), "https://www.npmjs.com/package/@scope/x\n[key removed]\nlog [key removed]");
+    }
+
+    #[test]
     fn workers_hide_both_ends_of_cut_keys_and_credentials_unknown_to_switch() {
         let r = Redactor::new(&Secret::new("fixture-private-élève"));
         assert_eq!(r.worker_text("…private-élève visible"), "…[key removed] visible");
