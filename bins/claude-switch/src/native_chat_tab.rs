@@ -1079,6 +1079,7 @@ impl AppState {
     fn switch_native_models(&mut self) {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
+            self.queue_chatgpt_rebind(*id, live);
             let mut choice = live.meter.switch.lock().unwrap();
             // Invalidate the pick before refreshing the list. Neither the original
             // tab nor a same-named replacement owns the next submission.
@@ -1131,7 +1132,18 @@ impl AppState {
             }
         }
         for (id, m) in due {
-            if let Err(why) = self.switch_native_model(id, m.clone()) {
+            let rebind = self.native_session(id).is_some_and(|s| s.chatgpt_sign_in_ended())
+                && self
+                    .tabs
+                    .get(id)
+                    .and_then(|t| t.native.as_ref())
+                    .is_some_and(|n| n.endpoint == m.provider && n.model == m.id && n.effort == m.variant);
+            let switched = if rebind {
+                self.switch_native_model_kind(id, m.clone(), true)
+            } else {
+                self.switch_native_model(id, m.clone())
+            };
+            if let Err(why) = switched {
                 if let Some(live) = self.native_lives.get(&id)
                     && live.meter.session().and_then(|s| s.history_file()).is_some_and(|f| f.replay_changed())
                 {

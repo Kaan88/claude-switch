@@ -3570,6 +3570,11 @@ impl Session {
         self.inner.config.catalogue()
     }
 
+    /// Whether a tab needs a new ChatGPT grant before its next request.
+    pub fn chatgpt_sign_in_ended(&self) -> bool {
+        self.inner.config.signed.as_ref().is_some_and(|s| s.is_ended())
+    }
+
     /// Whether the selected model can receive pictures.
     pub fn supports_images(&self) -> bool {
         self.inner.client().is_ok_and(|client| client.model.supports_vision == Some(true))

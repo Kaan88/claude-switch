@@ -66,6 +66,10 @@ struct FinishedRefresh {
 /// Per-endpoint model refresh state kept on [`AppState`].
 #[derive(Default)]
 pub(crate) struct State {
+    // Different windows share the store, not their grant cache. Coalesce rapid
+    // picker opens, remembering one more read after a check already in progress.
+    accounts: Option<Job<Vec<Endpoint>>>,
+    check_again: bool,
     next_generation: u64,
     /// Current generation per endpoint name, paired with its last observed stamp.
     generations: HashMap<String, (u64, EndpointStamp)>,
@@ -216,16 +220,76 @@ impl AppState {
         if self.source.is_demo() {
             return;
         }
+        self.check_picker_accounts();
         let stale: Vec<Endpoint> = self
             .config
             .native_agent
             .endpoints
             .iter()
-            .filter(|e| self.native_model_refresh.is_stale(e, now))
+            .filter(|e| !e.chatgpt && self.native_model_refresh.is_stale(e, now))
             .cloned()
             .collect();
         for endpoint in stale {
             self.start_native_model_refresh(endpoint);
+        }
+    }
+
+    fn check_picker_accounts(&mut self) {
+        let Source::Real(roots) = &self.source else { return };
+        if self.native_model_refresh.accounts.is_some() {
+            self.native_model_refresh.check_again = true;
+            return;
+        }
+        let endpoints: Vec<_> = self.config.native_agent.endpoints.iter().filter(|e| e.chatgpt).cloned().collect();
+        if endpoints.is_empty() {
+            return;
+        }
+        let roots = roots.clone();
+        self.native_model_refresh.accounts = Job::start(self.wake_fn(), move |_, _| {
+            endpoints
+                .into_iter()
+                .filter(|e| matches!(crate::chatgpt_login::read(&roots, &e.name), Ok(Some(_))))
+                .collect()
+        })
+        .ok();
+    }
+
+    fn take_picker_accounts(&mut self, now: Instant) -> bool {
+        let Some(result) = self.native_model_refresh.accounts.as_ref().and_then(Job::finished) else { return false };
+        self.native_model_refresh.accounts = None;
+        if std::mem::take(&mut self.native_model_refresh.check_again) {
+            self.check_picker_accounts();
+        }
+        for snapshot in result.into_iter().flatten() {
+            if let Some(endpoint) = self.config.native_agent.endpoints.iter().find(|e| e.fits(&snapshot))
+                && self.native_model_refresh.is_stale(endpoint, now)
+            {
+                self.start_native_model_refresh(endpoint.clone());
+            }
+        }
+        self.sync_open_native_models()
+    }
+
+    // An open chat holds its own Arc to the ended grant. Reopen through the
+    // normal history checkpoint and idle gates, preserving a pending user pick.
+    pub(super) fn queue_chatgpt_rebind(&self, id: u64, live: &super::Live) {
+        let Some(session) = live.meter.session() else { return };
+        if !session.chatgpt_sign_in_ended() || live.meter.is_selection_invalid() {
+            return;
+        }
+        let Ok(endpoint) = self.bound_endpoint(live) else { return };
+        if !endpoint.chatgpt || !matches!(crate::chatgpt_login::cached(&endpoint.name), Ok(Some(_))) {
+            return;
+        }
+        let Some(native) = self.tabs.get(id).and_then(|t| t.native.as_ref()) else { return };
+        let mut pending = live.meter.switch.lock().unwrap();
+        if pending.is_none() {
+            *pending = Some(super::ModelRef {
+                provider: endpoint.name.clone(),
+                id: native.model.clone(),
+                variant: native.effort.clone(),
+            });
+            session.switching(true);
         }
     }
 
@@ -257,6 +321,7 @@ impl AppState {
     /// flight and the Native agent Settings page is not open. Returns `true` when config or a
     /// tab's picker state changed.
     pub(crate) fn take_native_model_refreshes(&mut self, now: Instant) -> bool {
+        let accounts_changed = self.take_picker_accounts(now);
         let done: Vec<_> = self
             .native_model_refresh
             .jobs
@@ -273,7 +338,7 @@ impl AppState {
                 result,
             });
         }
-        self.apply_pending_native_model_refreshes()
+        self.apply_pending_native_model_refreshes() || accounts_changed
     }
 
     /// Applies any held background model refreshes once no config save is outstanding and the
@@ -546,9 +611,9 @@ mod tests {
     fn wait_refreshes(st: &mut AppState, now: Instant) -> bool {
         let deadline = Instant::now() + Duration::from_secs(20);
         let mut changed = false;
-        while st.native_model_refresh.in_flight() > 0 {
+        while st.native_model_refresh.in_flight() > 0 || st.native_model_refresh.accounts.is_some() {
             changed |= st.take_native_model_refreshes(now);
-            if st.native_model_refresh.in_flight() == 0 {
+            if st.native_model_refresh.in_flight() == 0 && st.native_model_refresh.accounts.is_none() {
                 break;
             }
             assert!(Instant::now() < deadline, "background model refresh did not finish");
