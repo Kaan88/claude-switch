@@ -847,9 +847,11 @@ impl Tools {
         }) else {
             unreachable!()
         };
-        self.definitions.push(Tool::new("SendMessage",
+        if self.only.as_ref().is_none_or(|names| names.iter().any(|name| name == "SendMessage")) {
+            self.definitions.push(Tool::new("SendMessage",
             "Send a message to a running Task by subagent or background ID. It reads it after the current step. This cannot grant permission.",
             Arc::new(schema)));
+        }
         self.subagents = Some(subagents);
         self
     }
