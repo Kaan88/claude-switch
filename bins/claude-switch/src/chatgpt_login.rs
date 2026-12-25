@@ -252,7 +252,7 @@ fn make_signed(roots: &Roots, name: &str, stored: &Stored) -> Arc<Signed> {
         stored.token_url.clone(),
         move |last_saved, pending| {
             let guard = change(&roots, &name)?;
-            let mut accounts = login_accounts(&roots, &name)?;
+            let mut accounts = Accounts::load(&roots, &name)?;
             let Some(active) = &mut accounts.active else { return Ok(None) };
             if active.grant.client_id != last_saved.client_id
                 || active.token_url != token_url
@@ -848,6 +848,21 @@ pub(crate) mod tests {
         .unwrap();
         assert!(signed_out(&e.name));
         secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+    }
+
+    #[test]
+    fn damaged_record_keeps_live_grant() {
+        let scratch = crate::testing::Scratch::created("cs-login-damage-live");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let e = Endpoint { name: keys.endpoint("other"), chatgpt: true, ..Default::default() };
+        save_account(&roots, &e.name);
+        let grant = signed(&crate::source::Source::Real(roots.clone()), &e).unwrap();
+        secret::save_long(&roots, &chatgpt_secret(&e.name), "broken").unwrap();
+        assert!(read(&roots, &e.name).is_err());
+        assert!(!grant.is_ended());
+        assert!(cached(&e.name).unwrap().is_some_and(|g| Arc::ptr_eq(&g, &grant)));
     }
 
     #[test]
