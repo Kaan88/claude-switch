@@ -1479,9 +1479,13 @@ mod tests {
     #[test]
     fn reviewer_off_reaches_tabs_while_native_settings_are_being_edited() {
         let fake = FakeModel::start(Vec::new());
-        let ep = gateway(&unique_name("review-off"), &fake.url, vec![NativeModel { id:"sonnet".into(), ..Default::default() }]);
+        let ep = gateway(
+            &unique_name("review-off"),
+            &fake.url,
+            vec![NativeModel { id: "sonnet".into(), ..Default::default() }],
+        );
         let (mut here, roots, _scratch) = real_app("review-off", vec![ep.clone()]);
-        here.config.native_agent.card_reviewer = Some((ep.name.clone(),ep.identity_fingerprint(),"sonnet".into()));
+        here.config.native_agent.card_reviewer = Some((ep.name.clone(), ep.identity_fingerprint(), "sonnet".into()));
         here.save_config();
         here.drain_config();
         let tab = open_tab(&mut here, &roots.home);

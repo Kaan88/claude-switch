@@ -1046,7 +1046,7 @@ applied. It cannot answer a card, change a rule, or launch a tool. The setting s
 Choose a **Permission reviewer** in Settings › Native agent to opt in on that named
 endpoint. Each new permission card, including a subagent’s, can use one paid call.
 The tab can start at most 20 reviews, with a 10-second request timeout and a 2,048-token
-answer limit including thinking. ChatGPT sign-ins send no output limit. Timeout costs use estimated tokens when prices are available. Stop, a changed endpoint, missing credentials or the model-call limit
+requested answer limit including thinking. Gateways may not limit thinking. ChatGPT sign-ins send no output limit. Timeout costs use estimated tokens when prices are available. Stop, a changed endpoint, missing credentials or the model-call limit
 can prevent a review. A review leaves a call available for the conversation.
 
 The reviewer receives a fixed category and flags describing the tool, including whether

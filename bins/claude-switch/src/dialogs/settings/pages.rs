@@ -1389,7 +1389,9 @@ mod tests {
     fn gateway_thinking_limit_is_qualified_in_settings_and_docs() {
         let st = AppState::new(Source::Demo, Some(true), Default::default());
         let warning = "Gateways may not limit thinking.";
-        assert!(super::super::native_page::rows(&st).iter().any(|row| matches!(row, Row::Header(line) if line == warning)));
+        assert!(
+            super::super::native_page::rows(&st).iter().any(|row| matches!(row, Row::Header(line) if line == warning))
+        );
         assert!(include_str!("../../../../../docs/NATIVE-AGENT.md").contains(warning));
     }
 

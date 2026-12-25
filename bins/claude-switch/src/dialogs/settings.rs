@@ -44,6 +44,16 @@ pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_s
     native_page::refresh_after_save(st, before);
 }
 
+impl AppState {
+    pub(crate) fn show_reviewer_off(&mut self) {
+        if let Some(Dialog::Settings(page)) = &mut self.dialog
+            && page.category() == NATIVE_AGENT
+        {
+            page.form.set_value(native_page::CARD_REVIEWER, Value::Choice(0));
+        }
+    }
+}
+
 pub(crate) fn refresh_native_page(st: &mut AppState) {
     native_page::refresh_open(st);
 }

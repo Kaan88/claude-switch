@@ -418,7 +418,8 @@ pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<R
     rows.push(
         Row::choice(CARD_REVIEWER, "Permission reviewer", &options, selected).help("Logs only. Never approves a tool."),
     );
-    rows.push(Row::header("2,048 output tokens including thinking."));
+    rows.push(Row::header("Requests 2,048 tokens including thinking."));
+    rows.push(Row::header("Gateways may not limit thinking."));
     rows.push(Row::header("No output cap for ChatGPT sign-ins."));
     rows.push(Row::header("Timeout costs are estimates when priced."));
     if let Some(folder) = st.native_private_folders().first() {
