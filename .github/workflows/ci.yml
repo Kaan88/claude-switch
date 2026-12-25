@@ -188,7 +188,7 @@ jobs:
           export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
           export HOME="$RUNNER_TEMP/home"
           mkdir -p "$HOME"
-          cargo test --workspace --locked -- --test-threads=3
+          cargo test --workspace --locked --no-fail-fast -- --test-threads=3
 
   memory:
     # The memory harness of a native tab (docs/OPENCODE-BORROW.md, "Measuring"), in the release

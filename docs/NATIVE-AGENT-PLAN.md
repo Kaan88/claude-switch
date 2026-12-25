@@ -495,7 +495,8 @@ about 19 to 22; two wire formats add about 2 to 3 days).
 ## 7. The memory comparison (item N9)
 
 **Question:** on the owner's PC, how much memory does one more agent tab cost, native against
-OpenCode, on the same work?
+OpenCode, on the same work? Switch no longer opens OpenCode tabs (#232). Run OpenCode
+separately and record the version and front end used.
 
 - **Where:** Windows 11, the owner's PC, release build. Windows is where the complaint was made and
   where both are used. A Linux run on CI is a second, weaker data point (no real model).
@@ -537,8 +538,8 @@ task). Not yet run on Windows: written in a cloud session without PowerShell.
 
 1. Build the release once: `cargo build --release --locked -p claude-switch`. Clone this
    repository at a fixed commit into a scratch folder for the task (the same commit every run).
-2. Settings › Native agent (before M2's end, start Switch with `--native-agent`): add the gateway's Claude endpoint
-   (Anthropic format), Read models, Test. Point OpenCode at the same gateway and model.
+2. In Settings › Native tabs › Models, add the gateway's Claude endpoint (Anthropic format),
+   read the models and test it. Point OpenCode at the same gateway and model.
 3. **Baseline:** start Switch with no agent tab and run
    `./tools/agent-mem.ps1 -Name claude-switch -Label baseline -Seconds 120`. Note the private
    bytes median: it is subtracted from every native figure.
@@ -547,10 +548,10 @@ task). Not yet run on Windows: written in a cloud session without PowerShell.
    on the scratch clone, wait 30 s (point 2), paste `task.md`, allow the edits and the
    `cargo check` when asked, then leave it idle 5 minutes (point 4). For point 5, open a second and
    a third native tab and give each the same task.
-5. **OpenCode, three runs:** the same with `-Name opencode` (the server and everything under it)
-   and an OpenCode chat tab, on the same clone and model.
-6. **Long session (point 6):** in one native tab and one OpenCode tab, keep giving follow-up tasks
-   until about 150 tool calls or the handover point, sampling the whole time.
+5. **OpenCode, three runs:** use the same clone and model in OpenCode. Sample the window or CLI,
+   server and child processes by ID; see [OPENCODE-BORROW.md](OPENCODE-BORROW.md) for what to count.
+6. **Long session (point 6):** in each app, keep giving follow-up tasks until about 150 tool calls
+   or the handover point, sampling the whole time.
 7. Attach the CSVs to the N9 pull request and fill the table below from the printed summaries:
    native figures minus the baseline, OpenCode's as they are.
 

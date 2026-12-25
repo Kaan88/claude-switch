@@ -1,25 +1,32 @@
 # Where this stands and what is next
 
-Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined on `integrate/cloud-tracks`. Read `DESIGN.md` first. Line numbers under "Open" are those of 562bfffc (main on 2026-12-22).
+Updated 2026-12-25. Read `DESIGN.md` first.
 
 ## State
 
-- **Last release:** 0.1.29 (tag `v0.1.29`, 2026-12-18). `CHANGELOG.md` has every release, and what main holds since then under
-  "Unreleased": above all the native agent tabs (milestones M1 to M5) and the first three permission stages (#187, #188).
-- **Next release:** 0.1.30 is not tagged. "No new release until all work is done", and "all work means all" (owner,
-  2026-12-22): everything under "Open" comes first, except what waits for the owner's own trial or decision.
-- Claude and native agent tabs remain. Native tabs use the pane in `view/opencode`.
-- **Compatibility checks:** the daily `cli-compat` run works again (the owner renewed its token on 2026-12-18). The newest
-  Claude Code version that passed is 2.1.358 (#227). By hand:
-  `tools/cli-compat.ps1` and `tools/publish-claude-code-ok.ps1`, both PowerShell 7. A scheduled Claude Code run needs the
-  secret `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY` as the fallback.
-- **CI** runs on Windows, Ubuntu and macOS. On main a macOS test about links in the temporary folder failed on 2026-12-24;
-  the newest run (df4e874f) passed on Windows and Linux, and its macOS job was cancelled, so whether it still fails is open.
-- **Linux tests on the owner's PC:** run them with the normal `HOME`. Its Inter fonts lie in `~/.local/share/fonts`; with a
-  temporary home the message bar's labels are drawn wider and 26 layout tests fail ("Handover exceeds 64").
+- **Last release:** 0.1.29 (tag `v0.1.29`, 2026-12-18). See "Unreleased" in `CHANGELOG.md` for native tabs and the other work now on main.
+- **Next release:** 0.1.30 is not tagged. "No new release until all work is done" (owner, 2026-12-22): everything under "Open"
+  comes first, except what waits for the owner's own trial or decision.
+- Claude and native agent tabs remain. Native tabs use the pane in `view/opencode`; the OpenCode tab backends are gone (#232).
+- **Compatibility checks:** the daily `cli-compat` run works again. The latest pass published Claude Code 2.1.358
+  (run 51664471553, 2026-12-24 UTC; screen fixes in #227). The manual tools are `tools/cli-compat.ps1` and
+  `tools/publish-claude-code-ok.ps1` (PowerShell 7).
+- **CI:** Windows and Linux passed on main at 717bc8f5 (run 51744919738). macOS failed three tests (two sandbox trust tests
+  and one Undo test). The fix is open as #256, not merged.
+- **Linux tests on the owner's PC:** use the normal `HOME` so the Inter fonts load. A temporary home made the message bar's
+  labels wider and failed 26 layout tests ("Handover exceeds 64").
+- **Cloud work:** all five chats finished. m7 landed in #217; the cloud integrations landed in #246–#248, #250, #253 and #254.
+  Only #237 is still open, waiting for the owner's Recycle Bin test.
 
-- **Cloud session, prepared 2026-12-25:** branch `cloud/next-work`, its `TASK.md` holds nearly everything under "Open" for five chats.
-  The owner starts it. Each step ends in a draft pull request that is checked here before a merge. Look there before starting an item.
+### Order of work (owner, 2026-12-25)
+
+1. This cleanup.
+2. Gateway models in the picker and fast GPT versions for subagents.
+3. Build the three redesigns as chosen below. The owner said go.
+4. Give the main account a folder of its own.
+5. Jump lines (now built), the model picker's scrollbar, worker jobs through the gateway, and the postponed reviews.
+6. Resume the phone view.
+7. Memory work, just before the release.
 
 ### How to work from here
 
@@ -54,37 +61,22 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 
 ### Asked for by the owner
 
-- **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
-  sign in of claude from windows shell breaks main account login"). The first account is `~/.claude` and `~/.claude.json`
-  (`crates/core/src/accounts.rs:29` `claude_json`, `crates/core/src/lib.rs:120` `primary_cli_dir`), which `claude` also uses in any shell without
-  `CLAUDE_CONFIG_DIR`. The other accounts have folders of their own. **The owner decides:**
-  - (a) give the main account a folder of its own, so shells and Switch never share a login. The clean fix; it needs a careful
-    move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item, shared sessions and settings).
-  - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one". Small.
+- **Give the main account its own folder** (owner chose option a, 2026-12-25). An external shell and Switch still share the
+  main login (`crates/core/src/accounts.rs:29`, `crates/core/src/lib.rs:122`). Plan for login, trust, MCP servers,
+  running tabs, the macOS Keychain item, shared sessions and settings. Test on copies first. Ask before moving the
+  owner's real login or sessions.
 
-- **Remove Git worktrees in Housekeeping** (cut from `fix/housekeeping` after two reviews, 2026-12-23). They are listed only.
-  Conditions of both reviews: the folder is held and its identity, HEAD, registration, lock, merged and pushed state and any
-  unfinished operation are checked again right before the move; a rest period, since an agent in the repository's root can
-  work in a worktree by path; commits only the worktree's own reflog knows keep it; files Git ignores are counted and named
-  in the question; no repository inside it, below `target` neither; and one real worktree moved by hand on Windows.
+- **Remove Git worktrees in Housekeeping** (#237). Built in the draft, not in main. The owner still needs to move a real
+  worktree to the Windows Recycle Bin before it can land.
 
 - **Worker jobs through the gateway instead of the workers bridge** (owner, 2026-12-22, "if all well"). First one Sol job as a
   native subagent, checking: edits in a worktree without repeated questions, a long job, Stop, closing Switch, and whether a
   read-only review can be enforced. Then all Sol, Astra and Neon jobs (Neon: owner, 2026-12-22). The bridge is switched off for
   native tabs only when nothing needs it; Claude Code and OpenCode have their own entries, which stay.
 
-- **Spending limits well, one item left from the study of 2026-12-20.** Group routine reports in the workers bridge.
-  Failures, questions and blockers still need immediate delivery, including during a handover.
-
-- **Jump lines: animate on hover and show a glimpse of the message** (owner, 2026-12-23, for later). The marks at the right
-  edge of a chat, one per message of the user's (`view/ui/jump_lines.rs`). To do:
-  - Pointing at a mark grows it smoothly, and its neighbours a little; today it jumps from 7 to 10 px. Follow the
-    reduced-motion setting.
-  - Show a small card beside the mark with the start of the message (a few lines, and that it has pictures), instead of
-    the one-line tooltip of at most 80 characters.
-  - The same in native and Claude chats. The tooltip is asked for only through `sent_link_tip` (`view/mod.rs`), which reads
-    the Claude pane, so a native tab probably shows none (read in the code, not tried).
-  - Marks can be 6 px apart or closer: moving along them changes the card without flicker.
+- **Group routine reports in the workers bridge** (study of 2026-12-20). Native Switch already gathers nearby background
+  endings into one wake; it is not the bridge feature. Still to confirm or build in the bridge: group routine reports
+  while delivering failures, questions and blockers immediately, including during a handover.
 
 - **Redesigns asked for by the owner** (2026-12-22). He chose from the mockups on 2026-12-25; none is built, and building starts on
   his word. Pictures and reasons: `docs/mockups/README.md` at commit d38c8178 (#239).
@@ -100,19 +92,18 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 
 "Do all items related to native tabs now" (owner, 2026-12-20). Milestones M1 to M5 are merged. What is left:
 
-- **Permissions** ("too many prompts", owner). Stages 1 to 3 are merged (#187, #188).
-  - Still to be confirmed by the owner: that stage 3 ended his two complaints of 2026-12-22, several questions for one long
-    multi-line command, and "Allow for this session" that did not say what it covers.
-- **The interface audit against Claude tabs** (owner, 2026-12-21: "also do audit items properly"): 78 findings. 17 are merged
-  (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
-  - Remaining panel checks include cost and reasoning (29), goal and limit details (39, 40),
-    tasks after an undo (59), the first panel shown (60), background MCP calls (63) and
-    recovery of a failed MCP server (64).
-  - Larger parts, 7 not started: shell commands from the box (52); Send now (57); a message to a running subagent (61); topics and
-    suggested names (72); related sessions (73); plan mode (76); a compaction point per tab (77).
-  - Left of finding 74: "Open a copy" from a native row in the Sessions list.
-  - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
-    `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
+- **Permissions** ("too many prompts", owner). Stages 1 to 3 are merged (#187, #188). The owner used Open mode and cannot
+  yet judge whether stage 3 fixed repeated prompts for long multi-line commands and unclear "Allow for this session"
+  scope. He wants to judge in Sandbox (auto mode). On Windows it stays locked until the
+  [VM suite](NATIVE-WINDOWS-SANDBOX.md) passes and he approves rollout. He approved a disposable VM copy (2026-12-25); it is made, and the
+  test account inside it is still to be set up by him.
+- **Interface audit against Claude tabs**, using the original finding numbers:
+  - **29, Context:** cost is estimated or marked unknown. The native tally still sends zero for reasoning, and the
+    Context rail does not show the parent and child costs separately (`native_chat.rs:3008`, `view/opencode/panel.rs:1566`).
+  - **64, failed MCP server:** a dropped connection can reconnect on a later call. A server that fails to start has its
+    error shown, but the MCP rail has no Retry control (`crates/agent/src/mcp.rs:410,480`, `view/opencode/panel.rs:1624`).
+  - **Wording:** the old examples now use native wording, refer to a real OpenCode helper, or are comments/internal
+    names. No further user-facing instance is confirmed; do a final sweep before release.
 - **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25). Switch sends no
   service tier today. [Codex's tier field and rates](NATIVE-CHATGPT-SIGNIN.md#fast-mode-for-subagents-not-implemented) are known,
   but Fast is not verified for the sign-in path Switch uses. To do:
@@ -122,19 +113,21 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
     agent picks it only when the user or an agent file asks for it.
   - The subagent's card shows that it ran fast, also after a restart and a resume.
   - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
-- Measure one real task in a single chat, with subagents and as a workflow. Low usage is a requirement.
-- **Remote mode: native tabs from the phone. PUT OFF by the owner** (2026-12-24: "it's pretty useless right now ... defer this
-  feature"). Start nothing here until he asks. R1, read only, is in main (#201), off by default. #213 with six more fixes stays an
-  unmerged draft (28d0d07). Known fault: where a Cloudflare Access rule bypasses the sign-in, as at the owner's home, Cloudflare
-  names nobody and Switch refuses everybody. Agreed for later: a setting, off by default, that leaves the decision to Cloudflare.
-  Later stages: steer, approve, controls, conversation, panels, attachments, opening tabs.
-- **Memory round, for the stable version** (owner, 2026-12-20: "leave optimizations for stable"). The list and how to measure are in
-  `docs/OPENCODE-BORROW.md`: A is done, C was built and taken out again, B, H, E, D, I, G, K, J, F, L and N are left. Look at each
-  again first: tool upgrades, goals and long turns have changed the same files since.
-- **For the owner's PC:** the memory comparison (N9 and L8; steps in `docs/NATIVE-AGENT-PLAN.md`, section 7), Browse with Chrome and
+- **Remote mode: native tabs from the phone.** Resume in full (owner, 2026-12-25). R1 is in main (#201): read-only and
+  off by default. First bring draft #213 (28d0d07) up to date: 1,024 commits behind at this check, with conflicts in
+  `app/events.rs`, `remote/snapshot.rs`, `state/recovery.rs`, and `crates/agent/src/{session,store}.rs`.
+  Then add the off-by-default setting to leave access decisions to Cloudflare. A bypass rule currently sends no
+  identity and Switch refuses the request. Then build steering, approvals, controls, conversation, panels, attachments
+  and opening tabs.
+- **Memory round, just before the release** (owner, 2026-12-25). See `OPENCODE-BORROW.md`. A is done; C was tried
+  and reverted. B reduced saved-session allocations, E reduced the output preview buffer and N reuses WebFetch
+  connections. Their remaining parts are display reads, command waiting, and shell names and settled strings.
+  D already streams Read, caps Grep and writes command output to disk. Recheck H, I, G, K, J, F, L and M before
+  changing them, in particular the parts the shared decoder and session changes touched.
+- **For the owner's PC:** memory comparison (N9 and L8; see `NATIVE-AGENT-PLAN.md`, section 7) and Browse with Chrome and
   Firefox on Windows.
-- **Reviews to catch up on** (owner, 2026-12-24: one Opus round and merge, thorough reviews later): #205, #207, #209 and the fixes
-  made on `integrate/m7`. They were merged after a full Windows run without waiting for Linux: look at main's own run.
+- **Reviews to catch up on** (owner, 2026-12-24): #205, #207, #209 and the fixes merged in #217.
+  The first Opus round and Windows check were not the postponed thorough reviews.
 
 ## Parked by the owner
 
@@ -148,10 +141,10 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 
 ## Ideas, not planned
 
-The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing here until he asks.
+The owner asked for a short plan for each (2026-12-25). Build nothing.
 
-- **Voice input:** either transcription into the message box or a live voice chat.
-- **A computer control skill,** with which the agent operates the computer.
+- **Voice input:** plan transcription into the message box versus live voice chat.
+- **Computer control:** plan a skill that lets an agent operate the computer.
 
 ## Belongs elsewhere
 
@@ -165,6 +158,21 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 - Gateway models in the native picker show their backend. Floating Claude aliases are hidden unless
   already selected. A fake model list covers the three labels, saved aliases and an unrelated
   `opus`; settings tests cover old lists. No live gateway check.
+- **Native interface audit:** hover shows goal rounds or what it waits for, and usage-limit reset or continuation
+  (39, 40; `app/pointer.rs:207`, `native_chat/goal.rs:349`). Undo and Redo rebuild Tasks from the effective transcript
+  (59; `native_chat.rs:3982,4438`). Details picks a page from the data until the user chooses one (60;
+  `view/opencode/panel.rs:1380`); background MCP calls use the Shells rows and their output and Stop controls
+  (63; `native_chat.rs:4315`, `view/opencode/panel/details.rs:61`).
+- **Larger native audit items:** run a command with `!` (52), send a queued message without stopping a movable command
+  or Task or wait for a step that cannot move (57), and message an open running Task (61), all in #233 and its
+  follow-ups in #250. Sessions rows offer topics and suggested names (72), Related links in Details (73), and
+  Open a copy (74; `actions.rs:2176`, `details.rs:250`). Plan mode landed in #244 (76). The native tab's
+  "Hand over at…" override controls automatic compaction (77; `native_chat_tab.rs:4898,6103`).
+- **Jump lines** (139e9762, 40d4eae4). Both chat types share animated mark and neighbour growth, fixed hit areas
+  and a multiline preview with picture count. Reduced motion skips the animation. No running-window check for flicker.
+- **Compare one chat, subagents and a workflow.** The real gateway measurement is in
+  [NATIVE-WORKFLOWS.md](NATIVE-WORKFLOWS.md#what-was-measured): one run per method, with planted faults.
+  The workflow used fewer tokens than Task but not fewer than one chat.
 
 - Follow-ups to D1 and D2 (#252). Open tabs obey rules removed in another window, unsaved ChatGPT renewals are saved again while idle,
   provider keys go only after the save, and MCP commands hide Docker keys. Each has a regression test. No live
@@ -233,7 +241,7 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
   the conversation and its files. Untested in a running Windows window, with live accounts or with
   an overnight stream of background reports.
 
-- Native memory round, B, E and N. Measured saved-session allocations, preview capacity and WebFetch
+- First parts of native memory items B, E and N. Measured saved-session allocations, preview capacity and WebFetch
   connections in release builds. See `docs/OPENCODE-BORROW.md` for results and the work that depends
   on the shared transcript changes. No owner-PC comparison against OpenCode or Windows window trial.
 
@@ -292,8 +300,7 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
   last message and no longer enters a waiting permission card. When a turn fails, a message that waited for a goal or a picture
   check is held behind the ones given back. Not seen in the running app.
 - **Paths, Task rows and the list of running work in native tabs** (#209): paths are links by the rules of Claude chats, a click on a
-  Task row opens its subagent, and the working line lists subagents and workers. File names on Read, Write and Edit rows are not
-  links yet, and Task rows of older chats open nothing.
+  Task row opens its subagent, and the working line lists subagents and workers. The shared rows and decoder above followed this pass.
 - **No stop after 40 steps in work that a background job started** (#205, 2026-12-24). Full Windows run: 5,924 passed.
 - **Faults in the agent core, file tools, saved keys and scrolling** (2026-12-23): ends of turns and opening of sessions (#210), file
   tools and permission checks (#212), a key replaced on Windows (#214), the wheel in lists and the scrollbar over the palette cards
