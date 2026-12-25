@@ -3,8 +3,10 @@
 use super::{ChildState, Model, PanelRequest, PanelSnapshot, SidePanel};
 use claude_switch_core::transcript::{BackgroundShell, ItemId, ItemKind, ShellKind, ShellStatus};
 use std::time::{Duration, Instant};
+
 impl SidePanel {
     pub(super) fn sync_shells(&mut self, model: &mut Model, panels: &PanelSnapshot) {
+        self.has_outputs = !model.output_list.is_empty();
         let shells: Vec<_> = panels
             .shells
             .iter()
@@ -50,15 +52,14 @@ impl SidePanel {
         }
     }
     pub(super) fn read_shell(&mut self, model: &Model, panels: &PanelSnapshot, now: Instant) -> Option<PanelRequest> {
-        if self.read_at.is_some_and(|at| at > now) {
-            return None;
-        }
         let visible = &self.shared.visible_shells;
         for _ in 0..visible.len() {
             let tool = visible[self.read_index % visible.len()];
             self.read_index = self.read_index.wrapping_add(1);
             let Some(shell) = model.shells.iter().find(|s| s.tool == tool) else { continue };
-            if !model.shell_running(shell) && model.shell_tails.contains_key(&tool) {
+            if model.shell_tails.contains_key(&tool)
+                && (!model.shell_running(shell) || self.read_at.is_some_and(|at| at > now))
+            {
                 continue;
             }
             let call = panels.work.calls.get(&shell.id)?.clone();
