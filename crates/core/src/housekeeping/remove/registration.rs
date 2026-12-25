@@ -53,15 +53,10 @@ fn same(actual: &Path, expected: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn inspect(
-    repo: &Path,
-    path: &Path,
-    after_walk: impl FnOnce() -> Result<()>,
-    cancelled: &dyn Fn() -> bool,
-) -> Result<String> {
-    proceed(cancelled)?;
+/// Even a stale listing can name a directory now belonging to the main checkout.
+/// Require both the linked marker and the admin directory's backlink.
+pub(super) fn linked(repo: &Path, path: &Path, cancelled: &dyn Fn() -> bool) -> Result<(PathBuf, String, String)> {
     let text = |file: &Path, limit| read_text(file, limit, cancelled);
-    let git = |dir: &Path, args: &[&str]| git_checked(dir, args, cancelled);
     let common = repo.join(".git");
     let marker = path.join(".git");
     check_path(&common)?;
@@ -81,6 +76,22 @@ pub(super) fn inspect(
         return Err(Error::other("unknown repository layout"));
     }
 
+    Ok((admin, registration, back))
+}
+
+pub(super) fn inspect(
+    repo: &Path,
+    path: &Path,
+    after_walk: impl FnOnce() -> Result<()>,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String> {
+    proceed(cancelled)?;
+    let text = |file: &Path, limit| read_text(file, limit, cancelled);
+    let git = |dir: &Path, args: &[&str]| git_checked(dir, args, cancelled);
+    let common = repo.join(".git");
+    let marker = path.join(".git");
+    let (admin, registration, back) = linked(repo, path, cancelled)?;
+    let backlink = admin.join("gitdir");
     let list = listed_worktrees_checked(repo, cancelled)?;
     let base = list[0].branch.as_deref().ok_or_else(|| Error::other("the main checkout has no branch"))?;
     let mut matching = list.iter().skip(1).filter(|item| item.path == path);

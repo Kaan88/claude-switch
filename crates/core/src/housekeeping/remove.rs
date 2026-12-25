@@ -236,11 +236,14 @@ pub fn remove(
                 if &preview_checked(repo, path, &in_use()?, cancelled)? != item {
                     return Err("The worktree changed since the scan.".into());
                 }
-                idle(repo, path, &in_use()?, cancelled)?;
                 let latest = registration::inspect(
                     repo,
                     path,
-                    || contents::unchanged(path, &before, cancelled).map_err(io::Error::other),
+                    || {
+                        contents::unchanged(path, &before, cancelled).map_err(io::Error::other)?;
+                        let current = in_use().map_err(io::Error::other)?;
+                        idle(repo, path, &current, cancelled).map_err(io::Error::other)
+                    },
                     cancelled,
                 )
                 .map_err(|e| format!("The worktree could not be verified ({e})."))?;
@@ -299,12 +302,21 @@ fn idle(repo: &Path, path: &Path, places: &Places, cancelled: &dyn Fn() -> bool)
                 .map_err(|_| "Git could not identify the other worktrees.")?;
             siblings = Some(listed);
         }
-        let other = siblings.iter().flatten().skip(1).any(|tree| {
-            !tree.prunable
+        let mut other = false;
+        for tree in siblings.iter().flatten().skip(1) {
+            check_cancelled(cancelled)?;
+            if !tree.prunable
+                && folder.starts_with(&tree.path)
                 && !within(&tree.path, path)
                 && !within(path, &tree.path)
-                && canonical(&tree.path).is_some_and(|root| root == tree.path && folder.starts_with(root))
-        });
+                && canonical(&tree.path).as_ref() == Some(&tree.path)
+            {
+                registration::linked(repo, &tree.path, cancelled)
+                    .map_err(|_| "Git could not confirm the open session's worktree.")?;
+                other = true;
+                break;
+            }
+        }
         if !other {
             return Err("A session or tab works in the main repository.".into());
         }

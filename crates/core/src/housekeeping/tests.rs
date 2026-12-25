@@ -1665,7 +1665,7 @@ fn a_session_only_protects_its_registered_checkout_and_the_repository_root() {
         let places = Places { busy: vec![busy], home: Some(t.0.clone()), ..Places::default() };
         remove::preview(&main, &selected, &places)
     };
-    check(other).unwrap();
+    check(other.clone()).unwrap();
     check(t.0.join("vanished")).unwrap();
     assert!(check(main.clone()).unwrap_err().contains("repository"));
     assert!(check(selected.clone()).unwrap_err().contains("selected worktree"));
@@ -1673,6 +1673,9 @@ fn a_session_only_protects_its_registered_checkout_and_the_repository_root() {
     assert!(check(PathBuf::from("relative")).unwrap_err().contains("locate"));
     std::fs::create_dir_all(trees.join("not-registered")).unwrap();
     assert!(check(trees.join("not-registered")).is_err());
+    // Git may still list the sibling after its marker has been replaced.
+    put(&trees.join("other/.git"), "gitdir: /no/such/git/dir\n");
+    assert!(check(other).is_err());
 }
 
 #[test]
