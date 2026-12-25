@@ -669,7 +669,9 @@ fn search_rows(st: &AppState, selected: Option<&str>) -> Vec<Row> {
             let saved = page.saved.get(&secret).copied().unwrap_or(false);
             let typed = page.typed_keys.get(&secret).cloned().unwrap_or_default();
             let help = if p.kind == SearchKind::Brave {
-                format!("In {}. Adds WebResearch.", store_name())
+                // The short form: the whole line has to fit the narrowest page.
+                let place = key_storage_help().trim_start_matches("Kept in ").trim_end_matches('.');
+                format!("In {}. Adds WebResearch.", place.trim_end_matches(", not in settings"))
             } else {
                 key_storage_help().to_owned()
             };
