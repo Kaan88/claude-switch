@@ -1046,7 +1046,10 @@ impl Subagents {
         let place = self.reserve(&text("description"))?;
         let resume = text("resume");
         let previous = if self.config.wake && input.get("resume").is_some_and(|id| !id.is_null()) {
-            let old = children.iter().position(|c| c.id == resume).ok_or("Unknown subagent ID in this session.")?;
+            let old = children
+                .iter()
+                .position(|c| c.lean.is_none() && c.id == resume)
+                .ok_or("Unknown subagent ID in this session.")?;
             if children[old].run.lock().unwrap().result.is_none() {
                 return Err("That subagent is still working.".into());
             }
