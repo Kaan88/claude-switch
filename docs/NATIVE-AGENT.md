@@ -143,7 +143,7 @@ Left out of oi-kit's list: live voice, which is not a chat, and models run insid
 ## Tools
 
 Read, Write, Edit, Bash, Grep, Glob, WebFetch, TodoWrite, AskUserQuestion, BashOutput, KillShell and
-SessionHistory, then WebSearch when a search provider is set, Task for subagents, Skill when there are
+SessionHistory, then WebSearch when a search provider is set, WebResearch with a Brave key, Task for subagents, Skill when there are
 skills, and the tools of the tab's MCP servers.
 
 - **Permission mode**, one per tab, in the tab's `⋯` menu, on the message box's **Mode** button and
@@ -152,12 +152,12 @@ skills, and the tools of the tab's MCP servers.
   that have not started ask again if it no longer does. Worktree tabs and forks start in their
   tab's mode.
   - **Open** (the default): everything runs without asking, in any folder and without a sandbox.
-    That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch and
+    That includes deletes, force pushes, `.git` and other protected files, WebFetch, WebSearch, WebResearch and
     MCP tools. Only the file tools still ask: Read, Grep, Write and Edit for `.env` files (not the
     `.example`, `.sample` and `.template` ones), and these with Glob for credential and private folders. In every mode, no file tool touches
     Switch's own settings folder, which holds its keys; only its AGENTS.md and skills are open to
     reading and to edits you approve. Commands are not checked for any of this.
-  - **Ask**: Write, Edit, Bash, WebFetch, WebSearch and every MCP tool ask before they run, unless
+  - **Ask**: Write, Edit, Bash, WebFetch, WebSearch, WebResearch and every MCP tool ask before they run, unless
     a saved rule covers the call. Reading runs, except for the `.env` files and private folders
     named under Open.
   - **Edits**: as Ask, but Write and Edit run without asking inside the tab's folder, `.env` files
@@ -165,8 +165,9 @@ skills, and the tools of the tab's MCP servers.
     the like) still ask.
   - **Sandbox**: auto mode, below, with network access as its option. Commands run in a sandbox
     without asking. Write and Edit run as in Edits, also in the temporary folders. The extra
-    folders of Settings are for commands only. WebFetch, WebSearch and MCP tools ask as in Ask,
-    unless a saved rule allows all tools.
+    folders of Settings are for commands only. Full network access also allows WebFetch,
+    WebSearch and WebResearch. A command’s site list alone grants none of these tools.
+    Otherwise the web tools and MCP tools use their own permissions as in Ask.
 
   Native tabs saved before there were modes move to Open, which the window says until you close
   the message. A mode you pick is kept with the conversation: opened again from the list, copied or
@@ -235,7 +236,7 @@ skills, and the tools of the tab's MCP servers.
   from an earlier version is switched off, which the window says once.
 - **Allow all tools in this folder** is a saved rule from before the modes. It still holds in every
   mode where it was saved, and the Mode button then says "all allowed"; the tab's menu shows it, to
-  switch it off. In Sandbox mode it lets WebFetch, WebSearch and MCP tools run without asking, and
+  switch it off. In Sandbox mode it lets WebFetch, WebSearch, WebResearch and MCP tools run without asking, and
   commands stay in the sandbox. In Ask and Edits mode it runs commands
   with your rights and without a sandbox — including redirections, variables, substitutions, loops,
   heredocs, here-strings and multi-line scripts. The check of the command text is a help, not a
@@ -292,8 +293,8 @@ skills, and the tools of the tab's MCP servers.
   lets through a script whose every command starts with an allowed prefix. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
   unavailable pending disposable-VM verification and owner approval; its availability check runs
   off the window thread only when a user first switches it on.
-- **What Sandbox mode asks about.** With network access on, WebFetch and WebSearch run unasked; MCP tools
-  always ask, as they run outside. A forced delete runs unasked where every path it names is written out
+- **What Sandbox mode asks about.** With full network access, WebFetch, WebSearch and WebResearch
+  run without asking. MCP permissions remain separate. A forced delete runs unasked where every path it names is written out
   and lies inside the writable folders. It asks for the project folder itself, a protected file, a folder
   with a repository in it, a path the script does not show, and a relative path after a change of folder,
   unless `&&` alone joins the commands and the folder is there. It also asks where the script uses `xargs`. Programs that reach past the sandbox
@@ -676,6 +677,19 @@ search:
     - json
 ```
 
+With SearXNG selected, an empty or failed search tries the configured Brave service once.
+A WebSearch grant covers that fallback. WebResearch has a separate grant. It sends the query
+to Brave’s LLM context API to search and read pages together. If Brave is rate limited (HTTP
+429) the tool reports that and tries SearXNG when configured. Both tools label third-party
+material and limit the text returned. Removing a key changes the tools available in open tabs
+and their subagents. Requests already sent can finish.
+
+## Picture input
+
+Each model’s explicit `capabilities.image_input.supported` value takes precedence over the
+catalogue for that endpoint. An absent value preserves the usual lookup. Read uses the child’s
+own model when a subagent opens an image. Refreshed reports apply to open tabs and their subagents on the same endpoint.
+
 ## Long conversations
 
 While working, the agent can compact between model calls and continue the same request.
@@ -954,7 +968,9 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
   its own).
 - Goal reviews use the selected reviewer model on the tab’s endpoint.
 - WebFetch fetches the address the model asks for, and WebSearch sends the query to your search
-  provider: at once in Open mode, else after you allow it.
+  provider and, when needed, its configured fallback. WebResearch sends the query to Brave and
+  can fall back to SearXNG. Open mode and Sandbox with full network access allow both.
+  When permission is required, WebSearch and WebResearch have separate grants.
 - The handover writer in Settings receives assistant text, focus and tool categories. Only the
   session’s own model can also receive user text, arguments and results when it writes summaries.
 - Nothing else. Switch has no telemetry.

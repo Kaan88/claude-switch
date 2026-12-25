@@ -401,6 +401,7 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                 format!("Allow edits in {} for this session", escape_visible(display))
             }
             (Some(NativeScope::WebSearch), _) => "Allow web search for this session".into(),
+            (Some(NativeScope::WebResearch), _) => "Allow web research for this session".into(),
             (Some(NativeScope::WebFetch { domain }), _) if domain.len() <= 32 => {
                 format!("Allow {} for this session", escape_visible(domain))
             }
@@ -518,6 +519,15 @@ pub(super) fn permission_choice_rows(perm: &PermissionAsk, inner_w: f32, scale: 
                     Hit::AlwaysAllow,
                     FocusTarget::AlwaysAllow,
                     "Always allow web search".into(),
+                    String::new(),
+                );
+            }
+            NativeScope::WebResearch => {
+                push(
+                    &mut rows,
+                    Hit::AlwaysAllow,
+                    FocusTarget::AlwaysAllow,
+                    "Always allow web research".into(),
                     String::new(),
                 );
             }

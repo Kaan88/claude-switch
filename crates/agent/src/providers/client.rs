@@ -148,7 +148,12 @@ fn model(config: &Config, preset: &Preset) -> ModelConfig {
     if let Some(effort) = config.effort {
         model = model.with_thinking_effort(to_thinking(effort));
     }
-    let pictures = crate::probe::picture_support(&preset.id, &config.model, false).unwrap_or(false);
+    let pictures = config
+        .model_images
+        .get(&config.model)
+        .copied()
+        .or_else(|| crate::probe::picture_support(&preset.id, &config.model, false))
+        .unwrap_or(false);
     model.with_vision_support(pictures)
 }
 

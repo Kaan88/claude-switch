@@ -301,37 +301,45 @@ pub(crate) fn key_of(source: &crate::source::Source, e: &Endpoint) -> Result<Str
     }
 }
 
-/// The search provider WebSearch uses (M5 L9), with its key from the credential store or its
-/// variable. A key that cannot be read leaves the provider without one: the tool says so when
-/// called, and the tab still opens.
-pub(crate) fn search_provider(
-    source: &crate::source::Source,
-    agent: &claude_switch_core::config::NativeAgent,
-) -> Option<claude_switch_agent::tools::SearchProvider> {
-    use claude_switch_agent::tools::SearchKind as Kind;
+/// The key store is read by the opening worker. Settings updates this snapshot after a save
+/// or removal, including for providers that are only used as fallbacks.
+pub(crate) type SearchKeys = HashMap<String, Option<claude_switch_agent::Secret>>;
+pub(crate) type SearchProviders =
+    (Option<claude_switch_agent::tools::SearchProvider>, Vec<claude_switch_agent::tools::SearchProvider>);
+
+fn load_search_keys(source: &crate::source::Source, agent: &claude_switch_core::config::NativeAgent) -> SearchKeys {
+    let crate::source::Source::Real(roots) = source else { return SearchKeys::new() };
+    agent
+        .search
+        .iter()
+        .filter(|p| p.kind != claude_switch_core::config::SearchKind::SearXng)
+        .map(|p| {
+            let name = claude_switch_core::config::search_secret(&p.name);
+            let key = claude_switch_core::secret::read_unbound(roots, &name).ok().flatten();
+            (name, key.map(claude_switch_agent::Secret::new))
+        })
+        .collect()
+}
+
+fn search_providers(agent: &claude_switch_core::config::NativeAgent, keys: &SearchKeys) -> SearchProviders {
+    use claude_switch_agent::tools::{SearchKind as Kind, SearchProvider};
     use claude_switch_core::config::SearchKind;
-    let p = agent.search_provider()?;
-    let key = match (&p.key_env, source) {
-        (Some(var), _) => std::env::var(var).ok(),
-        (None, crate::source::Source::Real(roots)) => {
-            claude_switch_core::secret::read_unbound(roots, &claude_switch_core::config::search_secret(&p.name))
-                .ok()
-                .flatten()
-        }
-        (None, crate::source::Source::Demo) => None,
+    let resolve = |p: &claude_switch_core::config::SearchProvider| {
+        let kind = match p.kind {
+            SearchKind::SearXng => Kind::SearXng,
+            SearchKind::Brave => Kind::Brave,
+            SearchKind::Tavily => Kind::Tavily,
+            SearchKind::Exa => Kind::Exa,
+        };
+        let key = match &p.key_env {
+            Some(var) => std::env::var(var).ok().map(claude_switch_agent::Secret::new),
+            None => keys.get(&claude_switch_core::config::search_secret(&p.name)).cloned().flatten(),
+        };
+        SearchProvider { name: p.name.clone(), kind, base_url: p.base_url.clone(), key }
     };
-    let kind = match p.kind {
-        SearchKind::SearXng => Kind::SearXng,
-        SearchKind::Brave => Kind::Brave,
-        SearchKind::Tavily => Kind::Tavily,
-        SearchKind::Exa => Kind::Exa,
-    };
-    Some(claude_switch_agent::tools::SearchProvider {
-        name: p.name.clone(),
-        kind,
-        base_url: p.base_url.clone(),
-        key: key.map(claude_switch_agent::Secret::new),
-    })
+    let Some(primary) = agent.search_provider() else { return (None, Vec::new()) };
+    let more = agent.search.iter().filter(|p| p.name != primary.name).map(resolve).collect();
+    (Some(resolve(primary)), more)
 }
 
 /// The agent's settings for `e` and `model` with its credentials: the key, or the ChatGPT
@@ -415,6 +423,10 @@ pub(crate) fn agent_config(e: &Endpoint, key: String, model: &str) -> claude_swi
     agent_config_at(e, key, model, None)
 }
 
+fn model_images(endpoint: &Endpoint) -> HashMap<String, bool> {
+    endpoint.models.iter().filter_map(|m| Some((m.id.clone(), m.image_input?))).collect()
+}
+
 /// [`agent_config`] at an effort level picked in the model picker.
 pub(crate) fn agent_config_at(
     e: &Endpoint,
@@ -436,6 +448,7 @@ pub(crate) fn agent_config_at(
     c.endpoint_id = Some(e.identity_fingerprint());
     c.context_window = claude_switch_agent::providers::model_window(None, e, model);
     // A subagent may run on another model of the same endpoint (E10).
+    c.model_images = model_images(e);
     c.subagent_models = e.models.iter().map(|m| m.id.clone()).collect();
     c.subagent_windows = claude_switch_agent::providers::other_model_windows(None, e, model);
     c.subagent_efforts = e.efforts();
@@ -525,6 +538,7 @@ impl AppState {
                     rules.add_web_domain(&r.pattern);
                 }
                 NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WebResearch => rules.web_research |= r.pattern == "*",
                 NativeRuleKind::WriteFolder => {
                     rules.add_saved_folder(Path::new(&r.pattern));
                 }
@@ -644,6 +658,7 @@ impl AppState {
                     rules.add_web_domain(&r.pattern);
                 }
                 NativeRuleKind::WebSearch => rules.web_search |= r.pattern == "*",
+                NativeRuleKind::WebResearch => rules.web_research |= r.pattern == "*",
                 NativeRuleKind::WriteFolder => {
                     rules.add_saved_folder(Path::new(&r.pattern));
                 }
@@ -836,45 +851,22 @@ impl AppState {
         (specs, waiting)
     }
 
-    /// Resolves the active WebSearch provider using a cached credential read when the active
-    /// provider name and `key_env` have not changed, avoiding repeated UI-thread credential reads.
-    fn search_provider_cached(&mut self) -> Option<claude_switch_agent::tools::SearchProvider> {
-        use claude_switch_agent::tools::SearchKind as Kind;
-        use claude_switch_core::config::SearchKind;
-        let p = self.config.native_agent.search_provider()?.clone();
-        let key = match &self.search_key_cache {
-            Some((name, key_env, cached)) if *name == p.name && *key_env == p.key_env => cached.clone(),
-            _ => {
-                let loaded = match (&p.key_env, &self.source) {
-                    (Some(var), _) => std::env::var(var).ok(),
-                    (None, crate::source::Source::Real(roots)) => claude_switch_core::secret::read_unbound(
-                        roots,
-                        &claude_switch_core::config::search_secret(&p.name),
-                    )
-                    .ok()
-                    .flatten(),
-                    (None, crate::source::Source::Demo) => None,
-                };
-                self.search_key_cache = Some((p.name.clone(), p.key_env.clone(), loaded.clone()));
-                loaded
-            }
-        };
-        let kind = match p.kind {
-            SearchKind::SearXng => Kind::SearXng,
-            SearchKind::Brave => Kind::Brave,
-            SearchKind::Tavily => Kind::Tavily,
-            SearchKind::Exa => Kind::Exa,
-        };
-        Some(claude_switch_agent::tools::SearchProvider {
-            name: p.name,
-            kind,
-            base_url: p.base_url,
-            key: key.map(claude_switch_agent::Secret::new),
-        })
+    fn search_providers_cached(&mut self) -> SearchProviders {
+        if self.config.native_agent.search.is_empty() {
+            return (None, Vec::new());
+        }
+        search_providers(&self.config.native_agent, self.search_key_cache.get_or_insert_default())
     }
 
-    pub(crate) fn invalidate_search_key_cache(&mut self) {
-        self.search_key_cache = None;
+    pub(crate) fn search_key_changed(&mut self, name: &str, value: Option<&str>) {
+        for p in &self.config.native_agent.search {
+            let secret = claude_switch_core::config::search_secret(&p.name);
+            if claude_switch_core::secret::same_entry(&secret, name) {
+                self.search_key_cache
+                    .get_or_insert_default()
+                    .insert(secret, value.map(claude_switch_agent::Secret::new));
+            }
+        }
     }
 
     /// Applies changed MCP settings to every open or opening native tab from its next request
@@ -906,7 +898,7 @@ impl AppState {
         if self.native_lives.is_empty() {
             return;
         }
-        let search = self.search_provider_cached();
+        let search = self.search_providers_cached();
         let mut woke = false;
         for live in self.native_lives.values() {
             if live.meter.update_search(search.clone()) {
@@ -1122,7 +1114,7 @@ impl AppState {
                         name: m.id.clone(),
                         variants: m.efforts.clone(),
                         default_variant,
-                        images: None,
+                        images: m.image_input,
                     },
                 ));
             }
@@ -2314,6 +2306,7 @@ pub(crate) enum NativeOpenIssue {
 }
 
 struct NativeOpenReady {
+    search_keys: SearchKeys,
     resolved: ResolvedNativeOpen,
     session: claude_switch_agent::Session,
     endpoint: Endpoint,
@@ -3370,7 +3363,8 @@ impl AppState {
             let mcp_grant_folders = native_agent_cfg.preload_mcp_grant_folders();
             let (run, _) = native_agent_cfg.mcp_for_preloaded(folder_id.as_deref(), &project_mcp, &mcp_grant_folders);
             config.mcp_servers = Self::mcp_specs_from(&native_agent_cfg.mcp, run);
-            config.search = search_provider(&source, &native_agent_cfg);
+            let search_keys = load_search_keys(&source, &native_agent_cfg);
+            (config.search, config.search_more) = search_providers(&native_agent_cfg, &search_keys);
 
             let opened =
                 ModelRef { provider: endpoint.name.clone(), id: nat.model.clone(), variant: nat.effort.clone() };
@@ -3426,6 +3420,7 @@ impl AppState {
             }
             *meter.limit.lock().unwrap() = limits;
             NativeOpenWorkerResult::Ready(Box::new(NativeOpenReady {
+                search_keys,
                 resolved,
                 session,
                 endpoint,
@@ -3636,6 +3631,7 @@ impl AppState {
         match result {
             NativeOpenWorkerResult::Ready(ready) => {
                 let NativeOpenReady {
+                    search_keys,
                     resolved,
                     session,
                     endpoint,
@@ -3650,6 +3646,10 @@ impl AppState {
                 if !tab_alive {
                     session.close();
                     return;
+                }
+                // A key removed or replaced while the worker was reading must stay changed.
+                for (name, key) in search_keys {
+                    self.search_key_cache.get_or_insert_default().entry(name).or_insert(key);
                 }
                 self.note_disabled_uncertain_rules(&resolved.folder, uncertain_rules);
                 let opening = self.opening_mode(&session_id, template.as_ref(), restore_entry.as_deref());
@@ -4477,7 +4477,7 @@ impl AppState {
         self.import_native_mcp();
         let (mcp_servers, waiting) = self.native_mcp_for(folder);
         config.mcp_servers = mcp_servers;
-        config.search = search_provider(&self.source, &self.config.native_agent);
+        (config.search, config.search_more) = self.search_providers_cached();
         let wake = self.opencode_chat_wake();
         let opened =
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
@@ -5926,12 +5926,21 @@ impl AppState {
             .min()
     }
 
+    fn sync_native_images(&self, id: u64) {
+        let Some(live) = self.native_lives.get(&id) else { return };
+        let Some(opened) = live.endpoint.as_ref() else { return };
+        if let Some(current) = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)) {
+            live.meter.update_model_images(model_images(current));
+        }
+    }
+
     /// Pushes the live config's model list and refresh note into one open native tab.
     pub(crate) fn sync_native_tab_models(&mut self, tab_id: u64) -> bool {
         if !self.tabs.get(tab_id).is_some_and(|t| t.is_native()) {
             return false;
         }
         let models = self.native_models();
+        self.sync_native_images(tab_id);
         let note = self.native_model_refresh_note();
         self.tabs
             .get_mut(tab_id)
@@ -5941,6 +5950,9 @@ impl AppState {
 
     /// Pushes the live config's model list and refresh note into every open native tab.
     pub(crate) fn sync_open_native_models(&mut self) -> bool {
+        for &id in self.native_lives.keys() {
+            self.sync_native_images(id);
+        }
         let models = self.native_models();
         let note = self.native_model_refresh_note();
         let mut changed = false;
@@ -6012,6 +6024,9 @@ impl AppState {
         mcp_grant_folders: &std::collections::HashMap<String, Option<String>>,
     ) -> (Option<u64>, Vec<(String, String, String)>) {
         let current_ep = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)).cloned();
+        if let Some(current) = &current_ep {
+            meter.update_model_images(model_images(current));
+        }
         if current_ep.is_none() && !self.source.is_demo() {
             meter.endpoint_changed.store(true, std::sync::atomic::Ordering::Release);
             session.selection_invalid(true);
@@ -6023,8 +6038,10 @@ impl AppState {
         *meter.window_override.lock().unwrap() = Some(window);
         let (mcp_specs, waiting_mcp) = self.native_mcp_for_preloaded(folder_key, project_mcp, mcp_grant_folders);
         session.update_mcp(mcp_specs);
-        let search = self.search_provider_cached();
-        session.update_search(search);
+        let search = self.search_providers_cached();
+        session.set_search_providers(search.0.clone(), search.1.clone());
+        // Replace any partial update queued before the opening worker returned the saved keys.
+        meter.update_search(search);
         meter.prompt_suggestions.store(self.config.chat.prompt_suggestions, std::sync::atomic::Ordering::Relaxed);
         let (built_rules, uncertain_rules) = self.native_rules_checked(folder, native);
         self.note_disabled_uncertain_rules(folder, uncertain_rules);

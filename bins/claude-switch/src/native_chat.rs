@@ -222,8 +222,9 @@ pub struct Meter {
     opening_keys: Mutex<Vec<claude_switch_agent::Secret>>,
     /// Latest MCP tool configuration pushed while the tab was still opening on a worker.
     pending_mcp: Mutex<Option<PendingMcp>>,
-    /// Latest WebSearch provider pushed while the tab was still opening on a worker.
-    pending_search: Mutex<Option<Option<claude_switch_agent::tools::SearchProvider>>>,
+    /// Settings may change the primary provider or any fallback while the tab opens.
+    pending_search: Mutex<Option<crate::native_chat_tab::SearchProviders>>,
+    pending_images: Mutex<Option<std::collections::HashMap<String, bool>>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
     pub idle_since: Mutex<Option<std::time::Instant>>,
     /// A summary the window wrote and the version it was written from, or why none was, with
@@ -303,6 +304,7 @@ impl Meter {
             session: _, // dropped: old session is closed by reopen_file/handover_to/Clear
             opening_keys: _, // dropped: already protected on old session and merged into file redactor
             pending_mcp: _, // rebuilt from current settings for destination folder on next
+            pending_images: _, // rebuilt for the destination endpoint
             pending_search: _, // rebuilt from current settings on next
             idle_since, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
             compacted: _, // waited for on switches/handovers; dropped on Clear
@@ -535,14 +537,24 @@ impl Meter {
 
     /// Applies an updated WebSearch provider to an open session, or queues it for a tab still
     /// opening so its first request picks it up.
-    pub(crate) fn update_search(&self, search: Option<claude_switch_agent::tools::SearchProvider>) -> bool {
+    pub(crate) fn update_search(&self, search: crate::native_chat_tab::SearchProviders) -> bool {
         let mut pending = self.pending_search.lock().unwrap();
         let Some(session) = self.session() else {
             *pending = Some(search);
             return false;
         };
         drop(pending);
-        session.update_search(search)
+        session.set_search_providers(search.0, search.1)
+    }
+
+    pub(crate) fn update_model_images(&self, images: std::collections::HashMap<String, bool>) {
+        let mut pending = self.pending_images.lock().unwrap();
+        let Some(session) = self.session() else {
+            *pending = Some(images);
+            return;
+        };
+        drop(pending);
+        session.set_model_images(images);
     }
 
     pub(crate) fn session_at_rest(&self) -> bool {
@@ -989,6 +1001,10 @@ impl NativePort {
             let mut pending_keys = meter.opening_keys.lock().unwrap();
             let mut pending_mcp = meter.pending_mcp.lock().unwrap();
             let mut pending_search = meter.pending_search.lock().unwrap();
+            let mut pending_images = meter.pending_images.lock().unwrap();
+            if let Some(images) = pending_images.take() {
+                session.set_model_images(images);
+            }
             for key in pending_keys.drain(..) {
                 session.protect_key(&key);
             }
@@ -997,7 +1013,7 @@ impl NativePort {
                 *meter.mcp_waiting.lock().unwrap() = Some(waiting);
             }
             if let Some(search) = pending_search.take() {
-                session.update_search(search);
+                session.set_search_providers(search.0, search.1);
             }
             if let Some(ov) = meter.window_override.lock().unwrap().take() {
                 let ver = session.set_context_window(ov);
@@ -1757,6 +1773,10 @@ impl Inner {
                 rules.web_search = true;
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
+            Some(NativeScope::WebResearch) => {
+                rules.web_research = true;
+                (NativeRuleKind::WebResearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
             Some(NativeScope::OutsideFolder { folder, .. }) => {
                 let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
                 let text = canonical.to_string_lossy().into_owned();
@@ -1809,7 +1829,7 @@ impl Inner {
         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Session-only grant for non-Bash permission cards (WebFetch domain, WebSearch) and a command too
+    /// Session-only grant for non-Bash permission cards (WebFetch, WebSearch, WebResearch) and a command too
     /// long for the settings: applies to the live session rules immediately and records into
     /// `meter.session_only` so Settings syncs keep it for the rest of this session without
     /// persisting it to disk.
@@ -1827,6 +1847,10 @@ impl Inner {
             Some(NativeScope::WebSearch) => {
                 rules.web_search = true;
                 (NativeRuleKind::WebSearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
+            }
+            Some(NativeScope::WebResearch) => {
+                rules.web_research = true;
+                (NativeRuleKind::WebResearch, vec![("*".into(), NativeCommandMatch::Prefix)], None)
             }
             Some(NativeScope::OutsideFolder { folder, .. }) => {
                 let Some(canonical) = rules.add_saved_folder(Path::new(&folder)) else { return };
@@ -2052,6 +2076,11 @@ impl Inner {
                 card.save = vec!["*".into()];
                 card.for_session = true;
                 card.native_scope = Some(NativeScope::WebSearch);
+            }
+            "WebResearch" => {
+                card.save = vec!["*".into()];
+                card.for_session = true;
+                card.native_scope = Some(NativeScope::WebResearch);
             }
             "Write" | "Edit" if reason.is_some_and(|why| why.starts_with("Writes outside the working folder")) => {
                 if let Some(folder) =
@@ -3384,8 +3413,9 @@ impl Inner {
             if let Some(resolved) = resolved {
                 let mut any = false;
                 for info in &mut self.status.models {
-                    if let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
-                        && info.images != found.images
+                    if info.images.is_none()
+                        && let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
+                        && found.images.is_some()
                     {
                         info.images = found.images;
                         any = true;

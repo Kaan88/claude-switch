@@ -131,6 +131,8 @@ pub struct Model {
     /// list), when it publishes one. Kept apart from an explicit choice: on "Default" no effort is
     /// sent and the picker shows this level. `None`: the endpoint reports none (old files too).
     pub default_effort: Option<String>,
+    /// Explicit input support for this exact endpoint and model. None keeps catalogue behavior.
+    pub image_input: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -409,6 +411,8 @@ pub enum RuleKind {
     WebDomain,
     /// WebSearch calls in this project.
     WebSearch,
+    /// WebResearch calls in this project.
+    WebResearch,
     /// Write and Edit in an extra folder outside the project (canonical path, and below).
     WriteFolder,
 }
@@ -832,7 +836,13 @@ pub(super) fn read_models(v: &Value) -> Vec<Model> {
             .collect();
         // Absent in old files; only a level the agent knows is kept.
         let default_effort = m["defaultEffort"].as_str().filter(|e| EFFORTS.contains(e)).map(str::to_owned);
-        models.push(Model { id: id.to_owned(), window, efforts, default_effort });
+        models.push(Model {
+            id: id.to_owned(),
+            window,
+            efforts,
+            default_effort,
+            image_input: m["imageInput"].as_bool(),
+        });
     }
     models
 }
@@ -844,7 +854,7 @@ pub(super) fn models_json(models: &[Model]) -> Value {
             json!({
                 "id": m.id, "contextWindow": m.window.legacy(), "manualWindow": m.window.typed.is_some(),
                 "reportedWindow": m.window.reported, "clearedWindow": m.window.cleared, "efforts": m.efforts,
-                "defaultEffort": m.default_effort
+                "defaultEffort": m.default_effort, "imageInput": m.image_input
             })
         })
         .collect()
@@ -895,6 +905,7 @@ impl NativeAgent {
                 Some("path") => RuleKind::Path,
                 Some("webDomain") => RuleKind::WebDomain,
                 Some("webSearch") => RuleKind::WebSearch,
+                Some("webResearch") => RuleKind::WebResearch,
                 Some("writeFolder") => RuleKind::WriteFolder,
                 _ => continue,
             };
@@ -1366,6 +1377,7 @@ impl NativeAgent {
                     RuleKind::Path => "path",
                     RuleKind::WebDomain => "webDomain",
                     RuleKind::WebSearch => "webSearch",
+                    RuleKind::WebResearch => "webResearch",
                     RuleKind::WriteFolder => "writeFolder",
                 };
                 let mut obj = json!({"folder": r.folder, "kind": kind, "pattern": r.pattern});
@@ -1655,6 +1667,7 @@ mod tests {
                         id: "sonnet[1m]".into(),
                         window: crate::config::ModelWindow { typed: Some(1_000_000), ..Default::default() },
                         efforts: vec!["low".into(), "max".into()],
+                        image_input: Some(false),
                         default_effort: Some("high".into()),
                     }],
                     cold_minutes: Some(55),
@@ -1671,6 +1684,7 @@ mod tests {
                         id: "gpt-6.2-sol".into(),
                         window: Default::default(),
                         efforts: Vec::new(),
+                        image_input: None,
                         default_effort: None,
                     }],
                     cold_minutes: None,
@@ -1713,7 +1727,13 @@ mod tests {
         assert_eq!(read.endpoints[0].cold_minutes, None, "outside 1 to 240 is unset");
         assert_eq!(
             read.endpoints[0].models,
-            vec![Model { id: "m".into(), window: Default::default(), efforts: Vec::new(), default_effort: None }]
+            vec![Model {
+                id: "m".into(),
+                window: Default::default(),
+                efforts: Vec::new(),
+                image_input: None,
+                default_effort: None
+            }]
         );
     }
 
@@ -1842,6 +1862,15 @@ mod tests {
                     folder: Some(folder.into()),
                     folder_id: work_id.clone(),
                     kind: RuleKind::WebSearch,
+                    pattern: "*".into(),
+                    match_kind: CommandMatch::Prefix,
+                    fingerprint: None,
+                    disabled: false,
+                },
+                Rule {
+                    folder: Some(folder.into()),
+                    folder_id: work_id.clone(),
+                    kind: RuleKind::WebResearch,
                     pattern: "*".into(),
                     match_kind: CommandMatch::Prefix,
                     fingerprint: None,

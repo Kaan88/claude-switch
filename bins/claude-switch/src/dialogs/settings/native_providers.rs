@@ -419,7 +419,7 @@ fn model(l: Listed, old: &[NativeModel]) -> NativeModel {
     if let Some(value) = l.window.filter(|_| l.live_window) {
         window.report(value);
     }
-    NativeModel { window, id: l.id, efforts: l.efforts, default_effort: l.default_effort }
+    NativeModel { window, id: l.id, efforts: l.efforts, image_input: l.image_input, default_effort: l.default_effort }
 }
 
 /// Put names the user gave first. Only explicit endpoint reports update a window.
@@ -483,6 +483,7 @@ fn named_models(e: &mut Endpoint, text: &str) -> Vec<NativeModel> {
             window: None,
             live_window: false,
             efforts: m.efforts.clone(),
+            image_input: m.image_input,
             default_effort: m.default_effort.clone(),
         })
         .collect();
@@ -799,6 +800,7 @@ mod tests {
             window: None,
             live_window: false,
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         };
         assert_eq!(names(&merged(e, vec![live("Phi-4"), live("mine")])), ["mine", "gpt-5", "Phi-4"]);
@@ -829,6 +831,7 @@ mod tests {
                 window: Some(window),
                 live_window: true,
                 efforts: vec!["low".into()],
+                image_input: None,
                 default_effort: None,
             }]
         };
@@ -860,6 +863,7 @@ mod tests {
             window: Some(200_000),
             live_window: true,
             efforts: Vec::new(),
+            image_input: None,
             default_effort: None,
         };
         let had = |id: &str, manual: bool| NativeModel {
