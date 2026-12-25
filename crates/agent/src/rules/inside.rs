@@ -511,6 +511,32 @@ mod tests {
         let path = temporary.display();
         assert!(!asks(&sandbox_mode(), work.path(), Shell::Bash, &format!("rm '{path}'")));
         assert!(asks(&sandbox_mode(), work.path(), Shell::Bash, &format!("rm -f '{path}'")));
+        for flags in ["--", "-i", "-i --"] {
+            assert!(!asks(&sandbox_mode(), work.path(), Shell::Bash, &format!("rm {flags} '{path}'")));
+        }
+        for flags in ["--force", "-if", "-rf", "-- -i"] {
+            assert!(asks(&sandbox_mode(), work.path(), Shell::Bash, &format!("rm {flags} '{path}'")));
+        }
+    }
+
+    #[test]
+    fn direct_removals_ask_when_the_targets_are_unknown_or_outside() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        for (shell, script) in [
+            (Shell::Bash, "unlink ../other"),
+            (Shell::Bash, "shred ../other"),
+            (Shell::Bash, "trash ../other"),
+            (Shell::Bash, "rmdir ../other"),
+            (Shell::Bash, "rmdir -p build/sub"),
+            (Shell::PowerShell, "Remove-Item -WhatIf ../other"),
+            (Shell::PowerShell, "Remove-Item -Filter *.txt ../other"),
+        ] {
+            let rules = sandbox_mode();
+            assert!(asks(&rules, dir.path(), shell, script), "{script}");
+            assert!(rules.would_save(dir.path(), shell, "Bash", &json!({"command":script})).is_empty());
+        }
+        assert!(!asks(&sandbox_mode(), dir.path(), Shell::Bash, "rmdir -- build"));
     }
 
     #[test]
