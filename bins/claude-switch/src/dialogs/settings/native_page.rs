@@ -257,7 +257,7 @@ pub(super) fn owns(id: u32) -> bool {
         || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
-        || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB)
+        || matches!(id, SUBAGENT_LIMIT | GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
         || (SEARCH_FIRST..=ADD_SEARCH).contains(&id)
         || native_instructions::owns(id)
@@ -369,6 +369,12 @@ pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<R
         rows.push(end_rows(i));
     }
     rows.extend(native_providers::add_rows(st));
+    let limits: Vec<_> = (1..=NativeAgent::MAX_SUBAGENTS).map(|n| n.to_string()).collect();
+    let labels: Vec<_> = limits.iter().map(String::as_str).collect();
+    rows.push(
+        Row::choice(SUBAGENT_LIMIT, "Subagents at once", &labels, st.config.native_agent.new_chat_subagent_limit() - 1)
+            .help("For new chats. Use /subagents to change it in one chat."),
+    );
     rows.push(Row::choice(GOAL_REVIEWER, "Goal reviewer", &names, selected).help("Use the tab’s endpoint."));
     rows.extend(auto_mode_rows(st, auto_offered));
     rows.extend(native_instructions::rows(st));
@@ -1228,6 +1234,10 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (ADD, None) if native_providers::adding(st) => native_providers::add(st),
         (ADD, None) => add(st),
         (ADD_CHATGPT, None) => add_chatgpt(st),
+        (SUBAGENT_LIMIT, Some(Value::Choice(c))) if c < NativeAgent::MAX_SUBAGENTS => {
+            st.config.native_agent.subagent_limit = Some(c + 1);
+            save(st);
+        }
         (GOAL_REVIEWER, Some(Value::Choice(c))) => {
             st.config.native_agent.goal_reviewer = if c == 0 {
                 None
