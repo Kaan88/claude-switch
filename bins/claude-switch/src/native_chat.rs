@@ -819,7 +819,10 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
     let mut unlisted = false;
     if let Some(cur) = &status.model
         && !next.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
-        && !crate::chatgpt_login::signed_out(&cur.provider)
+        // A non-ChatGPT gateway can reuse an account's old name. Keep its
+        // unlisted selection when that gateway supplies the picker rows.
+        && (note.is_none() || next.iter().any(|m| m.provider == cur.provider)
+            || !crate::chatgpt_login::signed_out(&cur.provider))
     {
         unlisted = true;
         let images =

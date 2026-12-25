@@ -110,8 +110,24 @@ impl Accounts {
 
 pub(crate) fn read(roots: &Roots, name: &str) -> Result<Option<Stored>, String> {
     let slot = slot(name);
-    let live = slot.read().unwrap();
-    Ok(live.load(roots, name)?.active)
+    // A read during sign-out can inspect the stored account, but the writer
+    // owns the transition and will publish the final state.
+    let Ok(live) = slot.try_read() else { return Ok(Accounts::load(roots, name)?.active) };
+    let active = live.load(roots, name)?.active;
+    if active.is_some() || live.grant.get().is_none() {
+        return Ok(active);
+    }
+    // Another window signed out. Recheck after upgrading the lock in case
+    // this window replaced the account meanwhile. End every tab's clone.
+    drop(live);
+    let mut live = slot.write().unwrap();
+    let active = live.load(roots, name)?.active;
+    if active.is_none()
+        && let Some(grant) = live.grant.take()
+    {
+        grant.end();
+    }
+    Ok(active)
 }
 
 // Only replacing or ending the grant takes the write lock. Cold readers
@@ -472,6 +488,21 @@ pub(crate) mod tests {
         .unwrap();
         assert!(signed_out(&e.name));
         secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+    }
+
+    #[test]
+    fn reading_a_sign_out_in_another_window_ends_the_live_grant() {
+        let scratch = crate::testing::Scratch::created("cs-login-other");
+        let roots = Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let keys = secret::testing::Keys::new(&roots);
+        let e = Endpoint { name: keys.endpoint("other"), chatgpt: true, ..Default::default() };
+        save_account(&roots, &e.name);
+        let grant = signed(&crate::source::Source::Real(roots.clone()), &e).unwrap();
+        secret::remove_long(&roots, &chatgpt_secret(&e.name)).unwrap();
+        assert!(read(&roots, &e.name).unwrap().is_none());
+        assert!(cached(&e.name).unwrap().is_none());
+        assert!(grant.is_ended());
     }
 
     #[test]
