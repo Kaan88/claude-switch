@@ -30,7 +30,7 @@ fn settle(session: &Session) -> Vec<Event> {
 }
 
 #[test]
-fn plan_blocks_unoffered_calls_and_does_not_start_even_a_quiet_mcp_server() {
+fn plan_blocks_offered_and_unknown_calls_and_does_not_start_even_a_quiet_mcp_server() {
     let dir = tempfile::tempdir().unwrap();
     let calls = [
         Call("write", "Write", json!({"file_path":"proof","content":"changed"})),
@@ -70,24 +70,24 @@ fn plan_blocks_unoffered_calls_and_does_not_start_even_a_quiet_mcp_server() {
     assert!(session.children().is_empty() && session.workflows().is_empty() && session.shells().is_empty());
     assert!(!dir.path().join("proof").exists() && !dir.path().join("ran").exists());
     assert_eq!(std::fs::read_to_string(dir.path().join("notes")).unwrap(), "one");
-    // The request's tool list rejects these before the approval policy runs.
+    assert_eq!(model.model_requests().len(), 2);
+    let request = model.model_requests()[0].json();
+    let names: Vec<_> = request["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
     for call in &calls {
-        let refusal = format!(
-            "Tool '{}' was not available in this request. Available tools: [Glob, Grep, PlanEdit, PlanRead, Read, SessionHistory].",
-            call.1
-        );
+        let reason = match call.0 {
+            "mcp" | "search" | "future" => "not available in this request",
+            _ => {
+                assert!(names.contains(&call.1), "not offered: {}", call.1);
+                "Plan mode"
+            }
+        };
         assert!(
             events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true }
-            if id == call.0 && output == &refusal)),
+            if id == call.0 && output.contains(reason))),
             "missing refusal for {} in {events:?}",
             call.1
         );
     }
-    assert_eq!(model.model_requests().len(), 2);
-    let request = model.model_requests()[0].json();
-    let mut names: Vec<_> = request["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-    names.sort_unstable();
-    assert_eq!(names, ["Glob", "Grep", "PlanEdit", "PlanRead", "Read", "SessionHistory"]);
 }
 
 #[test]
@@ -104,7 +104,7 @@ fn plan_blocks_a_write_approved_on_a_previous_card() {
     let session = open(dir.path(), &model, false);
     session.send("Update proof");
     assert!(settle(&session).iter().any(|e| matches!(e, Event::Ask { id, .. } if id == "w")));
-    assert!(!model.model_requests()[0].json()["tools"].to_string().contains("PlanEdit"));
+    assert!(model.model_requests()[0].json()["tools"].to_string().contains("PlanEdit"));
     session.rules().write().unwrap().plan = true;
     session.answer("w", Answer::Once);
     let events = settle(&session);
@@ -178,9 +178,55 @@ fn model_reads_the_users_revision_and_must_refresh_before_replacing_a_passage() 
     assert!(session.rules().read().unwrap().plan);
     let requests = model.model_requests();
     assert_eq!(requests.len(), 4);
-    for (request, revision) in requests.iter().zip([1, 1, 2, 2]) {
-        let json = request.json();
-        let read = json["tools"].as_array().unwrap().iter().find(|t| t["name"] == "PlanRead").unwrap();
-        assert!(read["description"].as_str().unwrap().contains(&format!("revision {revision}")));
+    let tools = requests[0].json()["tools"].to_string();
+    assert!(requests.iter().all(|r| r.json()["tools"].to_string() == tools));
+    assert!(requests[0].json()["messages"].to_string().contains("Plan mode is on. Shared plan revision 1"));
+}
+
+#[test]
+fn tool_bytes_survive_mode_changes_and_user_edits_and_plan_tools_refuse_outside_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let say = || fake::anthropic_turn(&["ok"], &[], Tokens::default());
+    let model = FakeModel::start(vec![
+        say(),
+        say(),
+        say(),
+        fake::anthropic_turn(
+            &[],
+            &[
+                Call("read", "PlanRead", json!({})),
+                Call("edit", "PlanEdit", json!({"revision":1, "old_text":"user", "new_text":"model"})),
+            ],
+            Tokens::default(),
+        ),
+        say(),
+    ]);
+    let session = open(dir.path(), &model, false);
+    session.send("hello");
+    settle(&session);
+    session.rules().write().unwrap().plan = true;
+    session.send("plan");
+    settle(&session);
+    session.edit_plan(0, "user".into()).unwrap();
+    session.send("review");
+    settle(&session);
+    session.rules().write().unwrap().plan = false;
+    session.send("leave");
+    let events = settle(&session);
+    let requests = model.model_requests();
+    assert_eq!(requests.len(), 5);
+    let tools = requests[0].json()["tools"].to_string();
+    assert!(requests.iter().all(|r| r.json()["tools"].to_string() == tools));
+    assert!(requests[1].json()["messages"].to_string().contains("Plan mode is on. Shared plan revision 0"));
+    assert!(requests[2].json()["messages"].to_string().contains("Plan mode is on. Shared plan revision 1"));
+    assert!(requests[3].json()["messages"].to_string().contains("Plan mode is off"));
+    for call in ["read", "edit"] {
+        assert!(
+            events.iter().any(|e| matches!(e, Event::ToolResult {id, output, is_error:true}
+        if id == call && output.contains("Plan mode is off"))),
+            "{events:?}"
+        );
     }
+    session.rules().write().unwrap().plan = true;
+    assert_eq!(session.current_plan().unwrap().text, "user");
 }
