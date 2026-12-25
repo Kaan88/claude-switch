@@ -4,7 +4,9 @@ use super::*;
 use claude_switch_core::transcript::{Denial, DenialKind, Details, Memory, TaskStatus, timestamp_ms};
 use serde_json::json;
 
-pub(super) type Pictures = BTreeMap<(String, usize), Vec<claude_switch_core::transcript::Picture>>;
+/// A provider can reuse a message ID after a fork or even within the same turn.
+/// Key immutable pictures by media type and content, never by that ID.
+pub(super) type Pictures = BTreeMap<(String, [u8; 32]), claude_switch_core::transcript::Picture>;
 #[derive(Default)]
 pub(super) struct Conversation {
     pub items: BTreeMap<ItemId, Item>,
@@ -118,22 +120,24 @@ impl Conversation {
             if !s.pictures.is_empty()
                 && let ItemKind::Tool { pictures, .. } | ItemKind::Prompt { pictures, .. } = &mut item.kind
             {
-                let decode = || {
-                    s.pictures
-                        .iter()
-                        .filter_map(|(media, data)| {
-                            Some(claude_switch_core::transcript::Picture::inline(media, STANDARD.decode(data).ok()?))
-                        })
-                        .collect()
-                };
-                *pictures = if let Some(id) = &s.message_id {
-                    let key = (id.clone(), s.block);
-                    let bytes = previous.remove(&key).unwrap_or_else(decode);
-                    cache.insert(key, bytes.clone());
-                    bytes
-                } else {
-                    decode()
-                };
+                for (media, data) in &s.pictures {
+                    let digest = ring::digest::digest(&ring::digest::SHA256, data.as_bytes());
+                    let key = (media.clone(), digest.as_ref().try_into().expect("SHA256 has 32 bytes"));
+                    let picture = match cache.entry(key) {
+                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::btree_map::Entry::Vacant(entry) => {
+                            let picture = if let Some(saved) = previous.remove(entry.key()) {
+                                saved
+                            } else if let Ok(data) = STANDARD.decode(data) {
+                                claude_switch_core::transcript::Picture::inline(media, data)
+                            } else {
+                                continue;
+                            };
+                            entry.insert(picture)
+                        }
+                    };
+                    pictures.push(picture.clone());
+                }
             }
             conversation.items.insert(at, item);
         }
@@ -182,5 +186,43 @@ impl super::Inner {
             self.status_changed = true;
         }
         decoded.items
+    }
+}
+
+#[test]
+fn duplicate_message_ids_cannot_swap_a_prompts_picture_and_a_tool_result() {
+    let piece = |message, kind, data: &str| Shown {
+        message,
+        block: 0,
+        message_id: Some("same".into()),
+        kind,
+        inherited: false,
+        created: 10,
+        pictures: vec![("image/png".into(), data.into())],
+        pastes: vec![],
+        subagent: None,
+        trace: Default::default(),
+    };
+    let prompt = piece(0, ShownKind::Prompt("question".into()), "YQ==");
+    let tool = piece(
+        1,
+        ShownKind::Tool {
+            id: "read".into(),
+            name: "Read".into(),
+            input: json!({"file_path":"image.png"}),
+            result: Some(("picture".into(), false)),
+            exit_code: None,
+        },
+        "Yg==",
+    );
+    let mut cache = Pictures::default();
+    let shown = [prompt, tool];
+    for _ in 0..2 {
+        let decoded = Conversation::decode(&shown, false, 1, 0, None, &mut cache);
+        let mut items = decoded.items.values();
+        let ItemKind::Prompt { pictures, .. } = &items.next().unwrap().kind else { panic!() };
+        assert_eq!(pictures[0].bytes(), Some(&b"a"[..]));
+        let ItemKind::Tool { pictures, .. } = &items.next().unwrap().kind else { panic!() };
+        assert_eq!(pictures[0].bytes(), Some(&b"b"[..]));
     }
 }
