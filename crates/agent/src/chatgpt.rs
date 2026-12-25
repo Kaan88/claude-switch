@@ -532,7 +532,7 @@ pub struct Signed {
     pub(crate) plain_responses: crate::panics::Mutex<std::collections::HashSet<String>>,
 }
 
-const SIGNED_OUT: &str = "Signed out of ChatGPT. Sign in again in Settings › Native agent.";
+const SIGNED_OUT: &str = "Signed out of ChatGPT. Sign in again in Settings › Native tabs › Models.";
 
 impl std::fmt::Debug for Signed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

@@ -63,7 +63,7 @@ struct Found {
 /// What the job did.
 enum Done {
     /// Looked at the files for a choice of source.
-    Looked(Global, Found),
+    Looked(Global, Found, Option<PathBuf>),
     /// Made Switch's own file, or did not; then the files for the choice as they are.
     Made(Global, Found, Result<(), String>),
     /// Looked for the typed file, to take it as the other global file.
@@ -75,6 +75,8 @@ enum Done {
 /// The part's file work off the window thread, and what it last found.
 #[derive(Default)]
 pub(crate) struct Files {
+    /// Browse discovered with the instruction files, shared by Tools and Settings search.
+    pub(super) browse: Option<PathBuf>,
     /// By the choice of source, so that switching back shows the last known state at once.
     found: HashMap<Global, Found>,
     /// The running look, copy, create, take or open.
@@ -112,8 +114,11 @@ pub(super) fn load(st: &mut AppState) {
         st.native_page.files.again = true;
         return;
     }
-    let job =
-        Job::start(st.wake_fn(), move |_, _| Done::Looked(choice.clone(), look(&choice, Some(&own), Some(&home))));
+    let job = Job::start(st.wake_fn(), move |_, _| {
+        let browse = claude_switch_core::config::find_browse(&home, std::env::var_os("PATH").as_deref());
+        let found = look(&choice, Some(&own), Some(&home));
+        Done::Looked(choice, found, browse)
+    });
     match job {
         Ok(job) => st.native_page.files.job = Some(job),
         Err(e) => st.error("The files were not checked", e.to_string()),
@@ -132,7 +137,14 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         return true;
     };
     match done {
-        Done::Looked(choice, found) => {
+        Done::Looked(choice, found, browse) => {
+            if st.native_page.files.browse != browse {
+                st.native_page.files.browse = browse;
+                if matches!(&st.dialog, Some(Dialog::Settings(settings)) if settings.category() == super::native_page::TOOLS)
+                {
+                    super::native_page::refresh_open(st);
+                }
+            }
             st.native_page.files.found.insert(choice, found);
         }
         Done::Made(choice, found, made) => {
@@ -169,6 +181,7 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         load(st);
     }
     refresh(st);
+    super::refresh_search(st);
     true
 }
 
@@ -319,9 +332,9 @@ fn act(st: &mut AppState, id: u32) {
 }
 
 fn refresh(st: &mut AppState) {
-    let rows = super::native_page::rows(st);
+    let rows = rows(st);
     if let Some(Dialog::Settings(settings)) = &mut st.dialog
-        && settings.category() == super::native_page::NATIVE_AGENT
+        && settings.category() == super::native_page::INSTRUCTIONS
     {
         settings.form.set_rows(rows);
     }
@@ -371,6 +384,18 @@ mod tests {
         let mut st = AppState::new(Source::Demo, None, Default::default());
         st.source = Source::Real(roots.clone());
         (st, roots, scratch)
+    }
+
+    #[test]
+    fn browse_is_discovered_off_the_window_thread_before_visiting_tools() {
+        let (mut st, roots, _scratch) = real("cs-browse-discovery");
+        let bin = roots.home.join(".local").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join(if cfg!(windows) { "browse.exe" } else { "browse" }), "").unwrap();
+        load(&mut st);
+        assert!(st.native_page.files.browse.is_none());
+        wait(&mut st);
+        assert!(st.native_page.files.browse.is_some());
     }
 
     #[test]
@@ -462,7 +487,7 @@ mod tests {
         let (mut st, roots, _scratch) = real("cs-native-instructions-known");
         let own = native_folder(&roots).join("AGENTS.md");
         std::fs::write(&own, "Mine.").unwrap();
-        st.dialog = Some(super::super::settings(&mut st, Some(super::super::native_page::NATIVE_AGENT)));
+        st.dialog = Some(super::super::settings(&mut st, Some(super::super::native_page::INSTRUCTIONS)));
         let shown = |st: &AppState| match &st.dialog {
             Some(Dialog::Settings(settings)) => settings.form.rows().iter().filter_map(Row::id).collect::<Vec<u32>>(),
             _ => panic!("no Settings"),
@@ -531,7 +556,8 @@ mod tests {
         let claude = instructions::claude_file(&roots.home);
         std::fs::create_dir_all(claude.parent().unwrap()).unwrap();
         std::fs::write(&claude, "x".repeat(4000)).unwrap();
-        let index = super::super::pages().iter().position(|(n, _)| *n == super::super::NATIVE_AGENT).unwrap();
+        let index =
+            super::super::pages().iter().position(|(n, _)| *n == super::super::native_page::INSTRUCTIONS).unwrap();
         let mut gfx = Gfx::new();
         for dark in [true, false] {
             let mut st = AppState::new(Source::Demo, Some(dark), Default::default());

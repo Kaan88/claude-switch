@@ -124,7 +124,7 @@ pub fn list(d: &Detected) -> Vec<Piece> {
     rows.push(plugin);
     let (usage_state, ok, help) = match &d.usage {
         Endpoint::NotAsked => ("Not asked yet".to_owned(), false, "Usage bars show once it answers."),
-        Endpoint::Off => ("Off".to_owned(), false, "Switched off in Settings › Usage: no usage bars."),
+        Endpoint::Off => ("Off".to_owned(), false, "Switched off in Settings › General › Plan usage: no usage bars."),
         Endpoint::Answered => ("Answers".to_owned(), true, "Usage bars beside the account."),
         Endpoint::Failed(why) => (
             format!("Failed: {why}"),

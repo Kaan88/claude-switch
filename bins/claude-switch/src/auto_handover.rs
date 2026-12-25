@@ -3019,7 +3019,7 @@ impl AppState {
         if let Some((model, why)) = fell_back {
             self.warn(
                 "OpenCode did not write the handover",
-                format!("{model} failed ({why}). Claude wrote it instead; Settings › OpenCode can test it again."),
+                format!("{model} failed ({why}). Claude wrote it instead; Settings › Handovers can test it again."),
             );
             self.record_helper_run(model, Err(why));
         }

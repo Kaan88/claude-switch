@@ -363,7 +363,7 @@ fn window_config(
 ) -> Result<claude_switch_agent::Config, String> {
     config_with(source, e, model, effort, |_, e| {
         crate::chatgpt_login::cached(&e.name)?
-            .ok_or_else(|| "Sign in to ChatGPT in Settings › Native agent first.".into())
+            .ok_or_else(|| "Sign in to ChatGPT in Settings › Native tabs › Models first.".into())
     })
 }
 
@@ -396,7 +396,7 @@ fn check_endpoint_address(e: &Endpoint) -> Result<(), String> {
         let origin = claude_switch_agent::providers::origin;
         if origin(&address) != origin(&e.base_url) {
             return Err(format!(
-                "{} was added for {}, and its address is now {address}. Remove it in Settings › Native agent and add \
+                "{} was added for {}, and its address is now {address}. Remove it in Settings › Native tabs › Models and add \
                  it again.",
                 e.name, e.base_url
             ));
@@ -647,7 +647,7 @@ impl AppState {
         self.warn(
             "Switched off uncertain saved command rules",
             format!(
-                "Switched off saved command rule(s) that were too broad to enforce automatically: {}. Review or remove them in Settings › Native agent.",
+                "Switched off saved command rule(s) that were too broad to enforce automatically: {}. Review or remove them in Settings › Native tabs › Permissions.",
                 newly_disabled.join(", ")
             ),
         );
@@ -931,6 +931,17 @@ impl AppState {
                 self.search_key_cache
                     .get_or_insert_default()
                     .insert(secret, value.map(claude_switch_agent::Secret::new));
+            }
+        }
+    }
+
+    /// A removed provider's key is gone from the store. The provider is no longer in the settings,
+    /// so [`Self::search_key_changed`] would not find it, and one added under the same name would
+    /// be given the old key.
+    pub(crate) fn search_key_gone(&mut self, name: &str) {
+        for (secret, key) in self.search_key_cache.iter_mut().flatten() {
+            if claude_switch_core::secret::same_entry(secret, name) {
+                *key = None;
             }
         }
     }
@@ -1941,7 +1952,7 @@ impl AppState {
             Some(saved) => saved,
             None => {
                 let (endpoint, model) =
-                    default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?;
+                    default_model(self).ok_or("No endpoint of Settings › Native tabs › Models has a model read.")?;
                 NativeTab {
                     scheduled: None,
                     session: crate::opencode_chat::new_session_id(),
@@ -2038,7 +2049,7 @@ impl AppState {
     ) -> Result<u64, String> {
         let (endpoint, model) = match target {
             Some(pair) => pair,
-            None => default_model(self).ok_or("No endpoint of Settings › Native agent has a model read.")?,
+            None => default_model(self).ok_or("No endpoint of Settings › Native tabs › Models has a model read.")?,
         };
         let new_id = crate::opencode_chat::new_session_id();
         let effective_cwd = self.effective_native_folder(&session.id, &session.cwd);
@@ -2742,13 +2753,15 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
                 history: loaded_history,
             });
         }
-        return Err(NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into()));
+        return Err(NativeOpenIssue::Refused(
+            "No endpoint of Settings › Native tabs › Models has a model read.".into(),
+        ));
     }
 
     let ask = |reason: String, preferred: Option<&str>| -> NativeOpenIssue {
         let candidates = endpoint_choices(endpoints, preferred);
         if candidates.is_empty() {
-            NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into())
+            NativeOpenIssue::Refused("No endpoint of Settings › Native tabs › Models has a model read.".into())
         } else {
             NativeOpenIssue::AskEndpoint {
                 reason,
@@ -2881,7 +2894,9 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
         });
     }
     if with_models.is_empty() {
-        return Err(NativeOpenIssue::Refused("No endpoint of Settings › Native agent has a model read.".into()));
+        return Err(NativeOpenIssue::Refused(
+            "No endpoint of Settings › Native tabs › Models has a model read.".into(),
+        ));
     }
     Err(ask("This history has no recorded endpoint. Choose an endpoint:".into(), None))
 }
@@ -3394,7 +3409,7 @@ impl AppState {
             let Some(endpoint) = native_agent_cfg.endpoints.iter().find(|e| e.name == resolved.endpoint).cloned()
             else {
                 return NativeOpenWorkerResult::Refused(format!(
-                    "The endpoint {} is no longer in Settings › Native agent.",
+                    "The endpoint {} is no longer in Settings › Native tabs › Models.",
                     resolved.endpoint
                 ));
             };
@@ -4372,7 +4387,7 @@ impl AppState {
                     ..Default::default()
                 })
             })
-            .ok_or_else(|| format!("The endpoint {name} is no longer in Settings › Native agent."))
+            .ok_or_else(|| format!("The endpoint {name} is no longer in Settings › Native tabs › Models."))
     }
 
     /// The endpoint a tab opened on, as Settings has it now; an error when it is gone or another

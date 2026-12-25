@@ -37,7 +37,7 @@ pub(super) fn owns(id: u32) -> bool {
 /// A choice's options, labels with the value each saves (`None`: the key is removed, so Claude
 /// Code's default applies), and the index of the saved one. A saved value the list lacks is
 /// added, so it is shown as it is and kept until another is chosen.
-fn options(st: &AppState, setting: Setting) -> (Vec<(String, Option<serde_json::Value>)>, usize) {
+fn options(saved: Option<serde_json::Value>, setting: Setting) -> (Vec<(String, Option<serde_json::Value>)>, usize) {
     let fixed: &[(&str, Option<&str>)] = match setting {
         Setting::Model => &[
             ("Claude Code's default", None),
@@ -69,7 +69,6 @@ fn options(st: &AppState, setting: Setting) -> (Vec<(String, Option<serde_json::
     };
     let mut list: Vec<(String, Option<serde_json::Value>)> =
         fixed.iter().map(|(label, v)| ((*label).to_owned(), v.map(|v| serde_json::Value::String(v.into())))).collect();
-    let saved = st.source.claude_setting(&st.config, setting);
     let index = list.iter().position(|(_, v)| *v == saved).unwrap_or_else(|| {
         let label =
             saved.as_ref().map_or_else(String::new, |v| v.as_str().map_or_else(|| v.to_string(), str::to_owned));
@@ -79,20 +78,41 @@ fn options(st: &AppState, setting: Setting) -> (Vec<(String, Option<serde_json::
     (list, index)
 }
 
+#[cfg(test)]
+thread_local! { pub(super) static READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(in crate::dialogs::settings) fn reads() -> usize {
+    READS.get()
+}
+
 pub(super) fn rows(st: &AppState) -> Vec<Row> {
+    #[cfg(test)]
+    READS.set(reads() + 1);
+    match &st.source {
+        crate::source::Source::Real(roots) => build(st, claude_switch_core::settings_sync::snapshot(roots, &st.config)),
+        crate::source::Source::Demo => index_rows(st),
+    }
+}
+
+/// Search uses the page's labels and help. Only opening the page needs the saved values.
+pub(super) fn index_rows(st: &AppState) -> Vec<Row> {
+    build(st, |_| None)
+}
+
+fn build(st: &AppState, read: impl Fn(Setting) -> Option<serde_json::Value>) -> Vec<Row> {
     let master = claude_switch_core::settings_sync::master_account(&st.config, &st.config.settings_share)
         .map_or("the first account", |a| a.name.as_str());
     let labels = ["Model", "Effort", "Permission mode", "Theme"];
     let mut rows = vec![Row::header("Shared by the accounts")];
     for ((id, setting), label) in CHOICES.into_iter().zip(labels) {
-        let (list, index) = options(st, setting);
+        let (list, index) = options(read(setting), setting);
         let names: Vec<&str> = list.iter().map(|(name, _)| name.as_str()).collect();
         let row = Row::choice(id, label, &names, index);
         rows.push(if id == SET_MODEL { row.help(format!("Shared; saved in {master}.")) } else { row });
     }
     let switches = ["Chrome by default", "Auto-compact", "Verbose output"];
     for ((id, setting, default), label) in SWITCHES.into_iter().zip(switches) {
-        let on = st.source.claude_setting(&st.config, setting).and_then(|v| v.as_bool()).unwrap_or(default);
+        let on = read(setting).and_then(|v| v.as_bool()).unwrap_or(default);
         let row = Row::toggle(id, label, on);
         rows.push(if id == SET_CHROME { row.help("These three apply to new sessions.") } else { row });
     }
@@ -108,7 +128,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
 pub(super) fn apply(st: &mut AppState, id: u32, value: Value) {
     let change = match value {
         Value::Choice(i) => CHOICES.iter().find(|(c, _)| *c == id).and_then(|&(_, setting)| {
-            let (list, _) = options(st, setting);
+            let (list, _) = options(st.source.claude_setting(&st.config, setting), setting);
             list.into_iter().nth(i).map(|(_, v)| (setting, v))
         }),
         Value::Bool(on) => SWITCHES

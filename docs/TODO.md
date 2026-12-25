@@ -76,11 +76,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - **Spending limits well, one item left from the study of 2026-12-20.** Group routine reports in the workers bridge.
   Failures, questions and blockers still need immediate delivery, including during a handover.
 
-- **Go over Settings as a whole with the owner** (layout A picked by the owner, 2026-12-22; to be built after the OpenCode tabs are gone) (owner, 2026-12-20): "it probably needs reorganization and redesign." Not to be
-  started alone. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what applies to Claude
-  tabs, OpenCode tabs or native tabs is hard to tell, and Settings › Native agent grows long (endpoints and all providers,
-  search, rules, MCP servers, instructions, skills, waits).
-
 - **Jump lines: animate on hover and show a glimpse of the message** (owner, 2026-12-23, for later). The marks at the right
   edge of a chat, one per message of the user's (`view/ui/jump_lines.rs`). To do:
   - Pointing at a mark grows it smoothly, and its neighbours a little; today it jumps from 7 to 10 px. Follow the
@@ -175,6 +170,9 @@ The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing he
 - Native chats share full message rows, file and Task links, Rewind and Branch actions and jump
   previews with Claude chats. Approval cards keep native scopes and show changes or arguments.
   Copy waits for the clipboard. An interactive Windows check is still open.
+
+- Settings layout A groups Claude and native controls, searches across pages and opens provider details separately.
+  The page inventory and offscreen images cover both themes. A live Windows window remains unchecked.
 
 - **Remove OpenCode tabs** (#232). Removed the tab compatibility probe, recorder and converter.
   Mixed snapshots and missing pictures tested on Linux, including secondary windows. No live Windows trial.

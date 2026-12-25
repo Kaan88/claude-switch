@@ -513,7 +513,7 @@ impl AppState {
         if self.mcp_servers.changing() {
             self.error(
                 "Not closed yet",
-                "An MCP server is still being changed in Settings › Claude Code › Status. Close again once it is done."
+                "An MCP server is still being changed in Settings › Claude tabs › Status & MCP. Close again once it is done."
                     .into(),
             );
             return false;

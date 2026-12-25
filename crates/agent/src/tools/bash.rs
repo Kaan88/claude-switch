@@ -34,8 +34,8 @@ pub fn outside(input: &Value) -> bool {
 /// How a command goes on that the sandbox stopped: the cheapest way first.
 const SANDBOX_WAY_ON: &str = " If the sandbox stops a command, do not retry it unchanged. First keep its output in the \
      working folder (most tools take a build or cache folder as a flag or variable). If it needs a cache or build \
-     folder elsewhere, name that folder and ask the user to allow it in Settings › Native agent › Folders that \
-     commands may also write to in auto mode; then run the command again in the sandbox. Only what cannot run there, \
+     folder elsewhere, name that folder and ask the user to allow it in Settings › Native tabs › Permissions › \
+     Folders that commands may also write to in Sandbox; then run the command again in the sandbox. Only what cannot run there, \
      such as git add and git commit, you run with outside_sandbox set to true, that command alone, and say why in \
      description; the user is asked first.";
 
@@ -1903,7 +1903,7 @@ mod failure_note_tests {
         );
         let text = refusal.render(SandboxPlatform::Windows, false, false, false);
         assert!(text.contains(r"D:\cargo-build\registry"), "refusal hint must name the denied folder: {text}");
-        assert!(text.contains("Folders that commands may also write to in auto mode"), "{text}");
+        assert!(text.contains("Folders that commands may also write to in Sandbox"), "{text}");
         assert!(!text.contains("outside_sandbox"), "printed text must never recommend outside_sandbox: {text}");
     }
 

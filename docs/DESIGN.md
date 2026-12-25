@@ -336,7 +336,7 @@ imports only requested missing UUIDs, and fills only missing fields so live data
 
 ## Usage
 
-**Show usage** (Settings → Usage, on by default) controls both the figures and the credential read.
+**Show usage** (Settings → General, on by default) controls both the figures and the credential read.
 On demand, a worker reads only `claudeAiOauth.accessToken` and `expiresAt` from each account's
 CLI `.credentials.json`. Claude Switch never refreshes, writes or deletes credentials. Expired
 tokens are never sent; the window keeps any previous figures and says “Login expired. Open a session in this account to refresh it.”
@@ -932,7 +932,7 @@ background agent still to report, and the transcript read to its end (the automa
 background scan). A new transcript record or a key sent to Claude Code from Chat or the terminal
 starts the idle time again. The tabs are looked at every 30 seconds.
 
-**Free the memory** (Settings › Sessions, "Free the memory of idle Claude tabs", on by default).
+**Free the memory** (Settings › Claude tabs › Chat, "Free the memory of idle Claude tabs", on by default).
 After 5 minutes idle Switch asks Windows to empty the working set of the tab's process and every
 process under it (`SetProcessWorkingSetSizeEx` with both sizes -1, on a thread of its own). Nothing
 is ended or limited: the pages go to the standby list and come back on first use, so the next turn
@@ -942,7 +942,7 @@ to a newer process) is left out. Measured on 2026-12-01: a Node process holding 
 650 MB working set to under 1 MB (`tab_memory::tests::measure_a_node_process_holding_600_mb`,
 `--ignored`).
 
-**Sleep** (Settings › Sessions, "Sleep idle Claude tabs": Never, the default, or after 15 min, 30
+**Sleep** (Settings › Claude tabs › Chat, "Sleep idle Claude tabs": Never, the default, or after 15 min, 30
 min, 1 h, 2 h or 4 h idle; `idleTabs.sleepMinutes`, a time from 1 minute to a day typed into the
 file is kept). A tab idle that long ends its Claude Code as closing the tab ends it (the terminal's
 program and what shares its console: MCP servers, shells) and stays in the strip as "… · asleep",
@@ -1414,7 +1414,7 @@ does not follow links in the document; images and optional math/diagram engine j
 in both renderer surfaces. **Open in editor** rechecks the named file and asks the OS to open it
 with its default association. Ctrl+click on an inline file link instead reveals it. HTTP(S) links
 in answers still open in the browser; transcript attachments still use the picture pipeline.
-Chat's conversation has its own Narrow, Medium, Wide or Full reading width in Settings → Sessions,
+Chat's conversation has its own Narrow, Medium, Wide or Full reading width in Settings → General,
 stored per window in `window.ini` (`chat_reading`); it uses the same column sizes as the viewer.
 The lines above and below the conversation (a read error, Load earlier, the working or waiting line
 with Stop and Jump to latest, the terminal-answer hint) share the column's left edge and width.
@@ -1699,7 +1699,7 @@ for backwards from the transcript's end (at most 64 MiB), so a later change wins
 An automatic handover into a new tab picks the agent the same way. A stop because a JSON tab was
 not at rest counts against the automatic handover's retries, after which it asks. JSON tabs pass
 `--agent` as the terminal does. The review's **Open in JSON mode** box (Alt+J, right of the delete
-box) is New session's: shown only while Settings › Chat talks to Claude Code through the terminal,
+box) is New session's: shown only while Settings › Claude tabs › Chat talks to Claude Code through the terminal,
 off each time the dialog opens, never saved; with it ticked a handover that opens a new tab opens it
 as a one-off JSON tab through the same path (same checks, and the terminal with its reason when it
 cannot be one). With in place it is quiet ("new tab only"). The Review
@@ -2845,7 +2845,7 @@ after 20 minutes again; after an ordinary reminder answered so, the first comes 
 nudge goes through the same gate as the timed check and makes the goal run again. If the work
 reports first (its notification usually wakes the goal), the ordinary rules apply: the timed check
 after the WAITING answer, or the ordinary reminder. If the work reports before a nudge went, the
-ordinary reminder goes instead. Settings › Chat › Remind a waiting goal after only switches these
+ordinary reminder goes instead. Settings › Claude tabs › Chat › Remind a waiting goal after only switches these
 nudges off: with **Off** (owner, 2026-12-03: no nudges) the goal holds silently while the work
 runs, never paused, its line “waiting for background work to report · reminders off”; turned on
 again, the wait already run counts. A nudge staged when Off is chosen gets no Enter. The pauses this
@@ -3022,7 +3022,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   never start a turn, so Switch can also ask Claude to check on it. A WAITING reason's first
   whole-number English duration sets the first delay, with five minutes added. For example,
   “CI on batch PR #210, about 40 minutes” at 04:14 makes the nudge due at 04:59. Without a
-  duration, Settings › Chat › **Remind a waiting goal after** supplies the delay (1–240 minutes,
+  duration, Settings › Claude tabs › Chat › **Remind a waiting goal after** supplies the delay (1–240 minutes,
   default 30, or Off). Switch saves this for all accounts in `config.json` under
   `chat.goalWaitMinutes`, with 0 for Off. Off turns off every nudge, also one whose WAITING
   reason names a duration and the nudges about background work (its help: “Off: never reminded”).
@@ -3069,7 +3069,7 @@ input. A goal on a terminal whose Claude Code process exited pauses.
   each timed check count toward the total reminder cap and leave the streak alone.
   A new non-Switch turn, a user message, another
   status, an edit, pause, clear or handover ends this sequence.
-- **The limit**: after this many reminders in a row (Settings › Chat › Reminders in a row,
+- **The limit**: after this many reminders in a row (Settings › Claude tabs › Chat › Reminders in a row,
   `chat.goalNudges`, 5 by default, 1 to 50) the next turn end pauses the goal instead.
 - **The limit in all**: a handover starts the count in a row again, so a goal that is never met
   would otherwise be handed on for ever. After three times the limit in all (15 by default)
@@ -3200,7 +3200,7 @@ sent its next reminder straight into the limit (each counting toward its reminde
 line saying when the session goes on, or a way to stop it; and the JSON run's `rate_limit_event`,
 which was read as a quiet line.
 
-Built (`claude_switch_core::limit`, `view/chat/limit_wait.rs`), behind Settings › Chat ›
+Built (`claude_switch_core::limit`, `view/chat/limit_wait.rs`), behind Settings › Claude tabs › Chat ›
 "Continue after the usage limit" (`continueAfterLimit`), **off by default** until a real limit
 notice has been recorded and checked; off, nothing is shown, held or sent:
 
@@ -3344,13 +3344,16 @@ but a polling tick no longer redraws the window unless visible state changes.
 
 ## Settings pages
 
-The category list at left selects one page at right: Appearance, Terminal, Sessions, Chat,
-Claude Code (with its sub-pages Advanced, Status and Updates, indented under it), Usage, Handovers, OpenCode,
-Native agent, Workers, or Notification area (`PAGES` in `dialogs/settings.rs`). Native agent is described in
-[Native agent](NATIVE-AGENT.md). Workers (`workers_page.rs`) lists the bridge's workers from `workers.json`,
-read only: what runs each, whose bill it is, its model and effort, and a **Test** that runs
-`node workers.mjs test <name>` when pressed. A sub-page's name is "Parent › Name" in the code and its title; the rail shows
-"Name", indented. Only the current page scrolls. Up and Down change
+Settings opens on General. The rail groups Chat and the Claude Code pages under Claude tabs.
+Native tabs has Models, Permissions, Tools and Instructions. See [Native agent](NATIVE-AGENT.md).
+The internal page names in `dialogs/settings.rs` still route callers such as the tab menu.
+A provider opens its own detail form. Chat opens the quick commands editor and Handovers opens
+the summary texts. The OpenCode writer test lives with the summary writer on Handovers.
+The bridge controls sit above the list of workers from `workers.json` in Workers
+(`workers_page.rs`). Each entry describes what runs, whose bill it is, its model and effort,
+and has a **Test** that runs `node workers.mjs test <name>` when pressed.
+
+Only the current page scrolls. Up and Down change
 categories when the list has focus, Tab enters the page, and Escape dismisses a popup before
 closing Settings. Each window remembers the last page while it runs; category selection is not saved.
 A category switch cross-fades the old page into the new one in 140 ms (the toolkit's
@@ -4605,7 +4608,7 @@ result. The demo reads no profile data.
 
 **Open in JSON mode, once (owner, 2026-12-03).** Shift+double-click on a session row opens it in
 JSON mode ([JSON-MODE.md](JSON-MODE.md)) as the folder's default account, in a Chat tab, whatever
-Settings › Chat ("Chat talks to Claude Code") and the layout new tabs open in say.
+Settings › Claude tabs › Chat ("Chat talks to Claude Code") and the layout new tabs open in say.
 **Open in CLI** and **Open as…** of the row menu switch in place while Shift is held (no separate entry): they read
 **Open in JSON mode** and **Open in JSON mode as…** (the accounts, no app choice: JSON mode is the CLI), follow
 Shift live while the menu is open, and **Open in Desktop** goes quiet. A plain double-click and Enter open as before; there is no key for
@@ -4618,7 +4621,7 @@ marks file cannot be written) it opens through the terminal and the status says 
 
 The New session dialog has the same for a new session: **Open in JSON mode** on the footer's left,
 beside Start and Cancel (so a low window keeps its folder rows), with the muted note "for this
-opening only". It is shown only while Settings › Chat says "Through the terminal" (on JSON a new
+opening only". It is shown only while Settings › Claude tabs › Chat says "Through the terminal" (on JSON a new
 session opens in JSON mode anyway) and never in the folder-only pickers (Codex, native agent). Off each time the
 dialog opens, whether it was cancelled or started, and never saved. It is the last Tab stop (after
 App) and Space ticks it; with the app on Desktop it is quiet, out of the Tab order and ignored by
@@ -5979,7 +5982,7 @@ forms, which are measured too. The layout reserves the widest short forms ("Effo
 Attach, Terminal, Details and Send. A test lays out every effort level, mode and Context form from
 the 760 px minimum window up at several display scales.
 
-**Settings › Chat.** Quick commands: the toolbar's left chips (Model, Effort, Context, Permission
+**Settings › Claude tabs › Chat.** Quick commands: the toolbar's left chips (Model, Effort, Context, Permission
 mode, Compact, Clear, "/ …") show in the order of seven slots, each a dropdown of the chips plus
 None; a chip picked in another slot swaps with it, None hides it. Saved as `chat.chips` (keys in
 order; a key from a newer version is kept and not shown). The one-line toolbar reserves only the
@@ -6894,7 +6897,7 @@ transcript can be resumed or forked only when the chosen CLI can reach that same
 launch or sign-in refuses an independent tree rather than silently splitting transcript history.
 
 The Workers bridge is synchronized from committed settings, including after reset. Switch serializes
-its updates to the bridge file and preserves unrelated keys. If sync fails, use **Settings → OpenCode
+its updates to the bridge file and preserves unrelated keys. If sync fails, use **Settings → Workers
 → Sync bridge account settings** to retry. An unrecognized active-session response gives an unknown
 count. If a confirmed restart is in progress, normal exit waits for its completion, including the
 stop/start fallback and verification.

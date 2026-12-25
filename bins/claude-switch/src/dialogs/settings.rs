@@ -42,6 +42,28 @@ pub(crate) use remote::refresh as refresh_remote_rows;
 
 pub(crate) fn refresh_native_endpoint_rows(st: &mut AppState, before: &[claude_switch_core::config::Endpoint]) {
     native_page::refresh_after_save(st, before);
+    if st.config.native_agent.endpoints != before
+        && let Some(Dialog::Settings(page)) = &st.dialog
+    {
+        if page.category() != NATIVE_AGENT
+            && st
+                .config
+                .native_agent
+                .endpoints
+                .iter()
+                .any(|e| e.chatgpt && !before.iter().any(|old| old.chatgpt && old.name == e.name))
+        {
+            native_page::key_jobs::load_accounts(st);
+        }
+        refresh_search(st);
+    }
+}
+
+fn refresh_search(st: &mut AppState) {
+    if let Some(Dialog::Settings(mut page)) = st.dialog.take_if(|d| matches!(d, Dialog::Settings(_))) {
+        page.refresh_search(st);
+        st.dialog = Some(Dialog::Settings(page));
+    }
 }
 
 pub(crate) fn refresh_native_page(st: &mut AppState) {
@@ -112,31 +134,39 @@ pub(crate) fn native_settings_take_job(st: &mut AppState) -> bool {
 }
 
 pub(crate) const TERMINAL: &str = "Terminal";
-pub(crate) const OPENCODE: &str = "OpenCode";
+const GENERAL: &str = "General";
+const EDIT_FOCUS: u32 = 80101;
+const EDIT_CHIPS: u32 = 80102;
+const BACK: u32 = 80103;
 pub(super) const HANDOVERS: &str = "Handovers";
 pub(super) const SESSIONS: &str = "Sessions";
-const USAGE: &str = "Usage";
+
 pub(crate) use meaning::refresh as refresh_sessions_page;
 
 type Page = (&'static str, fn(&AppState) -> Vec<Row>);
 // In display order. Adding a category only needs a label and a row builder here.
 const PAGES: &[Page] = &[
+    (GENERAL, general),
     ("Appearance", appearance::rows),
     (TERMINAL, terminal),
     (SESSIONS, sessions),
+    (HANDOVERS, handovers),
     (CHAT, chat_page::rows),
     (claude_code::CLAUDE_CODE, claude_code::rows),
     (cc_advanced::ADVANCED, cc_advanced::rows),
     (cc_status::STATUS, cc_status::rows),
     (cc_updates::UPDATES, cc_updates::rows),
-    (USAGE, usage),
-    (HANDOVERS, handovers),
-    (OPENCODE, opencode),
-    (native_page::NATIVE_AGENT, native_page::rows),
+    (NATIVE_AGENT, native_page::rows),
+    (native_page::PERMISSIONS, native_page::permissions),
+    (native_page::TOOLS, native_page::tools),
+    (native_page::INSTRUCTIONS, native_page::instructions),
+    (crate::workers_page::WORKERS, workers),
     (remote::NAME, remote::rows),
-    (crate::workers_page::WORKERS, crate::workers_page::rows),
-    ("Notification area", notifications),
 ];
+
+fn page_index(name: &str) -> usize {
+    PAGES.iter().position(|(n, _)| *n == name).expect("known Settings page")
+}
 
 fn pages() -> &'static [Page] {
     PAGES
@@ -172,7 +202,7 @@ const SET_SUGGEST_TOPICS: u32 = 91;
 const SYNC_WORKERS: u32 = 94;
 const SET_HANDOVER_AGENT: u32 = 95;
 const SET_HANDOVER_MODEL: u32 = 96;
-/// Settings › OpenCode: claude-workers on or off, and the test calls again.
+/// Settings › Workers: claude-workers on or off, and the test calls again.
 const SET_USE_WORKERS: u32 = 180;
 const TEST_WORKERS: u32 = 181;
 const TEST_OPENCODE: u32 = 182;
@@ -269,6 +299,8 @@ fn tokens_at(percent: u8) -> String {
 /// (`autoCompactWindow` per model and top level, `CLAUDE_CODE_AUTO_COMPACT_WINDOW`,
 /// `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE`).
 fn claude_points(st: &AppState) -> (String, String) {
+    #[cfg(test)]
+    claude_code::READS.set(claude_code::reads() + 1);
     use crate::auto_handover::{account_limits, point, tokens_label};
     let account = st.current();
     let enabled = match &st.source {
@@ -323,13 +355,12 @@ fn save_handover_prefs(st: &mut AppState, change: impl FnOnce(&mut claude_switch
     }
 }
 
-/// Shows the helpers' rows again (a test ended, a switch changed) on the open OpenCode,
+/// Shows the helpers again after a test or switch on the open
 /// Handovers or Workers page.
 pub(crate) fn refresh_helper_rows(st: &mut AppState) {
     let rows = match &st.dialog {
-        Some(Dialog::Settings(s)) if s.category() == OPENCODE => opencode(st),
-        Some(Dialog::Settings(s)) if s.category() == "Handovers" => handovers(st),
-        Some(Dialog::Settings(s)) if s.category() == crate::workers_page::WORKERS => crate::workers_page::rows(st),
+        Some(Dialog::Settings(s)) if s.category() == HANDOVERS && s.form.value(FOCUS_TEXT).is_none() => handovers(st),
+        Some(Dialog::Settings(s)) if s.category() == crate::workers_page::WORKERS => workers(st),
         _ => return,
     };
     if let Some(Dialog::Settings(settings)) = &mut st.dialog {
@@ -364,9 +395,18 @@ pub(crate) fn settings(st: &mut AppState, category: Option<&str>) -> Dialog {
     settings_page(st, category)
 }
 
+pub(crate) fn is_native_settings_page(name: &str) -> bool {
+    native_page::is_native(name)
+}
+
 pub(crate) fn settings_page(st: &mut AppState, category: Option<&str>) -> Dialog {
+    native_instructions::load(st);
     let category = category.or(st.settings_category);
     let index = pages().iter().position(|(name, _)| Some(*name) == category).unwrap_or(0);
+    if !native_page::is_native(pages()[index].0) {
+        native_page::sync_endpoint_rows(st);
+        native_page::key_jobs::load_accounts(st);
+    }
     prepare_page(st, index);
     st.settings_category = Some(pages()[index].0);
     Dialog::Settings(Box::new(Settings::new(st, index)))
@@ -385,7 +425,8 @@ fn prepare_page(st: &mut AppState, index: usize) {
         cc_status::load(st);
         mcp::load(st);
     }
-    if pages()[index].0 == native_page::NATIVE_AGENT {
+    if native_page::is_native(pages()[index].0) {
+        native_page::reset_panel(st);
         native_page::load(st);
     }
     if pages()[index].0 == HANDOVERS {
@@ -397,7 +438,11 @@ fn prepare_page(st: &mut AppState, index: usize) {
 }
 
 fn refresh_handover_page(st: &mut AppState) {
-    let rows = handovers(st);
+    let rows = if matches!(&st.dialog, Some(Dialog::Settings(s)) if s.form.value(FOCUS_TEXT).is_some()) {
+        focus_texts(st)
+    } else {
+        handovers(st)
+    };
     if let Some(Dialog::Settings(settings)) = &mut st.dialog
         && settings.category() == HANDOVERS
     {
@@ -417,13 +462,17 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
             if let Some((name, _)) = pages().get(index)
                 && let Some(Dialog::Settings(mut settings)) = st.dialog.take_if(|d| matches!(d, Dialog::Settings(_)))
             {
-                let leaving_native = settings.category() == NATIVE_AGENT && *name != NATIVE_AGENT;
+                let leaving_native = native_page::is_native(settings.category()) && !native_page::is_native(name);
+                if settings.category() == NATIVE_AGENT && *name != NATIVE_AGENT {
+                    st.flush_native_window_edits();
+                }
                 prepare_page(st, index);
+                settings.reveal_search_result(st, index);
                 settings.show_page(st, index);
                 st.settings_category = Some(name);
                 st.dialog = Some(Dialog::Settings(settings));
                 if leaving_native {
-                    st.flush_native_window_edits();
+                    st.follow_native_settings();
                     st.apply_pending_native_model_refreshes();
                 }
             }
@@ -431,16 +480,32 @@ pub(crate) fn settings_event(st: &mut AppState, event: SettingsEvent) {
     }
 }
 
+fn editor_form(st: &AppState, id: u32) -> Form {
+    let (title, rows, parent) = if id == EDIT_CHIPS {
+        ("Quick commands in Claude tabs", chat_page::chips(st), CHAT)
+    } else {
+        ("Summary texts for Claude and native tabs", focus_texts(st), HANDOVERS)
+    };
+    let mut form = Form::new(title, rows).single_page().undo(true);
+    form.set_footer_action(Some((BACK, format!("‹ {parent}"))));
+    form
+}
+
 fn page_form(st: &AppState, index: usize) -> Form {
     let (name, rows) = pages()[index];
-    let mut form = Form::new(name, rows(st)).single_page().undo(true);
+    let title = match name {
+        CHAT => "Chat in Claude tabs".into(),
+        name if native_page::is_native(name) => native_page::title(st, name),
+        _ => name.to_owned(),
+    };
+    let mut form = Form::new(title, rows(st)).single_page().undo(true);
     for id in [SET_ACCENT_COLOUR, SET_TERM_BACKGROUND, SET_TERM_FOREGROUND, SET_TERM_ACCENT] {
         // Changes stay in the picker until Apply, Enter or a press outside; Escape restores.
         form.show_as_colour_with_confirmation(id);
     }
     crate::workers_page::mark(&mut form);
-    if name == native_page::NATIVE_AGENT {
-        native_providers::mark(&mut form);
+    if native_page::is_native(name) {
+        native_page::mark(st, name, &mut form);
     }
     form
 }
@@ -479,13 +544,6 @@ fn terminal(st: &AppState) -> Vec<Row> {
         rows.push(terminal_appearance::opacity_row(a, st.high_contrast, st.window_focused));
     }
     rows.extend([
-        Row::choice(
-            SET_RESTORE_TABS,
-            "Reopen terminal tabs on startup",
-            &crate::winfile::RestoreTabs::LABELS,
-            st.win_file.restore_tabs.index(),
-        )
-        .help("Claude tabs only. Always still honors resume warnings."),
         Row::header("Custom colours"),
         colour(SET_TERM_BACKGROUND, "Terminal background", &a.terminal_background, auto.background)
             .help("Select Custom in Terminal colours."),
@@ -497,33 +555,17 @@ fn terminal(st: &AppState) -> Vec<Row> {
     rows
 }
 
-fn sessions(st: &AppState) -> Vec<Row> {
-    let (sleep_minutes, sleep_at) = sleep_choices(st);
-    let sleep_labels: Vec<String> = sleep_minutes.iter().map(|m| sleep_label(*m)).collect();
-    let sleep_refs: Vec<&str> = sleep_labels.iter().map(String::as_str).collect();
+fn general(st: &AppState) -> Vec<Row> {
     let mut rows = vec![
-        Row::toggle(SET_CLASSIC_VIEW, "Classic terminal view for Claude tabs", st.config.classic_terminal_view)
-            .help("Chat cannot send while the CLI draws its full-screen view. Applies to new tabs."),
-        Row::toggle(SET_TRIM_IDLE, "Free the memory of idle Claude tabs", st.config.idle_tabs.trim)
-            .help("After 5 minutes with nothing running. Claude Code keeps running."),
-        Row::choice(SET_SLEEP_IDLE, "Sleep idle Claude tabs", &sleep_refs, sleep_at)
-            .help("Ends Claude Code until the tab shows again; not while it works."),
+        Row::header("When Switch opens"),
         Row::choice(
-            SET_CHAT_READING,
-            "Chat reading width",
-            &["Narrow", "Medium", "Wide", "Full"],
-            crate::view::Reading::ALL
-                .iter()
-                .position(|r| *r == crate::view::Reading::from_key(&st.win_file.chat_reading))
-                .unwrap_or(1),
+            SET_RESTORE_TABS,
+            "Reopen terminal tabs on startup",
+            &crate::winfile::RestoreTabs::LABELS,
+            st.win_file.restore_tabs.index(),
         )
-        .help("The Markdown viewer sets its own width."),
-        Row::toggle(SET_ARCHIVED, "Show sessions archived in the desktop app", st.config.show_archived)
-            .help("Claude Desktop's own archive. Switch's Archive is separate."),
-        Row::toggle(SET_WORKERS_SHOWN, "Show sessions started by tools", st.config.show_workers)
-            .help("Sessions that tools and subagents started through the SDK, not you."),
-        Row::toggle(SET_HIDDEN, "Show hidden", st.config.show_hidden)
-            .help("Include hidden sessions and folders and enable the Hidden filter."),
+        .help("Claude tabs only. Always still honors resume warnings."),
+        Row::header("Alerts and tray"),
         Row::choice(
             SET_ATTENTION,
             "Background session alerts",
@@ -536,8 +578,39 @@ fn sessions(st: &AppState) -> Vec<Row> {
             "Show native chat text in notifications",
             st.config.notifications.native_preview,
         ),
-        Row::toggle(SET_SUGGEST_TOPICS, "Include topics when suggesting names", st.config.suggest_topics)
-            .help("Shares existing topic labels only when you confirm Suggest names. No extra request."),
+    ];
+    rows.extend(notifications(st));
+    rows.push(Row::header("Plan usage"));
+    rows.extend(usage(st));
+    rows.extend([
+        Row::header("Claude tabs and native tabs"),
+        Row::choice(
+            SET_CHAT_READING,
+            "Chat reading width",
+            &["Narrow", "Medium", "Wide", "Full"],
+            crate::view::Reading::ALL
+                .iter()
+                .position(|r| *r == crate::view::Reading::from_key(&st.win_file.chat_reading))
+                .unwrap_or(1),
+        )
+        .help("The Markdown viewer sets its own width."),
+        Row::toggle(chat_page::SET_SUGGESTIONS, "Suggest the next prompt", st.config.chat.prompt_suggestions)
+            .help("JSON and native tabs. Tab accepts the suggestion."),
+    ]);
+    rows
+}
+
+fn claude_tab_rows(st: &AppState) -> Vec<Row> {
+    let (sleep_minutes, sleep_at) = sleep_choices(st);
+    let sleep_labels: Vec<String> = sleep_minutes.iter().map(|m| sleep_label(*m)).collect();
+    let sleep_refs: Vec<&str> = sleep_labels.iter().map(String::as_str).collect();
+    let mut rows = vec![
+        Row::toggle(SET_CLASSIC_VIEW, "Classic terminal view for Claude tabs", st.config.classic_terminal_view)
+            .help("Chat cannot send while the CLI draws its full-screen view. Applies to new tabs."),
+        Row::toggle(SET_TRIM_IDLE, "Free the memory of idle Claude tabs", st.config.idle_tabs.trim)
+            .help("After 5 minutes with nothing running. Claude Code keeps running."),
+        Row::choice(SET_SLEEP_IDLE, "Sleep idle Claude tabs", &sleep_refs, sleep_at)
+            .help("Ends Claude Code until the tab shows again; not while it works."),
     ];
     // Only Windows has a console window to open them in; elsewhere they always open in a tab.
     if cfg!(windows) {
@@ -545,6 +618,20 @@ fn sessions(st: &AppState) -> Vec<Row> {
             .help("Off: they open in a separate console window.");
         rows.insert(0, row);
     }
+    rows
+}
+
+fn sessions(st: &AppState) -> Vec<Row> {
+    let mut rows = vec![
+        Row::toggle(SET_ARCHIVED, "Show sessions archived in the desktop app", st.config.show_archived)
+            .help("Claude Desktop's own archive. Switch's Archive is separate."),
+        Row::toggle(SET_WORKERS_SHOWN, "Show sessions started by tools", st.config.show_workers)
+            .help("Sessions that tools and subagents started through the SDK, not you."),
+        Row::toggle(SET_HIDDEN, "Show hidden", st.config.show_hidden)
+            .help("Include hidden sessions and folders and enable the Hidden filter."),
+        Row::toggle(SET_SUGGEST_TOPICS, "Include topics when suggesting names", st.config.suggest_topics)
+            .help("Shares existing topic labels only when you confirm Suggest names. No extra request."),
+    ];
     rows.extend(meaning::rows(st));
     rows.push(Row::header("Housekeeping"));
     rows.push(
@@ -601,7 +688,34 @@ fn continue_help(continue_in: claude_switch_core::compact::ContinueIn) -> &'stat
     }
 }
 
+fn focus_texts(st: &AppState) -> Vec<Row> {
+    let prefs = &st.config.compact;
+    let focus_rows = FocusKind::ALL.into_iter().flat_map(|kind| {
+        let (text, reset) = focus_ids(kind);
+        let label = match kind {
+            FocusKind::Default => "Default focus text",
+            FocusKind::Coordination => "Focus for coordination",
+            FocusKind::NonCode => "Focus for non-code work",
+        };
+        let edited = prefs.focus[kind.index()].is_some();
+        let help = match (kind, edited) {
+            (FocusKind::Default, false) => "Built in. When you give none.",
+            (FocusKind::Default, true) => "Yours. When you give none.",
+            (FocusKind::Coordination, false) => "Built in. Sessions run by agents.",
+            (FocusKind::Coordination, true) => "Yours. Sessions run by agents.",
+            (FocusKind::NonCode, false) => "Built in. Sessions with no code edits.",
+            (FocusKind::NonCode, true) => "Yours. Sessions with no code edits.",
+        };
+        [Row::text(text, label, prefs.focus_text(kind)).help(help), Row::action(reset, label, "Reset")]
+    });
+    focus_rows.collect()
+}
+
 fn handovers(st: &AppState) -> Vec<Row> {
+    handover_rows(st, claude_points(st))
+}
+
+fn handover_rows(st: &AppState, (claude_point, claude_help): (String, String)) -> Vec<Row> {
     let saved = st.config.compact.default_agent.as_deref();
     let names = agent_names(st);
     let labels: Vec<String> = names
@@ -649,31 +763,12 @@ fn handovers(st: &AppState) -> Vec<Row> {
         HardPoint::Percent(p) => tokens_at(p),
         HardPoint::Claude => "Claude Code's own point.".to_owned(),
     };
-    let (claude_point, claude_help) = claude_points(st);
     let idle_choices = idle_token_choices(st);
     let idle_labels: Vec<String> =
         idle_choices.iter().map(|&t| format!("{} tokens", crate::auto_handover::tokens_label(t))).collect();
     let idle_labels: Vec<&str> = idle_labels.iter().map(String::as_str).collect();
     let idle_value = idle_choices.iter().position(|&t| t == st.config.compact.idle_tokens).unwrap_or(0);
     let prefs = &st.config.compact;
-    let focus_rows = FocusKind::ALL.into_iter().flat_map(|kind| {
-        let (text, reset) = focus_ids(kind);
-        let label = match kind {
-            FocusKind::Default => "Default focus text",
-            FocusKind::Coordination => "Focus for coordination",
-            FocusKind::NonCode => "Focus for non-code work",
-        };
-        let edited = prefs.focus[kind.index()].is_some();
-        let help = match (kind, edited) {
-            (FocusKind::Default, false) => "Built in. When you give none.",
-            (FocusKind::Default, true) => "Yours. When you give none.",
-            (FocusKind::Coordination, false) => "Built in. Sessions run by agents.",
-            (FocusKind::Coordination, true) => "Yours. Sessions run by agents.",
-            (FocusKind::NonCode, false) => "Built in. Sessions with no code edits.",
-            (FocusKind::NonCode, true) => "Yours. Sessions with no code edits.",
-        };
-        [Row::text(text, label, prefs.focus_text(kind)).help(help), Row::action(reset, label, "Reset")]
-    });
     // Claude first; the OpenCode models after it (choosing one is a yes to OpenCode).
     let mut writer_labels = vec![claude_switch_core::helpers::CLAUDE_LABEL];
     let writer_names: Vec<_> = model_ids
@@ -699,24 +794,8 @@ fn handovers(st: &AppState) -> Vec<Row> {
     };
     let continue_in = prefs.continue_in();
     let continue_help = continue_help(continue_in);
-    let mut rows = vec![
-        Row::choice(
-            SET_CONTINUE_IN,
-            "Where it continues",
-            &claude_switch_core::compact::ContinueIn::OPTIONS.map(|(_, _, label)| label),
-            continue_in.index(),
-        )
-        .help(continue_help),
-        Row::choice(SET_HANDOVER_MODEL, "Summary written by", &writer_labels, writer_value).help(writer_help),
-    ];
-    rows.extend(focus_rows);
-    rows.extend([
-        Row::choice(SET_HANDOVER_AGENT, "New chat starts as", &refs, value).help(if prefs.new_tab {
-            agent_help
-        } else {
-            "New tabs only. This tab keeps its agent."
-        }),
-        Row::header("Automatic handover and compaction"),
+    vec![
+        Row::header("Claude tabs and native tabs"),
         Row::choice(
             SET_AUTO_HANDOVER,
             "Hand over automatically",
@@ -725,6 +804,23 @@ fn handovers(st: &AppState) -> Vec<Row> {
         )
         .help("Tabs started from now on, same account."),
         Row::choice(SET_AUTO_PERCENT, "Hand over at", &point_labels, point_value).help(point_help),
+        Row::choice(SET_HANDOVER_MODEL, "Summary written by", &writer_labels, writer_value).help(writer_help),
+        Row::action(EDIT_FOCUS, "What a summary keeps", "Edit texts…"),
+        Row::action(FORGET_HANDOVER_CONSENTS, "OpenCode provider consents", "Forget consents"),
+        Row::action(TEST_OPENCODE, helper_check(st, false), "Test again"),
+        Row::header("Claude tabs only"),
+        Row::choice(
+            SET_CONTINUE_IN,
+            "Where it continues",
+            &claude_switch_core::compact::ContinueIn::OPTIONS.map(|(_, _, label)| label),
+            continue_in.index(),
+        )
+        .help(continue_help),
+        Row::choice(SET_HANDOVER_AGENT, "New chat starts as", &refs, value).help(if prefs.new_tab {
+            agent_help
+        } else {
+            "New tabs only. This tab keeps its agent."
+        }),
         Row::choice(CLAUDE_POINT, "Claude Code's own compaction", &[claude_point.as_str()], 0).help(claude_help),
         Row::choice(
             SET_ROLLOVER_TRIGGER,
@@ -743,9 +839,7 @@ fn handovers(st: &AppState) -> Vec<Row> {
             st.config.compact.cleanup_handed_over,
         )
         .help("To Recycle Bin when ended or handed over again. Pinned stay."),
-        Row::action(FORGET_HANDOVER_CONSENTS, "OpenCode provider consents", "Forget consents"),
-    ]);
-    rows
+    ]
 }
 
 pub(super) fn set_handover_agent(st: &mut AppState, name: &str) -> Result<(), claude_switch_core::Refusal> {
@@ -757,7 +851,27 @@ pub(super) fn set_handover_agent(st: &mut AppState, name: &str) -> Result<(), cl
     Ok(())
 }
 
-fn opencode(st: &AppState) -> Vec<Row> {
+fn helper_check(st: &AppState, workers: bool) -> String {
+    use crate::helpers_offer::Piece;
+    let h = &st.config.helpers;
+    let (name, check, piece) = if workers {
+        ("claude-workers", h.workers_check.as_ref(), Piece::Workers)
+    } else {
+        ("OpenCode", h.check.as_ref(), Piece::OpenCode)
+    };
+    match check {
+        _ if st.helper_testing(piece) => format!("{name}: testing…"),
+        Some(c) if !workers => {
+            let result = if c.ok { "answered" } else { "failed" };
+            format!("Last test: {} {result}", c.what)
+        }
+        Some(c) if c.ok => format!("{name}: answered"),
+        Some(_) => format!("{name}: test failed"),
+        None => format!("{name}: not tested"),
+    }
+}
+
+fn workers(st: &AppState) -> Vec<Row> {
     let mut options = vec!["Same account as the session".to_string(), "The next account".to_string()];
     options.extend(st.config.accounts.iter().map(|a| format!("Always {}", a.name)));
     let value = match &st.config.workers {
@@ -767,25 +881,17 @@ fn opencode(st: &AppState) -> Vec<Row> {
     };
     let refs: Vec<&str> = options.iter().map(String::as_str).collect();
     let h = &st.config.helpers;
-    // Short: the reason of a failure is in the notice the test showed.
-    let check = |name: &str, c: Option<&claude_switch_core::helpers::Check>, testing: bool| match c {
-        _ if testing => format!("{name}: testing…"),
-        Some(c) if c.ok => format!("{name}: answered"),
-        Some(_) => format!("{name}: test failed"),
-        None => format!("{name}: not tested"),
-    };
-    let opencode_check = check("OpenCode", h.check.as_ref(), st.helper_testing(crate::helpers_offer::Piece::OpenCode));
-    let workers_check =
-        check("claude-workers", h.workers_check.as_ref(), st.helper_testing(crate::helpers_offer::Piece::Workers));
-    [
-        Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers).help("Off: no Workers page. Tested when on."),
-        Row::action(TEST_WORKERS, workers_check, "Test again"),
-        Row::action(TEST_OPENCODE, opencode_check, "Test again"),
+    let mut rows = vec![
+        Row::header("Worker bridge"),
+        Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers)
+            .help("Off: hides the Workers tab. Tested when on."),
+        Row::action(TEST_WORKERS, helper_check(st, true), "Test again"),
         Row::choice(SET_WORKERS, "Account for Claude workers", &refs, value)
             .help("GPT, OpenCode and API-key workers ignore this."),
         Row::action(SYNC_WORKERS, "Sync bridge account settings", "Sync"),
-    ]
-    .into()
+    ];
+    rows.extend(crate::workers_page::rows(st));
+    rows
 }
 
 fn notifications(st: &AppState) -> Vec<Row> {
@@ -813,10 +919,23 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         return;
     }
     match o {
+        Outcome::Action(id @ (EDIT_CHIPS | EDIT_FOCUS | BACK)) => {
+            let Some(Dialog::Settings(mut page)) = st.dialog.take_if(|d| matches!(d, Dialog::Settings(_))) else {
+                return;
+            };
+            page.mark_navigation();
+            if id == BACK {
+                page.form = page_form(st, page_index(page.category()));
+            } else {
+                page.form = editor_form(st, id);
+            }
+            st.dialog = Some(Dialog::Settings(page));
+        }
         Outcome::Closed => {
             // Before the refreshed lists: a window typed just now belongs to its model's row.
             st.flush_native_window_edits();
             st.dialog = None;
+            st.follow_native_settings();
             st.apply_pending_native_model_refreshes();
         }
         Outcome::Changed { id: SET_BUILD_FOLDERS, value: Value::Text(text) } if !st.config_damaged => {
@@ -840,9 +959,7 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
         Outcome::Changed { id, value } if cc_advanced::owns(id) => cc_advanced::apply(st, id, Some(value)),
         Outcome::Action(id) if cc_advanced::owns(id) => cc_advanced::apply(st, id, None),
         Outcome::Action(cc_status::OPEN_USAGE) => {
-            if let Some(index) = pages().iter().position(|(name, _)| *name == USAGE) {
-                settings_event(st, SettingsEvent::Page(index));
-            }
+            settings_event(st, SettingsEvent::Page(page_index(GENERAL)));
         }
         Outcome::Changed { id, value } if cc_status::owns(id) => cc_status::apply(st, id, Some(value)),
         // Read only: its one-choice rows change nothing.
@@ -1081,6 +1198,10 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
             }
             st.retheme();
             st.save_config();
+            if id == SET_WORKERS {
+                // Billing and suggestions now share this page. Keep this visit's estimates.
+                refresh_helper_rows(st);
+            }
         }
         _ => {}
     }
@@ -1090,6 +1211,59 @@ fn settings_outcome(st: &mut AppState, o: Outcome) {
 mod tests {
     use super::*;
     use crate::{source::Source, term::Term, winfile::WindowFile};
+
+    #[test]
+    fn review_native_pages_defer_external_refresh_as_one_group() {
+        let scratch = crate::testing::Scratch::created("cs-native-group");
+        let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+        std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+        let mut st = AppState::new(Source::Real(roots.clone()), None, Default::default());
+        let mut other = AppState::new(Source::Real(roots), None, Default::default());
+        st.dialog = Some(settings_page(&mut st, Some(NATIVE_AGENT)));
+        let old = st.config.native_agent.mcp_imported;
+        other.config.native_agent.mcp_imported = !old;
+        other.save_config();
+        other.drain_config();
+        for name in [NATIVE_AGENT, native_page::PERMISSIONS, native_page::TOOLS, native_page::INSTRUCTIONS] {
+            settings_event(&mut st, SettingsEvent::Page(page_index(name)));
+            st.follow_native_settings();
+            st.drain_config();
+            assert_eq!(st.config.native_agent.mcp_imported, old, "{name}");
+            assert!(st.native_settings_open(), "{name}");
+        }
+        settings_event(&mut st, SettingsEvent::Page(page_index(GENERAL)));
+        st.drain_config();
+        assert_eq!(st.config.native_agent.mcp_imported, !old);
+    }
+
+    #[test]
+    fn review_status_links_to_general() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        cc_status::load(&mut st);
+        assert!(
+            cc_status::rows(&st)
+                .iter()
+                .any(|r| matches!(r, Row::Action{id:cc_status::OPEN_USAGE,label,..} if label.contains(GENERAL)))
+        );
+    }
+
+    #[test]
+    fn review_settings_paths_in_readme() {
+        let readme = include_str!("../../../../README.md");
+        for path in ["Settings › Claude tabs › Updates", "Settings › Native tabs › Models", "Settings → General"]
+        {
+            assert!(readme.contains(path), "{path}");
+        }
+    }
+
+    #[test]
+    fn review_last_test_names_the_model_even_when_claude_writes() {
+        let mut st = AppState::new(Source::Demo, None, Default::default());
+        st.config.helpers.handover = false;
+        st.record_helper_run("example/model".into(), Ok(()));
+        let label = helper_check(&st, false);
+        assert!(label.contains("example/model") && !label.contains("writer"));
+    }
 
     #[test]
     fn context_threshold_offers_tokens_first_and_saves_a_choice() {
@@ -1261,6 +1435,15 @@ mod tests {
     }
 
     #[test]
+    fn layout_a_opens_general_without_changing_settings() {
+        let mut st = AppState::new(Source::Demo, None, WindowFile::default());
+        let before = (st.config.clone(), st.win_file.clone());
+        let Dialog::Settings(page) = settings_page(&mut st, None) else { unreachable!() };
+        assert_eq!(page.category(), "General");
+        assert!(st.config == before.0 && st.win_file == before.1);
+    }
+
+    #[test]
     fn every_setting_has_exactly_one_page() {
         let mut st = AppState::new(Source::Demo, None, WindowFile::default());
         use claude_switch_core::cc_config::{ENTRIES, Store};
@@ -1289,6 +1472,17 @@ mod tests {
             .collect();
         let expected: &[&[u32]] = &[
             &[
+                SET_RESTORE_TABS,
+                SET_ATTENTION,
+                SET_NATIVE_PREVIEW,
+                SET_TRAY,
+                SET_CLOSE_TO_TRAY,
+                SET_USAGE,
+                SET_USAGE_WARNINGS,
+                SET_CHAT_READING,
+                chat_page::SET_SUGGESTIONS,
+            ],
+            &[
                 SET_THEME,
                 appearance::SET_DARK_THEME,
                 appearance::SET_LIGHT_THEME,
@@ -1309,22 +1503,14 @@ mod tests {
                 terminal_appearance::CURSOR,
                 SET_CURSOR_BLINK,
                 terminal_appearance::OPACITY,
-                SET_RESTORE_TABS,
                 SET_TERM_BACKGROUND,
                 SET_TERM_FOREGROUND,
                 SET_TERM_ACCENT,
             ],
             &[
-                SET_EMBEDDED,
-                SET_CLASSIC_VIEW,
-                SET_TRIM_IDLE,
-                SET_SLEEP_IDLE,
-                SET_CHAT_READING,
                 SET_ARCHIVED,
                 SET_WORKERS_SHOWN,
                 SET_HIDDEN,
-                SET_ATTENTION,
-                SET_NATIVE_PREVIEW,
                 SET_SUGGEST_TOPICS,
                 meaning::SET_MEANING,
                 meaning::SET_MEANING_MODEL,
@@ -1334,6 +1520,37 @@ mod tests {
                 OPEN_HOUSEKEEPING,
             ],
             &[
+                SET_AUTO_HANDOVER,
+                SET_AUTO_PERCENT,
+                SET_HANDOVER_MODEL,
+                EDIT_FOCUS,
+                FORGET_HANDOVER_CONSENTS,
+                TEST_OPENCODE,
+                SET_CONTINUE_IN,
+                SET_HANDOVER_AGENT,
+                CLAUDE_POINT,
+                SET_ROLLOVER_TRIGGER,
+                SET_IDLE_OFFER,
+                SET_IDLE_TOKENS,
+                SET_CLEANUP_HANDED_OVER,
+                SET_DEFAULT_FOCUS,
+                RESET_DEFAULT_FOCUS,
+                focus_ids(FocusKind::Coordination).0,
+                focus_ids(FocusKind::Coordination).1,
+                focus_ids(FocusKind::NonCode).0,
+                focus_ids(FocusKind::NonCode).1,
+            ],
+            &[
+                SET_EMBEDDED,
+                chat_page::SET_ENGINE,
+                chat_page::SET_ANSWER_MENUS,
+                EDIT_CHIPS,
+                chat_page::SET_GOAL_NUDGES,
+                chat_page::SET_GOAL_WAIT,
+                chat_page::SET_CONTINUE_LIMIT,
+                SET_CLASSIC_VIEW,
+                SET_TRIM_IDLE,
+                SET_SLEEP_IDLE,
                 chat_page::CHIP_SLOT,
                 chat_page::CHIP_SLOT + 1,
                 chat_page::CHIP_SLOT + 2,
@@ -1346,12 +1563,6 @@ mod tests {
                 chat_page::OWN_COMMAND + 2,
                 chat_page::RESET_CHIPS,
                 chat_page::SET_COMPACT_CHIP,
-                chat_page::SET_GOAL_NUDGES,
-                chat_page::SET_GOAL_WAIT,
-                chat_page::SET_CONTINUE_LIMIT,
-                chat_page::SET_ENGINE,
-                chat_page::SET_SUGGESTIONS,
-                chat_page::SET_ANSWER_MENUS,
             ],
             &[
                 claude_code::SET_MODEL,
@@ -1377,28 +1588,7 @@ mod tests {
                 cc_updates::SET_UPDATER_OFF,
                 cc_updates::TABS,
             ],
-            &[SET_USAGE, SET_USAGE_WARNINGS],
-            &[
-                SET_CONTINUE_IN,
-                SET_HANDOVER_MODEL,
-                SET_DEFAULT_FOCUS,
-                RESET_DEFAULT_FOCUS,
-                focus_ids(FocusKind::Coordination).0,
-                focus_ids(FocusKind::Coordination).1,
-                focus_ids(FocusKind::NonCode).0,
-                focus_ids(FocusKind::NonCode).1,
-                SET_HANDOVER_AGENT,
-                SET_AUTO_HANDOVER,
-                SET_AUTO_PERCENT,
-                CLAUDE_POINT,
-                SET_ROLLOVER_TRIGGER,
-                SET_IDLE_OFFER,
-                SET_IDLE_TOKENS,
-                SET_CLEANUP_HANDED_OVER,
-                FORGET_HANDOVER_CONSENTS,
-            ],
-            &[SET_USE_WORKERS, TEST_WORKERS, TEST_OPENCODE, SET_WORKERS, SYNC_WORKERS],
-            // Settings › Native agent with no endpoint yet: the form that adds one.
+            // Combined inventory for the four Native pages.
             &[
                 native_providers::PICK,
                 native_page::NEW_NAME,
@@ -1425,10 +1615,11 @@ mod tests {
                 native_page::NEW_SEARCH_URL,
                 native_page::ADD_SEARCH,
             ],
-            &[remote::ENABLED, remote::PORT, remote::HOSTNAME, remote::TEAM, remote::AUD, remote::EMAILS],
-            // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
             &[],
-            &[SET_TRAY, SET_CLOSE_TO_TRAY],
+            &[],
+            &[],
+            &[SET_USE_WORKERS, TEST_WORKERS, SET_WORKERS, SYNC_WORKERS],
+            &[remote::ENABLED, remote::PORT, remote::HOSTNAME, remote::TEAM, remote::AUD, remote::EMAILS],
         ];
         {
             let _sb_none = claude_switch_agent::sandbox::testing::SandboxOverride::none();
@@ -1441,12 +1632,41 @@ mod tests {
             };
             let shows_auto_writable = native_page::auto_mode_offered();
             assert_eq!(pages().len(), expected.len());
+            let before = (st.config.clone(), st.win_file.clone());
+            st.dialog = Some(settings_page(&mut st, Some(GENERAL)));
+            let mut native_ids = Vec::new();
             for (index, ids) in expected.iter().enumerate() {
-                if pages()[index].0 == crate::workers_page::WORKERS {
-                    continue;
+                let name = pages()[index].0;
+                settings_event(&mut st, SettingsEvent::Page(index));
+                assert_eq!(current(&st).category(), name);
+                let collect = |st: &AppState| current(st).form.rows().iter().filter_map(Row::id).collect::<Vec<_>>();
+                let mut actual = collect(&st);
+                if matches!(name, HANDOVERS | CHAT) {
+                    settings_outcome(&mut st, Outcome::Action(if name == CHAT { EDIT_CHIPS } else { EDIT_FOCUS }));
+                    actual.extend(collect(&st));
+                    settings_outcome(&mut st, Outcome::Action(BACK));
+                    assert!(actual.starts_with(&collect(&st)));
                 }
-                prepare_page(&mut st, index);
-                let form = page_form(&st, index);
+                assert!(st.config == before.0 && st.win_file == before.1, "{name}");
+                if native_page::is_native(name) {
+                    let links = [native_page::NEW_PROVIDER, native_page::SERVER, native_page::SEARCH];
+                    for link in links {
+                        if actual.contains(&link) {
+                            settings_outcome(&mut st, Outcome::Action(link));
+                            native_ids.extend(collect(&st));
+                            settings_outcome(&mut st, Outcome::Action(native_page::BACK));
+                            assert_eq!(collect(&st), actual);
+                        }
+                    }
+                    native_ids
+                        .extend(actual.into_iter().filter(|id| !links.contains(id) && !native_page::is_note(*id)));
+                    assert!(st.config == before.0 && st.win_file == before.1);
+                    if name != native_page::INSTRUCTIONS {
+                        continue;
+                    }
+                    actual = std::mem::take(&mut native_ids);
+                }
+                let ids = if name == native_page::INSTRUCTIONS { expected[page_index(NATIVE_AGENT)] } else { *ids };
                 // Mica, Acrylic and the terminal opacity over them are Windows' own, and so is the
                 // console window a CLI session can open in instead of a tab. Auto-mode rows follow
                 // whether auto mode is offered on this build and whether the sandbox check is pending.
@@ -1468,7 +1688,15 @@ mod tests {
                             .contains(id)
                     })
                     .collect();
-                assert_eq!(form.rows().iter().filter_map(Row::id).collect::<Vec<_>>(), ids);
+                let mut ids = ids;
+                if name == crate::workers_page::WORKERS {
+                    ids.extend(crate::workers_page::rows(&st).iter().filter_map(Row::id));
+                }
+                if name == native_page::INSTRUCTIONS {
+                    actual.sort_unstable();
+                    ids.sort_unstable();
+                }
+                assert_eq!(actual, ids, "{name}");
             }
         }
         assert_eq!(
@@ -1627,13 +1855,37 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_worker_account_refreshes_the_displayed_advice_immediately() {
+        let mut st = AppState::new(Source::Demo, None, WindowFile::default());
+        st.usage.seed_notification_demo();
+        st.config.workers = WorkersUse::Account("work".into());
+        st.dialog = Some(settings_page(&mut st, Some(crate::workers_page::WORKERS)));
+        let shows = |st: &AppState, text: &str| {
+            current(st).form.rows().iter().any(|row| match row {
+                Row::Action { label, .. } | Row::Toggle { label, .. } => label.contains(text),
+                _ => false,
+            })
+        };
+        assert!(shows(&st, "Week 27% used"));
+        assert!(shows(&st, "Routine build: cc-fable"));
+        let main = st.config.accounts.iter().position(|a| a.slug == "main").unwrap() + 2;
+        let select = |i| Outcome::Changed { id: SET_WORKERS, value: Value::Choice(i) };
+        settings_outcome(&mut st, select(main));
+        assert!(shows(&st, "Routine build: gpt-6.2-astra"));
+        assert!(!shows(&st, "Week 27% used"));
+        settings_outcome(&mut st, select(1));
+        assert!(shows(&st, "Routine build: cc-fable"));
+        assert!(shows(&st, "no current usage reading in Switch"));
+    }
+
+    #[test]
     fn status_page_reads_the_account_and_links_to_usage() {
         let mut st = AppState::new(Source::Demo, Some(true), WindowFile::default());
         st.dialog = Some(settings(&mut st, Some(cc_status::STATUS)));
         let text = format!("{:?}", current(&st).form.rows());
         assert!(text.contains("Sign-in method") && text.contains("Days active"), "{text}");
         settings_outcome(&mut st, Outcome::Action(cc_status::OPEN_USAGE));
-        assert_eq!(current(&st).category(), USAGE);
+        assert_eq!(current(&st).category(), GENERAL);
     }
 
     #[test]
@@ -1678,7 +1930,7 @@ mod tests {
         let mut st = AppState::new(Source::Demo, None, WindowFile::default());
         st.dialog = Some(settings(&mut st, Some(HANDOVERS)));
         let ids: Vec<_> = current(&st).form.rows().iter().filter_map(Row::id).collect();
-        assert_eq!(ids[..2], [SET_CONTINUE_IN, SET_HANDOVER_MODEL], "where it continues comes first");
+        assert_eq!(ids[..2], [SET_AUTO_HANDOVER, SET_AUTO_PERCENT]);
         assert_eq!(current(&st).form.value(SET_CONTINUE_IN), Some(Value::Choice(0)), "this tab fresh by default");
         settings_outcome(&mut st, Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(1) });
         assert_eq!(st.config.compact.continue_in(), claude_switch_core::compact::ContinueIn::SameSession);
@@ -1686,6 +1938,7 @@ mod tests {
         settings_outcome(&mut st, Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(2) });
         assert_eq!(st.config.compact.continue_in(), claude_switch_core::compact::ContinueIn::NewTab);
         assert!(st.config.compact.new_tab && !st.config.compact.compact_in_place);
+        settings_outcome(&mut st, Outcome::Action(EDIT_FOCUS));
         let Some(Value::Text(text)) = current(&st).form.value(SET_DEFAULT_FOCUS) else { panic!("a text row") };
         assert_eq!(text, FocusKind::Default.built_in());
         settings_outcome(
@@ -1732,7 +1985,7 @@ mod tests {
 
     #[test]
     fn signed_out_plan_cannot_redirect_a_permission_reviewer_click() {
-        let mut st = open_before_sign_out(NATIVE_AGENT);
+        let mut st = open_before_sign_out(native_page::PERMISSIONS);
         let pick = |c| Outcome::Changed { id: native_page::CARD_REVIEWER, value: Value::Choice(c) };
         settings_outcome(&mut st, pick(1));
         assert!(st.config.native_agent.card_reviewer.is_none());
@@ -1835,6 +2088,8 @@ mod tests {
     fn arrows_and_tab_separate_navigation_from_controls_and_reopen_remembers_page() {
         let mut st = AppState::new(Source::Demo, None, WindowFile::default());
         st.dialog = Some(settings(&mut st, None));
+        assert_eq!(current(&st).category(), GENERAL);
+        navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).category(), "Appearance");
         navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).category(), TERMINAL);
@@ -1842,41 +2097,28 @@ mod tests {
         assert_eq!(current(&st).category(), "Sessions");
         assert!(current(&st).form.value(SET_TERM_FONT).is_none());
         navigate(&mut st, KeyName::Tab);
-        // The console-window row is Windows' own (`cli_in_tabs`).
-        let first = if cfg!(windows) { SET_EMBEDDED } else { SET_CLASSIC_VIEW };
-        assert_eq!(current(&st).form.focus_id(), Some(first));
-        if cfg!(windows) {
-            navigate(&mut st, KeyName::Down);
-        }
-        assert_eq!(current(&st).form.focus_id(), Some(SET_CLASSIC_VIEW));
-        navigate(&mut st, KeyName::Down);
-        assert_eq!(current(&st).form.focus_id(), Some(SET_TRIM_IDLE));
-        navigate(&mut st, KeyName::Down);
-        assert_eq!(current(&st).form.focus_id(), Some(SET_SLEEP_IDLE));
-        navigate(&mut st, KeyName::Down);
-        assert_eq!(current(&st).form.focus_id(), Some(SET_CHAT_READING));
-        navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).form.focus_id(), Some(SET_ARCHIVED));
         let archived = st.config.show_archived;
         navigate(&mut st, KeyName::Space);
         assert_ne!(st.config.show_archived, archived);
-        for _ in 0..if cfg!(windows) { 5 } else { 4 } {
-            navigate(&mut st, KeyName::Up);
-        }
-        assert_eq!(current(&st).category(), "Sessions");
-        assert_eq!(current(&st).form.focus_id(), Some(first));
+        navigate(&mut st, KeyName::Down);
+        assert_eq!(current(&st).form.focus_id(), Some(SET_WORKERS_SHOWN));
+        navigate(&mut st, KeyName::Up);
+        assert_eq!(current(&st).form.focus_id(), Some(SET_ARCHIVED));
         super::super::key(&mut st, Instant::now(), &KeyName::Tab, Mods { shift: true, ..Mods::default() }, None);
+        navigate(&mut st, KeyName::Down);
+        assert_eq!(current(&st).category(), HANDOVERS);
         navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).category(), CHAT);
         navigate(&mut st, KeyName::Escape);
         assert!(st.dialog.is_none());
         st.dialog = Some(settings(&mut st, None));
         assert_eq!(current(&st).category(), CHAT);
-        st.dialog = Some(settings(&mut st, Some(OPENCODE)));
-        assert_eq!(current(&st).category(), OPENCODE);
+        st.dialog = Some(settings(&mut st, Some(crate::workers_page::WORKERS)));
+        assert_eq!(current(&st).category(), crate::workers_page::WORKERS);
         navigate(&mut st, KeyName::Escape);
         st.dialog = Some(settings(&mut st, None));
-        assert_eq!(current(&st).category(), OPENCODE);
+        assert_eq!(current(&st).category(), crate::workers_page::WORKERS);
     }
 
     #[test]
@@ -1908,14 +2150,10 @@ mod tests {
         navigate(&mut st, KeyName::Tab);
         navigate(&mut st, KeyName::Space);
         let saved = config::load(&roots);
-        // The page's first row: the console-window one is Windows' own.
-        assert!(!if cfg!(windows) { saved.embedded_terminal } else { saved.classic_terminal_view });
+        assert_ne!(saved.show_archived, elsewhere.show_archived);
         st.dialog = Some(settings(&mut st, Some(TERMINAL)));
         assert_eq!(current(&st).form.value(SET_TERM_FONT), Some(Value::Number(21)));
-        // Down the rail: Sessions, Chat, Claude Code, Advanced, Status, Updates, Usage.
-        for _ in 0..7 {
-            navigate(&mut st, KeyName::Down);
-        }
+        navigate(&mut st, KeyName::Home);
         assert_eq!(current(&st).form.value(SET_USAGE), Some(Value::Bool(false)));
         let compact = config::load(&roots).compact;
         assert_eq!(compact.model, "fixture/model");

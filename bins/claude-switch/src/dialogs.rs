@@ -28,7 +28,7 @@ pub(crate) use settings::cc_updates::refresh as refresh_updates;
 pub(crate) use settings::peek::{PEEK_TIP, PeekInput};
 pub(crate) use settings::{
     AutoCheckError, AutoCheckRequest, CLAUDE_CODE, CcPage, CcRead, MCP_SERVERS, McpRead, NATIVE_AGENT, NativeRead,
-    OPENCODE, TERMINAL, finish_key_jobs, merge_native_models, native_global, refresh_helper_rows,
+    TERMINAL, finish_key_jobs, is_native_settings_page, merge_native_models, native_global, refresh_helper_rows,
     refresh_native_endpoint_rows, refresh_native_page, refresh_remote_rows, refresh_sessions_page, settings,
     settings_event, settings_page, start_key_jobs, take_claude_code_jobs,
 };
@@ -332,7 +332,7 @@ pub(crate) fn new_codex_dialog(st: &AppState) -> Dialog {
 /// What the goal dialog says before "Start goal": what Switch will do and how to stop it.
 fn goal_explainer(limit: u8) -> String {
     format!(
-        "After each turn Switch sends Claude a follow-up reminder until the goal is met, at most {limit} in a row (Settings › Chat). Pause or clear the goal from the goal chip or the tab menu."
+        "After each turn Switch sends Claude a follow-up reminder until the goal is met, at most {limit} in a row (Settings › Claude tabs › Chat). Pause or clear the goal from the goal chip or the tab menu."
     )
 }
 

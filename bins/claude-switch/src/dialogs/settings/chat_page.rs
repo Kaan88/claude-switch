@@ -41,7 +41,7 @@ fn goal_nudges(st: &AppState) -> Vec<u8> {
     limits
 }
 
-pub(super) fn rows(st: &AppState) -> Vec<Row> {
+pub(super) fn chips(st: &AppState) -> Vec<Row> {
     let prefs = &st.config.chat;
     let shown: Vec<&str> = prefs.shown().collect();
     let mut options: Vec<&str> = QUICK_CHIPS.iter().map(|(_, label)| *label).collect();
@@ -72,7 +72,32 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::choice(SET_COMPACT_CHIP, "Compact chip runs", &COMPACT_CHOICES, usize::from(!prefs.compact_handover))
             .help("Handover needs the plugin."),
     );
-    rows.push(Row::header("A goal kept by Switch"));
+    rows
+}
+
+pub(super) fn rows(st: &AppState) -> Vec<Row> {
+    let prefs = &st.config.chat;
+    let mut opening = super::claude_tab_rows(st);
+    let mut rows = vec![Row::header("Claude tabs only · Opening")];
+    if cfg!(windows) {
+        rows.push(opening.remove(0));
+    }
+    rows.push(
+        Row::choice(
+            SET_ENGINE,
+            "Chat talks to Claude Code",
+            &ENGINE_CHOICES,
+            usize::from(prefs.engine() == ChatEngine::Json),
+        )
+        .help("Direct: MCP questions are declined."),
+    );
+    rows.push(Row::header("While you chat"));
+    rows.push(
+        Row::toggle(SET_ANSWER_MENUS, "Answer menus from the chat", prefs.answer_menus)
+            .help("Menus and permission prompts as cards. Off: terminal."),
+    );
+    rows.push(Row::action(super::EDIT_CHIPS, "Quick commands under the message box", "Edit…"));
+    rows.push(Row::header("Goals in Claude and native tabs"));
     let limits = goal_nudges(st);
     let labels: Vec<String> = limits.iter().map(u8::to_string).collect();
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
@@ -90,25 +115,8 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
         Row::toggle(SET_CONTINUE_LIMIT, "Continue after the usage limit", prefs.continue_after_limit)
             .help("Early: once it resets, if Claude Code does not."),
     );
-    rows.push(Row::header("How Chat talks to Claude Code"));
-    rows.push(
-        Row::choice(
-            SET_ENGINE,
-            "Chat talks to Claude Code",
-            &ENGINE_CHOICES,
-            usize::from(prefs.engine() == ChatEngine::Json),
-        )
-        .help("Direct: MCP questions are declined."),
-    );
-    rows.push(
-        Row::toggle(SET_SUGGESTIONS, "Suggest the next prompt", prefs.prompt_suggestions)
-            .help("JSON and native tabs: Tab takes it. Never sent."),
-    );
-    rows.push(Row::header("Claude Code's menus"));
-    rows.push(
-        Row::toggle(SET_ANSWER_MENUS, "Answer menus from the chat", prefs.answer_menus)
-            .help("Menus and permission prompts as cards. Off: terminal."),
-    );
+    rows.push(Row::header("Terminal and idle tabs"));
+    rows.extend(opening);
     rows
 }
 
@@ -216,9 +224,10 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) -> bool {
 }
 
 fn refresh(st: &mut AppState) {
-    let rows = rows(st);
+    let rows = chips(st);
     if let Some(Dialog::Settings(settings)) = &mut st.dialog
         && settings.category() == CHAT
+        && settings.form.value(CHIP_SLOT).is_some()
     {
         settings.form.set_rows(rows);
     }
@@ -260,6 +269,7 @@ mod tests {
     fn slots_reorder_hide_and_restore_the_chips() {
         let mut st = AppState::new(Source::Demo, None, Default::default());
         st.dialog = Some(settings(&mut st, Some(CHAT)));
+        settings_outcome(&mut st, Outcome::Action(super::super::EDIT_CHIPS));
         assert_eq!(slots(&st), [0, 1, 2, 3, 4, 5, 6]);
         change(&mut st, CHIP_SLOT, Value::Choice(5));
         assert_eq!(st.config.chat.chips[..2], ["clear", "effort"]);
@@ -332,6 +342,7 @@ mod tests {
     fn the_compact_chip_choice_defaults_to_the_handover_and_is_saved() {
         let mut st = AppState::new(Source::Demo, None, Default::default());
         st.dialog = Some(settings(&mut st, Some(CHAT)));
+        settings_outcome(&mut st, Outcome::Action(super::super::EDIT_CHIPS));
         let choice = |st: &AppState| {
             let Some(Dialog::Settings(s)) = &st.dialog else { panic!("Settings must be open") };
             s.form.value(SET_COMPACT_CHIP)
@@ -400,7 +411,7 @@ mod tests {
         let st = AppState::new(Source::Demo, None, Default::default());
         let index = super::super::pages().iter().position(|(name, _)| *name == CHAT).unwrap();
         let form = page_form(&st, index);
-        for row in form.rows() {
+        for row in form.rows().iter().chain(chips(&st).iter()) {
             match row {
                 Row::Choice { id, options, .. } if *id == SET_COMPACT_CHIP => {
                     assert_eq!(options, &["Switch handover plugin", "Claude Code /compact"]);
@@ -411,14 +422,22 @@ mod tests {
                 Row::Choice { id, options, .. } if *id == SET_GOAL_NUDGES => {
                     assert_eq!(options, &["1", "2", "3", "5", "8", "10", "15", "20"]);
                 }
+                Row::Choice { id, .. } if *id == super::super::SET_SLEEP_IDLE => {}
                 Row::Choice { id, options, .. } => {
                     assert!(owns(*id) && *id < OWN_COMMAND && options.len() == QUICK_CHIPS.len() + 1)
                 }
                 Row::Text { id, .. } => assert!(*id == SET_GOAL_WAIT || (OWN_COMMAND..RESET_CHIPS).contains(id)),
                 Row::Toggle { id, .. } => {
-                    assert!(matches!(*id, SET_ANSWER_MENUS | SET_SUGGESTIONS | SET_CONTINUE_LIMIT))
+                    assert!(matches!(
+                        *id,
+                        SET_ANSWER_MENUS
+                            | SET_CONTINUE_LIMIT
+                            | super::super::SET_EMBEDDED
+                            | super::super::SET_CLASSIC_VIEW
+                            | super::super::SET_TRIM_IDLE
+                    ))
                 }
-                Row::Action { id, .. } => assert_eq!(*id, RESET_CHIPS),
+                Row::Action { id, .. } => assert!(matches!(*id, RESET_CHIPS | super::super::EDIT_CHIPS)),
                 Row::Header(_) => {}
                 Row::Number { .. } => panic!("no number rows"),
             }

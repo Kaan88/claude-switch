@@ -1087,7 +1087,7 @@ impl Compact {
         let Some(data) = self.data.clone() else { return };
         let found = st.config.native_agent.endpoints.iter().find(|e| e.name == endpoint).cloned();
         let Some(e) = found else {
-            return self.error(format!("The endpoint {endpoint} is no longer in Settings › Native agent."));
+            return self.error(format!("The endpoint {endpoint} is no longer in Settings › Native tabs › Models."));
         };
         let source = st.source.clone();
         let model = model.to_owned();

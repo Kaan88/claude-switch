@@ -129,6 +129,15 @@ fn run(roots: &Roots, action: Action) -> Update {
     }
 }
 
+/// Global search can offer Sign out before Models has been opened.
+pub(in super::super) fn load_accounts(st: &mut AppState) {
+    let accounts: Vec<_> =
+        st.config.native_agent.endpoints.iter().filter(|e| e.chatgpt).map(|e| e.name.clone()).collect();
+    if !accounts.is_empty() {
+        enqueue(st, Action::Load { keys: Vec::new(), accounts });
+    }
+}
+
 pub(in super::super) fn load(st: &mut AppState) {
     let agent = &st.config.native_agent;
     let endpoints = agent.endpoints.iter().filter(|e| !e.chatgpt).map(|e| {
@@ -270,6 +279,7 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         return false;
     };
     let name = st.native_page.credentials.job.take().and_then(|(name, _)| name);
+    let accounts_loaded = matches!(&result, Some(Update::Loaded {signed_in, ..}) if !signed_in.is_empty());
     match result {
         Some(Update::Recovered(keys)) => {
             for (name, origin) in keys {
@@ -346,6 +356,9 @@ fn take_with(st: &mut AppState, reads: bool) -> bool {
         }
     }
     next(st);
+    if accounts_loaded {
+        super::super::refresh_search(st);
+    }
     // Also when a close waits: it may stop, with Settings still open.
     refresh(st);
     true
@@ -415,7 +428,7 @@ fn unsaved_keys(st: &AppState) -> Option<String> {
     if !refused.is_empty() {
         let key = if refused.len() == 1 { "key" } else { "keys" };
         say.push(format!("Not saved: the {key} of {}.", refused.join(", ")));
-        todo.push(format!("Save the {key} again in Settings › Native agent"));
+        todo.push(format!("Save the {key} again in Settings › Native tabs › Models"));
     }
     if !saving.is_empty() {
         let (key, are) = if saving.len() == 1 { ("key", "is") } else { ("keys", "are") };

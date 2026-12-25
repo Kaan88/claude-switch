@@ -250,14 +250,14 @@ fn find(
 pub(super) fn endpoint(provider: &SearchProvider) -> Result<(String, Option<&str>), String> {
     let key = provider.key.as_ref().map(Secret::expose).filter(|k| !k.is_empty());
     if provider.kind.needs_key() && key.is_none() {
-        return Err(format!("{} has no key: add it in Settings › Native agent.", provider.name));
+        return Err(format!("{} has no key: add it in Settings › Native tabs › Tools.", provider.name));
     }
     let base = match provider.base_url.trim() {
         "" => provider.kind.default_url().to_owned(),
         url => url.trim_end_matches('/').to_owned(),
     };
     if base.is_empty() {
-        return Err(format!("{} has no address: add it in Settings › Native agent.", provider.name));
+        return Err(format!("{} has no address: add it in Settings › Native tabs › Tools.", provider.name));
     }
     if key.is_some() && !key_may_travel(&base) {
         return Err(format!("{}'s address must start with https:// to send its key.", provider.name));
@@ -396,7 +396,7 @@ async fn send_and_read(
             403 if provider.kind == SearchKind::SearXng => {
                 " SearXNG answers JSON only when its settings.yml lists json under search.formats."
             }
-            401 | 403 if key.is_some() => " Check the key in Settings › Native agent.",
+            401 | 403 if key.is_some() => " Check the key in Settings › Native tabs › Tools.",
             _ => "",
         };
         let said: String = text.chars().take(200).collect();

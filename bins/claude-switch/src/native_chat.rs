@@ -3216,7 +3216,7 @@ impl Inner {
                         self.pending_overflow_notice = None;
                         Some(match kind {
                             Failure::Auth => {
-                                "The gateway refused the key. Check it in Settings › Native agent.".to_owned()
+                                "The gateway refused the key. Check it in Settings › Native tabs › Models.".to_owned()
                             }
                             Failure::ContextFull => CONTEXT_FULL.to_owned(),
                             Failure::Exhausted => {
@@ -4072,7 +4072,9 @@ impl Inner {
             ));
         }
         if lines.is_empty() {
-            lines.push("No MCP servers. Add them in Settings › Native agent, or in this folder's .mcp.json.".into());
+            lines.push(
+                "No MCP servers. Add them in Settings › Native tabs › Tools, or in this folder's .mcp.json.".into(),
+            );
         }
         self.meter.notices.lock().unwrap().mcp = lines.into_iter().map(Notice::new).collect();
         self.notices_changed = true;

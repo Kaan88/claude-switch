@@ -9,6 +9,9 @@
 - Native Undo and Redo leave a redirected folder alone even when two names look identical. Writes to a link whose target name cannot be saved now stop safely.
 - Native chats now show full message rows, linked file names and approval previews. Use **Rewind** on a prompt or **Branch** on a prompt or saved answer. In either kind of chat, hover over the marks on the right to preview messages.
 
+- Settings opens on General and lets you search across pages. Claude and native tabs have separate groups.
+  Open a native provider to manage its models. Test the OpenCode summary writer under Handovers and the worker bridge under Workers.
+
 - OpenCode tabs have been removed. Save any unsent OpenCode drafts before updating. Switch skips those tabs silently and keeps previously converted native chats. OpenCode can still write summaries and search answers and run workers.
 - Native tabs let you review and discard unfinished answers from the tab menu before restarting for an update.
 

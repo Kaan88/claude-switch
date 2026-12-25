@@ -112,8 +112,8 @@ pub enum SandboxRefusal {
 
 /// The way on that keeps the command in the sandbox.
 const ALLOW_FOLDER: &str = " Write inside the working folder instead if the tool can. If this is a trusted build cache \
-     folder, the user can allow it under Settings › Native agent › Folders that commands may also write to in auto \
-     mode, and the command then runs in the sandbox.";
+     folder, the user can allow it under Settings › Native tabs › Permissions › Folders that commands may \
+     also write to in Sandbox, and the command then runs in the sandbox.";
 
 pub(crate) const SOCKET_NOTE: &str = "Linux Sandbox mode blocks Unix sockets by default, even a program's own. The socketpair call still works. \
     This can break Python 3.14 multiprocessing, psql over a local socket and Nix. Enabling network access does not \
@@ -176,7 +176,7 @@ impl SandboxRefusal {
                     "This session is unattended and cannot ask for more; do not retry this command."
                 } else {
                     "If the command needs it, run it again with outside_sandbox, which asks the user. The user can \
-                     also add a site under Settings › Native agent."
+                     also add a site under Settings › Native tabs › Permissions."
                 };
                 format!(
                     "Note: the {sys} sandbox reaches only known package and Git sites, and refused {}. {tail}",
@@ -411,7 +411,7 @@ pub(crate) const TOP_FOLDER_NOTE: &str = "On Linux a command in Sandbox mode can
      Files there it can, and both in other subfolders. For cargo and npm the folders target and node_modules are \
      there. The Write tool can make another new folder there, with the first file in it.";
 
-/// Validates a user-chosen folder for "Folders that commands may also write to in auto mode" (C1).
+/// Validates a user-chosen folder for "Folders that commands may also write to in Sandbox" (C1).
 /// Never allows a drive/filesystem root, a private folder, or a parent of a private folder.
 pub fn validate_extra_writable_folder(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() || !path.is_dir() {

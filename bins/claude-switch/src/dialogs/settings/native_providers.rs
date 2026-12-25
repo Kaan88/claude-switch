@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use super::native_page::{
-    ADD, ADD_CHATGPT, FORMATS, NEW_FORMAT, NEW_NAME, NEW_URL, end_rows, id, key_rows, model_rows, name_problem,
-    open_page, save, start, store_name,
+    ADD, ADD_CHATGPT, FORMATS, NEW_FORMAT, NEW_NAME, NEW_URL, end_rows, id, key_rows, key_storage_help, model_rows,
+    name_problem, open_page, save, start,
 };
 use super::{AppState, Row};
 use crate::native_chat_tab::address_of;
@@ -176,11 +176,7 @@ pub(super) fn add_rows(st: &AppState) -> Vec<Row> {
                 );
             }
             if preset.key == Key::Needed {
-                rows.push(
-                    Row::text(NEW_KEY, "API key", new.key.clone())
-                        .secret()
-                        .help(format!("Kept in {}, not in settings.", store_name())),
-                );
+                rows.push(Row::text(NEW_KEY, "API key", new.key.clone()).secret().help(key_storage_help()));
             }
             rows.extend(page_row(preset, NEW_PAGE));
             rows.push(Row::action(ADD, "The provider above", "Add"));
@@ -328,7 +324,7 @@ pub(super) fn rows(st: &AppState, i: usize, e: &Endpoint, p: &Provider) -> Vec<R
         ];
     };
     let mut rows = vec![
-        Row::header(if e.name == preset.name { e.name.clone() } else { format!("{} · {}", e.name, preset.name) }),
+        Row::header("Connection"),
         Row::text(id(i, ADDRESS), "Address", e.base_url.clone()),
         Row::text(id(i, SPEAKS), "Format", preset.family.label()),
     ];
@@ -344,7 +340,6 @@ pub(super) fn rows(st: &AppState, i: usize, e: &Endpoint, p: &Provider) -> Vec<R
     rows.extend(model_rows(st, i, e));
     let named = st.native_page.typed_models.get(&e.name).cloned().unwrap_or_else(|| p.typed.join(", "));
     rows.push(Row::text(id(i, TYPED), "Models by name", named).placeholder("none").help("With commas; kept first."));
-    rows.push(Row::action(id(i, USE_TYPED), "The models named above", "Use"));
     rows.push(end_rows(i));
     rows
 }
@@ -493,6 +488,7 @@ fn named_models(e: &mut Endpoint, text: &str) -> Vec<NativeModel> {
 /// Picks `name` in the list, for the page's pictures.
 #[cfg(test)]
 pub(super) fn pick_for_pictures(st: &mut AppState, name: &str) {
+    super::native_page::show_add(st);
     assert!(pick(st, name.to_owned()), "{name}");
 }
 
@@ -512,11 +508,11 @@ mod tests {
     }
 
     fn ids(st: &AppState) -> Vec<u32> {
-        native_page::rows(st).iter().filter_map(Row::id).collect()
+        native_page::rows_with_auto_offered(st, false).iter().filter_map(Row::id).collect()
     }
 
     fn shown(st: &AppState, row: u32) -> String {
-        match native_page::rows(st).into_iter().find(|r| r.id() == Some(row)) {
+        match native_page::rows_with_auto_offered(st, false).into_iter().find(|r| r.id() == Some(row)) {
             Some(Row::Text { value, .. }) => value,
             _ => panic!("no text row {row}"),
         }
@@ -571,7 +567,10 @@ mod tests {
         apply(&mut st, ADD, None);
         let names: Vec<_> = st.config.native_agent.endpoints.iter().map(|e| e.name.as_str()).collect();
         assert_eq!(names, ["Mine", "Groq"]);
-        let row = native_page::rows(&st).into_iter().find(|r| r.id() == Some(id(0, ADDRESS))).unwrap();
+        let row = native_page::rows_with_auto_offered(&st, false)
+            .into_iter()
+            .find(|r| r.id() == Some(id(0, ADDRESS)))
+            .unwrap();
         assert!(matches!(row, Row::Text { value, .. } if value == e.base_url), "the host stays in sight");
     }
 
