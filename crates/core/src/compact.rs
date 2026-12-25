@@ -808,8 +808,7 @@ fn summarize_step(
 /// the answer's `title`, if it has one: it is no part of the summary.
 pub fn own_summary(answer: &str) -> Option<(String, Option<String>)> {
     let keys = std::array::from_fn::<_, { FIELDS + 1 }, _>(|i| KEYS.get(i).copied().unwrap_or("findings"));
-    let (fields, object) = parse_fields(answer, keys, sendable)?;
-    let title = object["title"].as_str().filter(|title| usable(title)).map(str::to_owned);
+    let (fields, title) = parse_fields(answer, keys, sendable)?;
     let (findings, base) = fields.split_last()?;
     if !says_something(findings) && !informative(base.try_into().expect("handover fields")) {
         return None;
@@ -829,12 +828,13 @@ fn fields(answer: &str) -> Option<[String; FIELDS]> {
     parse_fields(answer, KEYS, cut_field).map(|(fields, _)| fields)
 }
 
-/// The fields, and the object they were in.
+/// The fields, and the `title` beside them or beside the one object that wraps them. A title of any
+/// kind changes nothing about how the fields are found.
 fn parse_fields<const N: usize>(
     mut answer: &str,
     keys: [&str; N],
     clean: fn(&str) -> String,
-) -> Option<([String; N], Value)> {
+) -> Option<([String; N], Option<String>)> {
     // Some models put their reasoning in the text stream, including example objects.
     loop {
         answer = answer.trim_start();
@@ -851,7 +851,8 @@ fn parse_fields<const N: usize>(
     // The candidate with the most of the keys wins, the later one on a tie: the answer can
     // follow an illustrative object, and prose after the answer can quote a partial object (a
     // config like {"instructions": ...}) that must not replace it.
-    let mut best: Option<(usize, [String; N], Value)> = None;
+    let mut best: Option<(usize, [String; N], Option<String>)> = None;
+    let title = |object: &Value| object.get("title")?.as_str().filter(|title| usable(title)).map(str::to_owned);
     while let Some(at) = answer.find('{') {
         let mut json = serde_json::Deserializer::from_str(&answer[at..]).into_iter::<Value>();
         if let Some(Ok(object)) = json.next() {
@@ -859,11 +860,11 @@ fn parse_fields<const N: usize>(
             let candidate = if key_count(&object) > 0 {
                 Some(&object)
             } else {
-                object
-                    .as_object()
-                    .filter(|obj| obj.len() == 1)
-                    .and_then(|obj| obj.values().next())
-                    .filter(|v| key_count(v) > 0)
+                let mut members = object.as_object().into_iter().flatten().filter(|(key, _)| *key != "title");
+                match (members.next(), members.next()) {
+                    (Some((_, only)), None) if key_count(only) > 0 => Some(only),
+                    _ => None,
+                }
             };
             if let Some(candidate) = candidate {
                 let count = key_count(candidate);
@@ -878,7 +879,7 @@ fn parse_fields<const N: usize>(
                                 .filter(|s| usable(s))
                                 .unwrap_or_else(|| "unknown".into())
                         }),
-                        candidate.clone(),
+                        title(candidate).or_else(|| title(&object)),
                     ));
                 }
             }
@@ -887,7 +888,7 @@ fn parse_fields<const N: usize>(
             answer = &answer[at + 1..];
         }
     }
-    best.map(|(_, fields, object)| (fields, object))
+    best.map(|(_, fields, title)| (fields, title))
 }
 
 /// A field's text: a string, or a list of strings (some models answer with one) as a Markdown list.

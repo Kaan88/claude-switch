@@ -270,8 +270,9 @@ Focus for this summary: {focus}"
         let reserve = (window / 4).clamp(1, 4096) as i32;
         // Single request budget shared across cached-prefix attempt, splitting, retries and consolidation.
         let remaining = std::cell::Cell::new(MAX_RECOVERY_REQUESTS);
+        let title = format!("\n{TITLE}");
         let ask =
-            |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: &str, retry_thin: bool| {
+            |model: &ModelConfig, system: &str, messages: &[Message], tools: &[Tool], text: Text, retry_thin: bool| {
                 if stopped() {
                     return Err(ProviderError::RequestFailed("Stopped.".into()));
                 }
@@ -294,14 +295,7 @@ Focus for this summary: {focus}"
                     model.clone()
                 };
                 for retry in [false, true] {
-                    let text = if retry {
-                        format!(
-                            "{RETRY}
-{text}"
-                        )
-                    } else {
-                        text.to_owned()
-                    };
+                    let text = if retry { format!("{RETRY}\n{}", text("")) } else { text(&title) };
                     messages.push(Message::user().with_text(text));
                     let max_transient = if self.source.retry_transient { 1u8 } else { 0u8 };
                     let mut transient = 0u8;
@@ -397,7 +391,7 @@ Focus for this summary: {focus}"
                     if super::text_weight(&request).div_ceil(3) as u64 + reserve as u64 + 64 > window {
                         return Err(TOO_LARGE.into());
                     }
-                    let answer = ask(&capture.client.model, system, &[], &[], &request, false)
+                    let answer = ask(&capture.client.model, system, &[], &[], &|_| request.clone(), false)
                         .ok()
                         .flatten()
                         .ok_or(TOO_LARGE)?;
@@ -411,7 +405,7 @@ Focus for this summary: {focus}"
             }
             self.public.finish_own_summary(summary).map(|s| redact.debug_text(&s))
         };
-        let titled = format!("{prompt}\n{TITLE}");
+        let titled = |title: &str| format!("{prompt}{title}");
         if let Some((request, suffix)) = capture.latest(history) {
             // The just-finished exchange is absent from the cached request. Append it before the
             // instruction so even a result the model has yet to read can make it into the summary.
@@ -420,11 +414,7 @@ Focus for this summary: {focus}"
             messages.extend(merge_consecutive_messages_for_request(suffix));
             let size = super::running::fixed_tokens(&request.system, &request.tools)
                 + messages.iter().map(super::running::message_tokens).sum::<u64>()
-                + super::text_weight(&format!(
-                    "{titled}
-{RETRY}"
-                ))
-                .div_ceil(3) as u64;
+                + super::text_weight(&format!("{}\n{RETRY}", titled(&title))).div_ceil(3) as u64;
             if size + reserve as u64 <= window {
                 match ask(&request.model, &request.system, &messages, &request.tools, &titled, true) {
                     Ok(summary) => return finish(summary),
@@ -448,13 +438,9 @@ Focus for this summary: {focus}"
             if depth == 0 {
                 remaining.set(remaining.get() + 1);
             }
-            let asked = if queue.is_empty() { &titled } else { &prompt };
-            let text = format!(
-                "{asked}
-
-Conversation excerpt:
-{part}"
-            );
+            let newest = queue.is_empty();
+            let text =
+                |title: &str| format!("{}\n\nConversation excerpt:\n{part}", titled(if newest { title } else { "" }));
             match ask(&capture.client.model, system, &[], &[], &text, true) {
                 Ok(Some(summary)) => summaries.push(summary),
                 Ok(None) => return Err(PART_FAILED.into()),
@@ -531,6 +517,9 @@ const INSTRUCTION: &str = "Write a checkpoint for the model that will continue t
 /// last of its parts, which has the newest work. The size of the other parts does not count it.
 const TITLE: &str = "Add one more string field to the object, title: at most eight words, in the user's language, \
     that name the present work, not a passing side question.";
+/// Makes a request's text with the words that ask for a title in it, or with none. A second try has
+/// none: the first answer may have been unreadable because of its title.
+type Text<'a> = &'a dyn Fn(&str) -> String;
 const RETRY: &str = "Extract concrete facts and return the requested JSON checkpoint as text. Do not call tools.";
 
 pub(super) fn clean<T: serde::Serialize + serde::de::DeserializeOwned>(

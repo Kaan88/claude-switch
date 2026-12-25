@@ -674,8 +674,9 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   the same request asks it for a `title` of the present work: at most eight words, in your language.
   Switch takes it off the answer, so the summary is the same with or without it, and it becomes the
   chat's automatic name, or the new session's after **Hand over to a new session**. In a summary in
-  parts, only the last part's request asks for it. A missing or unreadable title changes nothing.
-  The tab and the sessions list show the new name at once.
+  parts, only the last part's request asks for it. A missing or unusable title changes nothing.
+  If the whole answer cannot be read, the usual second try no longer asks for a title. The tab
+  and the sessions list show the new name at once.
   - Summaries by the handover writer in Settings (OpenCode or Claude) bring no name, and neither do
     those the tab's model writes from the outside evidence only, after its key or endpoint changed.
     The name then stays as it is.

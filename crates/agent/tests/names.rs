@@ -247,6 +247,41 @@ fn a_summary_in_parts_brings_a_name_too() {
     assert_eq!((c.renamed(), server.asked()), (vec![NEW], 0));
 }
 
+#[test]
+fn a_title_beside_a_wrapped_summary_names_the_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new();
+    let mut c = old_chat(&server, &dir.path().join("s.jsonl"));
+    let wrapped = json!({"title": NEW, "result": {"goal": "finish the beds", "findings": "bed 4 is dry"}});
+    server.summaries.lock().unwrap().push_back(say(&wrapped.to_string()));
+    c.compact();
+    assert_eq!(server.requests(), 1 + 1, "read at once");
+    c.until("the new name", |c| !c.renamed().is_empty());
+    assert_eq!(c.renamed(), [NEW]);
+}
+
+/// An answer that is no JSON because of its title is asked for once more, and then without one.
+#[test]
+fn a_title_that_breaks_the_answer_is_not_asked_for_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::new();
+    let mut c = old_chat(&server, &dir.path().join("s.jsonl"));
+    for title in [r#""The "dry" bed""#, "\"The dry\nbed\"", r#""The \dry bed""#] {
+        let broken = format!(r#"{{"title":{title},"goal":"finish the beds"}}"#);
+        server.summaries.lock().unwrap().extend([say(&broken), summary(None)]);
+        let before = server.requests();
+        assert!(c.written().text.contains("finish the beds"), "{title}");
+        let asked: Vec<_> = server.model.model_requests()[before..]
+            .iter()
+            .map(|r| r.json()["messages"].as_array().unwrap().last().unwrap().to_string())
+            .map(|text| (text.contains("Write a checkpoint"), text.contains("object, title")))
+            .collect();
+        assert_eq!(asked, [(true, true), (true, false)], "{title}");
+    }
+    c.settle();
+    assert!(c.renamed().is_empty());
+}
+
 /// The summary is the same to the letter, whatever comes in place of a title.
 #[test]
 fn a_missing_or_bad_title_changes_nothing() {
