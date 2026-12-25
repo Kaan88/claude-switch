@@ -821,6 +821,7 @@ fn a_paused_run_starts_no_new_agent_until_it_goes_on() {
     assert_eq!(s.workflows()[0].state, FlowState::Paused);
     // The agent that runs finishes; the next one does not start.
     open_gate.send(()).unwrap();
+    // The plan runs one at a time, so the one that ran is the first of the list.
     until(&s, &wake, "the first agent answered", |_, s| {
         s.workflows()[0].phases[1][0].agents.first().is_some_and(|a| a.state == StepState::Done)
     });
@@ -1230,17 +1231,20 @@ fn a_pause_holds_the_agents_that_wait_for_a_place() {
     // The plan lets three run at once and the tab one: two were handed over and wait for its place.
     until(&s, &wake, "all are handed over", |_, s| requests(&model).1.len() == 1 && s.children().len() == 3);
     let id = s.workflows()[0].id.clone();
-    let states: Vec<_> = s.workflows()[0].phases[1][0].agents.iter().map(|a| a.state).collect();
-    assert_eq!(states, [StepState::Running, StepState::Waiting, StepState::Waiting], "one that waits is not running");
+    // Any of the three may have taken the place: how many are in each state, whichever they are.
+    let count = |s: &Session, state: StepState| {
+        s.workflows()[0].phases[1][0].agents.iter().filter(|a| a.state == state).count()
+    };
+    let states = |s: &Session| [StepState::Running, StepState::Waiting, StepState::Done].map(|state| count(s, state));
+    assert_eq!(states(&s), [1, 2, 0], "one that waits is not running");
     assert!(s.pause_workflow(&id));
     open_gate.send(()).unwrap();
-    until(&s, &wake, "the first agent answered", |_, s| {
-        s.workflows()[0].phases[1][0].agents.first().is_some_and(|a| a.state == StepState::Done)
-    });
+    until(&s, &wake, "the agent that ran answered", |_, s| count(s, StepState::Done) == 1);
     // Its place is free, and the pause holds the two that wait for it.
     let quiet = settle(&s, &wake);
     assert!(!quiet.iter().any(|e| matches!(e, Event::Woke)), "{quiet:?}");
     assert_eq!(requests(&model).1.len(), 1, "no agent starts while the run is paused");
+    assert_eq!(states(&s), [0, 2, 1], "the two that waited still wait");
     assert_eq!(s.workflows()[0].state, FlowState::Paused);
     s.resume_workflow(&id).unwrap();
     until(&s, &wake, "told", told);
