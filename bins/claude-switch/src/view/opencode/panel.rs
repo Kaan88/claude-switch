@@ -147,6 +147,7 @@ pub(super) struct SidePanel {
     confirm_child: Option<(String, i64)>,
     read_at: Option<Instant>,
     read_index: usize,
+    has_outputs: bool,
     pub(super) compaction: Option<(String, Option<f32>)>,
     /// `None` = auto (open on wide screens when panel has content); `Some(bool)` = user choice.
     choice: Option<bool>,
@@ -386,7 +387,7 @@ impl SidePanel {
     pub fn width_for(&self, area: Rect, panels: &PanelSnapshot) -> f32 {
         let open = match self.choice {
             Some(v) => v && area.w >= 600.0,
-            None => area.w >= 900.0 && panels.has_content(),
+            None => area.w >= 900.0 && (panels.has_content() || self.has_outputs),
         };
         if !open {
             return 0.0;
@@ -591,7 +592,10 @@ impl SidePanel {
             }
             PanelHit::EndChild(id, started) => {
                 if self.confirm_child.take() == Some((id.clone(), started))
-                    && panels.children.iter().any(|c| c.id == id && c.started == started && c.state.active())
+                    && panels
+                        .children
+                        .iter()
+                        .any(|c| c.id == id && c.started == started && c.state.active() && c.name != "workflow")
                 {
                     Some(PanelEvent::Command(Command::Panel(PanelRequest::StopChild { id, started })))
                 } else {
@@ -820,7 +824,7 @@ impl SidePanel {
             && match side {
                 Side::Agents => false,
                 Side::Tasks => !model.tasks.is_empty(),
-                Side::Shells => !model.shells.is_empty() && model.shells.len() == panels.shells.len(),
+                Side::Shells => !model.shells.is_empty(),
                 Side::Files => changed > 0,
                 Side::Outputs => true,
             })
@@ -831,7 +835,17 @@ impl SidePanel {
         let cards = if let Some(rows) = &ordered {
             rows.as_ref()
         } else {
-            other = if shared.is_some() && side != Side::Files {
+            other = if shared.is_some() && side == Side::Shells {
+                // History can load in pages. Preserve earlier jobs whose call is
+                // not loaded, without disabling the linked rows above them.
+                let mut older = RailRows::default();
+                for (index, shell) in panels.shells.iter().enumerate() {
+                    if !model.shells.iter().any(|s| s.id == shell.id) {
+                        older.push(agent_card::HEAD + agent_card::BOTTOM + 21., RailRow::Shell(index));
+                    }
+                }
+                older
+            } else if shared.is_some() && side != Side::Files {
                 RailRows::default()
             } else {
                 self.build_cards(p, panels, width)
@@ -1031,7 +1045,7 @@ impl SidePanel {
                 }
                 RailRow::Child(i) => {
                     let c = &panels.children[*i];
-                    let r = if self.native && c.state.active() {
+                    let r = if self.native && c.state.active() && c.name != "workflow" {
                         let b = Rect::new(r.x + 5., r.bottom() - 26., 81., 23.);
                         if self.confirm_child.as_ref().is_some_and(|(id, t)| id == &c.id && *t == c.started) {
                             let hot = add_hit(b, PanelHit::EndChild(c.id.clone(), c.started));
@@ -1290,6 +1304,8 @@ impl SidePanel {
                 Side::Tasks
             } else if !panels.shells.is_empty() {
                 Side::Shells
+            } else if self.has_outputs && matches!(panels.diff, DiffLoadState::Idle) {
+                Side::Outputs
             } else {
                 Side::Files
             }
@@ -1323,7 +1339,7 @@ impl SidePanel {
             }
             let y = rows.height;
             let row = entry.row();
-            let height = if self.native && matches!(&row,RailRow::Child(i) if panels.children[*i].state.active()) {
+            let height = if self.native && matches!(&row,RailRow::Child(i) if panels.children[*i].state.active() && panels.children[*i].name!="workflow") {
                 height + 28.
             } else {
                 height

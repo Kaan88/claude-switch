@@ -106,7 +106,7 @@ pub enum PaneEvent {
     Copy(String),
     Cut(String),
     OpenLink(String),
-    /// Show a worker job in the Workers tab.
+    /// Show a worker job in Details.
     WorkerJob(String, Option<PathBuf>),
     DiffComment(crate::opencode_chat::panels::DiffComment),
     Fork {

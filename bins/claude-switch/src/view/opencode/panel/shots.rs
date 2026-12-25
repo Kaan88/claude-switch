@@ -1291,7 +1291,8 @@ fn native_fork_shots() {
 fn flow_pane(state: crate::opencode_chat::panels::FlowRunState) -> OpenCodePane {
     use crate::opencode_chat::panels::{Child, ChildState, FlowRun};
     use claude_switch_core::transcript::{AgentRun, WorkflowAgent, WorkflowPhase, WorkflowRun};
-    let mut pane = sample_pane(false);
+    let mut pane = sample_pane();
+    pane.set_native();
     pane.drain();
     pane.set_panel_open(true);
     pane.panel.side = Some(Side::Agents);
@@ -1411,12 +1412,36 @@ fn native_workflow_shots() {
     for (name, state) in [("running", FlowRunState::Running), ("limit", FlowRunState::Limit)] {
         for (theme, dark) in [("dark", true), ("light", false)] {
             let mut pane = flow_pane(state);
-            // A native chat has no Magic Context: the cards have the room.
-            pane.status.panels.magic_sidebar = MagicContextSidebarState::Hidden;
             pane.panel.open_flows.insert("flow_1".into());
             render_pane(&mut pane, dark);
             render_pane(&mut pane, dark).write_png(&dir.join(format!("native-workflow-{name}-{theme}.png"))).unwrap();
         }
     }
     eprintln!("Wrote native workflow screenshots to: {}", dir.display());
+}
+
+#[test]
+fn stop_agent_confirms_one_start_and_keeps_workflow_controls_separate() {
+    use crate::opencode_chat::panels::{FlowRunState, PanelRequest};
+    let mut pane = flow_pane(FlowRunState::Running);
+    render_at(&mut pane, true, 1800., 1.);
+    assert!(!pane.panel.hits.iter().any(|(_, hit)| matches!(hit, PanelHit::StopChild(..))));
+    let agent = &mut Arc::make_mut(&mut pane.status.panels.children)[0];
+    agent.name = "Task".into();
+    agent.started = 42;
+    let press = |pane: &mut OpenCodePane, target: PanelHit| {
+        render_at(pane, true, 1800., 1.);
+        let r = pane.panel.hits.iter().find(|(_, hit)| hit == &target).unwrap().0;
+        click_panel(pane, r.cx(), r.cy())
+    };
+    assert_eq!(press(&mut pane, PanelHit::StopChild("child_a".into(), 42)), Some(PanelEvent::Redraw));
+    assert_eq!(
+        press(&mut pane, PanelHit::EndChild("child_a".into(), 42)),
+        Some(PanelEvent::Command(Command::Panel(PanelRequest::StopChild { id: "child_a".into(), started: 42 })))
+    );
+    assert_eq!(press(&mut pane, PanelHit::StopChild("child_a".into(), 42)), Some(PanelEvent::Redraw));
+    render_at(&mut pane, true, 1800., 1.);
+    let r = pane.panel.hits.iter().find(|(_, hit)| matches!(hit, PanelHit::EndChild(_, 42))).unwrap().0;
+    Arc::make_mut(&mut pane.status.panels.children)[0].started = 43;
+    assert_eq!(click_panel(&mut pane, r.cx(), r.cy()), Some(PanelEvent::Redraw));
 }

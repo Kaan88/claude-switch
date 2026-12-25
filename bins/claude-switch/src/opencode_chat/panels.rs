@@ -390,7 +390,12 @@ pub struct PanelWork {
 impl PanelSnapshot {
     pub fn record_shell_calls(&mut self, all: &[claude_switch_agent::tools::shells::ShellInfo]) {
         self.work.calls = all.iter().map(|s| (s.id.clone(), s.call.clone())).collect();
-        if self.work.output.as_ref().is_some_and(|(id, call, _)| self.work.calls.get(id) != Some(call)) {
+        // A running preview is never the final read. Invalidate it once on completion.
+        if self.work.output.as_ref().is_some_and(|(id, call, _)| {
+            self.work.calls.get(id) != Some(call)
+                || (self.shells.iter().any(|s| &s.id == id && s.state.active())
+                    && all.iter().any(|s| &s.id == id && s.ended.is_some()))
+        }) {
             self.work.output = None;
         }
     }
