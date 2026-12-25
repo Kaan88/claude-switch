@@ -1041,8 +1041,8 @@ applied. It cannot answer a card, change a rule, or launch a tool. The setting s
 
 Choose a **Permission reviewer** in Settings › Native agent to opt in on that named
 endpoint. Each new permission card, including a subagent’s, can use one paid call.
-The tab can start at most 20 reviews, with a 10-second request timeout and a 16-token
-answer limit. Stop, a changed endpoint, missing credentials or the model-call limit
+The tab can start at most 20 reviews, with a 10-second request timeout and a 2,048-token
+answer limit including thinking. ChatGPT sign-ins send no output limit. Timeout costs use estimated tokens when prices are available. Stop, a changed endpoint, missing credentials or the model-call limit
 can prevent a review. A review leaves a call available for the conversation.
 
 The reviewer receives a fixed category and flags describing the tool, including whether
@@ -1053,4 +1053,4 @@ permission. Only a user answer accepted for the displayed card completes a compa
 
 Settings shows agreements and disagreements by tool category. Up to 200 decisions,
 including those without a verdict, stay in `review-comparisons.json` in Switch’s local
-configuration folder. No command text, model reply text or API keys enter that file.
+configuration folder. A damaged or read-only record pauses paid reviews. Use Delete and confirm in Settings to clear the log. Granting a build cache is excluded from the comparisons. No command text, model reply text or API keys enter that file.

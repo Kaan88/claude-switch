@@ -4952,8 +4952,11 @@ fn review_with_log(damaged: bool) {
     }
     pane.send(1, "msg", "private prompt");
     if damaged {
-        pane.until("log checked", |p| !p.status.asks.is_empty() && (model.model_requests().len() > 1 ||
-            review_log::lines(&dir).iter().any(|line| line.contains("damaged"))));
+        pane.until("log checked", |p| {
+            !p.status.asks.is_empty()
+                && (model.model_requests().len() > 1
+                    || review_log::lines(&dir).iter().any(|line| line.contains("damaged")))
+        });
         assert_eq!(model.model_requests().len(), 1);
         return;
     }

@@ -580,7 +580,11 @@ impl AppState {
         native: &NativeTab,
     ) -> (claude_switch_agent::rules::Rules, Vec<String>) {
         let private = self.native_private_folders();
-        Self::build_native_rules_from(&self.config.native_agent, folder, native, &private)
+        let (mut rules, uncertain) = Self::build_native_rules_from(&self.config.native_agent, folder, native, &private);
+        if !self.reviewer_saved() {
+            rules.card_reviewer = None;
+        }
+        (rules, uncertain)
     }
 
     #[cfg(test)]
@@ -764,7 +768,7 @@ impl AppState {
                 .as_ref()
                 .and_then(|opened| agent.endpoints.iter().find(|current| opened.fits(current)))
                 .and_then(|e| agent.card_reviewer_for(&e.name));
-            live.rules.set_card_reviewer(reviewer);
+            live.rules.set_card_reviewer(if self.reviewer_saved() { reviewer } else { None });
         }
     }
 
@@ -3259,7 +3263,10 @@ impl AppState {
             demo_meta: None,
             verify_recorded_endpoint,
         };
-        let native_agent_cfg = self.config.native_agent.clone();
+        let mut native_agent_cfg = self.config.native_agent.clone();
+        if !self.reviewer_saved() {
+            native_agent_cfg.card_reviewer = None;
+        }
         let prompt_suggestions_pref = self.config.chat.prompt_suggestions;
         let global_instructions = crate::dialogs::native_global(&self.config.native_instructions);
         let env_remove = self.native_env_remove();

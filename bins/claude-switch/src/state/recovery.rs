@@ -10,6 +10,11 @@ pub(crate) struct ConfigJob {
 }
 
 impl AppState {
+    pub(crate) fn reviewer_saved(&self) -> bool {
+        !self.config_damaged
+            && self.config.native_agent.card_reviewer == self.config_baseline.native_agent.card_reviewer
+    }
+
     pub fn apply_committed_usage(&mut self, enabled: bool) {
         self.config.show_usage = enabled;
         self.config_baseline.show_usage = enabled;
@@ -94,6 +99,8 @@ impl AppState {
             let (file, damaged) = source.load_config();
             if !damaged {
                 taken.native_agent = file.native_agent;
+            } else {
+                taken.native_agent.card_reviewer = None;
             }
             Ok(taken)
         });
@@ -223,6 +230,7 @@ impl AppState {
                 }
             }
         }
+        self.sync_card_reviewers();
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
         crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
         self.native_endpoints_changed(&endpoints);

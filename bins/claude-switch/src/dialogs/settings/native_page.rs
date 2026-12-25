@@ -83,6 +83,7 @@ pub(super) const IMPORT_MCP: u32 = 15093;
 const ALLOWED: u32 = 15100;
 /// The browser switch: Browse in Switch's MCP list, on or off.
 pub(super) const BROWSER: u32 = 15095;
+pub(super) const CLEAR_REVIEWS: u32 = 15094;
 pub(super) const CARD_REVIEWER: u32 = 15096;
 pub(super) const GOAL_REVIEWER: u32 = 15097;
 pub(super) const AUTO_TAB: u32 = 15098;
@@ -209,6 +210,7 @@ pub(crate) struct Read {
     pub(crate) auto_check_generation: u64,
     caches: Vec<claude_switch_agent::sandbox::caches::Cache>,
     review_job: Option<Job<()>>,
+    confirm_clear: bool,
     unused_folders: HashMap<String, String>,
     cache_job: Option<Job<CacheScan>>,
     signing_in: Option<String>,
@@ -416,10 +418,18 @@ pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<R
     rows.push(
         Row::choice(CARD_REVIEWER, "Permission reviewer", &options, selected).help("Logs only. Never approves a tool."),
     );
+    rows.push(Row::header("2,048 output tokens including thinking."));
+    rows.push(Row::header("No output cap for ChatGPT sign-ins."));
+    rows.push(Row::header("Timeout costs are estimates when priced."));
     if let Some(folder) = st.native_private_folders().first() {
         for line in crate::native_chat::review_log::lines(folder) {
             rows.push(Row::header(line));
         }
+        rows.push(if st.native_page.confirm_clear {
+            Row::action(CLEAR_REVIEWS, "Delete all local reviews?", "Confirm deletion")
+        } else {
+            Row::action(CLEAR_REVIEWS, "Local review history", "Delete")
+        });
     }
     rows.extend(auto_mode_rows(st, auto_offered));
     rows.extend(native_instructions::rows(st));
@@ -1338,6 +1348,7 @@ pub(super) fn load(st: &mut AppState) {
     key_jobs::load(st);
     st.native_page.instructions_file = None;
     native_instructions::load(st);
+    st.native_page.confirm_clear = false;
     st.native_page.review_job =
         st.native_private_folders().into_iter().next().and_then(|folder| {
             Job::start(st.wake_fn(), move |_, _| crate::native_chat::review_log::refresh(&folder)).ok()
@@ -1404,7 +1415,22 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (ADD, None) if native_providers::adding(st) => native_providers::add(st),
         (ADD, None) => add(st),
         (ADD_CHATGPT, None) => add_chatgpt(st),
+        (CLEAR_REVIEWS, None) => {
+            if st.native_page.confirm_clear {
+                st.native_page.confirm_clear = false;
+                if let Some(folder) = st.native_private_folders().into_iter().next() {
+                    st.native_page.review_job =
+                        Job::start(st.wake_fn(), move |_, _| crate::native_chat::review_log::clear(&folder)).ok();
+                }
+            } else {
+                st.native_page.confirm_clear = true;
+            }
+        }
         (CARD_REVIEWER, Some(Value::Choice(c))) => {
+            if st.config_damaged && c != 0 {
+                st.sync_card_reviewers();
+                return;
+            }
             st.config.native_agent.card_reviewer = if c == 0 {
                 None
             } else {
@@ -2500,6 +2526,26 @@ mod tests {
         let mut st = AppState::new(Source::Real(roots), None, Default::default());
         sync_endpoint_rows(&mut st);
         (st, dir)
+    }
+
+    #[test]
+    fn the_permission_reviewer_log_can_be_deleted_after_confirmation() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, _) = real_state("review-delete", &model);
+        let folder = st.native_private_folders().remove(0);
+        crate::native_chat::review_log::record(&folder, "Write", Some(false), true);
+        let path = folder.join("review-comparisons.json");
+        assert!(owns(CLEAR_REVIEWS));
+        apply(&mut st, CLEAR_REVIEWS, None);
+        assert!(path.exists());
+        apply(&mut st, CLEAR_REVIEWS, None);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while st.native_page.review_job.is_some() {
+            assert!(Instant::now() < deadline);
+            take_job(&mut st);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!path.exists());
     }
 
     #[test]

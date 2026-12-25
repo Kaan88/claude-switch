@@ -2394,8 +2394,10 @@ impl Inner {
                     self.session.answer_child_card(&key.session, &key.id, policy, answer, grant)
                 };
                 if accepted {
-                    if let Some(comparison) = self.comparisons.remove(&key) {
-                        comparison.answer(decision != Decision::Reject && cache.is_none());
+                    if let Some(comparison) = self.comparisons.remove(&key)
+                        && cache.is_none()
+                    {
+                        comparison.answer(decision != Decision::Reject);
                     }
                     if bash_for_session {
                         // Cards of the chat and its subagents that this covers go too.

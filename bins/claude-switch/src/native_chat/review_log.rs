@@ -49,15 +49,23 @@ pub(crate) fn lines(folder: &Path) -> Vec<String> {
 
 /// On the Settings worker, including when a different window may have saved an answer.
 pub(crate) fn refresh(folder: &Path) {
-    update(folder, None);
+    ready(folder);
 }
 
 /// Called on a worker after the user decides. A missing suggestion never counts as disagreement.
 pub(crate) fn record(folder: &Path, category: &'static str, suggested: Option<bool>, approved: bool) {
-    update(folder, Some(Entry { category: category_name(category).into(), suggested, approved }));
+    update(folder, Some(Entry { category: category_name(category).into(), suggested, approved }), false);
 }
 
-fn update(folder: &Path, entry: Option<Entry>) {
+pub(crate) fn ready(folder: &Path) -> bool {
+    update(folder, None, false)
+}
+
+pub(crate) fn clear(folder: &Path) {
+    update(folder, None, true);
+}
+
+fn update(folder: &Path, entry: Option<Entry>, clear: bool) -> bool {
     let path = folder.join(FILE);
     let deadline = Instant::now() + Duration::from_secs(2);
     // Hold the same lock through publication so a slow refresh cannot overwrite newer rows.
@@ -68,31 +76,49 @@ fn update(folder: &Path, entry: Option<Entry>) {
             Err(_) => break None,
         }
     };
-    let rows = lock
-        .as_ref()
-        .and_then(|_| load(&path, entry))
-        .unwrap_or_else(|| vec!["Could not read or update the local review log.".into()]);
+    let result = if lock.is_none() {
+        Err("locked or read-only")
+    } else if clear {
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(summary(&[])),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(summary(&[])),
+            Err(_) => Err("could not be deleted"),
+        }
+    } else {
+        load(&path, entry)
+    };
+    let ok = result.is_ok();
+    let rows = result.unwrap_or_else(|why| vec![format!("Local review log: {why}."), "Paid reviews paused.".into()]);
     CACHE.lock().unwrap_or_else(|e| e.into_inner()).insert(folder.to_owned(), rows);
+    ok
 }
 
-fn load(path: &Path, entry: Option<Entry>) -> Option<Vec<String>> {
+fn load(path: &Path, entry: Option<Entry>) -> Result<Vec<String>, &'static str> {
+    if path.parent().and_then(|p| p.metadata().ok()).is_some_and(|m| m.permissions().readonly()) {
+        return Err("read-only");
+    }
     let mut entries: Vec<Entry> = match path.symlink_metadata() {
-        Ok(meta) if meta.is_file() => serde_json::from_slice(&read_bounded(path, 32 * 1024).ok()?).ok()?,
+        Ok(meta) if meta.is_file() => {
+            if meta.permissions().readonly() || std::fs::OpenOptions::new().write(true).open(path).is_err() {
+                return Err("read-only");
+            }
+            serde_json::from_slice(&read_bounded(path, 32 * 1024).map_err(|_| "unreadable")?).map_err(|_| "damaged")?
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        _ => return None,
+        _ => return Err("unreadable"),
     };
     // Leave an unknown or damaged file alone. Never display its text or copy it to a new file.
     if entries.len() > LIMIT || entries.iter().any(|e| !CATEGORIES.contains(&e.category.as_str())) {
-        return None;
+        return Err("damaged");
     }
     if let Some(next) = entry {
         if entries.len() == LIMIT {
             entries.remove(0);
         }
         entries.push(next);
-        write_recovery_file(path, &serde_json::to_vec(&entries).ok()?).ok()?;
+        write_recovery_file(path, &serde_json::to_vec(&entries).map_err(|_| "invalid")?).map_err(|_| "write failed")?;
     }
-    Some(summary(&entries))
+    Ok(summary(&entries))
 }
 
 fn summary(entries: &[Entry]) -> Vec<String> {
@@ -155,7 +181,7 @@ mod tests {
         let original = permissions.clone();
         permissions.set_readonly(true);
         std::fs::set_permissions(&path, permissions).unwrap();
-        refresh(dir.path());
+        assert!(!ready(dir.path()));
         std::fs::set_permissions(&path, original).unwrap();
         assert!(cached(dir.path()).contains("read-only"));
     }
@@ -203,5 +229,9 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap().as_slice(), invalid);
         assert!(!cached(folder).contains("untrusted"));
         assert!(cached(folder).contains("damaged"));
+        assert!(!ready(folder));
+        clear(folder);
+        assert!(!file.exists());
+        assert!(ready(folder));
     }
 }

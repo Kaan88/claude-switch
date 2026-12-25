@@ -74,6 +74,9 @@ pub(super) fn observe(
     std::thread::Builder::new()
         .name("permission-review".into())
         .spawn(move || {
+            if !review_log::ready(&worker.folder) {
+                return;
+            }
             let verdict = session.review_card(&id, &model, data);
             worker.finish(|pair| pair.verdict = Some(verdict));
         })
@@ -169,5 +172,7 @@ mod tests {
 #[cfg(test)]
 pub(super) fn pending_test(folder: &std::path::Path) -> (Comparison, impl Fn() -> bool + use<>) {
     let pair = Arc::new(Mutex::new(Pair::default()));
-    (Comparison { folder: folder.to_owned(), category:"Build", pair:pair.clone() }, move || pair.lock().unwrap().user.is_some())
+    (Comparison { folder: folder.to_owned(), category: "Build", pair: pair.clone() }, move || {
+        pair.lock().unwrap().user.is_some()
+    })
 }
