@@ -59,12 +59,9 @@ Each was built and tested on a Linux cloud machine with stand-ins; this PC is th
    reload it after each Firefox restart). `browse.exe` is unsigned, so Smart App Control may block it.
 4. **Workers bridge (A5):** start a workers job from a native tab and check its card in the Agents
    tab.
-5. **OpenCode history (L4):** `opencode serve --port 4096`, then
-   `cargo run -p claude-switch-agent --example convert_opencode` (dry run: it lists what it would
-   write), then the same with `-- --write`. A second run skips what is already written. Set
-   `OPENCODE_SERVER_PASSWORD` if the server asks for one.
-   Magic Context's cost, the same way: `cargo run -p claude-switch-agent --example opencode_usage`
-   compares sessions with and without it (calls, input, cache writes and reads, output, its own
+5. **OpenCode history (L4)**. The converter was retired. To measure Magic Context costs, run
+   `cargo run -p claude-switch-agent --example opencode_usage`
+   This compares sessions with and without it (calls, input, cache writes and reads, output, its own
    runs from its `context.db`), read only; `-- --since YYYY-MM-DD` narrows it.
 6. **Sandbox mode, or auto mode (M6):** on Linux and macOS, the tab menu's "Sandbox: commands run
    sandboxed without asking", and "Allow network access". On Linux it needs kernel 6.2 or later.

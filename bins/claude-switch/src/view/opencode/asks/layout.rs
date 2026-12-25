@@ -58,9 +58,10 @@ pub(super) const MONO_SIZE: f32 = 12.5;
 pub(super) const CHIP_SIZE: f32 = 11.5;
 
 /// Fallback text when `FormAsk::fields` is `None`.
-pub(super) const TERMINAL_ONLY_TEXT: &str = "This question can only be answered in OpenCode's terminal.";
+pub(super) const TERMINAL_ONLY_TEXT: &str = "This question cannot be answered here.";
 /// Warning shown on a permission card when its scope was truncated or had unreadable entries.
-pub(super) const INCOMPLETE_SCOPE_TEXT: &str = "The full permission scope could not be shown here. Approval is disabled; reject it or review in OpenCode's terminal.";
+pub(super) const INCOMPLETE_SCOPE_TEXT: &str =
+    "The full permission scope could not be shown here. Approval is disabled; reject it.";
 
 static LATIN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Latin}").expect("Latin script"));
 static NONPRINTING: LazyLock<Regex> = LazyLock::new(|| {

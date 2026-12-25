@@ -90,6 +90,8 @@ use crate::subagents::ChildRecord;
 use crate::tools::shells::Record;
 
 pub struct History {
+    #[cfg(test)]
+    pub(crate) verification_calls: std::sync::atomic::AtomicUsize,
     environment: Option<(String, Option<String>)>,
     pub(crate) work: Mutex<Vec<Record>>,
     /// Which Task call started which subagent, as the file has it, for the session to take.
@@ -1027,6 +1029,8 @@ impl History {
             }
         }
         let history = History {
+            #[cfg(test)]
+            verification_calls: Default::default(),
             environment,
             work: Mutex::new(work),
             children: Mutex::new(children),
@@ -1441,6 +1445,8 @@ impl History {
     /// [`Self::current`], waiting for a comparison that is under way: automatic work goes on once
     /// the full check says the file is the same, and not before it said anything.
     pub(crate) fn verified(&self) -> bool {
+        #[cfg(test)]
+        self.verification_calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_secs(30);
         loop {
             let under_way = {

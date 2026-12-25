@@ -131,18 +131,6 @@ fn sweep_parts(file: &Path) {
     drop(held);
 }
 
-/// Whether another Switch window still runs beside `tabs_file`: a second window's lock is held
-/// for as long as it lives. `own` is this window's own file, left out (its lock is held here).
-pub fn others_running(tabs_file: &Path, own: Option<&Path>) -> bool {
-    let Some(dir) = tabs_file.parent() else { return false };
-    fs::read_dir(dir).into_iter().flatten().filter_map(Result::ok).any(|entry| {
-        let name = entry.file_name();
-        let Some(side) = name.to_str().and_then(|n| n.strip_suffix(LOCK)) else { return false };
-        let file = dir.join(side);
-        side_name(side) && own != Some(file.as_path()) && claude_switch_core::lock_held(&lock_path(&file))
-    })
-}
-
 /// The files that second windows left behind when they ended without closing, beside
 /// `tabs_file`: each one's text, and the file to remove once its rows are saved elsewhere. A
 /// file whose lock is held belongs to a window still running and is left alone; so is one that
@@ -206,23 +194,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn another_running_window_is_seen_and_this_ones_own_file_is_not() {
-        let scratch = crate::testing::Scratch::created("cs-side-others");
-        let tabs = scratch.join("terminal-tabs.json");
-        assert!(!others_running(&tabs, None), "no window beside it");
-        let ended = scratch.join("terminal-tabs-window-7-1.json");
-        fs::write(&ended, "[1]").unwrap();
-        fs::write(lock_path(&ended), "").unwrap();
-        assert!(!others_running(&tabs, None), "a free lock: that window ended");
-        let mine = Side::claim(&tabs).unwrap();
-        assert!(!others_running(&tabs, Some(&mine.file)), "only this window runs");
-        let other = Side::claim(&tabs).unwrap();
-        assert!(others_running(&tabs, Some(&mine.file)), "another window runs");
-        drop(other);
-        assert!(!others_running(&tabs, Some(&mine.file)));
-    }
-
-    #[test]
     fn only_this_apps_own_names_count_and_a_running_windows_file_is_left_alone() {
         let scratch = crate::testing::Scratch::created("cs-side-files");
         let tabs = scratch.join("terminal-tabs.json");
@@ -275,7 +246,7 @@ mod tests {
         let pic = Picture::inline("image/png", vec![byte; 64]);
         let hash = super::super::pictures::key(&pic);
         let text =
-            serde_json::json!([{"kind": "opencode", "draftFiles": [{"pictureSha256": hash, "mime": "image/png"}]}]);
+            serde_json::json!([{"kind": "native", "draftFiles": [{"pictureSha256": hash, "mime": "image/png"}]}]);
         let files = super::super::pictures::Files::from([(hash.clone(), pic)]);
         super::super::pictures::stage(side, &text.to_string(), &files).unwrap();
         let mut name = side.as_os_str().to_owned();

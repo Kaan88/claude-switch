@@ -374,7 +374,7 @@ fn review_footer_fits_from_the_smallest_window_to_a_wide_one_at_every_scale() {
     let text = "## Goal\n\n> Localize Sfera subtitle projects into Turkish, working from the English EMT plus German \
                 audio evidence, then verify and write by code. Two jobs completed back to back.\n";
     dialog.apply(&mut st, Ok(Update::Preview(text.repeat(4))));
-    let footer_ids = [OK, OPENCODE, CANCEL, BACK, COPY, SAVE, OPEN_IN, MORE];
+    let footer_ids = [OK, CANCEL, BACK, COPY, SAVE, OPEN_IN, MORE];
     // Without, then with Codex and the ChatGPT app installed ("Open in… ▾" joins the left group
     // and the card widens to 880 px; every action shows from a 900 px window).
     // Segoe UI's labels unfold at 760 px without them; Noto Sans (Linux) and the Mac's font are
@@ -411,7 +411,7 @@ fn review_footer_fits_from_the_smallest_window_to_a_wide_one_at_every_scale() {
                     }
                 }
                 let has = |id| buttons.iter().any(|(b, _)| *b == id);
-                assert!(has(OK) && has(OPENCODE) && has(CANCEL) && has(BACK), "{w}x{h}");
+                assert!(has(OK) && has(CANCEL) && has(BACK), "{w}x{h}");
                 // Copy and Save as… are either both shown or both behind More.
                 assert!(
                     (has(COPY) && has(SAVE) && has(OPEN_IN) == offered && !has(MORE))
@@ -482,7 +482,7 @@ fn the_sessions_own_agent_is_kept_before_the_settings_default_and_its_loss_is_sa
     assert_eq!(dialog.check_agents_now(&st), None, "the main account has it");
     assert_eq!(dialog.agent_name(), Some("main-reviewer"));
     assert!(dialog.agent_note().contains("Keeps the session's agent “main-reviewer”"), "{}", dialog.agent_note());
-    assert!(dialog.agent_note().contains("OpenCode"));
+    assert!(!dialog.agent_note().contains("OpenCode"));
     // Another account lacks it: plain Claude, and both the notice and the note say why.
     let now = Instant::now();
     dialog.click(&mut st, now, ACCOUNT, 0.0);
@@ -540,19 +540,6 @@ fn open_judges_in_place_again_before_using_the_json_box() {
     dialog.json = true;
     assert!(dialog.open(&mut st, Instant::now()).is_ok());
     assert!(!dialog.in_place, "judged again at Open");
-}
-
-#[test]
-fn in_opencode_never_deletes_the_original_even_with_the_box_ticked() {
-    let mut st = app();
-    let now = Instant::now();
-    let source = st.selected_session().unwrap().clone();
-    let mut dialog = Compact::new(&st, source.clone(), None);
-    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nContinue.".into())));
-    assert!(dialog.delete_original);
-    dialog.click(&mut st, now, OPENCODE, 0.0);
-    assert!(st.by_id.contains_key(&source.id));
-    assert!(st.toasts.find(|t| t == OPENCODE_KEEPS).is_some(), "says the original was kept");
 }
 
 #[test]
@@ -946,29 +933,33 @@ fn quitting_does_not_attach_codex_or_clear_unopened_and_cancelled_exit_returns_r
 }
 
 #[test]
-fn failed_opencode_open_then_chatgpt_covers_and_settles_original_unopened_revision() {
+fn failed_open_then_chatgpt_covers_and_settles_original_unopened_revision() {
     let scratch = crate::testing::Scratch::created("cs-opencode-fail-chatgpt-covers");
     let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
     let mut st = app();
     st.source = Source::Real(roots.clone());
     let mut source = st.selected_session().unwrap().clone();
-    // Point the session folder at a non-existent path so `open_in_opencode` fails after saving.
+    // Point the session folder at a non-existent path so opening fails after saving.
     source.cwd = scratch.join("missing-folder");
     let mut dialog = Compact::new(&st, source.clone(), None);
     dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nOriginal arrival.".into())));
     let original = dialog.arrived.clone().expect("original saved unopened");
     assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), original.clone())]);
 
-    // Edit the preview and try OpenCode: `self.saved` advances to the edited file while
-    // `self.arrived` still names `original`, then OpenCode fails.
-    dialog.preview.set("## Goal\n\nEdited before OpenCode.".into());
-    assert!(dialog.open_in_opencode(&mut st).is_err());
-    assert_ne!(dialog.saved.as_ref(), Some(&original));
-    assert_eq!(dialog.arrived.as_ref(), Some(&original));
+    // Edit the preview and try a native tab: the edited file is saved and covers `original`, then
+    // opening fails.
+    dialog.preview.set("## Goal\n\nEdited before opening.".into());
+    assert!(dialog.open_in_native(&mut st, None).is_err());
+    let edited = dialog.arrived.clone().unwrap();
+    assert_ne!(edited, original);
+    assert_eq!(dialog.saved.as_ref(), Some(&edited));
+    assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), edited.clone())]);
 
-    // Now submit to ChatGPT (`keep_for_elsewhere`): the newly marked file must cover `original`
-    // and retire `original`'s mark immediately, and settling it leaves nothing unopened.
+    // Now submit to ChatGPT (`keep_for_elsewhere`): the newly marked file must cover both
+    // earlier ones and retire their marks immediately, and settling it leaves nothing unopened.
+    dialog.preview.set("## Goal\n\nEdited again for ChatGPT.".into());
     let submitted = dialog.keep_for_elsewhere(&mut st).unwrap();
+    assert_ne!(submitted, edited);
     assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), submitted.clone())]);
     compact::settle_opened(&roots, &submitted).unwrap();
     assert!(compact::unopened(&roots).unwrap().is_empty(), "settling retires the whole covered set");

@@ -63,12 +63,6 @@ impl Default for TabAttention {
 }
 
 impl TabAttention {
-    #[cfg(test)]
-    pub(crate) fn observe_chat(&mut self, status: &Status, visible: bool) -> bool {
-        self.chat_status(status, visible);
-        self.observe(None, visible, Attention::ToastAndMark)
-    }
-
     pub(crate) fn pending_signal(&self) -> bool {
         self.bell.is_some() || self.opencode.as_ref().is_some_and(|o| o.restore_mark)
     }
@@ -659,10 +653,6 @@ impl AppState {
                 Some((sample.stamp.map_or(0, FileStamp::millis), sample.activity))
             });
             let before = tab.attention.marked;
-            if tab.opencode.is_some() && !tab.is_opencode_chat() {
-                // No transcript to re-arm it. Coalesce bells until seen.
-                tab.attention.consumed = tab.attention.marked;
-            }
             if visible && tab.attention.bell.is_some() {
                 tab.attention.bell = Some(true);
             }
@@ -947,29 +937,6 @@ mod tests {
     }
 
     #[test]
-    fn opencode_attention_terminal_uses_only_bells_and_clears_when_seen() {
-        let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
-        let id = st.tabs.open(
-            NewTab { label: "OpenCode".into(), color: [0; 3], session: None, account: None },
-            crate::term::Term::empty(st.grid),
-        );
-        let tab = st.tabs.get_mut(id).unwrap();
-        tab.opencode = Some("repo".into());
-        tab.term.feed(b"Do you want to proceed?\r\n1. Yes\r\n2. No\r\nEsc to cancel");
-        st.tabs.active = None;
-        st.pump_terms();
-        let tab = st.tabs.get_mut(id).unwrap();
-        assert!(tab.attention.bell.is_none());
-        tab.term.feed(b"\x07");
-        st.pump_terms();
-        let a = &mut st.tabs.get_mut(id).unwrap().attention;
-        assert!(a.observe(None, false, Attention::ToastAndMark));
-        assert!(a.marked);
-        assert!(!a.observe(None, true, Attention::ToastAndMark));
-        assert!(!a.marked);
-    }
-
-    #[test]
     fn activity_is_independent_of_notifications_and_resets_on_identity_change() {
         let mut tab = TabAttention { started: 10, ..Default::default() };
         let turn = TurnActivity { prompt: Some(1), ..Default::default() };
@@ -1076,5 +1043,110 @@ mod tests {
         assert!(prompt_footer("tab to amend · ctrl+x ctrl+k twice to stop background agents · esc to cancel"));
         assert!(!prompt_footer("↑/↓ to navigate · enter to select · esc to cancel"));
         assert!(!prompt_footer("Enter to select · ↑/↓ to navigate · Esc to cancel"));
+    }
+}
+
+#[cfg(test)]
+mod native_attention_tests {
+    use super::*;
+    use crate::opencode_chat::types::{AskKey, FormAsk, PermissionAsk};
+
+    fn observe(tab: &mut TabAttention, status: &Status, visible: bool) -> bool {
+        tab.chat_status(status, visible);
+        tab.observe(None, visible, Attention::ToastAndMark)
+    }
+
+    fn question(session: &str, revision: u64) -> Ask {
+        Ask::Permission(PermissionAsk {
+            key: AskKey { session: session.into(), id: "same".into(), revision },
+            subagent: None,
+            action: "read".into(),
+            resources: vec![],
+            save: vec![],
+            message: None,
+            native_scope: None,
+            for_session: false,
+            covers: Default::default(),
+            incomplete: false,
+        })
+    }
+
+    #[test]
+    fn native_attention_requests_are_once_per_kind_session_and_id() {
+        let mut tab = TabAttention::default();
+        let mut status = Status::default();
+        for session in ["root", "child"] {
+            let permission = question(session, 1);
+            let form = Ask::Form(FormAsk {
+                key: permission.key().clone(),
+                subagent: None,
+                title: "Confirm".into(),
+                description: String::new(),
+                fields: Some(Vec::new()),
+            });
+            for ask in [permission, form] {
+                status.asks.push(ask);
+                assert!(observe(&mut tab, &status, false));
+                assert!(!observe(&mut tab, &status, false));
+                assert!(tab.marked);
+            }
+        }
+        assert_eq!(tab.request_marks().len(), 4);
+        status.asks.clear();
+        assert!(!observe(&mut tab, &status, false));
+        assert!(!tab.marked);
+    }
+
+    #[test]
+    fn buffered_turn_notifies_once_even_if_the_pane_missed_the_start() {
+        let mut tab = TabAttention::default();
+        let status = Status { turn_number: 1, ..Default::default() };
+        assert!(observe(&mut tab, &status, false));
+        assert!(!observe(&mut tab, &status, false));
+        assert!(tab.marked);
+    }
+
+    #[test]
+    fn native_attention_ends_errors_restart_and_deletion() {
+        let mut tab = TabAttention::default();
+        let mut status = Status::default();
+        assert!(!observe(&mut tab, &status, false));
+        for (end, visible) in [(RunState::Idle, false), (RunState::Broken, false), (RunState::Idle, true)] {
+            status.turn_number += 1;
+            status.run = RunState::Running;
+            assert!(!observe(&mut tab, &status, false));
+            assert!(!tab.marked);
+            status.run = end;
+            assert_eq!(observe(&mut tab, &status, visible), !visible);
+            assert!(!observe(&mut tab, &status, false));
+            assert_eq!(tab.marked, !visible);
+        }
+        status.deleted = true;
+        assert!(observe(&mut tab, &status, false));
+        assert!(!observe(&mut tab, &status, false));
+        assert!(tab.marked);
+        assert!(!observe(&mut tab, &status, true));
+        assert!(!tab.marked);
+    }
+
+    #[test]
+    fn restart_restores_request_acknowledgement_without_another_toast() {
+        for (seen, reconnecting) in [(true, false), (true, true), (false, false)] {
+            let mut tab = TabAttention::default();
+            let mut status = Status { asks: vec![question("child", 1)], ..Default::default() };
+            assert!(observe(&mut tab, &status, false));
+            if reconnecting {
+                status.asks.clear();
+                status.session_sync_pending = true;
+            }
+            assert!(!observe(&mut tab, &status, seen));
+            let mut fresh = TabAttention::default();
+            fresh.restore_requests(tab.request_marks());
+            assert!(!observe(&mut fresh, &Status::default(), false));
+            let restored = Status { asks: vec![question("child", 2)], ..Default::default() };
+            assert!(!observe(&mut fresh, &restored, false));
+            assert_eq!(fresh.marked, !seen);
+            assert_eq!(fresh.request_marks().values().copied().collect::<Vec<_>>(), [seen]);
+        }
     }
 }

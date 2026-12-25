@@ -164,6 +164,6 @@ mod tests {
         let list = pieces::list(&d);
         let opencode = list.iter().find(|p| p.name == "OpenCode").unwrap();
         assert_eq!(opencode.state, "Not found");
-        assert!(opencode.help.contains("no OpenCode tabs"));
+        assert!(opencode.help.contains("written by Claude"));
     }
 }

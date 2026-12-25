@@ -2,9 +2,8 @@
 
 A native agent tab is a coding agent built into Claude Switch, in Rust, with no Node or Bun process
 behind it. It talks to a model endpoint you add in Settings, such as your own gateway, and uses
-the same chat pane as OpenCode tabs. It is meant to replace OpenCode's chat tabs for everyday work
-at a fraction of their memory. OpenCode tabs stay as they are until native tabs have proved
-themselves.
+a chat pane of its own beside Claude's tabs. It replaced the OpenCode tabs of earlier versions
+([what became of them](OPENCODE-CHAT.md)).
 
 Open one from the ⋯ menu or the palette: **New native agent tab…**.
 
@@ -197,7 +196,7 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   the other protected names, `.env` files and private places still ask, and links are followed again
   just before the write. A saved folder that leads elsewhere by now, through a link, is left out.
 - **Links to files.** Write and Edit change the file a link leads to, and the link stays; Undo puts
-  that file back. What counts is where the file really is: a link to an ordinary file inside the
+  that file back.   Undo records the exact destination when a folder link resolves to a name that cannot be displayed uniquely. A file link whose target path cannot be saved in the log is refused before writing. What counts is where the file really is: a link to an ordinary file inside the
   folder is written without a question where such a file is. One that leads out of the folder, to a
   protected file or to nothing, or that has a protected name itself, asks. A card for a link names the
   file that will change. The answer holds for the file the link led to when the card came, also after
@@ -371,7 +370,10 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
 - **Undo** keeps a file if it was changed outside the tools between edits in the same turn. In a folder
   that tells `Notes.txt` from `notes.txt`, also on Windows and macOS, they are two files,
   and so are two files of one name in folders that it tells apart in that way.
-- **WebFetch** reads one page of text, up to 5 MiB, within 30 seconds, and gives the model at most
+- **WebFetch** reuses its HTTP client for up to one minute. The next call builds a new client
+  and reads proxy settings again. A request in progress keeps its existing connection settings.
+  Approval and redirect checks still apply. It reads one page of text, up to 5 MiB, within 30 seconds,
+  and gives the model at most
   100,000 characters, and says when it cut the page. It cannot sign in or run scripts. A redirect to
   another host, to another port or from `https` to `http` is not followed: the model is told the
   address and has to ask for it.
@@ -389,6 +391,8 @@ and subagents registered in this session by their Task call ID. It takes no file
 asks for permission. Search and read return only model-visible text with the endpoint key redacted. Undo removes access to discarded subagents. Retrieved text is untrusted data.
 
 ## Background work
+
+A wake probe first checks for pending news. Without news it skips file verification. With news it still checks the saved history and all other admission conditions.
 
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.
@@ -567,6 +571,7 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- Native tabs retain unfinished answers and rejection reasons after the card closes. Choose **Review unfinished work…** in the tab menu to copy or discard them before restarting. Saved tab recovery skips old OpenCode tabs. See [OpenCode tabs](OPENCODE-CHAT.md).
 - Task lists each endpoint model once. Its default is the current chat model unless a named agent specifies another. A child that names the chat model uses its live context window and available efforts.
 
 - During a turn, queued messages join at the next step. An unstarted goal reserves the next automatic turn, so a reports-only turn cannot get ahead of it. If the final answer has no further step, the tab takes back the whole queue in order, including messages sent while a goal was replaced. A handover waits for those messages. While idle, the goal and messages keep their send order. Waiting reports leave the goal and usage-limit buttons available.
@@ -978,8 +983,7 @@ cargo run --release -p claude-switch-agent --example cache_trial -- \
 ## Sessions list, details, handover, and Scout icon
 
 Native agent sessions live alongside Claude Code sessions in the Sessions list, details pane,
-conversation search, search by meaning, Quick Switcher, and command palette regardless of whether
-"Show OpenCode sessions" is enabled.
+conversation search, search by meaning, Quick Switcher, and command palette.
 
 - **List & filters:** Native sessions participate in All, Running, Waiting, Pinned, Unseen,
   Hidden, and Archived filters, Recent/Projects/Threads/Topics grouping, pinning, hiding with undo,
@@ -993,7 +997,7 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
   and open native tabs (always reopening as a native tab).
 - **Handover:** Open or closed native sessions can hand over through the shared handover dialog to
   a Claude Code tab (choosing account and agent), Claude Desktop (opens the chosen account with
-  the handover copied to the clipboard), Codex CLI, ChatGPT app, OpenCode, or another native
+the handover copied to the clipboard), Codex CLI, ChatGPT app, or another native
   endpoint and model. When handing over to Claude Code or another native tab, "Delete the original
   session afterwards" waits until the new transcript is confirmed on disk and the original's lock
   is free.
