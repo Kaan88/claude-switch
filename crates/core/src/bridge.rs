@@ -392,7 +392,10 @@ fn credential_line(line: &str) -> bool {
             // A quoted marker such as `password=` is documentation. A quoted
             // value such as password='hunter' is still a credential.
             if let Some(quote @ ('`' | '\'' | '"')) = line[..i].chars().next_back()
-                && value.starts_with(quote)
+                && let Some(after) = value.strip_prefix(quote)
+                && (after.is_empty()
+                    || after.starts_with(char::is_whitespace)
+                    || matches!(after, "." | "," | ";" | ")"))
             {
                 continue;
             }
@@ -429,11 +432,15 @@ pub fn redact_worker_text(text: &str) -> Cow<'_, str> {
         let line = part.trim_end_matches(['\r', '\n']);
         let trimmed = line.trim_end();
         let begin = line.contains("-----begin ");
+        // HTTP allows tabs and repeated spaces between the field and scheme.
+        let folded_bearer = trimmed.rsplit_once(':').is_some_and(|(name, scheme)| {
+            name.trim_end().ends_with("authorization") && scheme.trim_start() == "bearer"
+        }) && offset + part.len() < text.len();
         let next = trimmed.ends_with("authorization:")
-            || trimmed.ends_with("authorization: bearer")
+            || folded_bearer
             || trimmed.strip_suffix('=').is_some_and(|name| name.trim_end().ends_with("password"))
             || (trimmed.ends_with(['=', ':']) && KEY_NAMES.iter().any(|name| trimmed.contains(name)));
-        if block || begin || continuation || credential_line(line) {
+        if block || begin || continuation || folded_bearer || credential_line(line) {
             out.push_str(&text[copied..offset]);
             out.push_str(GONE);
             copied = offset + line.len();
