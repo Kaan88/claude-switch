@@ -2607,6 +2607,7 @@ fn web_fetch_and_web_search_permission_rows_show_session_and_always_choices() {
         incomplete: false,
     };
     let choices = layout::permission_choice_rows(&search, 440.0, 1.0);
+    assert!(choices.rows[0].desc.contains("SearXNG") && choices.rows[0].desc.contains("Brave"));
     let labels: Vec<(&str, Hit)> = choices.rows.iter().map(|r| (r.label.as_str(), r.hit)).collect();
     assert_eq!(
         labels,

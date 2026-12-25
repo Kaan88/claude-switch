@@ -2574,6 +2574,7 @@ mod tests {
         assert_eq!(agent.search[1].kind, SearchKind::Brave);
         assert_eq!(agent.search_provider().unwrap().name, "Home", "the first until one is chosen");
         let rows = rows(&st);
+        assert!(rows.iter().any(|row| matches!(row, Row::Header(line) if line.contains("SearXNG") && line.contains("Brave") && line.contains("retry"))));
         assert!(!rows.iter().any(|r| r.id() == Some(SEARCH_FIRST + S_KEY)), "SearXNG has no key row");
         assert!(rows.iter().any(|r| r.id() == Some(SEARCH_FIRST + SEARCH_STRIDE + S_KEY)), "Brave has one");
         apply(&mut st, SEARCH_FIRST + SEARCH_STRIDE + S_DEFAULT, Some(Value::Bool(true)));

@@ -2244,6 +2244,8 @@ fn endpoint_picture_reports_override_the_catalogue_only_for_that_endpoint() {
     assert_eq!(st.native_models()[0].2.images, Some(false));
     crate::dialogs::merge_native_models(&mut st.config.native_agent, 0, read(None, false));
     assert_eq!(st.native_models()[0].2.images, None);
+    crate::native_chat::apply_models_to_status(&mut status, &st.native_models(), None);
+    assert_eq!(status.models[0].images, None, "discard the previous gateway report");
 }
 
 #[test]
@@ -4363,6 +4365,38 @@ fn settings_search_and_mcp_changes_apply_to_open_native_tab_on_next_request() {
     let j2 = model.model_requests()[2].json();
     assert_eq!(j2["tools"].to_string(), r1, "unchanged settings must keep the tool list identical");
     assert_eq!(j2["system"].to_string(), s1, "unchanged settings must keep the system prompt identical");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn saved_brave_key_reaches_a_new_direct_tab_after_restart() {
+    use claude_switch_core::config::{SearchKind, SearchProvider};
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let scratch = crate::testing::Scratch::created("cs-search-restart");
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    std::fs::create_dir_all(roots.config_file().parent().unwrap()).unwrap();
+    let dir = scratch.join("work");
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = claude_switch_core::config::search_secret("Brave");
+    claude_switch_core::secret::save_at(&roots, &name, None, "saved-test-key").unwrap();
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.source = Source::Real(roots);
+    st.config.native_agent.endpoints = vec![endpoint(&model.url)];
+    st.config.native_agent.search.push(SearchProvider {
+        name: "Brave".into(),
+        kind: SearchKind::Brave,
+        ..Default::default()
+    });
+    assert!(st.search_key_cache.is_none());
+    let id = st.open_native_agent_tab(&dir, None, None).unwrap();
+    wait(&mut st, "saved search credential", |st| {
+        st.native_lives[&id].meter.idle.load(Ordering::Relaxed)
+            && st.search_key_cache.as_ref().is_some_and(|keys| keys.contains_key(&name))
+    });
+    st.native_session(id).unwrap().history_file().unwrap().set_title("Search").unwrap();
+    st.native_lives[&id].meter.prompt_suggestions.store(false, Ordering::Relaxed);
+    seed_turn(&mut st, id, "one");
+    assert!(model.model_requests()[0].json()["tools"].to_string().contains("WebResearch"));
 }
 
 #[test]
