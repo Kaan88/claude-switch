@@ -152,11 +152,8 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - **Permissions** ("too many prompts", owner). Stages 1 to 3 are merged (#187, #188).
   - Still to be confirmed by the owner: that stage 3 ended his two complaints of 2026-12-22, several questions for one long
     multi-line command, and "Allow for this session" that did not say what it covers.
-  - Stage 4, a better sandbox: branch `feat/better-sandbox`, built; the fixes of its third review need a check. Auto mode on Windows stays locked until its suite has passed in the
-    test VM.
   - Stage 5, Reviewed mode: the sandbox first, and a model decides only about what has to leave it; it starts with a phase that
     only logs. Not started.
-  - A list of sites the sandbox may reach: branch `feat/net-allowlist`, on top of stage 4.
 - **The interface audit against Claude tabs** (owner, 2026-12-21: "also do audit items properly"): 78 findings. 17 are merged
   (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
   - **New plan** (2026-12-23, `notes/audit-fable-1223.md` on the owner's PC): native tabs move onto the Claude chat's message rows,
@@ -224,6 +221,10 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- Permissions stage 4 and the sandbox site list. Regression coverage includes repository approvals,
+  worktree protection, delete scope, redirected grants and proxy shutdown. The Windows VM suite
+  remains with the owner and Windows auto mode stays locked. No live registry downloads checked.
 
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live
