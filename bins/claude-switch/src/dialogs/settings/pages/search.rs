@@ -342,6 +342,24 @@ mod tests {
         assert!(matches!(page.release(r.cx(), r.cy()), SettingsEvent::Form(Outcome::None)));
     }
 
+    #[test]
+    fn same_query_refresh_drops_the_vanished_provider() {
+        let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+        st.config.native_agent.endpoints = vec![claude_switch_core::config::Endpoint {
+            name: "Studio".into(),
+            base_url: "https://example.invalid/v1".into(),
+            ..Default::default()
+        }];
+        let mut page = Settings::new(&st, 0);
+        page.search.field.set_text("Studio cold cache");
+        page.search.update(&st);
+        assert!(!page.search.targets.is_empty());
+        st.config.native_agent.endpoints.clear();
+        page.refresh_search(&st);
+        assert!(page.search.targets.is_empty());
+        assert_eq!(page.search.field.text(), "Studio cold cache");
+    }
+
     fn search_destination(query: &str) -> Row {
         use crate::dialogs::settings::{GENERAL, page_index, prepare_page};
         let mut st = AppState::new(Source::Demo, Some(true), Default::default());
