@@ -11,7 +11,7 @@
 //! the run passed one or the worker defines one;
 //! bridge 0.6.0 also writes it for a runner default alongside `effortDefault: true`),
 //! `lastTool`, `inFlight` (`{label, since}` or null), `waiting` (why it is queued), `childPid` (the
-//! worker process it started), `lastEvent`. A job whose owner has exited stays `running` or
+//! worker process it started), `lastEvent`, `reply` (the final text). A job whose owner has exited stays `running` or
 //! `queued` in its file; the bridge then calls it lost, and so does Switch ("owner gone").
 //!
 //! A bridge started with `WORKERS_STATE_DIR` writes to that folder instead (OpenCode's
@@ -174,7 +174,7 @@ impl WorkerCall {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Job {
     pub id: String,
     pub label: Option<String>,
@@ -208,8 +208,17 @@ pub struct Job {
     pub saved_ms: u64,
     /// The job's event stream: `<id>.jsonl` beside the state, never a path the file names.
     pub log: PathBuf,
+    /// A finished job's bounded plain-text reply. Mask known keys before displaying it.
+    pub reply: Option<String>,
     /// The list of findings its reply ends with, when it reviewed a change.
     pub review: Option<std::sync::Arc<reviews::Review>>,
+}
+
+// Jobs are also nested in debug-printable snapshots. Never print a reply or its findings.
+impl std::fmt::Debug for Job {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Job").field("id", &self.id).field("state", &self.state).finish_non_exhaustive()
+    }
 }
 
 impl Job {
@@ -247,6 +256,9 @@ impl Job {
 
     /// Reads a state file's JSON. `None` when it is not a job's state.
     pub fn parse(id: &str, bytes: &[u8], dir: &Path, saved_ms: u64) -> Option<Self> {
+        if bytes.len() > MAX_JOB_FILE {
+            return None;
+        }
         let v: Value = serde_json::from_slice(bytes).ok()?;
         if str_field(&v, "id") != Some(id) {
             return None;
@@ -259,6 +271,7 @@ impl Job {
         let state = State::parse(str_field(&v, "status").unwrap_or(""));
         Some(Self {
             id: id.to_owned(),
+            reply: str_field(&v, "reply").and_then(|text| finished_reply(text, &state)),
             review: reviews::in_reply(str_field(&v, "reply"), &state),
             label: text("label"),
             worker: text("worker"),
@@ -323,6 +336,33 @@ fn value_follows(text: &str, start: usize, end: usize) -> bool {
 /// A worker may quote provider credentials in a finding or its evidence. Drop the entire
 /// field before clipping or storing any part of it, even when no native tab holds that key.
 fn protected(text: &str, max: usize) -> String {
+    if sensitive_text(text) { GONE.into() } else { plain(text, max) }
+}
+
+/// Only the bridge's final reply is a result. Ignore malformed overlong values instead
+/// of retaining a fragment that could cut a key in half. Keep indentation and newlines.
+fn finished_reply(text: &str, state: &State) -> Option<String> {
+    if !matches!(state, State::Done | State::Failed | State::Cancelled | State::TimedOut)
+        || text.chars().nth(20_000).is_some()
+    {
+        return None;
+    }
+    let clean: String = text
+        .replace("\r\n", "\n")
+        .chars()
+        .map(|c| match c {
+            '\n' | '\t' => c,
+            c if c.is_control() => ' ',
+            _ => c,
+        })
+        .collect();
+    if clean.trim().is_empty() {
+        return None;
+    }
+    Some(if sensitive_text(&clean) { GONE.into() } else { clean })
+}
+
+fn sensitive_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     let sensitive = ["authorization:", "bearer ", "password=", "github_pat_", "ghp_", "gho_", "-----begin "];
     // A finding may be about these: naming one gives nothing away.
@@ -331,14 +371,9 @@ fn protected(text: &str, max: usize) -> String {
     let key = lower
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
         .any(|word| (word.starts_with("sk-") || word.starts_with("aiza")) && word.len() >= 8);
-    if key
-        || sensitive.iter().any(|needle| lower.contains(needle))
+    key || sensitive.iter().any(|needle| lower.contains(needle))
         || names.iter().any(given)
         || lower.split_whitespace().any(|w| w.contains("://") && w.contains('@'))
-    {
-        return GONE.into();
-    }
-    plain(text, max)
 }
 
 /// A text of the job file as the window may draw it: one line, no control characters, at most

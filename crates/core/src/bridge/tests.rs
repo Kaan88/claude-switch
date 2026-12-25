@@ -1374,3 +1374,29 @@ fn scanner_job_read_and_log_tail_enforce_size_cap_and_reject_symlinks() {
         assert!(tail.read().is_err());
     }
 }
+
+#[test]
+fn only_finished_bridge_jobs_keep_a_bounded_multiline_reply() {
+    let job = |status: &str, reply: Value| {
+        let text = state("job_a_1", status, json!({"reply":reply,"result":"unrelated","output":"do not use"}));
+        Job::parse("job_a_1", text.as_bytes(), Path::new("state"), 1).unwrap()
+    };
+    for status in ["done", "failed", "timeout", "cancelled"] {
+        let saved = job(status, json!("summary\r\n    line\t2\u{1b}"));
+        assert_eq!(saved.reply.as_deref(), Some("summary\n    line\t2 "));
+        assert!(!format!("{saved:?}").contains("summary"));
+    }
+    for status in ["running", "queued", "unknown"] {
+        assert!(job(status, json!("incomplete")).reply.is_none());
+    }
+    for invalid in [Value::Null, json!(" \n\t"), json!({"text":"other"}), json!(["other"]), json!("λ".repeat(20_001))]
+    {
+        assert!(job("done", invalid).reply.is_none());
+    }
+    let text = "λ".repeat(20_000);
+    assert_eq!(job("done", json!(text)).reply.as_deref(), Some(text.as_str()));
+    let sensitive = job("done", json!("summary\nAuthorization: Bearer hunter"));
+    assert_eq!(sensitive.reply.as_deref(), Some(GONE));
+    let large = state("job_a_1", "done", json!({"reply":"ok","padding":"x".repeat(MAX_JOB_FILE)}));
+    assert!(Job::parse("job_a_1", large.as_bytes(), Path::new("state"), 1).is_none());
+}

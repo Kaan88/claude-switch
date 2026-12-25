@@ -265,6 +265,7 @@ mod tests {
                 dir: PathBuf::new(),
                 state: BridgeState::Running,
                 session: None,
+                reply: None,
                 review: None,
                 owner_gone: false,
                 started_ms: 1_000,
