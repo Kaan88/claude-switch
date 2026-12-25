@@ -1901,12 +1901,7 @@ impl AppState {
                     {
                         claude_switch_core::compact::mark_opened(roots, saved);
                     }
-                    if let Some(Dialog::Compact(dialog)) = &self.dialog
-                        && dialog.saved.as_deref() == pending.saved.as_deref()
-                        && let Some(Dialog::Compact(mut dialog)) = self.dialog.take()
-                    {
-                        dialog.settle_desktop_opened(self);
-                    }
+                    self.settle_desktop_review(pending.saved.as_deref(), Ok(()));
                     let msg = if pending.delete_original {
                         format!("{done} {}", crate::compact_dialog::DESKTOP_KEEPS)
                     } else {
@@ -1921,19 +1916,15 @@ impl AppState {
                 }
             }
             Some(Err(error)) => {
-                if handover.is_some()
-                    && let Some(Dialog::Compact(dialog)) = &mut self.dialog
-                {
-                    dialog.set_desktop_error(error.clone());
+                if let Some(pending) = &handover {
+                    self.settle_desktop_review(pending.saved.as_deref(), Err(error.as_str()));
                 }
                 self.error("Desktop handoff", error);
             }
             None => {
                 let error = "The handoff worker stopped.".to_owned();
-                if handover.is_some()
-                    && let Some(Dialog::Compact(dialog)) = &mut self.dialog
-                {
-                    dialog.set_desktop_error(error.clone());
+                if let Some(pending) = &handover {
+                    self.settle_desktop_review(pending.saved.as_deref(), Err(error.as_str()));
                 }
                 self.error("Desktop handoff", error);
             }

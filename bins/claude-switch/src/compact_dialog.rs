@@ -183,7 +183,9 @@ enum Phase {
     History,
 }
 
-type ReviewWrite = (u32, crate::save_queue::Ticket<Result<PathBuf, String>>);
+/// A save of the review's text and what to open once it ended: nothing when the review was parked
+/// meanwhile.
+type ReviewWrite = (Option<u32>, crate::save_queue::Ticket<Result<PathBuf, String>>);
 
 pub struct Compact {
     pub(crate) session: Session,
@@ -1465,7 +1467,7 @@ impl Compact {
     /// a handover being written, or a written one not acted on, and cancels anything else.
     pub fn click(&mut self, st: &mut AppState, now: Instant, id: u32, x: f32) -> bool {
         if self.acted
-            || self.review_busy
+            || self.review_busy && id != CANCEL
             || self.settling(now) && matches!(id, OK | CODEX | CHATGPT | NATIVE | DESKTOP | DELETE_ORIGINAL | JSON_BOX)
         {
             return true;
@@ -1590,8 +1592,12 @@ impl Compact {
     }
 
     pub fn key(&mut self, k: &KeyName, mods: Mods, text: Option<&str>) -> Option<u32> {
-        if self.review_busy || self.settling(Instant::now()) {
+        if self.settling(Instant::now()) {
             return None;
+        }
+        if self.review_busy {
+            // It can be left while it opens; nothing else is taken until then.
+            return (*k == KeyName::Escape).then_some(CANCEL);
         }
         if *k == KeyName::Escape {
             if self.choice.take().is_some() {
@@ -1727,6 +1733,7 @@ impl Compact {
     /// Open or Keep loses nothing. A handover written again replaces the earlier unopened copy.
     fn keep_on_arrival(&mut self, st: &AppState) {
         let Source::Real(roots) = &st.source else { return };
+        self.discard_pending_write(roots);
         match compact::save_unopened(roots, &self.session.id, self.preview.text()) {
             Ok(file) => {
                 self.saved = Some(file.clone());
@@ -1782,6 +1789,9 @@ impl Compact {
 
     /// The review was discarded without opening it: the copy saved on arrival is deleted.
     pub(crate) fn discard_arrival(&mut self, st: &AppState) {
+        if let Source::Real(roots) = &st.source {
+            self.discard_pending_write(roots);
+        }
         if let (Source::Real(roots), Some(arrived)) = (&st.source, self.arrived.take())
             && let Err(e) = compact::discard_unopened(roots, &arrived)
         {

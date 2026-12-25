@@ -92,13 +92,10 @@ impl Compact {
             } else {
                 self.new_name.handle_key(key, mods, text, true);
             }
-        } else if matches!(key, KeyName::Enter | KeyName::Space) {
-            if let Some(id) = focus.filter(|id| !matches!(*id, EDITOR | CLAUDE_DESTINATION)) {
-                return Some(id);
-            }
-            if focus.is_none() && self.unfocused && *key == KeyName::Enter {
-                return Some(OK);
-            }
+        } else if matches!(key, KeyName::Enter | KeyName::Space)
+            && let Some(id) = focus.filter(|id| !matches!(*id, EDITOR | CLAUDE_DESTINATION))
+        {
+            return Some(id);
         }
         None
     }
@@ -109,6 +106,10 @@ impl Compact {
                 cx.request_redraw_all();
             }
             return false;
+        }
+        // A held Enter is one that began before this window or on another control in it.
+        if matches!(event, Event::Key(k) if k.repeat && k.name == Some(KeyName::Enter)) {
+            return true;
         }
         if !self.name_editable() || self.review_busy || self.settling(cx.now()) {
             return false;
@@ -180,6 +181,10 @@ impl Compact {
             self.error(e);
             return true;
         }
+        if self.review_write.is_some() {
+            self.message = Some(("Still saving the handover. Try again in a moment.".into(), false));
+            return true;
+        }
         let (roots, id, text, previous) = (
             roots.clone(),
             self.session.id.clone(),
@@ -189,10 +194,57 @@ impl Compact {
         let ticket = crate::save_queue::submit(st.wake_fn(), move || {
             compact_open::keep_unopened(&roots, &id, &text, previous.as_deref())
         });
-        self.review_write = Some((target, ticket));
+        self.review_write = Some((Some(target), ticket));
         self.review_busy = true;
         self.message = Some(("Saving handover…".into(), false));
         true
+    }
+
+    /// The review goes to the strip: what it was opening no longer starts from it, and its buttons
+    /// work when it is back. A save still running is followed for its file only
+    /// ([`Self::take_kept_write`]).
+    pub(crate) fn withdraw_launch(&mut self) {
+        if let Some((target, _)) = &mut self.review_write {
+            *target = None;
+        }
+        if std::mem::take(&mut self.review_busy) {
+            self.message = None;
+        }
+    }
+
+    /// The file of a save that outlived its launch. True when it ended.
+    pub(super) fn take_kept_write(&mut self) -> bool {
+        use crate::save_queue::Poll;
+        let Some((None, ticket)) = &self.review_write else { return false };
+        let saved = match ticket.poll() {
+            Poll::Pending => return false,
+            Poll::Done(result) => result,
+            Poll::Lost => Err("Could not save the handover: the writer stopped.".into()),
+        };
+        self.review_write = None;
+        match saved {
+            Ok(file) => {
+                self.saved = Some(file.clone());
+                self.arrived = Some(file);
+            }
+            Err(e) => self.error(e),
+        }
+        true
+    }
+
+    /// The text of a save still running is not wanted: its file goes once it is written.
+    pub(super) fn discard_pending_write(&mut self, roots: &claude_switch_core::Roots) {
+        let Some((_, ticket)) = self.review_write.take() else { return };
+        let roots = roots.clone();
+        // Jobs run in order, so the save has ended when this one runs.
+        let _ = crate::save_queue::submit(
+            || {},
+            move || {
+                if let Some(Ok(file)) = ticket.wait() {
+                    let _ = compact::discard_unopened(&roots, &file);
+                }
+            },
+        );
     }
 
     /// The quit path may wait. Preserve the edited review without ever dispatching it on exit.
@@ -202,10 +254,10 @@ impl Compact {
         }
         if let Some((_, ticket)) = self.review_write.take() {
             self.review_busy = false;
+            // The text may have been edited since: what follows keeps this file when it was not.
             if let Some(Ok(file)) = ticket.wait() {
                 self.saved = Some(file.clone());
                 self.arrived = Some(file);
-                return Ok(());
             }
         }
         let file = self.take_review_text(roots)?;
@@ -228,13 +280,52 @@ impl Compact {
 }
 
 impl AppState {
+    /// Claude Desktop took the handover saved as `saved`, or did not: its review, open or waiting
+    /// in the strip, closes for good or says why.
+    pub(crate) fn settle_desktop_review(&mut self, saved: Option<&std::path::Path>, result: Result<(), &str>) {
+        let open = matches!(&self.dialog, Some(Dialog::Compact(d)) if d.saved.as_deref() == saved);
+        let parked = saved
+            .is_some()
+            .then(|| self.compact.jobs.list.iter().position(|job| job.dialog.saved.as_deref() == saved))
+            .flatten();
+        match result {
+            Ok(()) => {
+                let dialog = if open {
+                    let Some(Dialog::Compact(dialog)) = self.dialog.take() else { unreachable!() };
+                    Some(dialog)
+                } else {
+                    parked.map(|i| self.compact.jobs.list.remove(i).dialog)
+                };
+                if let Some(mut dialog) = dialog {
+                    dialog.settle_desktop_opened(self);
+                }
+            }
+            Err(why) => {
+                if let Some(Dialog::Compact(dialog)) = &mut self.dialog
+                    && open
+                {
+                    dialog.set_desktop_error(why.to_owned());
+                } else if let Some(i) = parked {
+                    self.compact.jobs.list[i].dialog.set_desktop_error(why.to_owned());
+                }
+            }
+        }
+    }
+
     pub(crate) fn take_review_launch(&mut self, now: Instant) -> bool {
         use crate::save_queue::Poll;
-        let Some(Dialog::Compact(dialog)) = &self.dialog else { return false };
-        let Some((target, ticket)) = &dialog.review_write else { return false };
+        let mut kept = false;
+        for job in &mut self.compact.jobs.list {
+            kept |= job.dialog.take_kept_write();
+        }
+        if let Some(Dialog::Compact(dialog)) = &mut self.dialog {
+            kept |= dialog.take_kept_write();
+        }
+        let Some(Dialog::Compact(dialog)) = &self.dialog else { return kept };
+        let Some((Some(target), ticket)) = &dialog.review_write else { return kept };
         let target = *target;
         let saved = match ticket.poll() {
-            Poll::Pending => return false,
+            Poll::Pending => return kept,
             Poll::Done(result) => result,
             Poll::Lost => Err("Could not save the handover: the writer stopped.".into()),
         };

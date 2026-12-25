@@ -112,6 +112,7 @@ impl AppState {
             self.compact.retire(job);
         }
         if dialog.parkable() {
+            dialog.withdraw_launch();
             let id = self.compact.jobs.next_id();
             self.compact.jobs.list.push(Background { id, dialog, started: now, state: State::Ready });
         } else {

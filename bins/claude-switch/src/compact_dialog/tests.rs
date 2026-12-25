@@ -978,3 +978,109 @@ fn signed_out_plan_is_not_a_reopened_handover_target() {
     dialog.reopened(&st, None);
     assert_eq!(dialog.native_targets, [("gateway".into(), "local".into())]);
 }
+
+#[test]
+fn a_held_enter_does_nothing_and_a_new_press_uses_the_focused_button() {
+    let mut st = app();
+    let now = Instant::now();
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("Continue.".into())));
+    dialog.focus_review(OK);
+    st.dialog = Some(Dialog::Compact(Box::new(dialog)));
+    dialogs::key_press(&mut st, now, &KeyName::Enter, Mods::default(), None, true);
+    assert!(st.dialog.is_some(), "a repeating Enter started the handover");
+    dialogs::key_press(&mut st, now, &KeyName::Enter, Mods::default(), None, false);
+    assert!(st.dialog.is_none(), "a press of its own continues");
+}
+
+/// A review over a scratch home whose summary was saved on arrival, open in the window.
+fn saved_review(scratch: &std::path::Path) -> (AppState, claude_switch_core::Roots, PathBuf) {
+    let roots = claude_switch_core::Roots { home: scratch.join("home"), appdata: scratch.join("appdata") };
+    let mut st = app();
+    st.source = Source::Real(roots.clone());
+    let mut dialog = Compact::new(&st, st.selected_session().unwrap().clone(), None);
+    dialog.apply(&mut st, Ok(Update::Preview("## Goal\n\nSaved.".into())));
+    let saved = dialog.arrived.clone().expect("saved on arrival");
+    st.dialog = Some(Dialog::Compact(Box::new(dialog)));
+    (st, roots, saved)
+}
+
+#[test]
+fn a_review_left_while_claude_desktop_opens_waits_in_the_strip_and_settles_with_the_job() {
+    for (escape, opens) in [(true, true), (false, false)] {
+        let scratch = crate::testing::Scratch::created("cs-desktop-review-left");
+        let (mut st, roots, saved) = saved_review(&scratch);
+        let now = Instant::now();
+        let (tx, rx) = mpsc::channel::<Result<String, String>>();
+        st.desktop_handover =
+            Some(crate::actions::DesktopHandoverPending { saved: Some(saved.clone()), delete_original: false });
+        st.desktop_job = Some(Job::start(|| {}, move |_, _| rx.recv().unwrap()).unwrap());
+        let Some(Dialog::Compact(dialog)) = &mut st.dialog else { panic!("the review") };
+        dialog.review_busy = true;
+        dialog.message = Some(("Opening Claude Desktop…".into(), false));
+        if escape {
+            dialogs::key(&mut st, now, &KeyName::Escape, Mods::default(), None);
+        } else {
+            dialogs::click(&mut st, now, CANCEL, 0.0);
+        }
+        assert!(st.dialog.is_none(), "Cancel and Escape leave a review that is opening");
+        let parked = &st.compact.jobs.list[0];
+        assert_eq!(parked.state, crate::handover_jobs::State::Ready);
+        assert!(!parked.dialog.review_busy && parked.dialog.message.is_none(), "its buttons work when it is back");
+
+        tx.send(if opens { Ok("Opened.".into()) } else { Err("Desktop did not open.".into()) }).unwrap();
+        let end = Instant::now() + std::time::Duration::from_secs(10);
+        while !st.take_desktop_job(now) {
+            assert!(Instant::now() < end, "the Desktop job did not end");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(st.dialog.is_none());
+        if opens {
+            assert!(st.compact.jobs.list.is_empty(), "opened: it leaves the strip");
+            assert!(compact::unopened(&roots).unwrap().is_empty());
+        } else {
+            assert_eq!(st.compact.jobs.list[0].dialog.error_message(), Some("Desktop did not open."));
+            assert_eq!(compact::unopened(&roots).unwrap().len(), 1);
+        }
+    }
+}
+
+#[test]
+fn a_review_parked_during_a_slow_save_never_starts_by_itself() {
+    use crate::handover_jobs::Act;
+    use crate::save_queue;
+    for dismiss in [false, true] {
+        let scratch = crate::testing::Scratch::created("cs-slow-review-save");
+        let (mut st, roots, _) = saved_review(&scratch);
+        let now = Instant::now();
+        let Some(Dialog::Compact(dialog)) = &mut st.dialog else { panic!("the review") };
+        dialog.edit_for_test(" Edited.");
+        save_queue::set_threaded(true);
+        let (release, wait) = mpsc::channel::<()>();
+        let _slow = save_queue::submit(|| {}, move || wait.recv());
+        dialogs::click(&mut st, now, OK, 0.0);
+        assert!(compact(&st).review_busy, "saving first");
+        // Closing the window parks it; the user then chooses to stay.
+        st.park_open_review(now);
+        assert!(!st.compact.jobs.list[0].dialog.review_busy, "parking withdraws the pending launch");
+        let id = st.compact.jobs.list[0].id;
+        if dismiss {
+            st.handover_act(id, Act::Dismiss, now);
+        }
+        release.send(()).unwrap();
+        save_queue::flush();
+        save_queue::set_threaded(false);
+        st.take_review_launch(now);
+        if dismiss {
+            assert!(st.compact.jobs.list.is_empty());
+            assert!(compact::unopened(&roots).unwrap().is_empty(), "the late copy goes with the dismissed review");
+            continue;
+        }
+        st.handover_act(id, Act::Review, now);
+        assert!(!st.take_review_launch(now), "reopening starts nothing");
+        assert!(st.tabs.list.is_empty() && !compact(&st).review_busy);
+        let kept = compact(&st).saved.clone().unwrap();
+        assert!(std::fs::read_to_string(&kept).unwrap().ends_with("Edited."), "the finished save is followed");
+        assert_eq!(compact::unopened(&roots).unwrap(), [(compact(&st).session.id.clone(), kept)]);
+    }
+}

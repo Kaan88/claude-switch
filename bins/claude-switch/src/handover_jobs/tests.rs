@@ -472,3 +472,20 @@ fn a_handover_is_said_in_the_tray_when_hidden_or_when_the_taskbar_cannot_flash()
     assert_eq!(tray_notice_wanted(true, true, false, true), Some(true));
     assert_eq!(tray_notice_wanted(false, true, false, false), Some(true));
 }
+
+/// Finding: with nothing focused in it, a review that opened by itself must not take the Enter
+/// that ends a sentence typed elsewhere for Continue, however late after [`SETTLE`] it comes.
+#[test]
+fn enter_without_a_focused_button_never_starts_a_review_that_opened_by_itself() {
+    let mut st = app();
+    ask(&mut st, 0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    make(&mut st, rx);
+    tx.send(Ok("## Goal\n\nKeep.".into())).unwrap();
+    settle(&mut st);
+    let opened = Instant::now().checked_sub(SETTLE * 2).unwrap();
+    assert!(st.open_finished_handover(opened));
+    crate::dialogs::key(&mut st, Instant::now(), &KeyName::Enter, Mods::default(), None);
+    assert!(st.dialog.is_some(), "Enter started the handover after the guard");
+    assert!(st.toasts.is_empty());
+}

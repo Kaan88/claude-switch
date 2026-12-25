@@ -1394,12 +1394,14 @@ fn accounts_changed(st: &mut AppState, now: Instant) {
     st.refresh(now);
 }
 
-/// As [`key`], for a key that may be held. The Enter that opened the colour picker, or the goal
-/// dialog with the paused goal in it, must not go on to answer it.
+/// As [`key`], for a key that may be held. The Enter that opened the colour picker, the goal
+/// dialog with the paused goal in it, or a handover's window must not go on to answer it.
 pub fn key_press(st: &mut AppState, now: Instant, k: &KeyName, mods: Mods, text: Option<&str>, repeat: bool) -> bool {
     let held = match &st.dialog {
         Some(Dialog::Settings(s)) if s.colour_open() => matches!(k, KeyName::Enter | KeyName::Escape),
-        Some(Dialog::Name { then: NameFor::Goal(_), .. } | Dialog::NewSession(_)) => matches!(k, KeyName::Enter),
+        Some(Dialog::Name { then: NameFor::Goal(_), .. } | Dialog::NewSession(_) | Dialog::Compact(_)) => {
+            matches!(k, KeyName::Enter)
+        }
         _ => false,
     };
     (repeat && held) || key(st, now, k, mods, text)
