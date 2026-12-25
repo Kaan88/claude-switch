@@ -7,7 +7,7 @@ fn search_reaches_sign_out_and_cold_cache_only_when_present() {
     st.config.native_agent.endpoints = vec![Endpoint { name: "Plan".into(), chatgpt: true, ..Default::default() }];
     sync_endpoint_rows(&mut st);
     let visible =
-        |st: &AppState, part| index_rows(st, NATIVE_AGENT).into_iter().any(|row| row.id() == Some(id(0, part)));
+        |st: &AppState, part| index_rows(st, NATIVE_AGENT).into_iter().any(|(row, _)| row.id() == Some(id(0, part)));
     assert!(visible(&st, COLD));
     assert!(!visible(&st, SIGN_OUT));
     st.native_page.signed_in.insert("Plan".into(), Ok(Some("private@example.test".into())));
@@ -18,7 +18,7 @@ fn search_reaches_sign_out_and_cold_cache_only_when_present() {
 #[test]
 fn search_follows_writable_folder_availability() {
     let st = AppState::new(Source::Demo, None, Default::default());
-    let result = index_rows(&st, PERMISSIONS).into_iter().any(|row| row.id() == Some(AUTO_WRITABLE_ADD));
+    let result = index_rows(&st, PERMISSIONS).into_iter().any(|(row, _)| row.id() == Some(AUTO_WRITABLE_ADD));
     assert_eq!(result, auto_mode_offered());
     assert!(!cfg!(windows) || !result);
 }
@@ -51,7 +51,23 @@ fn mcp_command_shows_the_script_and_masks_credentials() {
         ],
         ..Default::default()
     };
-    let text = executable_label(&server.command);
+    let st = AppState::new(Source::Demo, None, Default::default());
+    let text = masked_command(&st, &server);
     assert!(text.contains("/bin/node") && text.contains("/scripts/local.js") && text.contains("9000"));
     assert!(!text.contains("private-value"));
+}
+
+#[test]
+fn search_keeps_model_bindings_and_refuses_a_removed_provider() {
+    let mut st = AppState::new(Source::Demo, None, Default::default());
+    st.config.native_agent.endpoints = vec![Endpoint { name: "Plan".into(), chatgpt: true, ..Default::default() }];
+    sync_endpoint_rows(&mut st);
+    st.native_page.shown_models.borrow_mut().insert(id(0, MODEL), "draft".into());
+    let panel =
+        index_rows(&st, NATIVE_AGENT).into_iter().find(|(row, _)| row.id() == Some(id(0, COLD))).unwrap().1.unwrap();
+    assert_eq!(st.native_page.shown_models.borrow()[&id(0, MODEL)], "draft");
+    assert!(reveal(&mut st, panel.clone()));
+    assert!(rows(&st).iter().any(|r| r.id() == Some(id(0, COLD))));
+    st.config.native_agent.endpoints.clear();
+    assert!(!reveal(&mut st, panel));
 }
