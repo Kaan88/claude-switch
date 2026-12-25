@@ -69,7 +69,9 @@ fn other_jobs<'a>(jobs: &'a [Job], chat: Option<&Tab>, reachable: impl Fn(&Path)
         }
     }
     for job in jobs {
-        if let Some((_, count)) = rows.get_mut(job.id.as_str()) {
+        if let Some((_, count)) = rows.get_mut(job.id.as_str())
+            && reachable(&job.dir)
+        {
             *count += 1;
         }
     }
@@ -193,6 +195,9 @@ mod tests {
         assert_eq!(unique.len(), 1);
         assert_eq!(unique[0].id, "job_5");
         assert_eq!(other_jobs(&jobs, app.tabs.shown(), |_| true).len(), 3, "ambiguous rows cannot open either job");
+        let mixed = other_jobs(&jobs, app.tabs.shown(), |dir| dir == Path::new("a"));
+        assert_eq!(mixed.len(), 2, "the chat can still open the unique local match");
+        assert_eq!(mixed[1].dir, Path::new("b"));
         assert_eq!(other_jobs(&jobs, None, |_| true).len(), 3);
     }
 
