@@ -236,10 +236,12 @@ impl Settings {
     }
 
     pub(super) fn show_page(&mut self, st: &AppState, index: usize) {
+        let leaving_results = self.search.results.is_some();
         let jump = self.search.jump.take().filter(|target| target.page == index);
         self.search = Default::default();
         self.search.jump = jump;
-        if index != self.index || self.search.jump.is_some() || self.form.footer_action_rect().w > 0. {
+        if leaving_results || index != self.index || self.search.jump.is_some() || self.form.footer_action_rect().w > 0.
+        {
             self.mark_navigation();
             let next = match self.search.jump.as_ref().and_then(|target| target.detail.as_ref()) {
                 Some(search::Detail::Editor(action)) => super::editor_form(st, *action),

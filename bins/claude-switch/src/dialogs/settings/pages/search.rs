@@ -56,6 +56,18 @@ impl Layout {
     }
 }
 
+impl Settings {
+    /// Account lookups can change the available actions without changing the query.
+    pub(crate) fn refresh_search(&mut self, st: &AppState) {
+        if self.search.results.is_some() {
+            self.search.query.clear();
+            self.search.update(st);
+            // A held result may have moved or disappeared.
+            self.form_held = false;
+        }
+    }
+}
+
 impl Search {
     pub fn draw_field(&mut self, p: &mut Painter, st: &AppState, layout: &Layout, anim: &mut Animator) {
         let pal = st.pal();
