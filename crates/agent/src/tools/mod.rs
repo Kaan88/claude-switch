@@ -1203,13 +1203,9 @@ impl Tools {
 #[async_trait]
 impl ToolProvider<Loaded> for Tools {
     async fn tools(&self, _session: &Loaded) -> Result<Vec<Tool>> {
-        // Keep the current snapshot in Plan. Discovery can launch processes.
-        if !self.cx.planning()
-            && let Some(mcp) = &self.mcp
-        {
-            // Starts any pending servers; already-started servers and unchanged settings leave
-            // the tool list identical from turn to turn. A server keeps its instructions when the
-            // first of its tools as listed is held back.
+        if let Some(mcp) = &self.mcp {
+            // Discover tools on servers already authorized for this folder, even when
+            // opening in Plan. Approval and dispatch still block every MCP call in Plan.
             mcp.start().await;
         }
         let search = if self.search_allowed() { self.search.lock().unwrap().clone() } else { None };

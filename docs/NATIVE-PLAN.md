@@ -26,8 +26,14 @@ the cached conversation. A note after the prompt tells the model about Plan and
 its revision. The engine checks the mode before approval and again at dispatch.
 Only local read and search tools, conversation lookup and the two plan operations
 are eligible. Normal read restrictions still apply. Shell commands, file edits,
-MCP, subagents, workflows and external requests through tools stay unavailable.
+MCP tool calls, subagents, workflows and external requests through tools stay unavailable.
 An old grant or a tool request restored from history cannot override Plan.
+
+On the first request, Switch starts MCP servers already allowed for the folder
+and lists their tools, even when a chat starts or reopens in Plan. This keeps
+the same tools in the request when you accept the plan. Servers awaiting your
+permission stay stopped. While Plan is active, Switch refuses every MCP tool
+call, including calls that would normally run without asking.
 
 ## Storage and compatibility
 
