@@ -41,6 +41,7 @@ use crate::opencode_chat::types::{
 };
 use crate::view::{look, pasted};
 use cards::Cards;
+use claude_switch_core::config::{shown_model, split_version};
 use claude_switch_core::goal;
 
 use super::slash::{SlashDispatch, SlashMenu, SlashOutcome, SlashResolution};
@@ -2868,7 +2869,7 @@ fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, ModelArgErr
     let q = arg.trim();
     let lower = q.to_ascii_lowercase();
     let build = |m: &crate::opencode_chat::types::ModelInfo| model_with_effort(status, m);
-    let qualified = |m: &crate::opencode_chat::types::ModelInfo| format!("{}/{}", m.provider, m.id);
+    let qualified = |m: &crate::opencode_chat::types::ModelInfo| format!("{}/{}", m.provider, shown_model(&m.id));
     let ambiguous_msg = |many: &[&crate::opencode_chat::types::ModelInfo]| {
         let names: Vec<String> = many.iter().take(4).map(|m| qualified(m)).collect();
         ModelArgError::Ambiguous(format!(
@@ -2902,15 +2903,19 @@ fn resolve_model_arg(arg: &str, status: &Status) -> Result<ModelRef, ModelArgErr
     }
 
     // 3. Substring match across model id, display name, or endpoint/model.
-    let matches: Vec<_> = status
+    let mut matches: Vec<_> = status
         .models
         .iter()
         .filter(|m| {
-            m.id.to_ascii_lowercase().contains(&lower)
+            shown_model(&m.id).to_ascii_lowercase().contains(&lower)
                 || m.name.to_ascii_lowercase().contains(&lower)
                 || qualified(m).to_ascii_lowercase().contains(&lower)
         })
         .collect();
+    // Part of a name means the model itself: a faster version is run only where its speed is named.
+    if matches.iter().any(|m| split_version(&m.id).is_none()) {
+        matches.retain(|m| split_version(&m.id).is_none());
+    }
     match matches.as_slice() {
         [only] => Ok(build(only)),
         [] => Err(ModelArgError::NotFound(format!("No model matches \"{q}\". Type /model to pick from the list."))),
@@ -3231,7 +3236,9 @@ pub(super) fn model_chip_label(status: &Status) -> String {
         return "Model ▾".into();
     };
     let info = current_model_info(status);
-    let base = info.map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() }).unwrap_or(cur.id.as_str());
+    let base = info
+        .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
+        .map_or_else(|| shown_model(&cur.id), Into::into);
     match &cur.variant {
         Some(v) if !v.is_empty() => format!("{base} · {v} ▾"),
         _ => match default_effort(status) {
@@ -3345,12 +3352,15 @@ fn build_model_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
                     None => format!("{label} (not listed)"),
                 };
                 nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(cur), unlisted_label).radio(true)));
-            } else if info.variants.is_empty() {
+            } else if info.variants.is_empty() && info.note.is_none() {
                 let choice = ModelRef { provider: info.provider.clone(), id: info.id.clone(), variant: None };
                 nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(choice), label).radio(is_cur)));
             } else {
                 let cur_variant = status.model.as_ref().filter(|_| is_cur).and_then(|m| m.variant.as_deref());
                 let mut children: Vec<MarkedNode<PickerChoice>> = Vec::with_capacity(info.variants.len() + 1);
+                if let Some(note) = &info.note {
+                    children.push(MarkedNode::new(Item::new(PickerChoice::Empty, note.clone()).heading()));
+                }
                 let default_ref = ModelRef { provider: info.provider.clone(), id: info.id.clone(), variant: None };
                 let default_label = native_bar::default_effort_label(info.default_variant.as_deref());
                 children.push(MarkedNode::new(

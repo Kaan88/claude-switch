@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use claude_switch_agent::compaction::Written;
 use claude_switch_core::compact::{AutoHandover, HardPoint};
-use claude_switch_core::config::{Endpoint, NativeCommandMatch, NativeFormat, NativeRule, NativeRuleKind};
+use claude_switch_core::config::{Endpoint, NativeCommandMatch, NativeFormat, NativeRule, NativeRuleKind, shown_model};
 use mdshared_app::job::Job;
 
 use crate::native_chat::CompactionOutcome;
@@ -468,7 +468,12 @@ pub(crate) fn agent_config_at(
     c.context_window = claude_switch_agent::providers::model_window(None, e, model);
     // A subagent may run on another model of the same endpoint (E10).
     c.model_images = model_images(e);
-    c.subagent_models = e.models.iter().map(|m| m.id.clone()).collect();
+    // The faster versions stand after their model, so none is ever the first.
+    let with_versions = |m: &claude_switch_core::config::NativeModel| {
+        std::iter::once(m.id.clone()).chain(e.versions_of(&m.id).into_iter().map(|v| v.id)).collect::<Vec<_>>()
+    };
+    c.subagent_models = e.models.iter().flat_map(with_versions).collect();
+    c.versions = claude_switch_agent::config::Versions::new(e.versions());
     c.subagent_windows = claude_switch_agent::providers::other_model_windows(None, e, model);
     c.subagent_efforts = e.efforts();
     c.effort = effort.and_then(claude_switch_agent::Effort::from_wire);
@@ -500,7 +505,7 @@ pub(crate) fn endpoint_choices(endpoints: &[Endpoint], preferred_model: Option<&
     let mut matching: Vec<(String, String)> = Vec::new();
     if let Some(m) = preferred_model {
         for e in available_endpoints(endpoints) {
-            if e.models.iter().any(|x| x.id == m) {
+            if e.offers(m) {
                 matching.push((e.name.clone(), m.to_owned()));
             }
         }
@@ -1233,8 +1238,19 @@ impl AppState {
                         hidden_alias: m.gateway_provider == Some(claude_switch_core::config::GatewayProvider::Claude)
                             && matches!(m.id.as_str(), "default" | "opus" | "sonnet" | "haiku" | "fable"),
                         images: m.image_input,
+                        note: None,
                     },
                 ));
+                // Each faster version the list names is a choice of its own, right after its model.
+                let model = out.last().unwrap().clone();
+                out.extend(e.versions_of(&m.id).into_iter().map(|version| {
+                    let (id, name, note) = (version.id, version.name, version.note);
+                    (
+                        model.0.clone(),
+                        model.1,
+                        crate::opencode_chat::types::ModelInfo { id, name, note, ..model.2.clone() },
+                    )
+                }));
             }
         }
         out
@@ -1364,8 +1380,8 @@ impl AppState {
                 .get(id)
                 .and_then(|t| t.native.as_ref())
                 .is_some_and(|n| n.endpoint == m.provider && n.model == m.id && n.effort == m.variant);
-        if !mcp_only && !rebind && !endpoint.models.iter().any(|x| x.id == m.id) {
-            return Err(format!("{} has no model {} now.", endpoint.name, m.id));
+        if !mcp_only && !rebind && !endpoint.offers(&m.id) {
+            return Err(format!("{} has no model {} now.", endpoint.name, shown_model(&m.id)));
         }
         // Leave the writer and pane in place until the new endpoint passes
         // validation. Re-enter through the normal idle and checkpoint gates.
@@ -2264,7 +2280,7 @@ impl AppState {
                         kind: claude_switch_core::SessionKind::Native,
                         file: PathBuf::new(),
                         cwd: effective_folder,
-                        title: t.rename.clone().unwrap_or_else(|| native.model.clone()),
+                        title: t.rename.clone().unwrap_or_else(|| shown_model(&native.model).into_owned()),
                         last_prompt: String::new(),
                         grouping: Default::default(),
                         turn_ended: true,
@@ -2817,7 +2833,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     // A model the endpoint lists, or its first without one. The service can stop listing the model
     // of a written conversation: that one stays, on the endpoint the history proves (`written`).
     let chosen_model = |e: &Endpoint, written: bool| match model.as_deref().filter(|m| !m.is_empty()) {
-        Some(m) if written || e.models.iter().any(|x| x.id == m) => Some(m.to_owned()),
+        Some(m) if written || e.offers(m) => Some(m.to_owned()),
         Some(_) => None,
         None => e.models.first().map(|x| x.id.clone()),
     };
@@ -2941,7 +2957,7 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
     }
 
     if let Some(m) = model.as_deref() {
-        let matching: Vec<_> = endpoints.iter().filter(|e| e.models.iter().any(|x| x.id == m)).collect();
+        let matching: Vec<_> = endpoints.iter().filter(|e| e.offers(m)).collect();
         if matching.len() == 1 && !model_refresh::signed_out(matching[0]) {
             return Ok(ResolvedNativeOpen {
                 file: exact_file,
@@ -2955,10 +2971,11 @@ fn resolve_native_session_off_thread(input: NativeResolveInput) -> Result<Resolv
         }
         let reason = if matching.len() > 1 {
             format!(
-                "Multiple endpoints offer \u{201c}{m}\u{201d} and this history has no recorded endpoint. Choose one:"
+                "Multiple endpoints offer \u{201c}{}\u{201d} and this history has no recorded endpoint. Choose one:",
+                shown_model(m)
             )
         } else {
-            format!("No available endpoint lists \u{201c}{m}\u{201d}. Choose an endpoint:")
+            format!("No available endpoint lists \u{201c}{}\u{201d}. Choose an endpoint:", shown_model(m))
         };
         return Err(ask(reason, Some(m)));
     }
@@ -3028,7 +3045,10 @@ impl AppState {
         };
         let mut items = vec![mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_HEADER, header).enabled(false)];
         for (i, (ep, m)) in front.candidates.iter().enumerate() {
-            items.push(mdshared_ui::menu::Item::new(NATIVE_ENDPOINT_BASE + i as u32, format!("{ep} · {m}")));
+            items.push(mdshared_ui::menu::Item::new(
+                NATIVE_ENDPOINT_BASE + i as u32,
+                format!("{ep} · {}", shown_model(m)),
+            ));
         }
         let anchor = mdshared_ui::gfx::Rect::new(self.mouse.0, self.mouse.1, 0.0, 0.0);
         self.menu = Some((
@@ -3986,7 +4006,8 @@ impl AppState {
                     .map(|s| self.title_of(s).to_owned())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| {
-                        let who = if native.model.is_empty() { "Native agent" } else { native.model.as_str() };
+                        let who =
+                            if native.model.is_empty() { "Native agent".into() } else { shown_model(&native.model) };
                         format!("{who} · {}", claude_switch_core::sessions::folder_name(&resolved.folder))
                     });
                 if let Some(tab) = self.tabs.get_mut(tab_id) {
@@ -6201,6 +6222,7 @@ impl AppState {
         let Some(opened) = live.endpoint.as_ref() else { return };
         if let Some(current) = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)) {
             live.meter.update_model_images(model_images(current));
+            live.meter.update_versions(current.versions());
         }
     }
 
@@ -6298,6 +6320,7 @@ impl AppState {
         let current_ep = self.config.native_agent.endpoints.iter().find(|e| e.fits(opened)).cloned();
         if let Some(current) = &current_ep {
             meter.update_model_images(model_images(current));
+            meter.update_versions(current.versions());
         }
         if current_ep.is_none() && !self.source.is_demo() {
             meter.endpoint_changed.store(true, std::sync::atomic::Ordering::Release);
@@ -6345,7 +6368,7 @@ impl AppState {
         let target_id = endpoint.window_identity();
         for (id, live) in &self.native_lives {
             let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
-            if native.model != model {
+            if endpoint.base_of(&native.model) != endpoint.base_of(model) {
                 continue;
             }
             let same_dest = live
@@ -6389,7 +6412,9 @@ impl AppState {
                 .clone()
                 .or_else(|| self.config.native_agent.endpoints.iter().find(|e| e.name == native.endpoint).cloned());
             let Some(opened) = opened else { continue };
-            lowered.push((opened, native.model.clone(), window));
+            // The limit is the model's, at every speed.
+            let model = opened.base_of(&native.model).to_owned();
+            lowered.push((opened, model, window));
         }
         if lowered.is_empty() {
             return;
@@ -6418,7 +6443,7 @@ impl AppState {
             let target_id = endpoint.window_identity();
             for (id, live) in &self.native_lives {
                 let Some(native) = self.tabs.get(*id).and_then(|t| t.native.as_ref()) else { continue };
-                if native.model != model_id {
+                if endpoint.base_of(&native.model) != model_id {
                     continue;
                 }
                 let same_dest = live.endpoint.as_ref().is_some_and(|e| e.window_identity() == target_id);
@@ -6466,7 +6491,7 @@ impl AppState {
             .map(|s| self.title_of(s).to_owned())
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| {
-                let who = if native.model.is_empty() { "Native agent" } else { native.model.as_str() };
+                let who = if native.model.is_empty() { "Native agent".into() } else { shown_model(&native.model) };
                 format!("{who} · {}", claude_switch_core::sessions::folder_name(&folder))
             });
         let color = self.pal().muted;

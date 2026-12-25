@@ -122,6 +122,10 @@ pub(crate) fn merge_native_models(
     if changed {
         cfg.replace_models(index, merged);
     }
+    if !read.fallback && cfg.endpoints[index].speed_tiers != read.speed_tiers {
+        cfg.endpoints[index].speed_tiers = read.speed_tiers;
+        changed = true;
+    }
     for (name, size) in read.base_windows {
         changed |= cfg.report_window(index, name, size);
     }

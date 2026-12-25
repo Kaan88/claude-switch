@@ -40,6 +40,8 @@ pub struct ModelInfo {
     pub default_variant: Option<String>,
     /// Floating gateway aliases stay usable but are offered only when already selected.
     pub hidden_alias: bool,
+    /// What the list says of a faster version ("2x speed, increased usage"), shown where it is chosen.
+    pub note: Option<String>,
     pub images: Option<bool>,
 }
 

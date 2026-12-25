@@ -103,8 +103,9 @@ pub(super) fn native_model_label(status: &Status, separate_effort: bool) -> Stri
     };
     let raw = current_model_info(status)
         .map(|m| if m.name.is_empty() { m.id.as_str() } else { m.name.as_str() })
-        .unwrap_or(cur.id.as_str());
-    let base = if raw.starts_with("claude-") || raw.starts_with("Demo ") { compact_model(raw) } else { raw.to_owned() };
+        .map_or_else(|| claude_switch_core::config::shown_model(&cur.id), Into::into);
+    let base =
+        if raw.starts_with("claude-") || raw.starts_with("Demo ") { compact_model(&raw) } else { raw.into_owned() };
     if separate_effort {
         format!("{base} ▾")
     } else {

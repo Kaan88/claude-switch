@@ -31,6 +31,7 @@ fn native_status() -> Status {
         name: "claude-sonnet-5-5".into(),
         variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
         hidden_alias: false,
+        note: None,
         default_variant: None,
         images: Some(true),
     }];
@@ -939,6 +940,7 @@ fn native_slash_commands_with_args_choices_validation_and_attachments() {
         name: "claude-opus-5-5".into(),
         variants: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
         hidden_alias: false,
+        note: None,
         default_variant: None,
         images: Some(true),
     });
@@ -1829,6 +1831,7 @@ fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_e
             name: "shared-sonnet".into(),
             variants: vec!["low".into(), "high".into()],
             hidden_alias: false,
+            note: None,
             default_variant: None,
             images: Some(true),
         },
@@ -1838,6 +1841,7 @@ fn duplicate_model_ids_across_endpoints_require_disambiguation_and_chips_carry_e
             name: "shared-sonnet".into(),
             variants: vec!["high".into()],
             hidden_alias: false,
+            note: None,
             default_variant: None,
             images: Some(true),
         },
