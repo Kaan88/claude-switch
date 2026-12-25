@@ -1236,6 +1236,15 @@ mod tests {
     }
 
     #[test]
+    fn layout_a_opens_general_without_changing_settings() {
+        let mut st = AppState::new(Source::Demo, None, WindowFile::default());
+        let before = (st.config.clone(), st.win_file.clone());
+        let Dialog::Settings(page) = settings_page(&mut st, None) else { unreachable!() };
+        assert_eq!(page.category(), "General");
+        assert!(st.config == before.0 && st.win_file == before.1);
+    }
+
+    #[test]
     fn every_setting_has_exactly_one_page() {
         let mut st = AppState::new(Source::Demo, None, WindowFile::default());
         use claude_switch_core::cc_config::{ENTRIES, Store};
