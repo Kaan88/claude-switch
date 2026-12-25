@@ -184,7 +184,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
     agent picks it only when the user or an agent file asks for it.
   - The subagent's card shows that it ran fast, also after a restart and a resume.
   - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
-- **Plan mode with a plan both sides can edit** (owner, 2026-12-22), not started.
 - **Pictures through the gateway, and models that take none:** #186.
 - **Remote mode: native tabs from the phone. PUT OFF by the owner** (2026-12-24: "it's pretty useless right now ... defer this
   feature"). Start nothing here until he asks. R1, read only, is in main (#201), off by default. #213 with six more fixes stays an
@@ -220,6 +219,10 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- Native Plan mode shares a revisioned document. The user can edit it, request changes
+  or start the accepted plan in Ask or Edits. Tested with scripted model calls and
+  session journals. No live model or interactive Windows window check.
 
 - Native subagent limits survive reopen. Full tabs refuse new Tasks while workflows wait.
   Stop or message one Task, move a foreground wait into the background, send a confirmed

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Choose Plan in a native chat to inspect the project without running commands or
+  changing its files. Edit the plan together, request changes or approve the saved
+  version and start it in Ask or Edits.
+
 - Native chats remember their subagent limit. Set the default in Settings, stop or message
   one Task, and send a queued message while a command or Task continues in the background.
   Use `/tell` to message another open tab and `!` to run a command with the usual permissions.
