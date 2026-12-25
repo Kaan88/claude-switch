@@ -144,6 +144,7 @@ pub type PendingRule = (NativeRuleKind, Vec<(String, NativeCommandMatch)>, Optio
 
 #[derive(Default)]
 pub struct Meter {
+    pub(crate) restore_plan: std::sync::atomic::AtomicBool,
     pub(crate) peers: Mutex<peers::Peers>,
     pub(crate) limit: Mutex<limit::Limit>,
     pub(crate) goal: Mutex<Option<goal::Goal>>,
@@ -262,6 +263,7 @@ impl Meter {
     pub(crate) fn transfer_to(&self, next: &Self, kind: ReplaceKind) {
         use std::sync::atomic::Ordering;
         let Self {
+            restore_plan: _,       // handled before replacement
             peers: _,              // consent ends with this pair of live tabs
             limit,                 // carried on McpRestart/FolderMove; dropped on ModelSwitch/Handover/Clear
             goal, // carried on ModelSwitch/McpRestart/FolderMove (with switched reviewer); dropped on Handover/Clear
@@ -1115,6 +1117,9 @@ impl NativePort {
 }
 
 impl Port for NativePort {
+    fn mask_plan_text(&self, text: &str) -> String {
+        self.inner.lock().unwrap().session.mask_text(text)
+    }
     fn remote_parent(&self) -> Option<crate::remote::Parent> {
         let inner = self.inner.lock().unwrap();
         let notices = inner.meter.notices.lock().unwrap();
@@ -2911,6 +2916,14 @@ impl Inner {
                 for prompt in prompts {
                     // A tab message has no outgoing row here. If the turn could not
                     // save it, show its text without turning it into a user send.
+                    if prompt.id.starts_with("plan-accept-") || prompt.id.starts_with("plan-reject-") {
+                        if prompt.id.starts_with("plan-accept-") {
+                            self.meter.restore_plan.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        let text = self.session.mask_text(&prompt.text);
+                        self.transcript_warning(format!("Could not save your plan decision.\n{text}"));
+                        continue;
+                    }
                     if prompt.id.starts_with("tab-message-") {
                         let text = self.session.mask_text(&prompt.text);
                         self.transcript_warning(format!("Could not deliver this message.\n{text}"));

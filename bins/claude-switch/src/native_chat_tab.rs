@@ -3596,6 +3596,10 @@ impl AppState {
                     effort: None,
                     network: opening.network,
                 });
+                if opening.mode == NativeMode::Plan || (!known && session.has_plan_document()) {
+                    native.mode = NativeMode::Plan;
+                    native.network = false;
+                }
                 if !resolved.keep_folder_grants {
                     native.mode = native.mode.in_another_folder();
                     native.network = false;
@@ -4657,7 +4661,8 @@ impl AppState {
         let tab = self.tabs.get(id);
         let native = tab.and_then(|t| t.native.as_ref());
         let auto_on = native.is_some_and(|n| n.mode == NativeMode::Sandbox);
-        let all_tools = tab.is_some_and(|t| self.native_all_tools(t));
+        let all_tools =
+            native.is_none_or(|n| n.mode != NativeMode::Plan) && tab.is_some_and(|t| self.native_all_tools(t));
         let mut items = mode::rows(native.map(|n| n.mode));
         items.extend(auto_menu(
             claude_switch_agent::sandbox::cached_availability(),
@@ -5712,6 +5717,14 @@ impl AppState {
         }
         for id in ready_handovers {
             self.try_start_handover_now(id, true);
+        }
+        let rejected: Vec<_> = self
+            .native_lives
+            .iter()
+            .filter_map(|(&id, live)| live.meter.restore_plan.swap(false, Ordering::AcqRel).then_some(id))
+            .collect();
+        for id in rejected {
+            self.set_native_mode(id, NativeMode::Plan);
         }
         self.keep_native_always();
         self.switch_native_models();

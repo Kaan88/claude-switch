@@ -120,7 +120,7 @@ impl AppState {
             return;
         }
         let Some(session) = self.native_session(id) else { return };
-        let Some(plan) = session.review_plan(revision) else {
+        let Some(_) = session.review_plan(revision) else {
             self.toast("The plan changed or is still saving. Review it again.".into(), Instant::now());
             return;
         };
@@ -130,8 +130,7 @@ impl AppState {
         {
             return;
         }
-        let prompt = format!("I accept this plan. Carry it out in {} mode.\n\n{}", mode.name(), plan.text);
-        if !session.send_if_idle(prompt) {
+        if !session.start_reviewed_plan(revision, mode.name()) {
             self.set_native_mode(id, NativeMode::Plan);
             self.toast("Could not start the plan. Check the chat and try again.".into(), Instant::now());
         }
@@ -197,6 +196,12 @@ impl AppState {
         template: Option<&NativeTab>,
         entry: Option<&crate::resume_tabs::Entry>,
     ) -> Opening {
+        if entry.is_some()
+            && let Some(kept) = self.remembered_native_mode(session)
+            && kept.mode == NativeMode::Plan
+        {
+            return Opening { mode: NativeMode::Plan, network: false, known: true, kept: Some(kept) };
+        }
         let row = entry.is_none_or(|e| !e.native_upgraded);
         if let Some(n) = template.or_else(|| entry?.native.as_ref()).filter(|_| row) {
             return Opening { mode: n.mode, network: n.network, known: true, kept: None };

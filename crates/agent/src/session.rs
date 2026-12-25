@@ -623,6 +623,10 @@ pub(crate) struct Submission {
 /// When a message may be given to the session.
 #[derive(Clone, Copy, PartialEq)]
 enum When {
+    PlanDecision {
+        revision: u64,
+        accepting: bool,
+    },
     Always,
     Idle,
     /// No turn has ended that [`Session::drain`] has not told of yet.
@@ -1221,6 +1225,7 @@ impl Session {
         anyhow::ensure!(crate::redact::Redactor::can_hide(&config.api_key), crate::redact::RESERVED_KEY);
         // Exhaustively destructure Inner so any new field forces an explicit carry/wait/drop choice.
         let Inner {
+            plan: _,              // restored from the journal after flushing any pending edit
             caller: _,            // dropped: replacement tab session is always a parent session
             handover: _,          // dropped: bound handover belongs to the old session's destination
             id,                   // carried: same session id
@@ -3223,6 +3228,21 @@ impl Session {
         }
         let (mut state, _) = action?;
         // A turn's end is queued with the state held.
+        if let When::PlanDecision { revision, accepting } = when {
+            let plan = self.inner.plan.snapshot();
+            if state.running
+                || state.suspended()
+                || state.handing_over
+                || !state.asking.is_empty()
+                || !state.queue.is_empty()
+                || state.pending_goals > 0
+                || plan.revision != revision
+                || !plan.saved
+                || self.rules().read().unwrap().plan == accepting
+            {
+                return Ok(Some(false));
+            }
+        }
         if when == When::EndsRead
             && self.inner.events.queue.lock().unwrap().events.iter().any(|e| matches!(e, Event::Idle(_)))
         {

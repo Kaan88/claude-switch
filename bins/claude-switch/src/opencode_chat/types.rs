@@ -1083,6 +1083,9 @@ impl SendTarget {
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
 /// session running in OpenCode.
 pub trait Port: Send {
+    fn mask_plan_text(&self, text: &str) -> String {
+        text.to_owned()
+    }
     fn remote_parent(&self) -> Option<crate::remote::Parent> {
         None
     }

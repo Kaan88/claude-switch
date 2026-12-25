@@ -74,7 +74,7 @@ fn plan_blocks_unoffered_calls_and_does_not_start_even_a_quiet_mcp_server() {
         assert!(
             events.iter().any(|e| matches!(e, Event::ToolResult { id, output, is_error: true }
             if id == call.0 && output.contains("Plan mode"))),
-            "missing refusal for {}",
+            "missing refusal for {} in {events:?}",
             call.1
         );
     }
