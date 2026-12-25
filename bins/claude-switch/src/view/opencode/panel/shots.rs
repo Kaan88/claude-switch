@@ -120,6 +120,7 @@ fn sample_diff_files() -> Vec<FileDiffItem> {
 
 fn sample_panels() -> PanelSnapshot {
     PanelSnapshot {
+        work: Default::default(),
         shells: vec![],
         workers: vec![],
         children: Default::default(),
@@ -391,7 +392,7 @@ fn worker_pane() -> OpenCodePane {
 }
 
 #[test]
-fn worker_jobs_show_in_agents_count_while_running_and_open_the_workers_tab() {
+fn worker_jobs_show_in_agents_count_while_running_and_open_details() {
     let mut pane = worker_pane();
     // With nothing else in it, the Agents tab is chosen for them.
     assert_eq!(pane.panel.selected(&pane.status.panels), Side::Agents);

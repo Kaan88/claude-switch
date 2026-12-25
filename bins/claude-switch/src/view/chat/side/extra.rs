@@ -39,7 +39,18 @@ impl Details {
         match part {
             Part::Full if model.shell_log(shell).is_some() => Some(Action::ShellFull(shell.tool)),
             Part::Follow if model.shell_running(shell) => Some(Action::ShellFollow(shell.tool)),
+            Part::Stop if model.shell_running(shell) && model.native_children.is_some() => {
+                Some(Action::ConfirmStop(shell.tool, shell.id.clone()))
+            }
             Part::Stop if model.shell_running(shell) => Some(Action::ShellStop(shell.tool)),
+            Part::End
+                if model.shell_running(shell)
+                    && self.confirm_shell.as_ref().is_some_and(|(tool, id)| *tool == shell.tool && *id == shell.id) =>
+            {
+                Some(Action::ShellStop(shell.tool))
+            }
+            Part::Cancel => Some(Action::CancelStop),
+            Part::Call if model.items.contains_key(&shell.tool) => Some(Action::Jump(shell.tool)),
             _ => None,
         }
     }
@@ -119,7 +130,8 @@ impl Details {
             if log {
                 actions.push(("Full output", Part::Full));
             }
-            if running && !shell.is_monitor() {
+            let native = f.model.native_children.is_some();
+            if (running || native) && !shell.is_monitor() {
                 let (follow, snapshot) = self
                     .frozen
                     .get(&shell.tool)
@@ -132,11 +144,20 @@ impl Details {
                 };
                 // Fixed height keeps the buttons from moving as new lines arrive.
                 out.push(8.0 * 15.0 + 8.0, Line::Tail(shell.tool, lines));
-                actions.push((if follow { "Following" } else { "Follow" }, Part::Follow));
-                actions.push(("Stop…", Part::Stop));
+                if running {
+                    if self.confirm_shell.as_ref().is_some_and(|(tool, id)| *tool == shell.tool && *id == shell.id) {
+                        actions.extend([("Stop shell", Part::End), ("Cancel", Part::Cancel)]);
+                    } else {
+                        actions.push((if follow { "Following" } else { "Follow" }, Part::Follow));
+                        actions.push(("Stop…", Part::Stop));
+                    }
+                }
             }
             if !actions.is_empty() {
                 out.push(ROW, Line::Actions(index, actions));
+            }
+            if native && f.model.items.contains_key(&shell.tool) {
+                out.push(ROW, Line::Button { label: "Show call".into(), index, part: Part::Call });
             }
             self.reveal(out, &key, top);
         }
@@ -166,7 +187,7 @@ pub(super) fn mcp_text(task: &McpTask, running: bool) -> String {
         text.push_str(&format!("\nDuration · {}", mdshared_app::fmt::duration(ms as u64 / 1000)));
     }
     if running && opencode(task) {
-        text.push_str("\nIts output streams in the Workers tab.");
+        text.push_str("\nChoose Output to follow this job.");
     } else if running {
         text.push_str("\nThe last step is not on disk: Claude Code keeps an MCP task's progress in memory.");
     } else if let Some(summary) = &task.summary {
@@ -198,15 +219,15 @@ pub(super) fn mcp_actions(task: &McpTask) -> Vec<(&'static str, Part)> {
     actions
 }
 
-/// A job of the worker bridge (its MCP server is registered as `workers`): the Workers tab reads
+/// A job of the worker bridge (its MCP server is registered as `workers`): the Output action reads
 /// its output as it runs.
 fn opencode(task: &McpTask) -> bool {
     task.name.starts_with("workers/") && !task.job.is_empty()
 }
 
 /// Shows an MCP task's result, as the transcript holds it, in the viewer.
-pub(super) fn open_result(pane: &mut Pane, id: &str) -> bool {
-    let Some(task) = pane.model.mcp_tasks.iter().find(|t| t.id == id) else { return false };
+pub(super) fn open_result(ui: &mut crate::view::ui::Ui, model: &Model, id: &str) -> bool {
+    let Some(task) = model.mcp_tasks.iter().find(|t| t.id == id) else { return false };
     let Some(result) = task.result.clone() else { return false };
     let status = match task.status {
         McpStatus::Failed => "failed",
@@ -217,15 +238,15 @@ pub(super) fn open_result(pane: &mut Pane, id: &str) -> bool {
     };
     let title = format!("{} · result", task.name);
     let subtitle = format!("MCP task {} · {status} · from the transcript", task.id);
-    pane.ui.open_text(title, subtitle, result);
+    ui.open_text(title, subtitle, result);
     true
 }
 
-pub(super) fn open_full(pane: &mut Pane, id: ItemId) -> bool {
-    let Some(file) = pane.model.shells.iter().find(|s| s.tool == id).and_then(|s| pane.model.shell_log(s)) else {
+pub(super) fn open_full(ui: &mut crate::view::ui::Ui, model: &mut Model, id: ItemId) -> bool {
+    let Some(file) = model.shells.iter().find(|s| s.tool == id).and_then(|s| model.shell_log(s)) else {
         return false;
     };
-    pane.ui.open_output(Destination::File(file), &mut pane.model);
+    ui.open_output(Destination::File(file), model);
     true
 }
 

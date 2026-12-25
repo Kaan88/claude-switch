@@ -188,6 +188,7 @@ pub enum DiffLoadState {
 /// Complete side-panel snapshot attached to [`crate::opencode_chat::types::Status`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PanelSnapshot {
+    pub work: PanelWork,
     pub shells: Vec<Shell>,
     /// Worker jobs this chat's calls started, oldest first.
     pub workers: Vec<WorkerRun>,
@@ -369,4 +370,44 @@ pub struct Shell {
     pub is_call: bool,
     pub title: String,
     pub started: Option<i64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PanelRequest {
+    Read { id: String, call: String },
+    StopShell { id: String, call: String },
+    StopChild { id: String, started: i64 },
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PanelWork {
+    /// Shell ID to its launch call. No output paths are accepted from the transcript.
+    pub calls: std::collections::BTreeMap<String, String>,
+    pub output: Option<(String, String, std::sync::Arc<str>)>,
+    pub notice: Option<&'static str>,
+}
+
+impl PanelSnapshot {
+    pub fn record_shell_calls(&mut self, all: &[claude_switch_agent::tools::shells::ShellInfo]) {
+        self.work.calls = all.iter().map(|s| (s.id.clone(), s.call.clone())).collect();
+        if self.work.output.as_ref().is_some_and(|(id, call, _)| self.work.calls.get(id) != Some(call)) {
+            self.work.output = None;
+        }
+    }
+
+    pub fn apply_request(&mut self, session: &claude_switch_agent::Session, request: PanelRequest) {
+        self.work.notice = match request {
+            PanelRequest::Read { id, call } => {
+                let output = session.panel_shell_output(&id, &call).unwrap_or_else(|| "Output unavailable.".into());
+                self.work.output = Some((id, call, output.into()));
+                self.work.notice
+            }
+            PanelRequest::StopShell { id, call } => {
+                (!session.stop_panel_shell(&id, &call)).then_some("That shell is no longer running.")
+            }
+            PanelRequest::StopChild { id, started } => {
+                (!session.stop_panel_child(&id, started)).then_some("That agent is no longer running.")
+            }
+        };
+    }
 }

@@ -3382,6 +3382,7 @@ fn side_panel_toggles_opens_diff_and_respects_lost_press() {
     let port = FakePort::new();
     let mut st = ready_status();
     st.panels = PanelSnapshot {
+        work: Default::default(),
         shells: vec![],
         workers: vec![],
         children: Default::default(),
@@ -4394,4 +4395,40 @@ fn waiting_reports_leave_limit_and_goal_actions_available() {
     st.native_limit = None;
     st.native_goal = None;
     assert!(super::composer::state_infobar(&st, true).unwrap().message().contains("2 reports waiting"));
+}
+
+#[test]
+fn native_shell_badge_and_tail_follow_the_launch_call_only() {
+    use crate::opencode_chat::panels::{ChildState, Shell};
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+    let tool = ItemId { offset: 1, block: 0 };
+    port.push(Update::Items {
+        message_ids: Default::default(),
+        reset: true,
+        upsert: vec![(tool, shell_tool_item())],
+        remove: vec![],
+    });
+    let mut st = ready_status();
+    st.panels.shells = vec![Shell {
+        id: "sh1".into(),
+        state: ChildState::Running,
+        title: "cargo test".into(),
+        started: Some(1),
+        ended: None,
+        is_call: false,
+        script: false,
+    }];
+    st.panels.work.calls.insert("sh1".into(), "oc_shell_1".into());
+    st.panels.work.output = Some(("sh1".into(), "oc_shell_1".into(), "a\nb\nc\nd\ne\nf\ng\nh\ni".into()));
+    port.push_status(st.clone());
+    assert!(pane.drain());
+    assert_eq!(pane.model.shells[0].tool, tool);
+    assert_eq!(pane.model.shell_tails[&tool].as_ref().unwrap()[0], "b");
+    st.panels.work.calls.insert("sh1".into(), "later".into());
+    port.push_status(st);
+    pane.drain();
+    assert!(pane.model.shells.is_empty());
+    assert!(!pane.model.shell_tails.contains_key(&tool));
 }

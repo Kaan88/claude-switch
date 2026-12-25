@@ -990,8 +990,10 @@ fn claude_ai_connectors_that_are_not_connected_are_said_and_unsaid_once_each() {
     let pending = r#"{"name":"claude.ai Artifacts","status":"pending"},{"name":"local","status":"failed"}"#;
     assert!(has(&s.feed(init(pending), t0()), true));
     assert!(s.connectors_missing);
+    assert_eq!(s.mcp_servers.as_ref().unwrap().len(), 2);
     assert!(!has(&s.feed(init(pending), t0()), true), "said once while it stays so");
     assert!(has(&s.feed(init(r#"{"name":"claude.ai Artifacts","status":"connected"}"#), t0()), false));
+    assert_eq!(s.mcp_servers.as_deref(), Some(&[("claude.ai Artifacts".into(), "connected".into())][..]));
     // Another server failing, or none listed, says nothing of connectors.
     assert!(!connectors_missing(&[("local".into(), "failed".into())]));
     assert!(!connectors_missing(&[]));
