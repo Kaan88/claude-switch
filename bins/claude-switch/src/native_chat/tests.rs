@@ -1655,6 +1655,20 @@ fn refreshed_permission_card_updates_reason_when_rules_change() {
 }
 
 #[test]
+fn an_immediate_prompt_waits_for_saved_search_keys() {
+    let dir = tempfile_dir("search-key-wait");
+    let model = FakeModel::start(vec![fake::anthropic_turn(&["ok"], &[], Tokens::default())]);
+    let mut pane = open(&model, &dir);
+    let meter = pane.port.inner.lock().unwrap().meter.clone();
+    meter.search_loading.store(true, std::sync::atomic::Ordering::Release);
+    pane.send(1, "early", "hello");
+    assert_eq!(pane.port.inner.lock().unwrap().line.len(), 1);
+    assert!(model.model_requests().is_empty());
+    meter.search_loading.store(false, std::sync::atomic::Ordering::Release);
+    pane.until("prompt released", |_| !model.model_requests().is_empty());
+}
+
+#[test]
 fn a_picture_waits_for_model_support_and_stays_unsent_on_timeout() {
     let dir = tempfile_dir("picture-wait");
     let model = FakeModel::start(vec![]);

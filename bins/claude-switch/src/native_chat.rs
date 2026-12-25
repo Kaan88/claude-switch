@@ -224,6 +224,7 @@ pub struct Meter {
     /// Latest MCP tool configuration pushed while the tab was still opening on a worker.
     pending_mcp: Mutex<Option<PendingMcp>>,
     /// Settings may change the primary provider or any fallback while the tab opens.
+    pub(crate) search_loading: std::sync::atomic::AtomicBool,
     pending_search: Mutex<Option<crate::native_chat_tab::SearchProviders>>,
     pending_images: Mutex<Option<std::collections::HashMap<String, bool>>>,
     /// Since when the tab is idle, for the cold-cache rule; `None` while a turn runs.
@@ -306,11 +307,12 @@ impl Meter {
             opening_keys: _, // dropped: already protected on old session and merged into file redactor
             pending_mcp: _, // rebuilt from current settings for destination folder on next
             pending_images: _, // rebuilt for the destination endpoint
-            pending_search: _, // rebuilt from current settings on next
-            idle_since, // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
-            compacted: _, // waited for on switches/handovers; dropped on Clear
+            search_loading: _,
+            pending_search: _,     // rebuilt from current settings on next
+            idle_since,            // carried on ModelSwitch/McpRestart/FolderMove; dropped on Handover/Clear
+            compacted: _,          // waited for on switches/handovers; dropped on Clear
             compaction_outcome: _, // waited for on switches/handovers; dropped on Clear
-            notices: _, // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
+            notices: _,            // carried on ModelSwitch/McpRestart via inherit_notices in native_pane_full_mode
         } = self;
         next.card_reviews.store(card_reviews.load(Ordering::Relaxed), Ordering::Relaxed);
 
@@ -723,7 +725,8 @@ struct Inner {
     context_read: Option<mdshared_app::job::Job<(u64, OpeningContext)>>,
     session: Arc<Session>,
     model_lookup: Option<ModelLookup>,
-    /// The time limit of the picture check the line waits for.
+    /// Separate time limits for opening credentials and the picture check.
+    search_wait: Option<mdshared_app::job::Job<()>>,
     picture_wait: Option<mdshared_app::job::Job<()>>,
     /// The messages that go by themselves in this session, in the order they were sent: the one
     /// automatic sender beside the session's own queue. A message is in the line, in `switch_sends`
@@ -836,10 +839,8 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
         .iter()
         .map(|(_, _, info)| {
             let mut m = info.clone();
-            if m.images.is_none()
-                && let Some(prev) = status.models.iter().find(|old| old.provider == m.provider && old.id == m.id)
-            {
-                m.images = prev.images;
+            if m.images.is_none() {
+                m.images = status.catalogue_images.get(&(m.provider.clone(), m.id.clone())).copied();
             }
             m
         })
@@ -849,8 +850,7 @@ pub(crate) fn apply_models_to_status(status: &mut Status, models: &[ModelLookupE
         && !next.iter().any(|m| m.provider == cur.provider && m.id == cur.id)
     {
         unlisted = true;
-        let images =
-            status.models.iter().find(|old| old.provider == cur.provider && old.id == cur.id).and_then(|m| m.images);
+        let images = status.catalogue_images.get(&(cur.provider.clone(), cur.id.clone())).copied();
         next.push(ModelInfo {
             provider: cur.provider.clone(),
             id: cur.id.clone(),
@@ -1073,6 +1073,7 @@ impl NativePort {
         let mut inner = Inner {
             session,
             model_lookup: None,
+            search_wait: None,
             picture_wait: None,
             line: Vec::new(),
             stopping: false,
@@ -1466,6 +1467,25 @@ impl Inner {
         {
             return Turn::Wait(AFTER_GOAL);
         }
+        // A direct open can receive a prompt (including a handover) before the credential
+        // store replies. Wait briefly for its tools, but never strand a prompt on a locked store.
+        if self.meter.search_loading.load(std::sync::atomic::Ordering::Acquire) {
+            if self.search_wait.is_none() {
+                let wake = self.wake.clone();
+                self.search_wait = mdshared_app::job::Job::start(
+                    move || wake(),
+                    |_, _| {
+                        std::thread::sleep(Duration::from_secs(2));
+                    },
+                )
+                .ok();
+            }
+            if self.search_wait.as_ref().is_some_and(|job| job.running()) {
+                return Turn::Wait("Loading saved search keys");
+            }
+            self.meter.search_loading.store(false, std::sync::atomic::Ordering::Release);
+        }
+        self.search_wait = None;
         if text.pictures.is_empty() {
             return Turn::Go;
         }
@@ -3455,9 +3475,10 @@ impl Inner {
                 for info in &mut self.status.models {
                     if info.images.is_none()
                         && let Some(found) = resolved.iter().find(|r| r.provider == info.provider && r.id == info.id)
-                        && found.images.is_some()
+                        && let Some(images) = found.images
                     {
-                        info.images = found.images;
+                        self.status.catalogue_images.insert((info.provider.clone(), info.id.clone()), images);
+                        info.images = Some(images);
                         any = true;
                     }
                 }

@@ -97,7 +97,16 @@ impl Handler for WebResearch {
         })
     }
 
-    fn call(&self, _cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
+    fn call(&self, cx: &Context, input: &serde_json::Map<String, Value>) -> Output {
+        self.call_cancellable(cx, input, Default::default())
+    }
+
+    fn call_cancellable(
+        &self,
+        _cx: &Context,
+        input: &serde_json::Map<String, Value>,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Output {
         let query = tidy(string(input, "query").ok_or("query is required.")?);
         if query.is_empty() {
             return Err("query is empty.".into());
@@ -106,7 +115,7 @@ impl Handler for WebResearch {
         let generation = self.generation.clone();
         // The calls run on the runtime's blocking threads, where blocking on it again is refused.
         std::thread::spawn(move || {
-            let out = research(&brave, fallback.as_ref(), &query, timeout, generation.as_ref());
+            let out = research(&brave, fallback.as_ref(), &query, timeout, generation.as_ref(), &cancel);
             let hide = |text: String| search::hide_keys(text, [Some(&brave), fallback.as_ref()].into_iter().flatten());
             out.map(hide).map_err(hide).map(search::bounded).map_err(search::bounded)
         })
@@ -127,8 +136,9 @@ fn research(
     query: &str,
     timeout: Duration,
     generation: Option<&std::sync::Weak<()>>,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Output {
-    let (why, failed) = match context(brave, query, timeout, generation) {
+    let (why, failed) = match context(brave, query, timeout, generation, cancel) {
         Ok(sources) if !sources.is_empty() => return Ok(search::marked(&brave.name, &render(&sources))),
         Ok(_) => (format!("{} found nothing for this query.", brave.name), false),
         Err(why) => (why, true),
@@ -136,7 +146,7 @@ fn research(
     let Some(fallback) = fallback.filter(|f| f.usable() && f.kind != SearchKind::Brave) else {
         return if failed { Err(why) } else { Ok(search::marked(&brave.name, "No results.")) };
     };
-    match search::ordinary(fallback, query, timeout, generation) {
+    match search::ordinary(fallback, query, timeout, generation, cancel) {
         Ok(hits) if !hits.is_empty() => Ok(search::marked(
             &fallback.name,
             &format!(
@@ -170,6 +180,7 @@ fn context(
     query: &str,
     timeout: Duration,
     generation: Option<&std::sync::Weak<()>>,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<Vec<Source>, String> {
     crate::runtime::install_crypto();
     if provider.kind != SearchKind::Brave {
@@ -181,7 +192,7 @@ fn context(
         .get(search::with_query(&url, &[("q", query), ("maximum_number_of_tokens", &TOKENS.to_string())])?)
         .header("Accept", "application/json")
         .header("X-Subscription-Token", search::brave_token(key.unwrap_or_default())?);
-    let body = crate::runtime::get().block_on(search::answer(request, provider, timeout, generation))?;
+    let body = crate::runtime::get().block_on(search::answer(request, provider, timeout, generation, cancel))?;
     Ok(sources(&body))
 }
 

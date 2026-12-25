@@ -861,7 +861,44 @@ impl AppState {
         if self.config.native_agent.search.is_empty() {
             return (None, Vec::new());
         }
+        let keys = self.search_key_cache.get_or_insert_default();
+        // Direct opens and handovers bypass the regular opening worker. Read missing
+        // credentials once, without delaying the window or re-reading edited keys.
+        if self.search_key_job.is_none()
+            && !self.source.is_demo()
+            && self.config.native_agent.search.iter().any(|p| {
+                p.kind != claude_switch_core::config::SearchKind::SearXng
+                    && p.key_env.is_none()
+                    && !keys.contains_key(&claude_switch_core::config::search_secret(&p.name))
+            })
+        {
+            let source = self.source.clone();
+            let agent = self.config.native_agent.clone();
+            let wake = self.opencode_chat_wake();
+            self.search_key_job = Job::start(move || wake(), move |_, _| load_search_keys(&source, &agent)).ok();
+        }
         search_providers(&self.config.native_agent, self.search_key_cache.get_or_insert_default())
+    }
+
+    fn merge_search_keys(&mut self, keys: SearchKeys) {
+        // A replacement or removal made in Settings while reading takes precedence.
+        let cache = self.search_key_cache.get_or_insert_default();
+        for (name, key) in keys {
+            cache.entry(name).or_insert(key);
+        }
+        self.sync_native_search();
+    }
+
+    fn take_search_keys(&mut self) {
+        let Some(job) = &self.search_key_job else { return };
+        match crate::state::poll_job(job) {
+            crate::state::PollJob::Pending => {}
+            crate::state::PollJob::Panicked => self.search_key_job = None,
+            crate::state::PollJob::Done(keys) => {
+                self.search_key_job = None;
+                self.merge_search_keys(keys);
+            }
+        }
     }
 
     pub(crate) fn search_key_changed(&mut self, name: &str, value: Option<&str>) {
@@ -907,8 +944,9 @@ impl AppState {
         let search = self.search_providers_cached();
         let mut woke = false;
         for live in self.native_lives.values() {
-            if live.meter.update_search(search.clone()) {
-                woke = true;
+            woke |= live.meter.update_search(search.clone());
+            if self.search_key_job.is_none() {
+                woke |= live.meter.search_loading.swap(false, std::sync::atomic::Ordering::AcqRel);
             }
         }
         if woke {
@@ -3656,10 +3694,7 @@ impl AppState {
                     session.close();
                     return;
                 }
-                // A key removed or replaced while the worker was reading must stay changed.
-                for (name, key) in search_keys {
-                    self.search_key_cache.get_or_insert_default().entry(name).or_insert(key);
-                }
+                self.merge_search_keys(search_keys);
                 self.note_disabled_uncertain_rules(&resolved.folder, uncertain_rules);
                 let opening = self.opening_mode(&session_id, template.as_ref(), restore_entry.as_deref());
                 let known = opening.known;
@@ -4492,6 +4527,7 @@ impl AppState {
             ModelRef { provider: endpoint.name.clone(), id: native.model.clone(), variant: native.effort.clone() };
         let choices = &self.config.native_agent.endpoints;
         let meter = Arc::new(crate::native_chat::Meter::for_endpoint(&endpoint, opened, choices));
+        meter.search_loading.store(self.search_key_job.is_some(), std::sync::atomic::Ordering::Release);
         meter.prompt_suggestions.store(self.config.chat.prompt_suggestions, std::sync::atomic::Ordering::Relaxed);
         let session_wake: claude_switch_agent::Wake = wake.clone();
         // Summaries between model calls come from the tab's writer in Settings, read when due.
@@ -5746,6 +5782,7 @@ impl AppState {
     /// once, or compacted in place, when the context passes it or the model says the conversation
     /// is full.
     pub(crate) fn check_native_points(&mut self, now: Instant) {
+        self.take_search_keys();
         self.take_native_open_jobs(now);
         self.apply_native_window_edits(now);
         self.native_lives.retain(|id, _| self.tabs.get(*id).is_some_and(|t| t.native.is_some()));

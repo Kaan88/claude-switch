@@ -3724,6 +3724,7 @@ impl Chat {
             native_handover_waiting: false,
             native_handover_writing: false,
             native_writing: false,
+            catalogue_images: Default::default(),
             native_model_unlisted: false,
             native_models_note: None,
             native_busy: None,

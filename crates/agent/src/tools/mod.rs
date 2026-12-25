@@ -689,6 +689,15 @@ pub trait Handler: Send + Sync {
     fn schema(&self) -> Value;
     fn call(&self, cx: &Context, input: &JsonObject) -> Output;
 
+    fn call_cancellable(
+        &self,
+        cx: &Context,
+        input: &JsonObject,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> Output {
+        self.call(cx, input)
+    }
+
     fn content(&self, cx: &Context, input: &JsonObject) -> std::result::Result<Vec<ContentBlock>, String> {
         self.call(cx, input).map(|text| vec![ContentBlock::text(text)])
     }
@@ -1487,6 +1496,9 @@ impl Tools {
                 "Glob" => glob::Glob
                     .find(&cx, &input, approved_target.as_deref(), &Until::stopped_by(cancel))
                     .map(|text| vec![ContentBlock::text(text)]),
+                search::NAME | research::NAME => {
+                    handler.call_cancellable(&cx, &input, cancel).map(|text| vec![ContentBlock::text(text)])
+                }
                 _ => handler.content_approved(&cx, &input, approved_target.as_deref()),
             }
         };
