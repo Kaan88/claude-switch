@@ -1518,10 +1518,6 @@ impl Session {
         let policy = config.compaction.clone();
         let effective_window = Arc::new(Mutex::new(WindowState::new(config.context_window)));
         let store_window = effective_window.clone();
-        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
-            let window = store_window.lock().unwrap().value;
-            crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
-        });
         let temp_undo = file.is_none();
         let undo_dir = match &file {
             Some(f) => crate::undo::Undo::dir_for(f.path()),
@@ -1534,9 +1530,12 @@ impl Session {
         let undo = Arc::new(crate::undo::Undo::open(undo_dir));
         let writable = file.as_ref().is_none_or(|f| f.writer_status().is_ok());
         if writable {
-            let conversation = store.snapshot();
-            undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
+            undo.forget_staged_unless(|id| history.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
+        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
+            let window = store_window.lock().unwrap().value;
+            crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
+        });
         let scope = config
             .capture_scope
             .get_or_insert_with(|| crate::tools::capture_space::session_scope(file.as_deref().map(History::path)));
@@ -1635,7 +1634,7 @@ impl Session {
         }
         // Also where earlier work is not told of: a second command of the same ID would be taken for
         // the first, output already read included.
-        for id in crate::news::used_ids(&store.snapshot()).iter().chain(records.iter().map(|r| &r.id)) {
+        for id in store.read(crate::news::used_ids).iter().chain(records.iter().map(|r| &r.id)) {
             tools.context().shells.reserve(id);
         }
         if config.wake && writable {
@@ -1671,7 +1670,7 @@ impl Session {
         }
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
-        let asks = if writable { crate::approval::pending(&store.snapshot()) } else { Vec::new() };
+        let asks = if writable { store.read(crate::approval::pending) } else { Vec::new() };
         config.rules.track(tools.cx.bash_approvals.as_ref().unwrap());
         let ask_reasons = Arc::new(Mutex::new(HashMap::new()));
         {
@@ -2776,7 +2775,7 @@ impl Session {
             self.inner.titling.store(true, Ordering::SeqCst);
             return;
         }
-        let Some(prompt) = first_prompt(&self.inner.store.snapshot()) else { return };
+        let Some(prompt) = self.inner.store.read(first_prompt) else { return };
         let state = self.inner.state.lock().unwrap();
         if self.inner.admission(&state).is_err() || self.inner.titling.swap(true, Ordering::SeqCst) {
             return;
@@ -2854,7 +2853,7 @@ impl Session {
     /// cancels in-flight requests on Stop, and accounts for token/cost usage.
     pub fn suggest_next_prompt(&self) {
         let version = self.inner.store.version();
-        let Some((user, answer)) = last_exchange(&self.inner.store.snapshot()) else { return };
+        let Some((user, answer)) = self.inner.store.read(last_exchange) else { return };
         let state = self.inner.state.lock().unwrap();
         if state.closed
             || state.quiet
@@ -3264,11 +3263,11 @@ impl Session {
         }
         let config = &self.inner.config;
         let now = config.rules.read().unwrap().clone();
-        for call in crate::approval::pending(&self.inner.store.snapshot()) {
+        for call in self.inner.store.read(crate::approval::pending) {
             let servers = self.inner.tools.servers_for(&call.id);
             let allows = |rules: &crate::rules::Rules| {
                 let servers = servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str()));
-                rules.allows_call(&config.cwd, &call.name, &call.input, servers)
+                crate::sandbox::scan::without_looks(|| rules.allows_call(&config.cwd, &call.name, &call.input, servers))
             };
             if state.recovered.contains(&call.id) && allows(&now) && !allows(before) {
                 state.recovered.remove(&call.id);
@@ -3286,12 +3285,17 @@ impl Session {
         if by_rule && state.recovered.contains(id) {
             return false;
         }
+        let git = self.inner.bash_approvals().held().git.get(id).cloned().unwrap_or_default();
+        if by_rule && !git.is_empty() {
+            return false;
+        }
         // The user may have come back to the card, or answered it, a moment before.
         if let By::Nobody(now) = by
             && state.deadlines.get(id).is_none_or(|due| *due > now)
         {
             return false;
         }
+        let pending = || self.inner.store.read(crate::approval::pending).into_iter().find(|a| a.id == id);
         let scope = {
             let config = &self.inner.config;
             let rules = config.rules.read().unwrap();
@@ -3300,9 +3304,7 @@ impl Session {
                 if config.refuse_tools || config.unattended.is_some() {
                     return false;
                 }
-                let Some(call) =
-                    crate::approval::pending(&self.inner.store.snapshot()).into_iter().find(|a| a.id == id)
-                else {
+                let Some(call) = pending() else {
                     return false;
                 };
                 if call.name.starts_with(crate::mcp::PREFIX) && self.inner.tools.bound_mcp_is_current(id) != Some(true)
@@ -3310,12 +3312,11 @@ impl Session {
                     return false;
                 }
                 let server_fps = self.inner.tools.servers_for(id);
-                if !rules.allows_call(
-                    &config.cwd,
-                    &call.name,
-                    &call.input,
-                    server_fps.iter().map(|(s, fp)| (s.as_str(), fp.as_str())),
-                ) {
+                let servers = server_fps.iter().map(|(s, fp)| (s.as_str(), fp.as_str()));
+                let allowed = crate::sandbox::scan::without_looks(|| {
+                    rules.allows_call(&config.cwd, &call.name, &call.input, servers)
+                });
+                if !allowed {
                     // The user allowed it for the session on another card, the chat's or a
                     // subagent's: that is their answer to this one too.
                     let (scope, session) = {
@@ -3361,9 +3362,7 @@ impl Session {
             && match self.inner.tools.bound_mcp_is_current(id) {
                 Some(current) => !current,
                 // No binding at all: refuse only for an MCP call, never guess its server.
-                None => crate::approval::pending(&self.inner.store.snapshot())
-                    .iter()
-                    .any(|a| a.id == id && a.name.starts_with(crate::mcp::PREFIX)),
+                None => pending().is_some_and(|call| call.name.starts_with(crate::mcp::PREFIX)),
             };
         let effective_answer = if mcp_changed {
             Answer::Error(
@@ -3373,16 +3372,12 @@ impl Session {
             answer
         };
         let approved_read_target = if matches!(effective_answer, Answer::Once | Answer::ForSession) && !by_rule {
-            crate::approval::pending(&self.inner.store.snapshot())
-                .into_iter()
-                .find(|a| a.id == id)
+            pending()
                 .and_then(|call| Self::approved_read_target_for_call(&self.inner.config.cwd, &call.name, &call.input))
         } else {
             None
         };
-        let unanswered = (effective_answer == Answer::Unanswered)
-            .then(|| crate::approval::pending(&self.inner.store.snapshot()).into_iter().find(|a| a.id == id))
-            .flatten();
+        let unanswered = (effective_answer == Answer::Unanswered).then(pending).flatten();
         state.asking.remove(at);
         state.deadlines.remove(id);
         self.inner.ask_reasons.lock().unwrap().remove(id);
@@ -3436,6 +3431,10 @@ impl Session {
         if matches!(effective_answer, Answer::Once | Answer::ForSession)
             && let Some((scope, prefixes)) = scope
         {
+            if by == By::User {
+                let file = self.inner.config.rules.read().unwrap().approved_repositories.clone();
+                crate::sandbox::trust::approve(&git.repositories, file.as_deref());
+            }
             let mut approvals = self.inner.bash_approvals().held();
             if effective_answer == Answer::ForSession {
                 approvals.session.held().add(scope.clone(), prefixes);
@@ -3472,24 +3471,55 @@ impl Session {
         self.inner.bash_approvals().held().waiting.get(id).map(crate::bash_approval::Scope::label)
     }
 
+    /// The folder that the command of the waiting call `id` could not write to when it ran in the
+    /// sandbox this turn. Its output named it, so it proves nothing.
+    pub fn refused_folder(&self, id: &str) -> Option<std::path::PathBuf> {
+        let approvals = self.inner.bash_approvals();
+        let approvals = approvals.held();
+        let scope = approvals.waiting.get(id).filter(|scope| scope.is_outside_in_auto())?;
+        approvals.refused_folders.get(&scope.key()).cloned()
+    }
+
     /// Cached one-line reason why the waiting call `id` asked, produced when the approval check ran.
     pub fn ask_reason(&self, id: &str) -> Option<String> {
         self.inner.ask_reasons.lock().unwrap().get(id).cloned()
     }
 
     /// Recomputes cached ask reasons for calls still waiting after rules changed.
+    /// On the window's thread, so no folder is looked through: a card that depends on that keeps
+    /// asking, for the reason it had.
     pub fn refresh_ask_reasons(&self) {
-        let pending = crate::approval::pending(&self.inner.store.snapshot());
-        let rules = self.inner.config.rules.read().unwrap();
-        let mut map = self.inner.ask_reasons.lock().unwrap();
-        map.clear();
-        for ask in pending {
-            if let Some(reason) =
-                rules.card_reason(&self.inner.config.cwd, crate::command_safety::Shell::here(), &ask.name, &ask.input)
-            {
-                map.insert(ask.id, reason);
+        self.refresh_ask_reasons_after(|| {});
+    }
+
+    /// `looked` runs between the look at the waiting calls and the change of their reasons.
+    fn refresh_ask_reasons_after(&self, looked: impl FnOnce()) {
+        let pending = self.inner.store.read(crate::approval::pending);
+        // Which repositories are new does not follow from the rules. Taken before the reasons: the
+        // approval step locks these two in that order.
+        let git: std::collections::HashSet<String> = {
+            let approvals = self.inner.bash_approvals().held();
+            approvals.git.iter().filter(|(_, git)| !git.is_empty()).map(|(id, _)| id.clone()).collect()
+        };
+        let rules = self.inner.config.rules.read().unwrap().clone();
+        let shell = crate::command_safety::Shell::here();
+        let mut fresh = HashMap::new();
+        for ask in pending.iter().filter(|ask| !git.contains(&ask.id)) {
+            let why = crate::sandbox::scan::without_looks(|| {
+                rules.card_reason(&self.inner.config.cwd, shell, &ask.name, &ask.input)
+            });
+            if let Some(why) = why {
+                fresh.insert(ask.id.clone(), why);
             }
         }
+        looked();
+        // A turn goes on meanwhile: a call that came since keeps its reason, and so does one that
+        // depends on a repository since.
+        let approvals = self.inner.bash_approvals().held();
+        let by_git = |id: &str| approvals.git.get(id).is_some_and(|git| !git.is_empty());
+        let mut map = self.inner.ask_reasons.lock().unwrap();
+        map.retain(|id, _| by_git(id) || !pending.iter().any(|ask| ask.id == *id));
+        map.extend(fresh.into_iter().filter(|(id, _)| !by_git(id)));
     }
 
     fn approved_read_target_for_call(
@@ -3508,15 +3538,16 @@ impl Session {
 
     /// The message that carries `result` for the waiting call `id`.
     fn result_message(&self, id: &str, result: CallToolResult) -> Option<Message> {
-        let conversation = self.inner.store.snapshot();
-        let request = conversation.messages().iter().rev().find_map(|m| {
-            m.content.iter().find_map(|c| match c {
-                MessageContent::ToolRequest(r) if r.id == id => Some(r.clone()),
-                _ => None,
+        let metadata = self.inner.store.read(|conversation| {
+            conversation.messages().iter().rev().find_map(|m| {
+                m.content.iter().find_map(|c| match c {
+                    MessageContent::ToolRequest(r) if r.id == id => Some(r.metadata.clone()),
+                    _ => None,
+                })
             })
         })?;
         let mut message = Message::user().with_generated_id_if_missing();
-        message.add_tool_response_with_metadata(request.id.clone(), Ok(result), request.metadata.as_ref());
+        message.add_tool_response_with_metadata(id.to_owned(), Ok(result), metadata.as_ref());
         Some(message)
     }
 
@@ -3977,10 +4008,11 @@ impl Session {
 
     /// Position and creation time of a terminal usage failure, for restoring a scheduled retry.
     pub fn last_usage_stop(&self) -> Option<(usize, i64)> {
-        let history = self.inner.store.snapshot();
-        let last = history.messages().last()?;
-        matches!(event::end_of(Some(last)), End::Failed { kind: event::Failure::Exhausted, .. })
-            .then_some((history.messages().len(), last.created))
+        self.inner.store.read(|history| {
+            let last = history.messages().last()?;
+            matches!(event::end_of(Some(last)), End::Failed { kind: event::Failure::Exhausted, .. })
+                .then_some((history.messages().len(), last.created))
+        })
     }
 
     pub(crate) fn prepare_child(&self) -> Result<(), String> {
@@ -4535,7 +4567,7 @@ impl Inner {
     }
 
     fn may_wake(&self, state: &State) -> bool {
-        self.wake_admission(state).is_ok() && self.has_news()
+        self.has_news() && self.wake_admission(state).is_ok()
     }
 
     /// Whether the program may start automatic work now: a goal's round, a review or a wake.
@@ -4761,7 +4793,7 @@ impl Inner {
             };
             if end == End::Stopped
                 && !self.state.lock().unwrap().closed
-                && !crate::approval::pending(&self.store.snapshot()).is_empty()
+                && !self.store.read(crate::approval::pending).is_empty()
             {
                 self.close_asks().await;
             }
@@ -5172,6 +5204,29 @@ mod tests {
     }
 
     #[test]
+    fn no_news_skips_history_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "sonnet");
+        config.cwd = dir.path().to_owned();
+        config.claude_home = None;
+        config.wake = true;
+        let session = Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap();
+        let inner = &session.inner;
+        let checks = &inner.file.as_ref().unwrap().verification_calls;
+        let before = checks.load(Ordering::Relaxed);
+        {
+            // A newly opened tab is quiet. Make sure admission alone would check its file.
+            let mut state = inner.state.lock().unwrap();
+            state.quiet = false;
+            inner.wake_admission(&state).unwrap();
+        }
+        assert_eq!(checks.load(Ordering::Relaxed), before + 1);
+        assert!(!inner.has_news());
+        assert!(!session.will_wake_for_news());
+        assert_eq!(checks.load(Ordering::Relaxed), before + 1);
+    }
+
+    #[test]
     fn a_failed_stage_wakes_the_job_that_finished_during_it() {
         let dir = tempfile::tempdir().unwrap();
         let reply = || fake::anthropic_turn(&["Done."], &[], Tokens::default());
@@ -5458,6 +5513,20 @@ mod tests {
         let fork = s.fork_preview("fork".into(), &prompt.unwrap(), wake).unwrap();
         let shared = |s: &Session| s.inner.config.session_approvals.clone().unwrap();
         assert!(!Arc::ptr_eq(&shared(&s), &shared(&fork)));
+    }
+
+    #[test]
+    fn a_card_that_comes_while_the_reasons_are_renewed_keeps_its_repository_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = FakeModel::start(Vec::new());
+        let s = Session::open("s", config_in(dir.path(), &model), Conversation::empty(), Arc::new(|| ())).unwrap();
+        s.refresh_ask_reasons_after(|| {
+            // As the approval step does it for a Git call.
+            let unknown = crate::sandbox::trust::Unknown { not_whole: Some("too deep".into()), ..Default::default() };
+            s.inner.bash_approvals().held().git.insert("new".into(), unknown);
+            s.inner.ask_reasons.lock().unwrap().insert("new".into(), "repositories".into());
+        });
+        assert_eq!(s.ask_reason("new").as_deref(), Some("repositories"));
     }
 
     #[test]

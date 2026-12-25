@@ -135,3 +135,8 @@ fn startup_removes_only_old_sessions_from_the_two_private_agents() {
         assert_eq!(dir.join(format!("ses_{name}")).exists(), matches!(name, "old" | "search"), "{name}");
     }
 }
+
+#[test]
+fn cleanup_cursor_is_one_query_value() {
+    assert_eq!(super::percent_encode("a&b=+/é"), "a%26b%3D%2B%2F%C3%A9");
+}

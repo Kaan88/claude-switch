@@ -395,6 +395,8 @@ fn pictures(root: &Path, rows: &mut Vec<Row>) {
         .collect();
     let model = gateway(script);
     let (mut tab, _) = Tab::open(&dir, None, "pictures", &model);
+    // This scripted gateway accepts pictures. It has no model catalogue to advertise that fact.
+    tab.port.inner.lock().unwrap().status.models[0].images = Some(true);
     tab.frame();
     let before = settled();
     let mut peak = before;

@@ -239,7 +239,7 @@ fn both_switches_on_keeps_commands_in_sandbox_and_questions_have_one_true_reason
     let launches_hook = sandbox_launches.clone();
     let _sb = SandboxOverride::ready_with_launcher(move |_sb, cmd| {
         launches_hook.fetch_add(1, Ordering::SeqCst);
-        Ok(PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+        Ok(PreparedCommand { command: cmd, launcher_status: None, container_record: None, proxy: None })
     });
 
     let root = temp_tree("session-both-on");

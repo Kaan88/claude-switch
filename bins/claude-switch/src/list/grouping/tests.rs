@@ -245,3 +245,42 @@ fn a_filter_waiting_for_its_word_lists_like_an_empty_search() {
         }
     }
 }
+
+#[test]
+fn automatic_selection_skips_collapsed_claude_groups() {
+    let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+    st.config.sessions_mode = Mode::Projects;
+    st.config.group_by_folder = true;
+    let mut scan = crate::demo::scan(&st.config);
+    scan.sessions.truncate(2);
+    scan.sessions[0].cwd = "beta".into();
+    scan.sessions[1].cwd = "gamma".into();
+    st.apply_scan(scan);
+    assert_eq!(st.groups.len(), 2);
+    st.sections.set_collapsed(0, true);
+    st.select_first();
+    assert_eq!(st.selected.as_ref(), Some(&st.sessions[st.groups[1].rows[0]].id));
+    st.sections.set_collapsed(1, true);
+    st.select_first();
+    assert!(st.selected.is_none());
+}
+
+#[test]
+fn a_refresh_between_clicks_cannot_open_a_different_session() {
+    use crate::list::press_entry;
+    let mut st = AppState::new(Source::Demo, Some(true), Default::default());
+    let mut scan = crate::demo::scan(&st.config);
+    scan.sessions.truncate(1);
+    st.apply_scan(scan);
+    let id = st.sessions[0].id.clone();
+    let entry = st.entry_of(&id).unwrap();
+    assert_eq!(press_entry(&mut st, entry, 1, false), None);
+    let mut scan = crate::demo::scan(&st.config);
+    scan.sessions.truncate(1);
+    scan.sessions[0].id = "another-session".into();
+    st.apply_scan(scan);
+    assert_eq!(st.entry_of("another-session"), Some(entry));
+    assert_eq!(press_entry(&mut st, entry, 2, false), None);
+    assert_eq!(press_entry(&mut st, entry, 1, false), None);
+    assert_eq!(press_entry(&mut st, entry, 2, false), Some(crate::actions::OPEN_LAST));
+}

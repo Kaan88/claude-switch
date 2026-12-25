@@ -6,7 +6,8 @@ use crate::state::{AppState, Target};
 use crate::view::chat::readme_shots::{self, Size};
 use mdshared_ui::host::Event;
 
-const SIZE: Size = Size { w: 1280., h: 800., scale: 1. };
+/// High enough that the native tab's menu, longer where a sandbox exists, ends over the transcript.
+const SIZE: Size = Size { w: 1280., h: 1000., scale: 1. };
 
 fn click(app: &mut AppState, r: Rect, button: Button) {
     let (x, y) = (r.cx(), r.cy());
@@ -26,17 +27,7 @@ fn frame(app: &mut AppState) -> Bitmap {
 fn opencode() -> (AppState, Rect, Rect, FakePort) {
     let mut app = readme_shots::window(true);
     let folder = PathBuf::from("/repo");
-    app.open_opencode_chat_tab(
-        Attach {
-            folder: folder.clone(),
-            session: Some("ses_01".into()),
-            planned_session: None,
-            project: None,
-            unsent: vec![],
-        },
-        None,
-    )
-    .unwrap();
+    app.open_test_chat(Attach { folder: folder.clone(), session: Some("ses_01".into()), ..Default::default() }, None);
     let port = FakePort::new();
     let mut status = ready_status();
     status.run = RunState::Running;

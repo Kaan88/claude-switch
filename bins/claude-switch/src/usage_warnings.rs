@@ -242,10 +242,7 @@ impl AppState {
             return false;
         }
         let (tabs, active) = (&self.tabs, self.tabs.active);
-        let texts = self
-            .usage_warnings
-            .deferred
-            .take(|id| active == Some(id) || tabs.get(id).is_none_or(|t| t.opencode.is_some() && !t.attention.marked));
+        let texts = self.usage_warnings.deferred.take(|id| active == Some(id) || tabs.get(id).is_none());
         let said = !texts.is_empty();
         for text in texts {
             self.toast(text, now);

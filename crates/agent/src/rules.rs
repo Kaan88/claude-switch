@@ -119,6 +119,12 @@ pub struct Rules {
     /// unasked inside the folder. A dangerous command, and one asked to run outside the sandbox,
     /// still ask.
     pub auto: bool,
+    /// `auto` is a tab's Sandbox mode, which asks for less: web tools run unasked with the network
+    /// on, deletes inside the writable folders do, and what programs outside take commands from is
+    /// protected on every system. The headless binary leaves it off. Never without `auto`.
+    pub sandbox_mode: bool,
+    /// Where the Git repositories the user has approved are kept ([`crate::sandbox::trust`]).
+    pub approved_repositories: Option<PathBuf>,
     /// Open mode: every tool runs unasked, anywhere and never in the sandbox. Only the file tools
     /// still ask, for `.env` files and private locations ([`Rules::open_reason`]). The window sets
     /// it for a tab; never together with `auto`, and off by default (the headless binary).
@@ -127,6 +133,8 @@ pub struct Rules {
     pub auto_network: bool,
     /// Extra folders (such as build caches) that auto mode may also write to.
     pub auto_writable: Vec<PathBuf>,
+    /// The user's own sites beside the known ones ([`crate::sandbox::allowlist`]): `host` or `*.host`.
+    pub auto_extra_sites: Vec<String>,
     /// Folders auto mode asks before a command names: Switch's settings folder, which holds the
     /// keys on Linux (the sandbox does not stop reading).
     pub private: Vec<String>,
@@ -1412,6 +1420,13 @@ impl Rules {
                 let Some(script) = input["command"].as_str() else {
                     return Some("Command is missing.".into());
                 };
+                if self.auto
+                    && self.sandbox_mode
+                    && inside::hides_a_delete(shell, script, cwd, env)
+                    && (bash::outside(input) || !self.deletes_only_inside(cwd, shell, script, env))
+                {
+                    return Some("Contains a dangerous command.".into());
+                }
                 if self.auto && bash::outside(input) {
                     let checked = command_safety::check(shell, script);
                     if checked.dangerous {
@@ -1428,10 +1443,11 @@ impl Rules {
                 // scripts, and non-plain scripts fall back to the word-level `LEAVE_SANDBOX` check.
                 if self.auto && !(self.all_tools || self.shell) {
                     let checked = command_safety::check_plain_legacy(shell, script);
-                    if checked.dangerous {
+                    if checked.dangerous && !(self.sandbox_mode && self.deletes_only_inside(cwd, shell, script, env)) {
                         return Some("Contains a dangerous command.".into());
                     }
                     let leaves = match &checked.commands {
+                        _ if self.sandbox_mode => inside::leaves(shell, script, cwd, env),
                         Some(commands) => commands.iter().any(|words| leaves_sandbox(words)),
                         None => script
                             .split(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | '\\')))
@@ -1452,7 +1468,9 @@ impl Rules {
                 }
 
                 let analysis = command_safety::analyze_with_context(shell, script, cwd, env);
-                if let Some(why) = analysis.dangerous {
+                if let Some(why) = analysis.dangerous
+                    && !(self.auto && self.sandbox_mode && self.deletes_only_inside(cwd, shell, script, env))
+                {
                     return Some(why);
                 }
                 if let Some(why) = analysis.unanalyzable {
@@ -1610,8 +1628,12 @@ impl Rules {
 
                 if self.auto {
                     let checked = command_safety::check(shell, script);
-                    let leaves = analysis.commands.iter().any(|cmd| leaves_sandbox(&cmd.words))
-                        || checked.commands.as_ref().is_some_and(|cmds| cmds.iter().any(|w| leaves_sandbox(w)));
+                    let leaves = if self.sandbox_mode {
+                        inside::leaves(shell, script, cwd, env)
+                    } else {
+                        analysis.commands.iter().any(|cmd| leaves_sandbox(&cmd.words))
+                            || checked.commands.as_ref().is_some_and(|cmds| cmds.iter().any(|w| leaves_sandbox(w)))
+                    };
                     if leaves && !self.covers_outside(cwd, shell, script, &[], env) {
                         return Some("Can reach outside the sandbox.".into());
                     }
@@ -1739,6 +1761,10 @@ impl Rules {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return false };
                 if self.auto {
+                    // A saved prefix must not override a delete whose targets we could not bound.
+                    if self.sandbox_mode && reason.is_some() && inside::hides_a_delete(shell, script, cwd, env) {
+                        return false;
+                    }
                     // Only the separate list for it lets a command out of the sandbox.
                     if bash::outside(input) {
                         return self.covers_outside(cwd, shell, script, &[], env);
@@ -1807,16 +1833,27 @@ impl Rules {
             "Read" | "Grep" | "Glob" => reason.is_none(),
             "WebFetch" => {
                 self.all_tools
+                    || self.web_in_sandbox()
                     || self.tools.iter().any(|t| t == "WebFetch")
                     || input["url"].as_str().is_some_and(|u| self.allows_web_fetch(u))
             }
-            "WebSearch" => self.all_tools || self.web_search || self.tools.iter().any(|t| t == "WebSearch"),
+            "WebSearch" => {
+                self.all_tools
+                    || self.web_in_sandbox()
+                    || self.web_search
+                    || self.tools.iter().any(|t| t == "WebSearch")
+            }
             _ if self.all_tools && name.starts_with(crate::mcp::PREFIX) => true,
             _ => self
                 .tools
                 .iter()
                 .any(|t| name.strip_prefix(t.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with("__"))),
         }
+    }
+
+    /// A sandboxed command may reach the network anyway.
+    fn web_in_sandbox(&self) -> bool {
+        self.auto && self.sandbox_mode && self.auto_network
     }
 
     /// What "Always" would save for this call: command patterns with explicit [`CommandMatch`]
@@ -1853,6 +1890,11 @@ impl Rules {
         match name {
             bash::NAME => {
                 let Some(script) = input["command"].as_str() else { return Vec::new() };
+                // A saved rule cannot answer a Sandbox card that asks about a delete.
+                // Do not scan the target tree again while preparing the card.
+                if self.auto && self.sandbox_mode && inside::hides_a_delete(shell, script, cwd, &env) {
+                    return Vec::new();
+                }
                 let checked = command_safety::check(shell, script);
                 let Some(commands) = checked.commands.filter(|_| !checked.dangerous) else { return Vec::new() };
                 // Without the `cd`s. Where one leads to a folder that is not approved, or a part
@@ -2180,7 +2222,7 @@ fn is_subcommand(word: &str) -> bool {
 }
 
 /// A program's name as rules compare it: no folder, lower case, no `.exe`-like ending.
-fn program_name(word: &str) -> String {
+pub(crate) fn program_name(word: &str) -> String {
     let name = word.rsplit(['/', '\\']).next().unwrap_or(word).to_ascii_lowercase();
     for ending in [".exe", ".cmd", ".bat", ".com", ".ps1"] {
         if let Some(stem) = name.strip_suffix(ending) {
@@ -2518,6 +2560,8 @@ fn path_candidates(word: &str, raw: &str) -> Vec<String> {
     out
 }
 
+mod inside;
+pub(crate) use inside::{leaves as leaves_in_sandbox_mode, runs_other_programs};
 #[cfg(test)]
 mod scopes;
 

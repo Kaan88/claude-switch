@@ -329,46 +329,6 @@ fn opencode_actions_shots() {
 }
 
 #[test]
-#[ignore = "writes offscreen OpenCode mode switch screenshots"]
-fn opencode_switch_shots() {
-    use crate::view::chat::readme_shots::{Size, frame_at, window};
-    let dir = output_dir();
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut app = window(true);
-    let folder = PathBuf::from("C:/repo/tiles");
-    let id = app
-        .open_opencode_chat_tab(
-            crate::opencode_chat::types::Attach {
-                folder: folder.clone(),
-                session: Some("ses_tiles".into()),
-                ..Default::default()
-            },
-            None,
-        )
-        .unwrap();
-    let port = ShotPort::default();
-    port.push(Update::Status(Box::new(base_status())));
-    seed_conversation(&port, false);
-    let mut pane = OpenCodePane::new(Box::new(port), folder, "Check the results".into());
-    pane.drain();
-    let size = Size { w: 1080., h: 720., scale: 1. };
-    let mut anim = mdshared_ui::anim::Animator::new();
-    for name in ["chat", "terminal"] {
-        let now = Instant::now();
-        let mut bmp = frame_at(&mut app, &mut anim, now, size);
-        assert!(app.rect_of(crate::state::Target::FlipOpenCode(id)).is_some());
-        if name == "chat" {
-            let mut gfx = Gfx::new();
-            let mut p = Painter::new(&mut bmp, &mut gfx, size.scale);
-            pane.draw(&mut p, &DARK, Rect::new(0., app.main_top, size.w, size.h - app.main_top), now, false, true);
-            app.opencode_terminal_warned = true;
-            app.flip_opencode(id);
-        }
-        bmp.write_png(&dir.join(format!("switch-{name}.png"))).unwrap();
-    }
-}
-
-#[test]
 #[ignore = "release frame diagnostic"]
 fn opencode_scroll_pacing() {
     let mut pane = OpenCodePane::new(Box::new(ShotPort::default()), PathBuf::from("C:/repo/tiles"), String::new());
@@ -509,64 +469,6 @@ fn anchor_pages_back_to_the_wire_message_after_reattaching() {
     fresh.restore_anchor(&mut missing);
     render_pane(&mut fresh, &DARK);
     assert!(missing.is_none() && fresh.reading_offset().is_none());
-}
-
-#[test]
-fn review_opencode_terminal_round_trip() {
-    use crate::opencode_chat::types::{Attach, SessionTarget};
-    use crate::opencode_chat_tab::HostAction;
-    for following in [true, false] {
-        let mut app = crate::state::AppState::new(crate::source::Source::Demo, None, Default::default());
-        app.apply_scan(crate::demo::scan(&app.config));
-        let folder = app.sessions[0].cwd.clone();
-        app.opencode_pane_factory = Some(Box::new(move |a, _, _| {
-            let mut pane = OpenCodePane::with_attach(Box::new(ShotPort::default()), a, Default::default());
-            pane.status = base_status();
-            pane.status.loaded = true;
-            pane.message_ids = Arc::new((0..20).map(|i| (i, format!("m{i}"))).collect());
-            crate::view::ui::motion::ScrollInput::Seed(20).apply(&mut pane.ui, &mut pane.model);
-            render_pane(&mut pane, &DARK);
-            Box::new(pane)
-        }));
-        let id = app
-            .open_opencode_chat_tab(
-                Attach { folder: folder.clone(), session: Some("ses_demo".into()), ..Default::default() },
-                None,
-            )
-            .unwrap();
-        let pane = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
-        if !following {
-            assert!(pane.wheel(Instant::now(), 300., 200., 0., 200., true));
-        }
-        let old = pane.reading_offset();
-        assert_eq!(old.is_none(), following);
-        app.confirm_open_opencode_terminal(id, "ses_demo".into(), folder, true);
-        assert!(!app.tabs.get(id).unwrap().is_opencode_chat());
-        app.flip_opencode(id);
-        app.apply_opencode_actions(
-            id,
-            Instant::now(),
-            vec![HostAction::OpenSession(Some(SessionTarget { id: "ses_demo".into(), project: None }))],
-        );
-        let pane = app.tabs.get_mut(id).unwrap().opencode_chat.as_mut().unwrap();
-        let mut bmp = Bitmap::new(1760, 1280);
-        let mut gfx = Gfx::new();
-        let scheme = crate::termtheme::scheme("auto", &DARK);
-        let ctx = crate::opencode_chat_tab::DrawCtx {
-            now: Instant::now(),
-            mouse: (-1., -1.),
-            focused: true,
-            usage_open: false,
-            motion: true,
-            blink: None,
-            diff: crate::view::look::Diff::from_ansi(&scheme.ansi),
-            scheme,
-            reading: Default::default(),
-            high_contrast: false,
-        };
-        assert!(!pane.draw(&mut Painter::new(&mut bmp, &mut gfx, SCALE), &DARK, Rect::new(0., 0., WIN_W, WIN_H), ctx));
-        assert_eq!(pane.reading_offset(), old);
-    }
 }
 
 #[test]

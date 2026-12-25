@@ -537,12 +537,21 @@ impl AppState {
                 claude_switch_agent::sandbox::cached_availability(),
                 claude_switch_agent::sandbox::Availability::Ready
             );
+        rules.sandbox_mode = rules.auto;
         rules.auto_network = native.network;
         rules.auto_writable = native_agent
             .auto_writable
             .iter()
-            .filter_map(|p| claude_switch_agent::sandbox::validate_extra_writable_folder(Path::new(p)).ok())
+            .filter_map(|p| crate::native_chat::approved_cache(Path::new(p)))
             .collect();
+        if native_agent.auto_extra_sites.len() <= claude_switch_agent::sandbox::allowlist::MAX_EXTRA_SITES {
+            rules.auto_extra_sites = native_agent
+                .auto_extra_sites
+                .iter()
+                .filter_map(|site| claude_switch_agent::sandbox::allowlist::validate_site_entry(site).ok())
+                .collect();
+        }
+        rules.approved_repositories = private_folders.first().map(|dir| dir.join("approved-git-repositories.json"));
         (rules, uncertain)
     }
 
@@ -650,7 +659,22 @@ impl AppState {
                 return false;
             }
         };
-        let text = valid.to_string_lossy().into_owned();
+        self.save_writable_folder(valid)
+    }
+
+    pub(crate) fn keep_build_cache(&mut self, folder: &Path) {
+        if let Some(valid) = crate::native_chat::approved_cache(folder) {
+            self.save_writable_folder(valid);
+        } else {
+            self.note("Folder cannot be added", "The build cache has changed. Check it in Settings.".into());
+        }
+    }
+
+    fn save_writable_folder(&mut self, valid: PathBuf) -> bool {
+        let Some(text) = valid.to_str().map(str::to_owned) else {
+            self.note("Folder cannot be added", "Choose a folder with a UTF-8 name.".into());
+            return false;
+        };
         let key = claude_switch_core::sessions::folder_key(&valid);
         if self
             .config
@@ -666,6 +690,7 @@ impl AppState {
             return false;
         }
         self.config.native_agent.auto_writable.push(text);
+        self.writable_folders_changed();
         self.save_config();
         self.sync_native_rules(RulesFrom::Settings);
         true
@@ -675,6 +700,40 @@ impl AppState {
     pub(crate) fn remove_auto_writable_folder(&mut self, index: usize) {
         if index < self.config.native_agent.auto_writable.len() {
             self.config.native_agent.auto_writable.remove(index);
+            self.writable_folders_changed();
+            self.save_config();
+            self.sync_native_rules(RulesFrom::Settings);
+        }
+    }
+
+    /// Adds sites of the user's to those a sandboxed command reaches: `raw` as typed or pasted, all
+    /// of it or nothing.
+    pub(crate) fn add_auto_extra_sites(&mut self, raw: &str) -> bool {
+        use claude_switch_agent::sandbox::allowlist::{MAX_EXTRA_SITES, parse_extra_sites};
+        let saved = &mut self.config.native_agent.auto_extra_sites;
+        let new = parse_extra_sites(raw).and_then(|mut sites| {
+            sites.retain(|site| !saved.contains(site));
+            match sites.len() {
+                0 => Err("Enter a new site, such as registry.example.com.".to_owned()),
+                n if saved.len() + n > MAX_EXTRA_SITES => Err(format!("At most {MAX_EXTRA_SITES} sites can be saved.")),
+                _ => Ok(sites),
+            }
+        });
+        match new {
+            Ok(sites) => saved.extend(sites),
+            Err(why) => {
+                self.note("Site not added", why);
+                return false;
+            }
+        }
+        self.save_config();
+        self.sync_native_rules(RulesFrom::Settings);
+        true
+    }
+
+    pub(crate) fn remove_auto_extra_site(&mut self, index: usize) {
+        if index < self.config.native_agent.auto_extra_sites.len() {
+            self.config.native_agent.auto_extra_sites.remove(index);
             self.save_config();
             self.sync_native_rules(RulesFrom::Settings);
         }
@@ -860,6 +919,14 @@ impl AppState {
     /// gives the other tabs in the same folder the new rules. When the folder's filesystem identity
     /// cannot be obtained, keeps the grant for this session only and explains why.
     fn keep_native_always(&mut self) {
+        let folders: Vec<PathBuf> = self
+            .native_lives
+            .values()
+            .flat_map(|live| std::mem::take(&mut *live.meter.allow_folders.lock().unwrap()))
+            .collect();
+        for folder in folders {
+            self.keep_build_cache(&folder);
+        }
         let mut added = false;
         let mut session_only_notice = false;
         struct PendingGrants {
@@ -1349,7 +1416,7 @@ impl AppState {
             }
         }
         if let Some(folder) = moved_folder {
-            tab.label = crate::opencode_tab::label(&folder);
+            tab.label = format!("Native agent · {}", claude_switch_core::sessions::folder_name(&folder));
             tab.native_folder_id = claude_switch_core::config::permission_folder_key(&folder);
             tab.folder = Some(folder);
         }
@@ -4605,6 +4672,9 @@ impl AppState {
                 .sep(),
             Item::new(crate::tabcontrols::FIND, "Find…").hint("Ctrl+Shift+F"),
         ];
+        if tab.is_some_and(crate::tabs::Tab::can_review_work) {
+            items.insert(0, Item::new(crate::tabcontrols::REVIEW_OPENCODE, "Review unfinished work…"));
+        }
         let mut goal = self.goal_tab_items(id, crate::tabcontrols::GOAL);
         if let Some(first) = goal.first_mut() {
             first.separator_before = true;
@@ -6091,7 +6161,7 @@ impl AppState {
         self.native_lives.get(&id).is_some_and(Live::writing)
     }
 
-    fn show_native_tab(&mut self, folder: PathBuf, pane: Box<dyn ChatPane>, native: NativeTab) -> u64 {
+    pub(crate) fn show_native_tab(&mut self, folder: PathBuf, pane: Box<dyn ChatPane>, native: NativeTab) -> u64 {
         let label = self
             .by_id
             .get(&native.session)
@@ -6150,6 +6220,9 @@ const NATIVE_NOTE_AUTO_1: u32 = 100_052;
 const NATIVE_NOTE_AUTO_2: u32 = 100_053;
 const NATIVE_NOTE_AUTO_3: u32 = 100_054;
 const NATIVE_NOTE_AUTO_4: u32 = 100_055;
+const NATIVE_NOTE_LINKS: u32 = 100_059;
+const NATIVE_NOTE_NETWORK_ON: u32 = 100_060;
+const NATIVE_NOTE_UPLOAD: u32 = 100_061;
 const NATIVE_NOTE_NETWORK: u32 = 100_056;
 const NATIVE_NOTE_OPEN_1: u32 = 100_057;
 const NATIVE_NOTE_OPEN_2: u32 = 100_058;
@@ -6186,39 +6259,29 @@ fn auto_menu(
         return vec![Item::new(NATIVE_AUTO, reason).enabled(false)];
     }
     let mut items = vec![Item::new(NATIVE_AUTO, "Sandbox: commands run sandboxed without asking").checked(auto)];
+    let mut note = |id, text| items.push(Item::new(id, text).enabled(false));
     if cfg!(windows) {
-        items.extend([
-            Item::new(
-                NATIVE_NOTE_AUTO_1,
-                "Commands can write only in the project, container temp, and allowed cache folders.",
-            )
-            .enabled(false),
-            Item::new(
-                NATIVE_NOTE_AUTO_2,
-                "Other local files stay readable, except listed credentials, browsers, SSH and Switch.",
-            )
-            .enabled(false),
-            Item::new(
-                NATIVE_NOTE_AUTO_3,
-                "Project metadata (.git, .claude, .mcp.json, .vscode, .cargo) stays read-only.",
-            )
-            .enabled(false),
-            Item::new(
-                NATIVE_NOTE_AUTO_4,
-                "Existing hard links in the project or extra writable folders pointing outside are not blocked.",
-            )
-            .enabled(false),
-        ]);
+        note(NATIVE_NOTE_AUTO_1, "Writes: project, container temp, allowed caches.");
+        note(NATIVE_NOTE_AUTO_2, "Reads local files except listed private folders.");
+        note(NATIVE_NOTE_LINKS, "Hard links can allow writes outside these folders.");
     } else {
-        items.extend([
-            Item::new(NATIVE_NOTE_AUTO_1, "Commands can read almost all your files, including").enabled(false),
-            Item::new(NATIVE_NOTE_AUTO_2, "browser profiles, SSH files, Switch settings and sessions.").enabled(false),
-            Item::new(NATIVE_NOTE_AUTO_3, "They can write in the project and shared temporary folders.").enabled(false),
-        ]);
+        note(NATIVE_NOTE_AUTO_1, "Writes: project and shared temporary folders.");
+        note(NATIVE_NOTE_AUTO_2, "Reads almost all local files, including secrets.");
     }
+    note(NATIVE_NOTE_AUTO_3, "Project config (.git, .claude, etc.) is read-only.");
+    if claude_switch_agent::sandbox::TOP_FOLDER_CLOSED {
+        note(NATIVE_NOTE_AUTO_4, "New folders only in subfolders of the project.");
+    }
+    let (all, off) = if claude_switch_agent::sandbox::SITE_LIST {
+        ("Allow all network (no site list)", "Off: known sites and your extra sites only.")
+    } else {
+        ("Allow network access", "Off: no network. On: all of it.")
+    };
     items.extend([
-        Item::new(NATIVE_NETWORK, "Allow network access").checked(network).enabled(auto).sep(),
-        Item::new(NATIVE_NOTE_NETWORK, "Commands can then send what they read and accept connections.").enabled(false),
+        Item::new(NATIVE_NETWORK, all).checked(network).enabled(auto).sep(),
+        Item::new(NATIVE_NOTE_NETWORK, off).enabled(false),
+        Item::new(NATIVE_NOTE_UPLOAD, "Files can be sent to any reachable site.").enabled(false),
+        Item::new(NATIVE_NOTE_NETWORK_ON, "On: unrestricted network and incoming connections.").enabled(false),
     ]);
     items
 }

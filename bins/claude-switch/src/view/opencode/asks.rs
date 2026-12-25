@@ -615,29 +615,6 @@ impl Asks {
         self.set(&self.asks.clone());
     }
 
-    /// Carry only editable answers. Cards, authorization and pointer state must
-    /// come from the newly verified session.
-    pub(crate) fn inherit_drafts(&mut self, old: &mut Self) {
-        old.cancel_all_fields();
-        old.clear_all_preedits();
-        // Reply sequence numbers belong to the old worker. Without its final
-        // result, keep any answer whose card already disappeared.
-        if !old.history.retained.is_empty() {
-            self.history.retained.append(&mut old.history.retained);
-            self.history.retained_outcome = old.history.retained_outcome.take();
-        }
-        for (_, attempt) in old.history.pending.drain() {
-            if let Some((outcome, current)) = attempt.settled {
-                self.history.retain(current, Some(outcome));
-            }
-        }
-        self.drafts.extend(old.drafts.drain());
-        self.reject_fields.extend(old.reject_fields.drain());
-        // The replacement port may already have produced its first snapshot.
-        let lists = std::mem::take(&mut self.lists);
-        self.update_requests(&self.asks.clone(), &lists);
-    }
-
     pub(super) fn suspend(&mut self) {
         if !self.asks.is_empty() {
             // Keep the last consumed sequences. A failed refresh must not
@@ -1705,6 +1682,9 @@ impl Asks {
                 }
                 if self.painted.key.as_ref() == Some(front.key()) && self.painted.permission_scope_complete {
                     stops.push(FocusTarget::AllowOnce);
+                    if perm.covers.cache.is_some() {
+                        stops.push(FocusTarget::AlwaysWide);
+                    }
                     if perm.for_session {
                         stops.push(FocusTarget::AllowForSession);
                     }
@@ -1920,7 +1900,9 @@ impl Asks {
             (Ask::Permission(perm), Hit::AllowForSession) if perm.for_session => {
                 self.send_permission(key, Decision::ForSession, None, now)
             }
-            (Ask::Permission(perm), Hit::AlwaysWide) if perm.native_scope.is_some() && !perm.save.is_empty() => {
+            (Ask::Permission(perm), Hit::AlwaysWide)
+                if perm.covers.cache.is_some() || (perm.native_scope.is_some() && !perm.save.is_empty()) =>
+            {
                 self.send_permission(key, Decision::AlwaysWide, None, now)
             }
             (Ask::Permission(perm), Hit::AlwaysAllow) if !perm.save.is_empty() => {

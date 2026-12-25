@@ -31,14 +31,43 @@ pub fn outside(input: &Value) -> bool {
     }
 }
 
+/// How a command goes on that the sandbox stopped: the cheapest way first.
+const SANDBOX_WAY_ON: &str = " If the sandbox stops a command, do not retry it unchanged. First keep its output in the \
+     working folder (most tools take a build or cache folder as a flag or variable). If it needs a cache or build \
+     folder elsewhere, name that folder and ask the user to allow it in Settings › Native agent › Folders that \
+     commands may also write to in auto mode; then run the command again in the sandbox. Only what cannot run there, \
+     such as git add and git commit, you run with outside_sandbox set to true, that command alone, and say why in \
+     description; the user is asked first.";
+
 #[cfg(not(windows))]
 const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+     only the working folder and the temporary folders can be written, .git, Git hooks and project settings (such as \
+     .claude, .mcp.json, .vscode, .cargo, .envrc) are read-only, and sockets of services such as Docker and \
+     ssh-agent cannot be reached.";
+
+#[cfg(windows)]
+const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+     only the working folder and its temporary folder are writable, project metadata and config files (such as \
+     .git, .claude, .mcp.json, .vscode, .cargo) are read-only, and listed credential, browser and Switch folders are \
+     blocked.";
+
+const NETWORK_NOTE: &str = if crate::sandbox::SITE_LIST {
+    " Unless the user allowed the whole network, they reach only known package and Git sites, over the proxy in \
+     HTTP_PROXY; what needs another site runs with outside_sandbox."
+} else {
+    " The network is off unless the user allowed it."
+};
+
+/// Where nobody approves commands (the headless binary), whose sandbox leaves `.git` writable on
+/// Linux and macOS.
+#[cfg(not(windows))]
+const SANDBOX_NOTE_ALONE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and the temporary folders can be written, and the network is off unless the user \
      allowed it. If a command fails because of the sandbox, run it again with outside_sandbox set to true and \
      say why in description; the user is asked first.";
 
 #[cfg(windows)]
-const SANDBOX_NOTE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
+const SANDBOX_NOTE_ALONE: &str = " When the user has the tab in auto mode, commands run in a sandbox without asking: \
      only the working folder and its temporary folder are writable, project metadata and config files (such as \
      .git, .claude, .mcp.json, .vscode, .cargo) are read-only, listed credential, browser and Switch folders are \
      blocked, and the network is off unless the user allowed it. If a command fails because of the sandbox (for \
@@ -69,7 +98,18 @@ pub fn description(wake: bool, asks: bool) -> String {
     };
     // Said where a sandbox exists, the same in and out of auto mode, so the tool list stays
     // the same when the user flips it. On Windows this avoids probing MXC at startup.
-    let sandbox = if crate::sandbox::note_included() { SANDBOX_NOTE } else { "" };
+    let sandbox = match (crate::sandbox::note_included(), asks) {
+        (false, _) => String::new(),
+        (true, true) if crate::sandbox::TOP_FOLDER_CLOSED => {
+            format!(
+                "{SANDBOX_NOTE}{NETWORK_NOTE} {} {}{SANDBOX_WAY_ON}",
+                crate::sandbox::TOP_FOLDER_NOTE,
+                crate::sandbox::SOCKET_NOTE
+            )
+        }
+        (true, true) => format!("{SANDBOX_NOTE}{NETWORK_NOTE}{SANDBOX_WAY_ON}"),
+        (true, false) => SANDBOX_NOTE_ALONE.to_owned(),
+    };
     // The same in every permission mode, so the tool list stays the same when the user changes it.
     let approval = if asks { APPROVAL_NOTE } else { "" };
     format!("{base}{approval} {NO_INPUT}{}{sandbox}", if wake { WAKE_NOTE } else { "" })
@@ -202,6 +242,7 @@ pub(crate) async fn run_in_step(
         cwd: cwd.clone(),
         command: command.clone(),
         budget_lease,
+        proxy: prepared.proxy,
     });
     let about = string(input, "description");
     // Final unified pre-launch gate (closing, sealed, cancel, stop_epoch, undone child launch,
@@ -500,7 +541,12 @@ fn prepared(
     }
     match sandbox {
         Some(s) => crate::sandbox::prepare_command(s, cmd),
-        None => Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None }),
+        None => Ok(crate::sandbox::PreparedCommand {
+            command: cmd,
+            launcher_status: None,
+            container_record: None,
+            proxy: None,
+        }),
     }
 }
 
@@ -1698,6 +1744,28 @@ mod failure_note_tests {
     use crate::sandbox::{SandboxHint, SandboxPlatform, SandboxRefusal};
 
     #[test]
+    fn linux_unix_socket_limits_are_explained_even_with_network_access() {
+        for network in [true, false] {
+            let refusal =
+                classify_sandbox_exit(SandboxPlatform::Linux, network, 1, "socket: Permission denied", None).unwrap();
+            let note = refusal.render(SandboxPlatform::Linux, network, false, false);
+            assert!(
+                note.contains("Unix sockets")
+                    && note.contains("multiprocessing")
+                    && note.contains("psql")
+                    && note.contains("Nix"),
+                "{note}"
+            );
+            assert!(!refusal.render(SandboxPlatform::MacOs, network, false, false).contains("multiprocessing"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _sandbox = crate::sandbox::testing::SandboxOverride::availability(crate::sandbox::Availability::Ready);
+            assert!(super::description(false, true).contains("Unix sockets"));
+        }
+    }
+
+    #[test]
     fn linux_and_macos_do_not_claim_windows_protected_metadata_or_private_folders() {
         let git_err = "fatal: Unable to create '/work/.git/index.lock': Permission denied";
         for platform in [SandboxPlatform::Linux, SandboxPlatform::MacOs] {
@@ -1821,7 +1889,12 @@ mod failure_note_tests {
             let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(move |_sb, cmd| {
                 let _ = ran.send(std::thread::current().id() != main_thread);
                 std::thread::sleep(std::time::Duration::from_millis(150));
-                Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+                Ok(crate::sandbox::PreparedCommand {
+                    command: cmd,
+                    launcher_status: None,
+                    container_record: None,
+                    proxy: None,
+                })
             });
 
             let sb = crate::sandbox::Sandbox::for_folder(dir.path(), false);
@@ -1857,7 +1930,12 @@ mod failure_note_tests {
             let _sb = crate::sandbox::testing::SandboxOverride::ready_with_launcher(move |_sb, cmd| {
                 prep_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                 std::thread::sleep(std::time::Duration::from_millis(120));
-                Ok(crate::sandbox::PreparedCommand { command: cmd, launcher_status: None, container_record: None })
+                Ok(crate::sandbox::PreparedCommand {
+                    command: cmd,
+                    launcher_status: None,
+                    container_record: None,
+                    proxy: None,
+                })
             });
 
             let shared_rules = crate::rules::SharedRules::default();

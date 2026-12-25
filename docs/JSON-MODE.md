@@ -1786,7 +1786,7 @@ running app with real Claude Code: rewind, suggestions, and everything since Sta
   shown only with the setting on the terminal, off at every opening (`NewSession::json` is never
   saved), the last Tab stop with Space, and quiet and ignored with the app on Desktop. The folder
   default keeps account and app as for any start. Tested: off by default and absent with the
-  setting on JSON or in the OpenCode picker, click and Space, the Tab order with CLI and Desktop,
+  setting on JSON or in a folder-only picker, click and Space, the Tab order with CLI and Desktop,
   off again after Cancel and after Start, the demo's status with and without it, a real start over
   the fake (a `once` JSON tab in the Chat layout, saved without engine, setting and default layout
   untouched), the refusals, and the layout at 760×480. **Never tried in the running app.**

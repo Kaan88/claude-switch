@@ -242,13 +242,16 @@ fn union_rect(a: Rect, b: Rect) -> Rect {
     Rect::new(x, y, (right - x).max(0.0), (bottom - y).max(0.0))
 }
 
+/// The terminal glyph of Workers and Codex tabs.
+const TERMINAL_GLYPH: &str =
+    "M2.5 3h11a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zM4.5 6.3L6.6 8l-2.1 1.7M8 10.2h3.5";
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Icon {
     Sessions,
     Terminal,
     Dot(Rgb),
     Native,
-    OpenCode,
     Claude(Rgb),
 }
 
@@ -259,7 +262,6 @@ impl Icon {
             None => Self::Terminal,
             Some(t) if t.codex => Self::Terminal,
             Some(t) if t.is_native() => Self::Native,
-            Some(t) if t.opencode.is_some() || t.is_opencode_chat() => Self::OpenCode,
             Some(t)
                 if t.signing_in
                     || (t.pane.is_none() && t.stream.is_none() && t.account.is_none() && t.session.is_none()) =>
@@ -303,7 +305,7 @@ impl Mark {
         p.fill(r, self.under);
         match self.icon {
             Icon::Sessions => p.icon(glyph::OUTLINE, 13., self.x, self.y, self.ink),
-            Icon::Terminal => p.icon(crate::opencode_tab::GLYPH, 13., self.x, self.y, self.ink),
+            Icon::Terminal => p.icon(TERMINAL_GLYPH, 13., self.x, self.y, self.ink),
             Icon::Dot(c) => p.rbox(Rect::new(self.x - 4.5, self.y - 4.5, 9., 9.), 4.5, c),
             Icon::Native => {
                 let frame = if !self.working {
@@ -316,7 +318,6 @@ impl Mark {
                 };
                 crate::scout_icon::draw(p, r, self.under, frame);
             }
-            Icon::OpenCode => sphere(p, r, self.working.then_some((phase, glow))),
             Icon::Claude(c) => star(p, r, c, self.under, self.working.then_some((phase, glow))),
         }
         if self.waiting {
@@ -325,54 +326,6 @@ impl Mark {
         }
     }
 }
-
-// A fixed grid projected onto a hemisphere. Two broad moving lights change the
-// intensities, never the positions. Keep the pitch around three device pixels.
-// Without a phase the ball is unlit: the same tiles and rim under a faint even
-// light, so an idle OpenCode tab keeps the working ball's size and place. The
-// glow beside the phase scales the lights: background work lights it half as much.
-fn sphere(p: &mut Painter, r: Rect, phase: Option<(f32, f32)>) {
-    let (l, t, right, bottom) = p.dev_rect(r);
-    let radius = (right - l) as f32 / 2.;
-    let half_grid = (radius / 3.3).floor();
-    let lights = phase.map(|(phase, glow)| {
-        let angle = TAU * phase;
-        (((angle - 2.4).sin_cos(), (2. * angle + 0.7).sin_cos()), glow)
-    });
-    for j in t..bottom {
-        for i in l..right {
-            let x = ((i - l) as f32 + 0.5) / radius - 1.;
-            let y = ((j - t) as f32 + 0.5) / radius - 1.;
-            let d = x.hypot(y);
-            let coverage = ((1. - d) * radius + 0.5).clamp(0., 1.);
-            if coverage == 0. {
-                continue;
-            }
-            let z = (1. - d * d).max(0.).sqrt();
-            let pitch = radius / (half_grid + 0.65);
-            let warp = 0.86 + 0.34 * d * d;
-            let gap = |v: f32| {
-                let u = v * radius * warp / pitch;
-                (u - u.round()) * pitch / warp
-            };
-            let dot = (0.53 + 0.49 * z + 0.5 - gap(x).hypot(gap(y))).clamp(0., 1.);
-            let spot = |a: f32, b: f32, k: f32| (-k * ((x - a).powi(2) + (y - b).powi(2))).exp();
-            let light = match lights {
-                Some((((sy, sx), (hy, hx)), glow)) => {
-                    glow * (spot(0.52 * sx, 0.46 * sy, 3.8) + 0.62 * spot(-0.62 * hx, 0.56 * hy, 6.))
-                }
-                None => UNLIT,
-            };
-            let rim = (1. - z).powi(2) * (110. - 55. * (x + y));
-            let base = 5. + 7. * z + rim + 32. * light;
-            let value = base + dot * (55. + 285. * light) * (0.35 + 0.65 * z);
-            p.fill_dev(i, j, i + 1, j + 1, [value as u8; 3], coverage);
-        }
-    }
-}
-
-/// The even light on the idle ball.
-const UNLIT: f32 = 0.15;
 
 /// How far towards its legible colour a star's ink goes at no pulse. Background work's pulse is
 /// half a turn's, so it starts a little higher: on average it is as strong as the idle star, and

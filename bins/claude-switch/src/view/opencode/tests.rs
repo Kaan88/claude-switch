@@ -3367,11 +3367,10 @@ fn mouse_send_does_not_include_a_prompt_returned_after_the_press() {
 }
 
 #[test]
-fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
-    use crate::opencode_chat::magic_context::SidebarSnapshot;
+fn side_panel_toggles_opens_diff_and_respects_lost_press() {
     use crate::opencode_chat::panels::{
-        ContextUsage, DiffLoadState, FileDiffItem, FileDiffStatus, MagicContextSidebarState, McpLoadState, McpServer,
-        McpStatus, PanelSnapshot, TodoItem, TodoStatus, TokenBreakdown,
+        ContextUsage, DiffLoadState, FileDiffItem, FileDiffStatus, McpLoadState, McpServer, McpStatus, PanelSnapshot,
+        TodoItem, TodoStatus, TokenBreakdown,
     };
 
     let port = FakePort::new();
@@ -3420,39 +3419,6 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
             patch: "@@ -1,2 +1,3 @@\n line\n-old\n+new\n+added\n".into(),
             more: false,
         }]),
-        magic_sidebar: MagicContextSidebarState::Ready(Box::new(SidebarSnapshot {
-            usage_pct_tenths: 320,
-            input_tokens: 64_000,
-            context_limit: 200_000,
-            execute_threshold_tenths: 750,
-            execute_threshold_clamped: false,
-            system_prompt_tokens: 4_000,
-            docs_tokens: 2_000,
-            compartment_tokens: 10_000,
-            compartment_count: 2,
-            fact_tokens: 1_000,
-            memory_tokens: 5_000,
-            memory_count: 8,
-            memory_block_count: 1,
-            profile_tokens: 2_000,
-            conversation_tokens: 30_000,
-            tool_call_tokens: 6_000,
-            tool_definition_tokens: 4_000,
-            pending_ops_count: 0,
-            historian_running: false,
-            session_note_count: 0,
-            ready_smart_note_count: 0,
-            compaction_enabled: Some(true),
-            tail_hygiene: None,
-            recomp_progress: None,
-            dreamer_progress: None,
-            last_dreamer_run_at: None,
-            last_transform_error: None,
-            project_binding_warning: None,
-            fork_history_gap: false,
-            ..SidebarSnapshot::default()
-        })),
-        magic_detail: crate::opencode_chat::panels::MagicContextDetailState::Idle,
     };
     port.push_status(st);
     let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/work/proj"), String::new());
@@ -3486,21 +3452,6 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
     draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
     assert!(pane.panel_is_open(), "cancelled press must not close panel");
 
-    // Clicking Magic Context "Details" opens popup and sends Command::OpenMagicContextDetail.
-    let mc_btn = pane.panel.magic_details_rect().expect("Magic Context Details button");
-    pane.pointer_press(mc_btn.cx(), mc_btn.cy(), Button::Left, 1, Mods::default(), now);
-    pane.pointer_release(mc_btn.cx(), mc_btn.cy(), Button::Left, Mods::default(), now);
-    assert!(pane.panel_overlay_open());
-    assert_eq!(port.take_commands(), vec![Command::OpenMagicContextDetail]);
-
-    // While modal overlay is open, typing must NOT go into composer behind it.
-    pane.text("should not type", now);
-    assert_eq!(pane.draft(), "");
-
-    // Escape closes the Magic Context popup.
-    pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
-    assert!(!pane.panel_overlay_open());
-
     // Clicking a changed file opens DiffOverlay and Escape closes it.
     draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
     let files = pane.panel.tab_rect(crate::view::chat::Side::Files).unwrap();
@@ -3511,6 +3462,9 @@ fn side_panel_toggles_opens_diff_and_magic_popup_and_respects_lost_press() {
     pane.pointer_release(file_r.cx(), file_r.cy(), Button::Left, Mods::default(), now);
     assert!(pane.panel_overlay_open());
     draw_frame(&mut pane, &pal, 1180.0, 720.0, 1.0, now);
+    // While the overlay is open, typing must not go into the composer behind it.
+    pane.text("should not type", now);
+    assert_eq!(pane.draft(), "");
     pane.key(Some(&KeyName::Escape), Mods::default(), None, false, now);
     assert!(!pane.panel_overlay_open());
 }
@@ -3707,153 +3661,8 @@ fn chat_motion_scroll_wakes_are_consumed_without_a_redraw() {
 
 mod history {
     use super::*;
-    use crate::opencode_chat::{
-        fake_server::{FakeServer, ResponseAction, TEST_TIMEOUT},
-        hub::Hub,
-        session::Chat,
-        types::Attach,
-    };
+    use crate::opencode_chat::types::Attach;
     use crate::testing::Scratch;
-    use serde_json::json;
-    use std::sync::mpsc;
-
-    fn open(hub: &Hub, folder: &Scratch, session: &str) -> OpenCodePane {
-        open_retrying(hub, folder, session, Duration::from_millis(500))
-    }
-
-    /// [`open`] with `unit` as the chat's first wait before a failed read is tried again.
-    fn open_retrying(hub: &Hub, folder: &Scratch, session: &str, unit: Duration) -> OpenCodePane {
-        let attach = Attach { folder: folder.to_path_buf(), session: Some(session.into()), ..Default::default() };
-        let chat = Chat::new(attach.clone()).with_read_retry_unit(unit);
-        let port = hub.open(attach.clone(), Box::new(chat), || {});
-        let mut pane = OpenCodePane::with_attach(port, attach, Default::default());
-        assert!(!pane.is_welcome());
-        pane.text("keep this draft", Instant::now());
-        pane
-    }
-
-    fn check_blocked(pane: &mut OpenCodePane) {
-        assert!(!pane.is_welcome());
-        assert!(pane.status.session_sync_pending && !pane.status.loaded);
-        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now());
-        assert_eq!(pane.draft(), "keep this draft");
-        assert!(pane.staged_sends.is_empty() && pane.pending_ops.is_empty());
-    }
-
-    fn wait_ready(pane: &mut OpenCodePane) {
-        wait_ready_within(pane, TEST_TIMEOUT);
-    }
-
-    fn wait_ready_within(pane: &mut OpenCodePane, limit: Duration) {
-        let deadline = Instant::now() + limit;
-        loop {
-            pane.drain();
-            assert!(!pane.is_welcome());
-            if pane.status.loaded {
-                assert!(!pane.status.session_sync_pending);
-                assert_eq!(pane.draft(), "keep this draft");
-                return;
-            }
-            assert!(Instant::now() < deadline, "{:?}", pane.status);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    #[test]
-    fn rejected_history_retries_then_offers_retry_without_losing_draft() {
-        let dir = Scratch::created("history-retry");
-        let server = FakeServer::start("retry", "2.5.1");
-        let hub = server.history_hub(&dir, None);
-        server.stub_history(&dir, "ses_retry");
-        for status in [503, 200, 503] {
-            server.on_next(
-                "GET",
-                "/api/session/ses_retry/message",
-                ResponseAction::Json { status, body: json!({"data":[{}]}) },
-            );
-        }
-        let mut pane = open(&hub, &dir, "ses_retry");
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        while !pane.status.history_failed {
-            pane.drain();
-            check_blocked(&mut pane);
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let now = Instant::now();
-        let mut gfx = Gfx::new();
-        let mut bmp = Bitmap::new(900, 700);
-        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-        pane.draw(&mut p, &dark_pal(), Rect::new(0.0, 0.0, 900.0, 700.0), now, false, true);
-        let retry = pane.composer.notice_action_rect(&mut p, super::super::composer::ACT_RETRY_HISTORY).unwrap();
-        click(&mut pane, retry, now);
-        wait_ready(&mut pane);
-        assert_eq!(server.requests().iter().filter(|r| r.path.ends_with("/message")).count(), 4);
-        pane.key(Some(&KeyName::Enter), Mods::default(), None, false, Instant::now());
-        assert!(pane.draft().is_empty());
-    }
-
-    fn deleted_session(suffix: &str) {
-        let dir = Scratch::created("history-deleted");
-        let server = FakeServer::start("deleted", "2.5.1");
-        let hub = server.history_hub(&dir, None);
-        server.stub_history(&dir, "ses_deleted");
-        let path = "/api/session/ses_deleted";
-        let messages = format!("{path}/message");
-        server.on_next(
-            "GET",
-            format!("{path}{suffix}"),
-            ResponseAction::Json { status: 404, body: json!({"_tag":"NotFound","message":"gone"}) },
-        );
-        let attach = Attach {
-            folder: dir.to_path_buf(),
-            session: Some("ses_deleted".into()),
-            unsent: vec![Unsent::new("msg_saved", "unconfirmed")],
-            ..Default::default()
-        };
-        let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
-        let mut pane = OpenCodePane::with_attach(port, attach.clone(), "keep this draft".into());
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        while !pane.status.session_missing {
-            pane.drain();
-            assert!(Instant::now() < deadline, "{:?}", pane.status);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        check_blocked(&mut pane);
-        assert_eq!(pane.attach().unsent, attach.unsent);
-        let bar = super::super::composer::state_infobar(&pane.status, false).unwrap();
-        assert!(bar.message().contains("no longer exists on this server"));
-        let reads = |requests: &[crate::opencode_chat::fake_server::RecordedRequest]| {
-            requests.iter().filter(|r| r.path == path || r.path == messages).count()
-        };
-        assert!(server.wait_for_requests(TEST_TIMEOUT, |req| reads(req) == 2));
-        assert!(!server.wait_for_requests(Duration::from_millis(2200), |req| reads(req) > 2));
-        pane.drain();
-        check_blocked(&mut pane);
-        let now = Instant::now();
-        let mut gfx = Gfx::new();
-        let mut bmp = Bitmap::new(900, 700);
-        let mut p = Painter::new(&mut bmp, &mut gfx, 1.0);
-        pane.draw(&mut p, &dark_pal(), Rect::new(0.0, 0.0, 900.0, 700.0), now, false, true);
-        let review = pane.composer.notice_action_rect(&mut p, super::super::composer::ACT_REVIEW_WORK).unwrap();
-        assert_eq!(click(&mut pane, review, now), Some(PaneEvent::ReviewWork));
-        let retry = pane.composer.notice_action_rect(&mut p, super::super::composer::ACT_RETRY_HISTORY).unwrap();
-        click(&mut pane, retry, now);
-        wait_ready(&mut pane);
-        for target in [path, messages.as_str()] {
-            assert_eq!(server.requests().iter().filter(|r| r.path == target).count(), 2);
-        }
-    }
-
-    #[test]
-    fn deleted_metadata_keeps_work_until_retry() {
-        deleted_session("");
-    }
-
-    #[test]
-    fn deleted_messages_keep_work_until_retry() {
-        deleted_session("/message");
-    }
 
     /// A native tab whose session could not be opened says what went wrong in its own words, with
     /// Try again: not OpenCode's words for an unsupported version, nor a terminal button.
@@ -3895,155 +3704,6 @@ mod history {
             matches!(port.take_commands().as_slice(), [Command::RetryHistory]),
             "Try again asks for the opening again"
         );
-    }
-
-    #[test]
-    fn planned_session_404_still_allows_creation() {
-        let dir = Scratch::created("history-planned");
-        let server = FakeServer::start("planned", "2.5.1");
-        let hub = server.history_hub(&dir, None);
-        server.on_next("GET", "/api/session/ses_planned", ResponseAction::Empty { status: 404 });
-        let attach = Attach {
-            folder: dir.to_path_buf(),
-            planned_session: Some("ses_planned".into()),
-            unsent: vec![Unsent::new("msg_saved", "unconfirmed")],
-            ..Default::default()
-        };
-        let port = hub.open(attach.clone(), Box::new(Chat::new(attach.clone())), || {});
-        let mut pane = OpenCodePane::with_attach(port, attach, "keep this draft".into());
-        let deadline = Instant::now() + TEST_TIMEOUT;
-        while !pane.status.loaded || pane.status.session_sync_pending {
-            pane.drain();
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        assert!(!pane.status.session_missing && pane.status.session.is_none());
-        assert_eq!(pane.status.outgoing[0].state, SendState::Uncertain);
-    }
-
-    fn restore(capacity: Option<usize>) {
-        let dir = Scratch::created("history-restore");
-        let server = FakeServer::start("restore", "2.5.1");
-        let hub = server.history_hub(&dir, capacity);
-        let (entered, started) = mpsc::channel();
-        let (release, gate) = mpsc::channel();
-        server.on_next(
-            "GET",
-            "/api/session/ses_0/message",
-            ResponseAction::Gate {
-                entered,
-                release: Arc::new(Mutex::new(gate)),
-                inner: Box::new(ResponseAction::Json {
-                    status: 200,
-                    body: json!({"data":[{"id":"m1","type":"user","text":"saved"}]}),
-                }),
-            },
-        );
-        if capacity.is_some() {
-            let active =
-                (0..10).map(|i| (format!("live_{i}"), json!({"type":"running"}))).collect::<serde_json::Map<_, _>>();
-            server.set_active_body(Some(json!({"data":active})));
-        }
-        let mut panes = Vec::new();
-        for i in 0..10 {
-            let session = format!("ses_{i}");
-            server.stub_history(&dir, &session);
-            if capacity.is_some() {
-                for (parent, child) in
-                    [(session.clone(), format!("child_{i}")), (format!("child_{i}"), format!("nested_{i}"))]
-                {
-                    server.stub_empty_session_reads(&child);
-                    server.on_next("GET",format!("/api/session/{child}/permission"),ResponseAction::Json{status:200,body:json!({"data":[{"id":format!("per_{child}"),"sessionID":child,"action":"shell","resources":["echo ok"],"save":[]}]})});
-                    server.on_next("GET",format!("/api/session/{child}/form"),ResponseAction::Json{status:200,body:json!({"data":[{"id":format!("frm_{child}"),"sessionID":child,"title":"Confirm","fields":[{"key":"confirm","type":"boolean"}]}]})});
-                    let mut rows = vec![json!({"id":child,"parentID":parent})];
-                    if parent == session {
-                        let live = format!("live_{i}");
-                        let dead = format!("dead_{i}");
-                        server.stub_empty_session_reads(&live);
-                        server.stub_empty_session_reads(&dead);
-                        rows.push(json!({"id":live,"parentID":parent}));
-                        rows.push(json!({"id":dead,"parentID":parent,"time":{"busy":21}}));
-                    }
-                    server.on_next(
-                        "GET",
-                        format!("/api/session?parentID={parent}&limit=64"),
-                        ResponseAction::Json { status: 200, body: json!({"data":rows}) },
-                    );
-                }
-            }
-            // A full queue refuses most reads, and each refusal doubles that read's wait (half a
-            // second, then 1, 2 and 4). With those waits the recovery took 4 s of the 10 s limit,
-            // and one more refusal of a read on a loaded machine costs another 4 s: a full run once
-            // ran out (2026-12-17). Only the recovery is checked here, so the waits are made short
-            // and the limit is left for a hang.
-            let unit = if capacity.is_some() { Duration::from_millis(5) } else { Duration::from_millis(500) };
-            panes.push(open_retrying(&hub, &dir, &session, unit));
-            if i == 0 {
-                started.recv_timeout(TEST_TIMEOUT).unwrap();
-            }
-        }
-        // A single gated worker leaves room for fewer than two startup batches.
-        // With the normal pool, the nine other sessions can finish independently.
-        if capacity.is_none() {
-            for pane in &mut panes[1..] {
-                wait_ready(pane);
-            }
-        } else {
-            let deadline = Instant::now() + TEST_TIMEOUT;
-            for pane in &mut panes {
-                while !matches!(pane.status.link, LinkState::Ready { .. }) {
-                    pane.drain();
-                    assert!(Instant::now() < deadline);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                check_blocked(pane);
-            }
-        }
-        panes[0].drain();
-        check_blocked(&mut panes[0]);
-        release.send(()).unwrap();
-        // The overflow case makes some 200 requests, one at a time, and a tab whose reads keep
-        // meeting a full queue is ready only near the end. At 60 ms a request, as on a loaded
-        // machine, that is over 12 s with nothing lost, so it has a limit of its own for a hang.
-        let limit = if capacity.is_some() { TEST_TIMEOUT * 6 } else { TEST_TIMEOUT };
-        for pane in &mut panes {
-            wait_ready_within(pane, limit);
-        }
-        if capacity.is_some() {
-            let deadline = Instant::now() + limit;
-            for (i, pane) in panes.iter_mut().enumerate() {
-                loop {
-                    pane.drain();
-                    if pane.status.panels.children.len() == 4
-                        && pane.status.asks.len() == 4
-                        && [format!("child_{i}"), format!("nested_{i}")].iter().all(|id| {
-                            pane.status.request_lists.permissions.contains_key(id)
-                                && pane.status.request_lists.forms.contains_key(id)
-                        })
-                    {
-                        use crate::opencode_chat::panels::ChildState;
-                        let state = |id: String| pane.status.panels.children.iter().find(|r| r.id == id).unwrap().state;
-                        assert_eq!(state(format!("live_{i}")), ChildState::Running);
-                        assert_eq!(state(format!("dead_{i}")), ChildState::Unknown);
-                        break;
-                    }
-                    assert!(Instant::now() < deadline, "missing child discovery or requests for {i}");
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-            }
-        }
-        assert!(!panes[0].model.items.is_empty());
-        assert!(server.requests().iter().all(|r| r.method == "GET"));
-    }
-
-    #[test]
-    fn slow_history_blocks_only_its_own_restored_tab() {
-        restore(None);
-    }
-
-    #[test]
-    fn ten_tabs_recover_from_history_queue_overflow() {
-        restore(Some(16));
     }
 }
 

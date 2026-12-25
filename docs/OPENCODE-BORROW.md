@@ -199,6 +199,49 @@ not Windows's. OpenCode's bench and targets are the design; the targets below ar
 | Long tool output | Peak growth under 10 MB; back within 5 MB afterwards |
 | Pictures | Peak at most 3 times the pictures' size over the store; no growth per piece; a hidden tab back to at most 2 MB of decoded pixels |
 
+#### Session opening and command previews, December 2026
+
+The release harness on the same Linux cloud computer compared `4dd5038b` with `b9edecb0`.
+Both revisions give the scripted gateway picture support. With unknown support the first image
+stayed unsent and the original run timed out on both Windows and Linux. All five workloads ran
+with the corrected fixture. No timeout, prompt count or production permission changed.
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Median allocations to open a saved tab with 150 calls | 103,927 | 93,124 |
+| Allocations to open the 964-message history | 417,159 | 383,832 |
+| Private memory growth opening that history | 8.7 MiB | 8.7 MiB |
+| Foreground command peak above start, 200 MiB output | 4.4 MiB | 4.8 MiB |
+| Background command peak above start, 200 MiB output | 3.1 MiB | 3.3 MiB |
+
+**B.** Read only the answer needed from the store. Opening a saved session no longer takes
+three whole-conversation copies for Undo, news and pending requests. The reduction is in
+allocation traffic. The long session still took 230 ms to open, above the 150 ms goal.
+
+**E.** The process peaks above did not improve. The preview itself did. Seven isolated optimized
+runs fed the same 200 MiB in 8 KiB chunks to both implementations. The tail reserved 61,440 bytes
+before and 30,720 after in each run. The wraparound test covers the head and tail boundary, a
+partial read and a single large burst. Command waiting and process-tree cancellation are unchanged.
+
+**N.** The separate release test `memory_harness_webfetch_keep_alive` in the agent library requested
+eight distinct loopback pages. Revision `02c2eb44` opened eight sockets. Revision `dd73b20a` used
+one. This measures connection reuse only. The current test checks for reuse across eight requests
+while allowing another socket when a connection has not yet returned to the pool. The client is
+rebuilt on the first call after 60 seconds to pick up new proxy settings. A controlled clock tests
+the boundary and failure recovery. Shell discovery still reads PATH, so the name in the
+prompt follows the shell available to the command.
+
+**L.** The segment heap experiment was removed from this change. No application manifest
+change is needed for B, E or N. Heap scheduling was not measured by the short idle workload.
+
+**Other items reviewed at df4e874f.** D already writes output to disk, streams Read and stops
+Grep at the limit. The display half of B, the diff and status panels (H), child history (I),
+hidden transcript caches (J), paging older messages (F) and cold string storage (N) overlap the
+pending shared decoder and session changes. Compaction already has a marker and Undo a cut
+record. No file format changed. G still needs pending approvals and background news on restore.
+K needs a large-picture send and MCP workload. The harness injects small pictures after the
+composer, so it cannot demonstrate a gain from changing image quality or truncating results.
+
 #### Numbers, before and after
 
 Three machines, each column measured at the commit in its head with the harness as it was there, in the release

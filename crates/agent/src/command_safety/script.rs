@@ -163,6 +163,11 @@ fn is_loop(kind: &str) -> bool {
     )
 }
 
+/// Whether this command of an analyzed script is on the dangerous list.
+pub(crate) fn is_dangerous(shell: Shell, command: &AnalyzedCommand) -> bool {
+    is_command_dangerous(shell, &command.words)
+}
+
 fn is_command_dangerous(shell: Shell, words: &[String]) -> bool {
     if words.is_empty() {
         return false;
@@ -1048,28 +1053,18 @@ fn unwrap_bash_command(words: &[String], raw_words: &[String]) -> Vec<(Vec<Strin
 }
 
 fn skip_xargs_options(words: &[String]) -> Option<usize> {
-    const VALUE_OPTS: &[&str] = &[
-        "-a",
-        "-d",
-        "-E",
-        "-e",
-        "-I",
-        "-i",
-        "-L",
-        "-l",
-        "-n",
-        "-P",
-        "-s",
-        "--arg-file",
-        "--delimiter",
-        "--eof",
-        "--max-args",
-        "--max-chars",
-        "--max-lines",
-        "--max-procs",
-        "--replace",
-        "--process-slot-var",
-    ];
+    const LONG_WITH_VALUE: &[&str] =
+        &["--arg-file", "--delimiter", "--max-args", "--max-chars", "--max-procs", "--process-slot-var"];
+    // Several may be in one word (`-0I`). The value is the rest of the word, or else the next word;
+    // for `e`, `i` and `l` only the rest. `J`, `R` and `S` are those of macOS.
+    const WITH_VALUE: &str = "adEILnPsJRS";
+    let takes_next = |w: &str| match w.strip_prefix("--") {
+        Some(_) => LONG_WITH_VALUE.contains(&w),
+        None => w[1..].find(|c| WITH_VALUE.contains(c) || "eil".contains(c)).is_some_and(|at| {
+            let rest = &w[1 + at..];
+            rest.len() == 1 && WITH_VALUE.contains(rest)
+        }),
+    };
     let mut i = 1;
     while i < words.len() {
         let w = &words[i];
@@ -1079,11 +1074,7 @@ fn skip_xargs_options(words: &[String]) -> Option<usize> {
         if !w.starts_with('-') || w == "-" {
             return Some(i);
         }
-        if VALUE_OPTS.contains(&w.as_str()) {
-            i += 2;
-            continue;
-        }
-        i += 1;
+        i += if takes_next(w) { 2 } else { 1 };
     }
     None
 }

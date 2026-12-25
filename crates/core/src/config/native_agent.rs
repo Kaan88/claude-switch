@@ -604,6 +604,9 @@ pub struct NativeAgent {
     /// Extra folders (such as external build caches) that auto mode may also write to.
     /// Empty by default; each entry is validated before saving and before launch.
     pub auto_writable: Vec<String>,
+    /// The user's own sites that sandboxed commands reach beside the known ones: `host` only.
+    /// Checked where they are added and again where they are used.
+    pub auto_extra_sites: Vec<String>,
     pub mcp: Vec<McpServer>,
     /// OpenCode's servers were read into `mcp` once; they are not read again.
     pub mcp_imported: bool,
@@ -996,7 +999,7 @@ impl NativeAgent {
             .collect();
         let mut auto_writable: Vec<String> = Vec::new();
         for f in v["autoWritable"].as_array().into_iter().flatten().take(64) {
-            let Some(raw) = f.as_str().map(str::trim).filter(|s| !s.is_empty() && s.len() <= MAX_PATTERN) else {
+            let Some(raw) = f.as_str().filter(|s| !s.is_empty() && s.len() <= MAX_PATTERN) else {
                 continue;
             };
             if !std::path::Path::new(raw).is_absolute() {
@@ -1006,6 +1009,24 @@ impl NativeAgent {
             if !auto_writable.iter().any(|existing| crate::sessions::folder_key(std::path::Path::new(existing)) == key)
             {
                 auto_writable.push(raw.to_owned());
+            }
+        }
+        let mut auto_extra_sites: Vec<String> = Vec::new();
+        // Never turn a malformed list into a partial grant, or keep pasted URLs or credentials.
+        // The sandbox checks the DNS name and destination before use.
+        if let Some(sites) = v["autoExtraSites"].as_array().filter(|sites| sites.len() <= 64) {
+            for value in sites {
+                let Some(site) = value.as_str().filter(|site| {
+                    site.len() <= 253
+                        && site.contains('.')
+                        && site.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+                }) else {
+                    auto_extra_sites.clear();
+                    break;
+                };
+                if !auto_extra_sites.iter().any(|known| known.eq_ignore_ascii_case(site)) {
+                    auto_extra_sites.push(site.to_ascii_lowercase());
+                }
             }
         }
         let mut outside_sandbox_rules: Vec<OutsideRule> = Vec::new();
@@ -1031,6 +1052,7 @@ impl NativeAgent {
             rules,
             outside_sandbox_rules,
             auto_writable,
+            auto_extra_sites,
             mcp,
             mcp_imported: v["mcpImported"] == true,
             open_notice: v["openNotice"].as_bool(),
@@ -1376,7 +1398,8 @@ impl NativeAgent {
                 "endpointIdentity": w.endpoint_identity, "model": w.model, "window": w.window.legacy(),
                 "manualWindow": w.window.typed.is_some(), "reportedWindow": w.window.reported, "clearedWindow": w.window.cleared
             })).collect::<Vec<_>>(), "rules": rules,
-            "outsideSandboxRules": outside_rules, "autoWritable": self.auto_writable, "mcp": mcp,
+            "outsideSandboxRules": outside_rules, "autoWritable": self.auto_writable,
+            "autoExtraSites": self.auto_extra_sites, "mcp": mcp,
             "mcpImported": self.mcp_imported, "openNotice": self.open_notice, "mcpAllowed": allowed,
             "chatgptHostId": self.chatgpt_host_id,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
@@ -1677,6 +1700,13 @@ mod tests {
                 NativeAgent::read(&json!({"coldMinutes": odd, "endpoints": [{"name": "A", "baseUrl": "http://a"}]}));
             assert_eq!(read.endpoints[0].cold_minutes, None, "{odd}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_cache_path_keeps_trailing_space_on_reload() {
+        let saved = NativeAgent { auto_writable: vec!["/cache/build ".into()], ..NativeAgent::default() };
+        assert_eq!(NativeAgent::read(&saved.json()).auto_writable, saved.auto_writable);
     }
 
     #[test]
@@ -2125,5 +2155,21 @@ mod mcp_tests {
             "mcp_for_preloaded must ask again after rename just like mcp_for"
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn extra_sites_are_saved_and_read_back() {
+        let sites = vec!["registry.corp.example".to_owned(), "mirror.example.org".to_owned()];
+        let saved = NativeAgent { auto_extra_sites: sites.clone(), ..NativeAgent::default() };
+        assert_eq!(NativeAgent::read(&saved.json()).auto_extra_sites, sites);
+    }
+
+    #[test]
+    fn extra_sites_reject_oversized_lists_and_raw_credentials() {
+        let sites = vec!["host.example"; 65];
+        let bad = json!({"autoExtraSites": sites});
+        assert!(NativeAgent::read(&bad).auto_extra_sites.is_empty());
+        let malformed = json!({"autoExtraSites": ["*.example.org", "https://user:password@example.org", "site.example/path", "host.example:443", " host.example"]});
+        assert!(NativeAgent::read(&malformed).auto_extra_sites.is_empty());
     }
 }

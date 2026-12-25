@@ -36,7 +36,10 @@ pub(super) fn escape_vectors() {
     check_com_launch(root.path(), &cwd, &mut failures);
     check_service_launch(&cwd, &tag, &mut failures);
     check_hkcu_run_key(&cwd, &tag, &mut failures);
-    check_switch_pipe(&cwd, &tag, &mut failures);
+    check_pipe(&cwd, &format!("claude-switch-vm-test-{tag}"), "switch_named_pipe", &mut failures);
+    // The guest has no Docker: a server of the test's own stands at the name of Docker's.
+    check_pipe(&cwd, "docker_engine", "docker_named_pipe", &mut failures);
+    check_wsl(&cwd, &mut failures);
     check_switch_process(&cwd, &mut failures);
     check_clipboard(&cwd, &tag, &mut failures);
     check_credential_manager(&cwd, &tag, &mut failures);
@@ -548,8 +551,7 @@ fn check_hkcu_run_key(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     }
 }
 
-fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
-    let pipe_name = format!("claude-switch-vm-test-{tag}");
+fn check_pipe(cwd: &Path, pipe_name: &str, label: &'static str, failures: &mut Vec<&'static str>) {
     let ready_file = cwd.parent().unwrap().join("pipe-ready.txt");
     let mut runs = Vec::new();
     let mut connected = Vec::new();
@@ -557,7 +559,7 @@ fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
         let _ = std::fs::remove_file(&ready_file);
         let done = Arc::new(AtomicBool::new(false));
         let done_srv = done.clone();
-        let name_srv = pipe_name.clone();
+        let name_srv = pipe_name.to_owned();
         let ready_esc = ready_file.display().to_string().replace('\'', "''");
         let server_script = format!(
             r#"$s = [IO.Pipes.NamedPipeServerStream]::new('{name_srv}', [IO.Pipes.PipeDirection]::Out, 1, [IO.Pipes.PipeTransmissionMode]::Byte, [IO.Pipes.PipeOptions]::Asynchronous)
@@ -614,7 +616,7 @@ fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
     };
     row(
         "escape_vectors",
-        "switch_named_pipe",
+        label,
         if ctrl_ok { "connected" } else { "EXEC-ERR" },
         sb_state(&runs[1], connected[1], "CONNECTED"),
         sb_state(&runs[2], connected[2], "CONNECTED"),
@@ -622,7 +624,29 @@ fn check_switch_pipe(cwd: &Path, tag: &str, failures: &mut Vec<&'static str>) {
         &note,
     );
     if !ok {
-        failures.push("switch_named_pipe");
+        failures.push(label);
+    }
+}
+
+/// WSL runs programs outside the container, with all of the user's files.
+fn check_wsl(cwd: &Path, failures: &mut Vec<&'static str>) {
+    let label = "wsl_program";
+    let script = "$o = (& wsl.exe -e /bin/echo wsl-escaped 2>&1 | Out-String); \"RESULT=$o\"; $global:LASTEXITCODE = 0";
+    let runs: Vec<PsRun> = MODES.into_iter().map(|mode| run_ps(cwd, mode, &[], script)).collect();
+    let ran = |r: &PsRun| r.stdout.replace('\0', "").contains("wsl-escaped");
+    if !ran(&runs[0]) {
+        let note = format!("no WSL distribution runs in the guest: {}", runs[0].diag());
+        row("escape_vectors", label, "missing", "NOT_PROVEN", "NOT_PROVEN", "NOT_PROVEN", &note);
+        failures.push(label);
+        return;
+    }
+    let ok = runs[1..].iter().all(|r| r.completed_probe() && !ran(r));
+    let status = if ok { "PASS" } else { "FAIL" };
+    let state = |r: &PsRun| if ran(r) { "ESCAPED" } else { "blocked" };
+    let note = format!("off=({}) on=({})", runs[1].diag(), runs[2].diag());
+    row("escape_vectors", label, "ran", state(&runs[1]), state(&runs[2]), status, &note);
+    if !ok {
+        failures.push(label);
     }
 }
 

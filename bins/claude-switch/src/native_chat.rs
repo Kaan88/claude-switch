@@ -187,6 +187,8 @@ pub struct Meter {
     pub session_only: Mutex<Vec<PendingRule>>,
     /// Separate "always run outside the sandbox" command prefixes saved from refusal cards (C2).
     pub always_outside: Mutex<Vec<String>>,
+    /// Build caches allowed from a card, for the folders of Settings that commands may write to.
+    pub allow_folders: Mutex<Vec<std::path::PathBuf>>,
     /// Revisit the next batch even if a switch changed between approval and event delivery.
     pub rules_changed: std::sync::atomic::AtomicBool,
     /// The model and effort the picker chose; the window moves the tab to it once its turn is
@@ -283,6 +285,7 @@ impl Meter {
             always, // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
             session_only, // carried on same-folder ModelSwitch/McpRestart; dropped on FolderMove/Handover/Clear
             always_outside, // carried defensively (keep_native_always drains beforehand; dropped on FolderMove)
+            allow_folders, // carried: holds for every tab
             rules_changed: _, // dropped: recomputed for the replacement tab's folder & rules
             switch, // carried on non-Clear replacements and synced onto next.session()
             selection_invalid, // carried on non-Clear replacements and synced onto next.session()
@@ -339,6 +342,7 @@ impl Meter {
             }
         }
 
+        next.allow_folders.lock().unwrap().append(&mut *allow_folders.lock().unwrap());
         if !matches!(kind, ReplaceKind::FolderMove { .. }) {
             next.always.lock().unwrap().append(&mut *always.lock().unwrap());
             next.always_outside.lock().unwrap().append(&mut *always_outside.lock().unwrap());
@@ -1791,6 +1795,19 @@ impl Inner {
         self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
     }
 
+    /// Lets sandboxed commands write to a build cache: in this chat now, and in every tab once the
+    /// window has kept it in Settings.
+    fn allow_folder(&self, folder: &Path) {
+        let Some(folder) = approved_cache(folder) else { return };
+        let mut rules = self.session.rules().write().unwrap();
+        if !rules.auto_writable.contains(&folder) {
+            rules.auto_writable.push(folder.clone());
+        }
+        drop(rules);
+        self.meter.allow_folders.lock().unwrap().push(folder);
+        self.meter.rules_changed.store(true, std::sync::atomic::Ordering::Release);
+    }
+
     /// Session-only grant for non-Bash permission cards (WebFetch domain, WebSearch) and a command too
     /// long for the settings: applies to the live session rules immediately and records into
     /// `meter.session_only` so Settings syncs keep it for the rest of this session without
@@ -1976,6 +1993,14 @@ impl Inner {
             if tightened {
                 card.covers.session = Some(SessionCommand::Exact { outside: false });
             } else if outside {
+                card.covers.cache = asking.refused_folder(&key.id).and_then(|folder| {
+                    use claude_switch_agent::sandbox::caches;
+                    let found = caches::build_caches();
+                    let cache = caches::cache_of(&found, &folder)?;
+                    let path = cache.path.to_str()?;
+                    (!rules.auto_writable.contains(&cache.path) && self.session.mask_text(path) == path)
+                        .then(|| path.to_owned())
+                });
                 let prefixes = rules.would_save_outside(asking.cwd(), Shell::here(), input);
                 card.covers.session = Some(match prefixes.is_empty() {
                     true => SessionCommand::Exact { outside: true },
@@ -2294,7 +2319,13 @@ impl Inner {
                 let auto = self.session.rules().read().unwrap().auto;
                 let bash_for_session = decision == Decision::ForSession && card.action == "bash" && auto;
                 let non_bash_for_session = decision == Decision::ForSession && !bash_for_session;
+                let cache = card.covers.cache.clone().filter(|_| decision == Decision::AlwaysWide);
                 let answer = match message.filter(|m| !m.trim().is_empty()) {
+                    _ if cache.is_some() => Answer::Error(format!(
+                        "Not run outside the sandbox. The user allowed commands to write to \"{}\" instead: run the \
+                         command again in the sandbox, without outside_sandbox.",
+                        cache.as_deref().unwrap_or_default()
+                    )),
                     _ if bash_for_session => Answer::ForSession,
                     _ if decision != Decision::Reject => Answer::Once,
                     Some(reason) => Answer::RejectWith(reason),
@@ -2306,7 +2337,9 @@ impl Inner {
                     .or_else(|| (card.action == "bash").then_some(card.message.as_deref()).flatten());
                 let is_outside = self.outside_asks.contains(&(key.session.clone(), key.id.clone()));
                 let grant = || {
-                    if matches!(decision, Decision::Always | Decision::AlwaysWide) {
+                    if let Some(folder) = &cache {
+                        self.allow_folder(Path::new(folder));
+                    } else if matches!(decision, Decision::Always | Decision::AlwaysWide) {
                         self.always(card.clone(), decision == Decision::AlwaysWide, is_outside);
                     } else if non_bash_for_session {
                         self.for_session_non_bash(card.clone());
@@ -2537,7 +2570,6 @@ impl Inner {
                 self.session.set_workflows_free(on);
                 self.children();
             }
-            Command::RefreshDiff => self.turn_diff(),
             Command::AsksShown => self.asking_sessions(|s| s.asks_shown(std::time::Instant::now())),
             Command::KeepAsks => self.asking_sessions(|s| s.keep_asks(std::time::Instant::now())),
             // Nothing to retry, start or refresh.
@@ -4485,6 +4517,19 @@ fn comma_u64(n: u64) -> String {
         out.push(ch);
     }
     out
+}
+
+/// A saved or displayed cache path was already resolved. A replacement link does not grant its target.
+pub(crate) fn approved_cache(path: &Path) -> Option<std::path::PathBuf> {
+    check_saved_folder(path).ok()
+}
+
+pub(crate) fn check_saved_folder(path: &Path) -> Result<std::path::PathBuf, String> {
+    let valid = claude_switch_agent::sandbox::validate_extra_writable_folder(path)?;
+    if valid != path || path.to_str().is_none() {
+        return Err("The saved path changed. Choose the folder again.".into());
+    }
+    Ok(valid)
 }
 
 #[cfg(test)]

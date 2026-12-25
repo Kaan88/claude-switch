@@ -2,9 +2,8 @@
 
 A native agent tab is a coding agent built into Claude Switch, in Rust, with no Node or Bun process
 behind it. It talks to a model endpoint you add in Settings, such as your own gateway, and uses
-the same chat pane as OpenCode tabs. It is meant to replace OpenCode's chat tabs for everyday work
-at a fraction of their memory. OpenCode tabs stay as they are until native tabs have proved
-themselves.
+a chat pane of its own beside Claude's tabs. It replaced the OpenCode tabs of earlier versions
+([what became of them](OPENCODE-CHAT.md)).
 
 Open one from the ⋯ menu or the palette: **New native agent tab…**.
 
@@ -196,7 +195,7 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   the other protected names, `.env` files and private places still ask, and links are followed again
   just before the write. A saved folder that leads elsewhere by now, through a link, is left out.
 - **Links to files.** Write and Edit change the file a link leads to, and the link stays; Undo puts
-  that file back. What counts is where the file really is: a link to an ordinary file inside the
+  that file back.   Undo records the exact destination when a folder link resolves to a name that cannot be displayed uniquely. A file link whose target path cannot be saved in the log is refused before writing. What counts is where the file really is: a link to an ordinary file inside the
   folder is written without a question where such a file is. One that leads out of the folder, to a
   protected file or to nothing, or that has a protected name itself, asks. A card for a link names the
   file that will change. The answer holds for the file the link led to when the card came, also after
@@ -276,12 +275,12 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   tab in the tab's `⋯` menu or switched on in Settings › Native agent for the tab shown. Linux needs kernel 6.2 or later. On Linux and macOS, commands can read almost all your files, including browser profiles,
   SSH files and Switch's own settings and sessions, and can write in the project and shared
   temporary folders (such as `/tmp`), plus any extra build-cache folders you explicitly allow in
-  Settings › Native agent. If you allow network access, commands can send what they read and accept
-  incoming connections; turning auto mode off resets network access to off. On these two systems
-  commands can also change `.git` and the project's settings, and reach the sockets of services such
-  as Docker's. A command asks first when it looks dangerous, starts a program that reaches past the
-  sandbox (`docker`, `systemctl`, `kill`, `osascript`), names Switch's settings folder, or is to run
-  outside the sandbox. An ordinary saved command rule answers that question, but the command still runs in the sandbox. Refusals report a
+  Settings › Native agent. With full network access off, macOS commands may still reach
+  [known package and Git sites](NATIVE-WINDOWS-SANDBOX.md#the-site-list) and exact hosts you add.
+  Linux blocks the network. Windows Sandbox mode stays locked pending VM validation.
+  Full network access allows sending data anywhere and accepting connections. Turning auto mode off
+  resets network access. Commands that need outside services or touch private settings ask first.
+  A saved command rule does not by itself move a command outside the sandbox. Refusals report a
   structured platform-accurate explanation across foreground, background, timeout hand-over, and
   preparation errors without repeating the same refusal card in a loop; clicking **Always** on a
   refusal card can save a separate "always run outside the sandbox" rule for each non-shell command
@@ -292,6 +291,57 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
   lets through a script whose every command starts with an allowed prefix. [Windows auto mode](NATIVE-WINDOWS-SANDBOX.md) remains
   unavailable pending disposable-VM verification and owner approval; its availability check runs
   off the window thread only when a user first switches it on.
+- **What Sandbox mode asks about.** With network access on, WebFetch and WebSearch run unasked; MCP tools
+  always ask, as they run outside. A forced delete runs unasked where every path it names is written out
+  and lies inside the writable folders. It asks for the project folder itself, a protected file, a folder
+  with a repository in it, a path the script does not show, and a relative path after a change of folder,
+  unless `&&` alone joins the commands and the folder is there. It also asks where the script uses `xargs`. Programs that reach past the sandbox
+  (`docker`, `systemctl`, `osascript`) ask where they are run, not where a text has their name.
+- **What commands cannot change in Sandbox mode**, in the project and in the extra folders:
+  - `.git`, the hooks folder that `core.hooksPath` names (in the repository's, an included or your own
+    config) and included config files; and `.claude`, `.codex`, `.agents`, `.opencode`, `opencode.json`,
+    `.mcp.json`, `.vscode`, `.idea`, `.cargo`, `.husky`, `.githooks` and `.envrc`, as for the Write tool.
+    At the top these are protected before they exist. Deeper, what exists is; not the settings of installed
+    packages (`node_modules`), and a new one can be made there (on macOS no new `.git`). A folder with
+    more than a million files, or 512 of these, is refused: the command then has to run outside.
+  - So `git add` and `git commit` ask to run outside. Inside they are not safe: with the index writable, a
+    command can enter a folder of its own as a submodule, and the next `git status` outside runs the
+    `core.fsmonitor` program of that folder's config.
+  - **Linux** can protect a place only by closing the folders above it: the project folder, and each
+    folder that holds something protected. What a command does to ordinary files directly in these,
+    Switch does for it (make, change, rename, remove), so `sed -i` and lock files work. It refuses the
+    protected names, and those that make a folder a repository without a `.git` (`HEAD`, `objects`,
+    `refs`), for as long as any process of the command runs.
+  - Folders and links directly there a command cannot make, rename or remove (`mkdir dist`, `cargo clean`),
+    since Linux gives no rights to a new folder once a command runs. `target` and `node_modules` are made
+    before a command that runs Cargo or a Node package manager. The same goes for files when a process has
+    detached itself on a system that forbids looking into it.
+  - On Linux, Landlock blocks writes to protected file contents but does not block `chmod` inside
+    `.git`. A command can change permission bits, including whether a hook is executable. The Git
+    check includes hook permissions.
+  - On Linux no command can run in a project inside `/tmp`.
+  - Build caches you allowed, and the temporary folders, are not protected.
+- **Git outside, in Sandbox mode.** A command can still make a new repository in a subfolder, or put the
+  files of one there, and Git would run the programs its config names. The Git check runs only in Sandbox mode.
+  Before a Git command runs outside, Switch looks through the project and the extra folders. The card
+  names each repository that is new or changed since you approved it. Saved and session approvals
+  wait for that answer. Switch scans once for the decision and again just before launch. In a Linux
+  debug build a 66,970-entry project took 90–175 ms per scan across nine runs. Past a million entries
+  or ten seconds Switch explains the limit and asks each time. It covers Git, `gh` and scripts that mention Git. It cannot cover
+  Git in your own terminal or editor, nor programs that run Git by themselves, such as a build.
+- **Local services in Sandbox mode.** Linux blocks creating Unix sockets even for a program’s own
+  use. This can break Python 3.14 multiprocessing, `psql` over a local socket and Nix. The
+  `socketpair` call still works. The network switch does not change this. The Linux filter sees the socket
+  family, not the destination. A general socket grant would also expose Docker, D-Bus and SSH agents.
+  Commands that explicitly name a protected service such as Docker already ask for access and can
+  reach services inside the sandbox once approved. That approval permits other Unix sockets too.
+  On macOS project sockets work, but external services, the keychain and signals to other programs
+  are restricted. Before Linux 6.12 a command can end your other programs.
+- **Build caches.** Settings › Native agent offers the caches it finds (Cargo's build, `registry` and `git`
+  folders, npm, pip, Go, Gradle), each with one click. The card for a command that could not write to one
+  offers it too, and the agent then runs the command in the sandbox again. It holds for every tab. Code that
+  a command puts into a cache can later run outside the sandbox, when you or another project build with it.
+  `.cargo` as a whole cannot be added, and pnpm and uv are not offered, as programs run from their folders.
 - **Background commands** show in the Shells panel (see "Background work").
 - **Commands run unattended.** Input is closed, PowerShell is noninteractive, and common pager,
   editor, Git and SSH credential prompts are disabled. Pass required input as arguments or through
@@ -319,7 +369,10 @@ workflows (below), Skill when there are skills, and the tools of the tab's MCP s
 - **Undo** keeps a file if it was changed outside the tools between edits in the same turn. In a folder
   that tells `Notes.txt` from `notes.txt`, also on Windows and macOS, they are two files,
   and so are two files of one name in folders that it tells apart in that way.
-- **WebFetch** reads one page of text, up to 5 MiB, within 30 seconds, and gives the model at most
+- **WebFetch** reuses its HTTP client for up to one minute. The next call builds a new client
+  and reads proxy settings again. A request in progress keeps its existing connection settings.
+  Approval and redirect checks still apply. It reads one page of text, up to 5 MiB, within 30 seconds,
+  and gives the model at most
   100,000 characters, and says when it cut the page. It cannot sign in or run scripts. A redirect to
   another host, to another port or from `https` to `http` is not followed: the model is told the
   address and has to ask for it.
@@ -337,6 +390,8 @@ and subagents registered in this session by their Task call ID. It takes no file
 asks for permission. Search and read return only model-visible text with the endpoint key redacted. Undo removes access to discarded subagents. Retrieved text is untrusted data.
 
 ## Background work
+
+A wake probe first checks for pending news. Without news it skips file verification. With news it still checks the saved history and all other admission conditions.
 
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.
@@ -515,6 +570,7 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- Native tabs retain unfinished answers and rejection reasons after the card closes. Choose **Review unfinished work…** in the tab menu to copy or discard them before restarting. Saved tab recovery skips old OpenCode tabs. See [OpenCode tabs](OPENCODE-CHAT.md).
 - Task lists each endpoint model once. Its default is the current chat model unless a named agent specifies another. A child that names the chat model uses its live context window and available efforts.
 
 - During a turn, queued messages join at the next step. An unstarted goal reserves the next automatic turn, so a reports-only turn cannot get ahead of it. If the final answer has no further step, the tab takes back the whole queue in order, including messages sent while a goal was replaced. A handover waits for those messages. While idle, the goal and messages keep their send order. Waiting reports leave the goal and usage-limit buttons available.
@@ -913,8 +969,7 @@ cargo run --release -p claude-switch-agent --example cache_trial -- \
 ## Sessions list, details, handover, and Scout icon
 
 Native agent sessions live alongside Claude Code sessions in the Sessions list, details pane,
-conversation search, search by meaning, Quick Switcher, and command palette regardless of whether
-"Show OpenCode sessions" is enabled.
+conversation search, search by meaning, Quick Switcher, and command palette.
 
 - **List & filters:** Native sessions participate in All, Running, Waiting, Pinned, Unseen,
   Hidden, and Archived filters, Recent/Projects/Threads/Topics grouping, pinning, hiding with undo,
@@ -928,7 +983,7 @@ conversation search, search by meaning, Quick Switcher, and command palette rega
   and open native tabs (always reopening as a native tab).
 - **Handover:** Open or closed native sessions can hand over through the shared handover dialog to
   a Claude Code tab (choosing account and agent), Claude Desktop (opens the chosen account with
-  the handover copied to the clipboard), Codex CLI, ChatGPT app, OpenCode, or another native
+the handover copied to the clipboard), Codex CLI, ChatGPT app, or another native
   endpoint and model. When handing over to Claude Code or another native tab, "Delete the original
   session afterwards" waits until the new transcript is confirmed on disk and the original's lock
   is free.

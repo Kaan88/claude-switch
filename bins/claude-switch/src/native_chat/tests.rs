@@ -415,13 +415,16 @@ fn the_context_counts_cached_tokens_once_and_one_call_at_a_time() {
     ]);
     let mut pane = open(&model, &dir);
     let meter = pane.port.inner.lock().unwrap().meter.clone();
+    let total = |b: crate::opencode_chat::panels::TokenBreakdown| {
+        b.input + b.output + b.reasoning + b.cache_read + b.cache_write
+    };
     let tokens =
         |pane: &Pane| (pane.status.panels.context.tokens, meter.tokens.load(std::sync::atomic::Ordering::Relaxed));
     pane.send(1, "msg-1", "First");
     pane.until("answered", |p| p.status.run == RunState::Idle && p.status.panels.context.tokens.is_some());
     assert_eq!(tokens(&pane), (Some(63_500), 63_500));
     let b = pane.status.panels.context.step_breakdown.unwrap();
-    assert_eq!((b.input, b.cache_read, b.total()), (2_000, 61_000, 63_500));
+    assert_eq!((b.input, b.cache_read, total(b)), (2_000, 61_000, 63_500));
     pane.send(2, "msg-2", "Second");
     pane.until("answered again", |p| {
         let b = p.status.panels.context.step_breakdown.unwrap_or_default();
@@ -430,7 +433,7 @@ fn the_context_counts_cached_tokens_once_and_one_call_at_a_time() {
     assert_eq!(tokens(&pane), (Some(65_500), 65_500), "half of the two calls' sum, not 131000");
     // The breakdown is of one call too, and adds up to the context: not the turn's whole beside it.
     let b = pane.status.panels.context.step_breakdown.unwrap();
-    assert_eq!((b.input, b.cache_read, b.output, b.total()), (4_000, 61_000, 500, 65_500));
+    assert_eq!((b.input, b.cache_read, b.output, total(b)), (4_000, 61_000, 500, 65_500));
 }
 
 /// An undo takes the undone turns out of the conversation, and the context with them: a later
@@ -4037,6 +4040,45 @@ fn a_command_too_long_to_save_is_offered_for_the_session() {
         *meter.session_only.lock().unwrap(),
         vec![(NativeRuleKind::Command, vec![(long, NativeCommandMatch::Exact)], None)]
     );
+}
+
+#[test]
+fn allowing_a_build_cache_on_the_card_keeps_the_command_in_the_sandbox() {
+    let dir = tempfile_dir("outside-cache");
+    let cache = tempfile_dir("outside-cache-folder");
+    let cache = claude_switch_agent::sandbox::validate_extra_writable_folder(&cache).unwrap();
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(
+            &[],
+            &[Call("b1", "Bash", json!({"command": "echo built > built.txt", "outside_sandbox": true}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut pane = open(&model, &dir);
+    pane.port.inner.lock().unwrap().session.rules().write().unwrap().auto = true;
+    pane.send(1, "m1", "Build it");
+    pane.until("b1 asks", |p| !p.status.asks.is_empty());
+    let Ask::Permission(card) = pane.status.asks[0].clone() else { panic!() };
+    assert_eq!(card.covers.cache, None, "nothing was refused in the sandbox");
+    {
+        // As after a refusal: which caches a computer has is not for a test to say.
+        let mut inner = pane.port.inner.lock().unwrap();
+        let Ask::Permission(card) = &mut inner.status.asks[0] else { panic!() };
+        card.covers.cache = Some(cache.to_string_lossy().into_owned());
+    }
+    assert!(pane.port.send(Command::Permission { key: card.key, decision: Decision::AlwaysWide, message: None }));
+    pane.until("idle after the answer", |p| p.status.run == RunState::Idle && p.status.asks.is_empty());
+    let inner = pane.port.inner.lock().unwrap();
+    let allowed = claude_switch_agent::sandbox::validate_extra_writable_folder(&cache).unwrap();
+    let allowed = [allowed];
+    assert_eq!(*inner.meter.allow_folders.lock().unwrap(), allowed);
+    assert_eq!(inner.session.rules().read().unwrap().auto_writable, allowed);
+    assert!(inner.meter.always_outside.lock().unwrap().is_empty() && inner.meter.always.lock().unwrap().is_empty());
+    assert!(!dir.join("built.txt").exists(), "it did not run outside the sandbox");
+    drop(inner);
+    let told = model.model_requests().iter().any(|r| r.json().to_string().contains("again in the sandbox"));
+    assert!(told, "the agent is told the way on");
 }
 
 #[test]
