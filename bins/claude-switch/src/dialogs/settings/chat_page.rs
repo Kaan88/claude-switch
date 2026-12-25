@@ -97,7 +97,7 @@ pub(super) fn rows(st: &AppState) -> Vec<Row> {
             .help("Menus and permission prompts as cards. Off: terminal."),
     );
     rows.push(Row::action(super::EDIT_CHIPS, "Quick commands under the message box", "Edit…"));
-    rows.push(Row::header("A goal kept by Switch"));
+    rows.push(Row::header("Goals in Claude and native tabs"));
     let limits = goal_nudges(st);
     let labels: Vec<String> = limits.iter().map(u8::to_string).collect();
     let labels: Vec<&str> = labels.iter().map(String::as_str).collect();

@@ -128,7 +128,7 @@ impl SandboxRefusal {
                                 " Do not retry this command in a loop."
                             } else {
                                 " If this is a trusted build cache folder, the user can allow it under Settings › \
-                                 Native tabs › Permissions › Folders that commands may also write to in auto mode."
+                                 Native tabs › Permissions › Folders that commands may also write to in Sandbox."
                             }
                         );
                     }
@@ -257,7 +257,7 @@ impl Sandbox {
     }
 }
 
-/// Validates a user-chosen folder for "Folders that commands may also write to in auto mode" (C1).
+/// Validates a user-chosen folder for "Folders that commands may also write to in Sandbox" (C1).
 /// Never allows a drive/filesystem root, a private folder, or a parent of a private folder.
 pub fn validate_extra_writable_folder(path: &Path) -> Result<PathBuf, String> {
     if !path.is_absolute() || !path.is_dir() {

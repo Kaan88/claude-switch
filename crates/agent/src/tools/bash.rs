@@ -1804,7 +1804,7 @@ mod failure_note_tests {
         );
         let text = refusal.render(SandboxPlatform::Windows, false, false, false);
         assert!(text.contains(r"D:\cargo-build\registry"), "refusal hint must name the denied folder: {text}");
-        assert!(text.contains("Folders that commands may also write to in auto mode"), "{text}");
+        assert!(text.contains("Folders that commands may also write to in Sandbox"), "{text}");
         assert!(!text.contains("outside_sandbox"), "printed text must never recommend outside_sandbox: {text}");
     }
 

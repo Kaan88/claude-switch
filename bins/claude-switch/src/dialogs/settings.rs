@@ -174,7 +174,7 @@ const SET_SUGGEST_TOPICS: u32 = 91;
 const SYNC_WORKERS: u32 = 94;
 const SET_HANDOVER_AGENT: u32 = 95;
 const SET_HANDOVER_MODEL: u32 = 96;
-/// Settings › OpenCode: claude-workers on or off, and the test calls again.
+/// Settings › Workers: claude-workers on or off, and the test calls again.
 const SET_USE_WORKERS: u32 = 180;
 const TEST_WORKERS: u32 = 181;
 const TEST_OPENCODE: u32 = 182;
@@ -814,7 +814,7 @@ fn workers(st: &AppState) -> Vec<Row> {
     let h = &st.config.helpers;
     let mut rows = vec![
         Row::header("Worker bridge"),
-        Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers).help("Off: no Workers page. Tested when on."),
+        Row::toggle(SET_USE_WORKERS, "Use claude-workers", h.workers).help("Off: hides the Workers tab. Tested when on."),
         Row::action(TEST_WORKERS, helper_check(st, true), "Test again"),
         Row::choice(SET_WORKERS, "Account for Claude workers", &refs, value)
             .help("GPT, OpenCode and API-key workers ignore this."),
