@@ -15,7 +15,7 @@ use crate::Secret;
 /// Keys shorter than this are not looked for: taking them out would cut ordinary words.
 pub const SHORTEST: usize = 8;
 pub const RESERVED_KEY: &str = "This key is a word that the records use, so it could not be kept out of them.";
-const GONE: &str = "[key removed]";
+pub(crate) const GONE: &str = "[key removed]";
 
 /// Keys and raw logs witnessed by this live session, including across model changes.
 #[derive(Clone, Debug, Default)]

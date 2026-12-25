@@ -388,6 +388,11 @@ pub(crate) struct PaneUiState {
     side_question: btw::SideQuestion,
 }
 
+/// What a draft outside the box is called.
+fn draft_label(id: &str) -> &'static str {
+    if id.starts_with(crate::opencode_chat::types::UNDONE_ID) { "Undone message" } else { "Unsent draft" }
+}
+
 fn shows_compaction(status: &Status) -> bool {
     status.compaction.is_active() || (status.native_writing && !status.native_handover_writing)
 }
@@ -699,14 +704,13 @@ impl OpenCodePane {
                     self.refresh_work_list();
                     changed = true;
                 }
+                Update::Undone { taken, given, note } => {
+                    self.follow_undo(taken, given, note);
+                    changed = true;
+                }
                 Update::PutBack { id, text } => {
-                    self.status.outgoing.retain(|o| o.id != id);
+                    self.forget_message(&id);
                     self.settle_target_notice();
-                    self.staged_sends.retain(|s| s.record.id != id);
-                    self.staged_take_backs.retain(|s| s.record.id != id);
-                    self.adopting_unsent.retain(|s| s.record.id != id);
-                    self.unadopted_unsent.retain(|u| u.id != id);
-                    self.pending_ops.retain(|op| op.unsent().id != id);
                     if !self.composer.put_back(&text) && self.native && !text.is_empty() {
                         self.unadopted_unsent.push(Unsent::draft(text));
                     }
@@ -720,6 +724,48 @@ impl OpenCodePane {
         }
         self.sync_ime_surface(had_preedit);
         changed
+    }
+
+    /// Takes the message out of every list that holds it. Whether one did.
+    fn forget_message(&mut self, id: &str) -> bool {
+        let held = |this: &Self| {
+            this.status.outgoing.len()
+                + this.staged_sends.len()
+                + this.staged_take_backs.len()
+                + this.adopting_unsent.len()
+                + this.unadopted_unsent.len()
+                + this.pending_ops.len()
+        };
+        let before = held(self);
+        self.status.outgoing.retain(|o| o.id != id);
+        self.staged_sends.retain(|s| s.record.id != id);
+        self.staged_take_backs.retain(|s| s.record.id != id);
+        self.adopting_unsent.retain(|s| s.record.id != id);
+        self.unadopted_unsent.retain(|u| u.id != id);
+        self.pending_ops.retain(|op| op.unsent().id != id);
+        held(self) != before
+    }
+
+    /// The message box follows an undo or a Redo ([`Update::Undone`]). A draft in the box is never
+    /// joined with the message: that waits beside it, as a recovered draft does.
+    fn follow_undo(&mut self, taken: Option<Unsent>, given: Option<Unsent>, note: Option<String>) {
+        if let Some(taken) = taken
+            && !self.forget_message(&taken.id)
+        {
+            self.composer.take_out(&taken.text);
+        }
+        let Some(given) = given else { return };
+        if self.composer.holds_draft() {
+            // At once: nothing else wakes the pane to show it.
+            let refused = self.submit_adoptions(vec![given]);
+            self.unadopted_unsent.extend(refused);
+        } else {
+            self.composer.clear_draft();
+            self.composer.put_back(&given.text);
+        }
+        if let Some(note) = note {
+            self.composer.set_notice(note);
+        }
     }
 
     #[cfg(test)]
@@ -948,7 +994,7 @@ impl OpenCodePane {
                 StagedOpKind::Handover { .. } => Command::Handover { operation, id, text: record.text.clone() },
                 StagedOpKind::Send { .. } => Command::Send { operation, id, text: record.text.clone() },
                 StagedOpKind::SendCommitRevert { expected, .. } => {
-                    Command::SendCommitRevert { operation, id, text: record.text.clone(), expected }
+                    Command::SendCommitRevert { operation, id, text: record.text.clone(), expected: Box::new(expected) }
                 }
                 StagedOpKind::Slash { name, text, .. } => {
                     if self.native {
@@ -1892,7 +1938,7 @@ impl OpenCodePane {
                     ],
                 ),
                 SendState::Draft => (
-                    "Unsent draft".to_owned(),
+                    draft_label(&item.id).to_owned(),
                     false,
                     vec![
                         (OutgoingHit::TakeBack(item.id.clone()), "Put in the message box"),
@@ -1988,7 +2034,7 @@ impl OpenCodePane {
                     _ if by_itself.is_some() => Some("Waiting"),
                     SendState::Queued => Some("Queued"),
                     SendState::Held => Some("Not sent"),
-                    SendState::Draft => Some("Unsent draft"),
+                    SendState::Draft => Some(draft_label(&item.id)),
                     SendState::Uncertain | SendState::CancelUnconfirmed => Some("Not confirmed"),
                     SendState::Failed(_) => Some("Unsent"),
                     _ => None,
@@ -2976,6 +3022,7 @@ impl OpenCodePane {
                 pastes: pastes.clone(),
                 pictures: std::sync::Arc::new(pictures.clone()),
                 unavailable: false,
+                typed: None,
                 handover: false,
             },
             shown: Vec::new(),

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Undo and Rewind in a native chat put your undone message back in the message box, with its pictures and pasted text. If the box has a draft, the message waits below the conversation. Redo takes it out again unless you changed it. You can also undo further back while an undo is waiting.
 - A compaction summary in a chat is one closed line again. Click it to read the whole summary. Search in the chat finds text inside it and opens it at the match, and right-click copies it.
 - Opening a line at the end of a chat no longer scrolls it away.
 - A copy of a native session keeps what the original spent.

@@ -166,10 +166,14 @@ fn seed_conversation(port: &ShotPort, include_compaction: bool) {
 }
 
 fn render_pane_at(pane: &mut OpenCodePane, pal: &Palette, now: Instant) -> Bitmap {
-    let mut bmp = Bitmap::new((WIN_W * SCALE) as u32, (WIN_H * SCALE) as u32);
+    render_pane_wide(pane, pal, now, WIN_W)
+}
+
+fn render_pane_wide(pane: &mut OpenCodePane, pal: &Palette, now: Instant, width: f32) -> Bitmap {
+    let mut bmp = Bitmap::new((width * SCALE) as u32, (WIN_H * SCALE) as u32);
     let mut gfx = Gfx::new();
     let mut p = Painter::new(&mut bmp, &mut gfx, SCALE);
-    pane.draw(&mut p, pal, Rect::new(0.0, 0.0, WIN_W, WIN_H), now, false, true);
+    pane.draw(&mut p, pal, Rect::new(0.0, 0.0, width, WIN_H), now, false, true);
     bmp
 }
 
@@ -327,6 +331,82 @@ fn opencode_actions_shots() {
         }
     }
     eprintln!("Wrote OpenCode actions screenshots to: {}", dir.display());
+}
+
+/// What an undo gives back: in the empty box, beside a draft, and with a part of it lost.
+#[test]
+#[ignore = "writes offscreen screenshots of a native chat with an undo staged"]
+fn undone_message_shots() {
+    use crate::native_chat::undone_lost;
+    use crate::opencode_chat::types::{Outgoing, PromptText, SendState, Unsent};
+    let dir = output_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let picture = dir.join("undone-picture.png");
+    render_pane(&mut OpenCodePane::new(Box::new(ShotPort::default()), PathBuf::new(), String::new()), &LIGHT)
+        .write_png(&picture)
+        .unwrap();
+    let picture = claude_switch_core::transcript::Picture::inline("image/png", std::fs::read(&picture).unwrap());
+    let mut message = PromptText::from(
+        "Update sample.txt with these numbers:\np50 12 ms\np95 31 ms\np99 58 ms\nmax 90 ms\nand use the chart.",
+    );
+    message.pastes.push(38..78);
+    message.pictures = vec![picture].into();
+    let mut lost = PromptText::from("Try the gateway with [key removed] and compare it to the chart.");
+    lost.unavailable = true;
+    let now = Instant::now();
+    for (theme, pal) in [("light", &LIGHT), ("dark", &DARK)] {
+        for (size, width) in [("normal", WIN_W), ("narrow", 400.0)] {
+            for (name, draft, given, note) in [
+                ("box", "", &message, None),
+                ("draft", "Also check the memory use.", &message, None),
+                ("lost", "", &lost, undone_lost(true, true).map(str::to_owned)),
+            ] {
+                let port = ShotPort::default();
+                port.push(Update::Status(Box::new(base_status())));
+                seed_conversation(&port, false);
+                let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("C:/repo/tiles"), draft.into());
+                pane.set_native();
+                pane.drain();
+                let given = Unsent::undone("msg_u2", given.clone());
+                let mut status = base_status();
+                status.revert = Some(RevertInfo {
+                    message_id: "msg_u2".into(),
+                    part_id: None,
+                    snapshot: None,
+                    files: vec![RevertFile {
+                        file: "sample.txt".into(),
+                        additions: 0,
+                        deletions: 2,
+                        status: "modified".into(),
+                    }],
+                    hidden_messages: 1,
+                });
+                if !draft.is_empty() {
+                    let (id, text) = (given.id.clone(), given.text.clone());
+                    status.outgoing.push(Outgoing { id, text, state: SendState::Draft });
+                }
+                port.push(Update::Undone { taken: None, given: Some(given), note });
+                port.push(Update::Status(Box::new(status)));
+                pane.drain();
+                render_pane_wide(&mut pane, pal, now, width);
+                // The picture's thumbnail is read in the background.
+                std::thread::sleep(Duration::from_millis(500));
+                pane.drain();
+                let bmp = render_pane_wide(&mut pane, pal, now + Duration::from_secs(1), width);
+                bmp.write_png(&dir.join(format!("undone-{name}-{size}-{theme}.png"))).unwrap();
+            }
+            let port = ShotPort::default();
+            port.push(Update::Status(Box::new(base_status())));
+            seed_conversation(&port, false);
+            let mut pane = OpenCodePane::new(Box::new(port), PathBuf::from("C:/repo/tiles"), String::new());
+            pane.set_native();
+            render_pane_wide(&mut pane, pal, now, width);
+            pane.text("/undo", now);
+            pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
+            let bmp = render_pane_wide(&mut pane, pal, now + Duration::from_secs(1), width);
+            bmp.write_png(&dir.join(format!("undone-ask-{size}-{theme}.png"))).unwrap();
+        }
+    }
 }
 
 #[test]

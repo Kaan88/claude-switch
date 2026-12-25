@@ -61,10 +61,6 @@ Updated 2026-12-25. Read `DESIGN.md` first.
 
 ### Asked for by the owner
 
-- **Undo puts the undone message back in the message box** (owner, 2026-12-25), as other harnesses do. Staging an undo in a native
-  chat returns the text of the first undone message, with its pictures and pasted cards, ready to edit and send. A draft already
-  in the box is never lost. Redo takes the returned text out again if it was not edited. Keep it through a restart, and send it
-  once only.
 - **Give the main account its own folder** (owner chose option a, 2026-12-25). An external shell and Switch still share the
   main login (`crates/core/src/accounts.rs:29`, `crates/core/src/lib.rs:122`). Plan for login, trust, MCP servers,
   running tabs, the macOS Keychain item, shared sessions and settings. Test on copies first. Ask before moving the
@@ -155,6 +151,10 @@ The owner asked for a short plan for each (2026-12-25). Build nothing.
 
 ## Completed follow-ups
 
+- **Undo puts the undone message back in the message box** (owner, 2026-12-25), with its pictures and pasted cards. A draft in the
+  box stays and the message waits beside it. Redo takes it out unless it was edited, and an undo can go on to an earlier message.
+  Tested against the scripted model: restart from the saved row, a model switch, one send only, a failed undo, lost keys and
+  pictures, and what the program wrote. Not tried in the running app.
 - Gateway models in the native picker show their backend. Floating Claude aliases are hidden unless
   already selected. A fake model list covers the three labels, saved aliases and an unrelated
   `opus`; settings tests cover old lists. No live gateway check.
