@@ -237,6 +237,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn incomplete_git_inputs_cannot_be_remembered() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let git = root.join(".git");
+        std::fs::create_dir_all(git.join("hooks")).unwrap();
+        for (file, max) in [("config", 1 << 20), ("hooks/pre-commit", 64 << 20), ("commondir", 4096)] {
+            let path = git.join(file);
+            std::fs::File::create(&path).unwrap().set_len(max + 1).unwrap();
+            let found = unknown(&[root.to_owned()], None);
+            assert!(found.not_whole.is_some() && found.repositories.is_empty(), "{file}");
+            std::fs::remove_file(path).unwrap();
+        }
+        std::fs::create_dir(git.join("hooks/pre-commit")).unwrap();
+        let found = unknown(&[root.to_owned()], None);
+        assert!(found.not_whole.is_some() && found.repositories.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn enabling_a_hook_needs_new_approval() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let git = dir.path().join(".git");
+        std::fs::create_dir_all(git.join("hooks")).unwrap();
+        let hook = git.join("hooks/pre-commit");
+        std::fs::write(&hook, "test").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let before = mark(&git);
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_ne!(before, mark(&git));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ambiguous_names_do_not_hide_repository_approvals() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(std::ffi::OsStr::from_bytes(b"bad\xff")).join(".git")).unwrap();
+        std::fs::create_dir_all(root.join("one, two\nthree/.git")).unwrap();
+        let found = unknown(&[root.to_owned()], None);
+        assert!(found.not_whole.is_some());
+        assert_eq!(found.repositories.len(), 1);
+        let reason = found.reason(root);
+        assert!(!reason.contains('\n') && reason.contains("all tabs") && reason.contains("restart"), "{reason}");
+    }
+
+    #[test]
     fn an_unreadable_approval_list_is_not_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("approved.json");
