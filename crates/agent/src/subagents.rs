@@ -31,8 +31,8 @@ use crate::tools::shells::{Background, Shells, WILL_HEAR};
 pub(crate) const STARTED: &str = "Subagent running in the background with ID: ";
 
 pub const NAME: &str = "Task";
-pub const DEFAULT_LIMIT: usize = 4;
-pub const MAX_LIMIT: usize = 16;
+pub const DEFAULT_LIMIT: usize = claude_switch_core::config::NativeAgent::DEFAULT_SUBAGENTS;
+pub const MAX_LIMIT: usize = claude_switch_core::config::NativeAgent::MAX_SUBAGENTS;
 
 const CHILD_PROMPT: &str = "\n\nYou are a subagent: another agent started you for the one task \
 below. Do it with your tools, then end with a reply that holds everything that agent needs, \

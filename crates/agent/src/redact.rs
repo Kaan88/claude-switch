@@ -191,6 +191,7 @@ const WORDS: &[&str] = &[
     "resolvedModel",
     "resourceExhausted",
     "run_in_background",
+    "SendMessage",
     "session_id",
     "sessionId",
     "signature",
