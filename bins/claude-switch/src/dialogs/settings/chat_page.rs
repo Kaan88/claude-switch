@@ -342,7 +342,7 @@ mod tests {
     fn the_compact_chip_choice_defaults_to_the_handover_and_is_saved() {
         let mut st = AppState::new(Source::Demo, None, Default::default());
         st.dialog = Some(settings(&mut st, Some(CHAT)));
-        settings_outcome(&mut st, Outcome::Action(EDIT_CHIPS));
+        settings_outcome(&mut st, Outcome::Action(super::super::EDIT_CHIPS));
         let choice = |st: &AppState| {
             let Some(Dialog::Settings(s)) = &st.dialog else { panic!("Settings must be open") };
             s.form.value(SET_COMPACT_CHIP)

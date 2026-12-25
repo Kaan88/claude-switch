@@ -387,6 +387,7 @@ fn prepare_page(st: &mut AppState, index: usize) {
         mcp::load(st);
     }
     if native_page::is_native(pages()[index].0) {
+        native_page::reset_panel(st);
         native_page::load(st);
     }
     if pages()[index].0 == HANDOVERS {
@@ -1337,6 +1338,17 @@ mod tests {
             .collect();
         let expected: &[&[u32]] = &[
             &[
+                SET_RESTORE_TABS,
+                SET_ATTENTION,
+                SET_NATIVE_PREVIEW,
+                SET_TRAY,
+                SET_CLOSE_TO_TRAY,
+                SET_USAGE,
+                SET_USAGE_WARNINGS,
+                SET_CHAT_READING,
+                chat_page::SET_SUGGESTIONS,
+            ],
+            &[
                 SET_THEME,
                 appearance::SET_DARK_THEME,
                 appearance::SET_LIGHT_THEME,
@@ -1357,22 +1369,14 @@ mod tests {
                 terminal_appearance::CURSOR,
                 SET_CURSOR_BLINK,
                 terminal_appearance::OPACITY,
-                SET_RESTORE_TABS,
                 SET_TERM_BACKGROUND,
                 SET_TERM_FOREGROUND,
                 SET_TERM_ACCENT,
             ],
             &[
-                SET_EMBEDDED,
-                SET_CLASSIC_VIEW,
-                SET_TRIM_IDLE,
-                SET_SLEEP_IDLE,
-                SET_CHAT_READING,
                 SET_ARCHIVED,
                 SET_WORKERS_SHOWN,
                 SET_HIDDEN,
-                SET_ATTENTION,
-                SET_NATIVE_PREVIEW,
                 SET_SUGGEST_TOPICS,
                 meaning::SET_MEANING,
                 meaning::SET_MEANING_MODEL,
@@ -1382,6 +1386,37 @@ mod tests {
                 OPEN_HOUSEKEEPING,
             ],
             &[
+                SET_AUTO_HANDOVER,
+                SET_AUTO_PERCENT,
+                SET_HANDOVER_MODEL,
+                EDIT_FOCUS,
+                FORGET_HANDOVER_CONSENTS,
+                TEST_OPENCODE,
+                SET_CONTINUE_IN,
+                SET_HANDOVER_AGENT,
+                CLAUDE_POINT,
+                SET_ROLLOVER_TRIGGER,
+                SET_IDLE_OFFER,
+                SET_IDLE_TOKENS,
+                SET_CLEANUP_HANDED_OVER,
+                SET_DEFAULT_FOCUS,
+                RESET_DEFAULT_FOCUS,
+                focus_ids(FocusKind::Coordination).0,
+                focus_ids(FocusKind::Coordination).1,
+                focus_ids(FocusKind::NonCode).0,
+                focus_ids(FocusKind::NonCode).1,
+            ],
+            &[
+                SET_EMBEDDED,
+                chat_page::SET_ENGINE,
+                chat_page::SET_ANSWER_MENUS,
+                EDIT_CHIPS,
+                chat_page::SET_GOAL_NUDGES,
+                chat_page::SET_GOAL_WAIT,
+                chat_page::SET_CONTINUE_LIMIT,
+                SET_CLASSIC_VIEW,
+                SET_TRIM_IDLE,
+                SET_SLEEP_IDLE,
                 chat_page::CHIP_SLOT,
                 chat_page::CHIP_SLOT + 1,
                 chat_page::CHIP_SLOT + 2,
@@ -1394,12 +1429,6 @@ mod tests {
                 chat_page::OWN_COMMAND + 2,
                 chat_page::RESET_CHIPS,
                 chat_page::SET_COMPACT_CHIP,
-                chat_page::SET_GOAL_NUDGES,
-                chat_page::SET_GOAL_WAIT,
-                chat_page::SET_CONTINUE_LIMIT,
-                chat_page::SET_ENGINE,
-                chat_page::SET_SUGGESTIONS,
-                chat_page::SET_ANSWER_MENUS,
             ],
             &[
                 claude_code::SET_MODEL,
@@ -1425,28 +1454,7 @@ mod tests {
                 cc_updates::SET_UPDATER_OFF,
                 cc_updates::TABS,
             ],
-            &[SET_USAGE, SET_USAGE_WARNINGS],
-            &[
-                SET_CONTINUE_IN,
-                SET_HANDOVER_MODEL,
-                SET_DEFAULT_FOCUS,
-                RESET_DEFAULT_FOCUS,
-                focus_ids(FocusKind::Coordination).0,
-                focus_ids(FocusKind::Coordination).1,
-                focus_ids(FocusKind::NonCode).0,
-                focus_ids(FocusKind::NonCode).1,
-                SET_HANDOVER_AGENT,
-                SET_AUTO_HANDOVER,
-                SET_AUTO_PERCENT,
-                CLAUDE_POINT,
-                SET_ROLLOVER_TRIGGER,
-                SET_IDLE_OFFER,
-                SET_IDLE_TOKENS,
-                SET_CLEANUP_HANDED_OVER,
-                FORGET_HANDOVER_CONSENTS,
-            ],
-            &[SET_USE_WORKERS, TEST_WORKERS, TEST_OPENCODE, SET_WORKERS, SYNC_WORKERS],
-            // Settings › Native agent with no endpoint yet: the form that adds one.
+            // Combined inventory for the four Native pages.
             &[
                 native_providers::PICK,
                 native_page::NEW_NAME,
@@ -1469,10 +1477,11 @@ mod tests {
                 native_page::NEW_SEARCH_URL,
                 native_page::ADD_SEARCH,
             ],
-            &[remote::ENABLED, remote::PORT, remote::HOSTNAME, remote::TEAM, remote::AUD, remote::EMAILS],
-            // Settings › Workers: its rows follow workers.json (`workers_page::tests`).
             &[],
-            &[SET_TRAY, SET_CLOSE_TO_TRAY],
+            &[],
+            &[],
+            &[SET_USE_WORKERS, TEST_WORKERS, SET_WORKERS, SYNC_WORKERS],
+            &[remote::ENABLED, remote::PORT, remote::HOSTNAME, remote::TEAM, remote::AUD, remote::EMAILS],
         ];
         {
             let _sb_none = claude_switch_agent::sandbox::testing::SandboxOverride::none();
@@ -1485,12 +1494,30 @@ mod tests {
             };
             let shows_auto_writable = native_page::auto_mode_offered();
             assert_eq!(pages().len(), expected.len());
+            let before = (st.config.clone(), st.win_file.clone());
+            st.dialog = Some(settings_page(&mut st, Some(GENERAL)));
             for (index, ids) in expected.iter().enumerate() {
-                if pages()[index].0 == crate::workers_page::WORKERS {
-                    continue;
+                let name = pages()[index].0;
+                settings_event(&mut st, SettingsEvent::Page(index));
+                assert_eq!(current(&st).category(), name);
+                let collect = |st: &AppState| current(st).form.rows().iter().filter_map(Row::id).collect::<Vec<_>>();
+                let mut actual = collect(&st);
+                if matches!(name, HANDOVERS | CHAT) {
+                    settings_outcome(&mut st, Outcome::Action(if name == CHAT { EDIT_CHIPS } else { EDIT_FOCUS }));
+                    actual.extend(collect(&st));
+                    settings_outcome(&mut st, Outcome::Action(BACK));
+                    assert!(actual.starts_with(&collect(&st)));
                 }
-                prepare_page(&mut st, index);
-                let form = page_form(&st, index);
+                assert!(st.config == before.0 && st.win_file == before.1, "{name}");
+                if native_page::is_native(name) {
+                    if name != NATIVE_AGENT {
+                        continue;
+                    }
+                    actual = native_page::rows_with_auto_offered(&st, shows_auto_writable)
+                        .iter()
+                        .filter_map(Row::id)
+                        .collect();
+                }
                 // Mica, Acrylic and the terminal opacity over them are Windows' own, and so is the
                 // console window a CLI session can open in instead of a tab. Auto-mode rows follow
                 // whether auto mode is offered on this build and whether the sandbox check is pending.
@@ -1503,7 +1530,11 @@ mod tests {
                     .filter(|id| shows_auto_tab || *id != native_page::AUTO_TAB)
                     .filter(|id| shows_auto_writable || *id != native_page::AUTO_WRITABLE_ADD)
                     .collect();
-                assert_eq!(form.rows().iter().filter_map(Row::id).collect::<Vec<_>>(), ids);
+                let mut ids = ids;
+                if name == crate::workers_page::WORKERS {
+                    ids.extend(crate::workers_page::rows(&st).iter().filter_map(Row::id));
+                }
+                assert_eq!(actual, ids, "{name}");
             }
         }
         assert_eq!(
@@ -1704,7 +1735,7 @@ mod tests {
         let mut st = AppState::new(Source::Demo, None, WindowFile::default());
         st.dialog = Some(settings(&mut st, Some(HANDOVERS)));
         let ids: Vec<_> = current(&st).form.rows().iter().filter_map(Row::id).collect();
-        assert_eq!(ids[..2], [SET_CONTINUE_IN, SET_HANDOVER_MODEL], "where it continues comes first");
+        assert_eq!(ids[..2], [SET_AUTO_HANDOVER, SET_AUTO_PERCENT]);
         assert_eq!(current(&st).form.value(SET_CONTINUE_IN), Some(Value::Choice(0)), "this tab fresh by default");
         settings_outcome(&mut st, Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(1) });
         assert_eq!(st.config.compact.continue_in(), claude_switch_core::compact::ContinueIn::SameSession);
@@ -1712,6 +1743,7 @@ mod tests {
         settings_outcome(&mut st, Outcome::Changed { id: SET_CONTINUE_IN, value: Value::Choice(2) });
         assert_eq!(st.config.compact.continue_in(), claude_switch_core::compact::ContinueIn::NewTab);
         assert!(st.config.compact.new_tab && !st.config.compact.compact_in_place);
+        settings_outcome(&mut st, Outcome::Action(EDIT_FOCUS));
         let Some(Value::Text(text)) = current(&st).form.value(SET_DEFAULT_FOCUS) else { panic!("a text row") };
         assert_eq!(text, FocusKind::Default.built_in());
         settings_outcome(
@@ -1796,6 +1828,8 @@ mod tests {
     fn arrows_and_tab_separate_navigation_from_controls_and_reopen_remembers_page() {
         let mut st = AppState::new(Source::Demo, None, WindowFile::default());
         st.dialog = Some(settings(&mut st, None));
+        assert_eq!(current(&st).category(), GENERAL);
+        navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).category(), "Appearance");
         navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).category(), TERMINAL);
@@ -1803,30 +1837,17 @@ mod tests {
         assert_eq!(current(&st).category(), "Sessions");
         assert!(current(&st).form.value(SET_TERM_FONT).is_none());
         navigate(&mut st, KeyName::Tab);
-        // The console-window row is Windows' own (`cli_in_tabs`).
-        let first = if cfg!(windows) { SET_EMBEDDED } else { SET_CLASSIC_VIEW };
-        assert_eq!(current(&st).form.focus_id(), Some(first));
-        if cfg!(windows) {
-            navigate(&mut st, KeyName::Down);
-        }
-        assert_eq!(current(&st).form.focus_id(), Some(SET_CLASSIC_VIEW));
-        navigate(&mut st, KeyName::Down);
-        assert_eq!(current(&st).form.focus_id(), Some(SET_TRIM_IDLE));
-        navigate(&mut st, KeyName::Down);
-        assert_eq!(current(&st).form.focus_id(), Some(SET_SLEEP_IDLE));
-        navigate(&mut st, KeyName::Down);
-        assert_eq!(current(&st).form.focus_id(), Some(SET_CHAT_READING));
-        navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).form.focus_id(), Some(SET_ARCHIVED));
         let archived = st.config.show_archived;
         navigate(&mut st, KeyName::Space);
         assert_ne!(st.config.show_archived, archived);
-        for _ in 0..if cfg!(windows) { 5 } else { 4 } {
-            navigate(&mut st, KeyName::Up);
-        }
-        assert_eq!(current(&st).category(), "Sessions");
-        assert_eq!(current(&st).form.focus_id(), Some(first));
+        navigate(&mut st, KeyName::Down);
+        assert_eq!(current(&st).form.focus_id(), Some(SET_WORKERS_SHOWN));
+        navigate(&mut st, KeyName::Up);
+        assert_eq!(current(&st).form.focus_id(), Some(SET_ARCHIVED));
         super::super::key(&mut st, Instant::now(), &KeyName::Tab, Mods { shift: true, ..Mods::default() }, None);
+        navigate(&mut st, KeyName::Down);
+        assert_eq!(current(&st).category(), HANDOVERS);
         navigate(&mut st, KeyName::Down);
         assert_eq!(current(&st).category(), CHAT);
         navigate(&mut st, KeyName::Escape);
@@ -1869,14 +1890,10 @@ mod tests {
         navigate(&mut st, KeyName::Tab);
         navigate(&mut st, KeyName::Space);
         let saved = config::load(&roots);
-        // The page's first row: the console-window one is Windows' own.
-        assert!(!if cfg!(windows) { saved.embedded_terminal } else { saved.classic_terminal_view });
+        assert_ne!(saved.show_archived, elsewhere.show_archived);
         st.dialog = Some(settings(&mut st, Some(TERMINAL)));
         assert_eq!(current(&st).form.value(SET_TERM_FONT), Some(Value::Number(21)));
-        // Down the rail: Sessions, Chat, Claude Code, Advanced, Status, Updates, Usage.
-        for _ in 0..7 {
-            navigate(&mut st, KeyName::Down);
-        }
+        navigate(&mut st, KeyName::Home);
         assert_eq!(current(&st).form.value(SET_USAGE), Some(Value::Bool(false)));
         let compact = config::load(&roots).compact;
         assert_eq!(compact.model, "fixture/model");
