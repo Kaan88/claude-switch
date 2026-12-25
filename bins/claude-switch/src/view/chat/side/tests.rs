@@ -941,3 +941,19 @@ fn native_shell_stop_needs_confirmation_for_the_current_shell() {
     model.shells[0].id = "sh2".into();
     assert_eq!(press(&details, &model, Part::End), None);
 }
+
+#[test]
+fn show_worker_call_rechecks_the_claude_task_and_loaded_launch() {
+    let app = AppState::new(crate::source::Source::Demo, None, Default::default());
+    let demo = crate::demo::Transcript::new_chat().unwrap();
+    let mut pane = app.new_session_pane(Source::File(demo.path().into()), demo.cwd().into());
+    let mut task = mcp_task(4, "kjob", McpStatus::Completed, Some("reply"));
+    task.name = "workers/run".into();
+    pane.model.mcp_tasks.push(task);
+    assert!(!pane.show_worker_call("job_4"));
+    put_tool(&mut pane.model, demo.cwd(), 4, "mcp__workers__run", "review", ToolState::Ok);
+    pane.model.groups = crate::view::model::group(&pane.model.items);
+    assert!(pane.show_worker_call("job_4"));
+    pane.model.mcp_tasks.clear();
+    assert!(!pane.show_worker_call("job_4"));
+}

@@ -274,6 +274,11 @@ pub trait ChatPane {
     /// Runs time-based work (caret blink, drag edge-scroll, scrollbar paging) when `deadline` fires.
     fn tick(&mut self, now: Instant) -> InputOutcome;
 
+    /// Return to the call that launched a job from this chat, if it is still loaded.
+    fn show_worker_call(&mut self, _job: &str) -> bool {
+        false
+    }
+
     /// Next instant the host should wake this pane.
     fn worker_deadline(&self) -> Option<Instant> {
         None

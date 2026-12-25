@@ -4659,6 +4659,34 @@ impl ChatPane for OpenCodePane {
         InputOutcome { handled: redraw, redraw, save, checkpoint_send: false, actions: self.session_actions(now) }
     }
 
+    fn show_worker_call(&mut self, job: &str) -> bool {
+        use claude_switch_core::transcript::ItemKind;
+        if !self.native || self.model.agent.is_some() || job.is_empty() {
+            return false;
+        }
+        let Some(run) = self.status.panels.workers.iter().find(|run| run.job == job && !run.call.is_empty()) else {
+            return false;
+        };
+        // The provider can reuse a tool id. Prefer the actual result that
+        // names this job, and never guess between two matching rows.
+        let mut calls = self.model.items.iter().filter_map(|(&at, item)| {
+            let ItemKind::Tool { id, .. } = &item.kind else { return None };
+            if id != &run.call {
+                return None;
+            }
+            if let Some(result) = self.status.details.results.get(&at)
+                && !crate::opencode_chat::session::worker_runs::started_jobs(&result.text)
+                    .iter()
+                    .any(|(id, _)| id == job)
+            {
+                return None;
+            }
+            Some(at)
+        });
+        let Some(at) = calls.next() else { return false };
+        calls.next().is_none() && self.ui.jump_to_tool(&self.model, at)
+    }
+
     fn worker_deadline(&self) -> Option<Instant> {
         self.workers.deadline()
     }

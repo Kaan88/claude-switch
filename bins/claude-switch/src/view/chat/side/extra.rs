@@ -244,7 +244,7 @@ pub(super) fn mcp_actions(task: &McpTask) -> Vec<(&'static str, Part)> {
 
 /// A job of the worker bridge (its MCP server is registered as `workers`): the Output action reads
 /// its output as it runs.
-fn worker_job(task: &McpTask) -> bool {
+pub(in crate::view) fn worker_job(task: &McpTask) -> bool {
     !task.job.is_empty()
         && (task.worker_launch || task.name.starts_with("workers/") || task.name.starts_with("cliworkers/"))
 }
