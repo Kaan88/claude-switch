@@ -241,7 +241,7 @@ fn worker_card(run: &WorkerRun) -> Card {
 
 /// Workflow steps share the list with Task agents, but are controlled by their workflow.
 pub(super) fn controllable(c: &crate::opencode_chat::panels::Child) -> bool {
-    c.state.active() && c.name != "workflow"
+    c.state.active() && !c.workflow_managed
 }
 
 /// The Agents tab's running and listed entries: subagents, workflows and worker jobs. A workflow

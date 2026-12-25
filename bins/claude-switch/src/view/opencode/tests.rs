@@ -4736,7 +4736,8 @@ fn native_child_stop_is_bound_to_the_painted_run() {
     let mut st = ready_status();
     st.panels.children = Arc::new(vec![Child {
         id: "child".into(),
-        name: "general".into(),
+        // A project may define a regular Task in .claude/agents/workflow.md.
+        name: "workflow".into(),
         state: ChildState::Running,
         started: 1,
         ..Default::default()
@@ -4758,14 +4759,20 @@ fn native_child_stop_is_bound_to_the_painted_run() {
     pane.drain();
     click(&mut pane, stop, now);
     assert!(port.take_commands().is_empty(), "an old button must not stop a resumed task");
-    Arc::make_mut(&mut st.panels.children)[0].name = "workflow".into();
     st.panels.viewing = Some("child".into());
+    port.push_status(st.clone());
+    pane.drain();
+    draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
+    assert!(pane.child_box.rect.w > 0., "the Task can receive messages too");
+    // A workflow can publish a child before its step has supplied a transcript ID.
+    assert!(st.panels.flows.is_empty());
+    Arc::make_mut(&mut st.panels.children)[0].workflow_managed = true;
     port.push_status(st.clone());
     pane.drain();
     draw_frame(&mut pane, &dark_pal(), 1100., 700., 1., now);
     assert!(pane.panel.stop_child_rect().is_none());
     assert_eq!(pane.child_box.rect.w, 0.);
-    Arc::make_mut(&mut st.panels.children)[0].name = "general".into();
+    Arc::make_mut(&mut st.panels.children)[0].workflow_managed = false;
     Arc::make_mut(&mut st.panels.children)[0].state = ChildState::Stopped;
     port.push_status(st);
     pane.drain();

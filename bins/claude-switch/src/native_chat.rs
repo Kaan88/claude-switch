@@ -2094,6 +2094,7 @@ impl Inner {
                 id: c.id.clone(),
                 parent: self.session.id().to_owned(),
                 name: c.kind.clone(),
+                workflow_managed: c.workflow_managed,
                 title: self.session.mask_text(&c.title),
                 state: match c.state {
                     SubState::Waiting => ChildState::Waiting,

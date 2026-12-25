@@ -600,6 +600,7 @@ mod tests {
         std::sync::Arc::make_mut(&mut status.panels.children).push(Child {
             id: "c1".into(),
             parent: "p1".into(),
+            workflow_managed: false,
             name: "general-purpose".into(),
             title: "worker".into(),
             model: None,
