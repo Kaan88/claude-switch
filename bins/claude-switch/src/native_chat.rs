@@ -4157,7 +4157,6 @@ impl Inner {
             let id = ItemId { offset: s.message as u64 + 1, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
         }
-        self.pictures.retain(|id, _| known.contains(id));
         // Live and unsaved blocks may share an offset with a stored prompt.
         // Only publish the last answer block of a complete, tool-free message.
         let mut answers = BTreeMap::new();

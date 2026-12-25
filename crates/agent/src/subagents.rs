@@ -554,6 +554,7 @@ impl Subagents {
             call: child.call.clone(),
             kind: child.kind.clone(),
             title: child.title.clone(),
+            effort: child.effort.map(|e| e.wire().to_owned()),
             model: child.model.clone(),
             started_ms: child.started_ms,
             state: None,
