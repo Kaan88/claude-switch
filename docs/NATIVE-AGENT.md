@@ -341,7 +341,7 @@ asks for permission. Search and read return only model-visible text with the end
 The agent need not wait for a long command, a long call of an MCP server or a worker's job. It goes
 on, or ends its turn, and is told when the work ends.
 
-- **Subagents** wait by default. Task returns a subagent ID. Pass it as `resume` in the same open session for another turn with the original model, effort, tools and history. The Agents card shows the effort specified by Task, the agent file, the parent chat or the selected model. Older cards without that information show default. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too. The session file records which Task call started or resumed which subagent (`native-child` records, by the message's mark and the call ID), so a reopened chat lists its subagents and opens them to read. They cannot be resumed there. One without a recorded end was cut off and counts as stopped, and an end in a word this version does not know counts as stopped too. A record that could not be saved is written with the next message, and the tab says so. Undo takes the subagents of the undone turns away and Redo brings them back, to read.
+- **Subagents** wait by default. Task returns a subagent ID. When all slots are occupied, a new or resumed Task immediately reports the running names and the limit. Only workflows wait for a slot. Pass it as `resume` in the same open session for another turn with the original model, effort, tools and history. The Agents card shows the effort specified by Task, the agent file, the parent chat or the selected model. Older cards without that information show default. With `run_in_background` the answer comes as a notification, also when a slow call of the same step delays its saving. Permission questions still come to you. Stop ends these children too. The session file records which Task call started or resumed which subagent (`native-child` records, by the message's mark and the call ID), so a reopened chat lists its subagents and opens them to read. They cannot be resumed there. One without a recorded end was cut off and counts as stopped, and an end in a word this version does not know counts as stopped too. A record that could not be saved is written with the next message, and the tab says so. Undo takes the subagents of the undone turns away and Redo brings them back, to read.
 - **Commands:** started in the background, or moved there when they reach their time limit (2
   minutes unless the call says otherwise, 10 at most). A moved command is ended after 4 hours; one
   started in the background may be a server and has no limit.
@@ -449,7 +449,7 @@ When a handover is ready, a separate notice brings the new session the results t
   leaves all retained bytes available to read in order, even across a gap in the archive.
   If an automatic wake cannot load the key, it retries once after a short delay. If that fails,
   the result waits for the next message.
-- Subagents are not woken (`Config::wake` is off): their Task call is over once they answer. A
+- Subagents are not woken by background reports (`Config::wake` is off): their Task call is over once they answer. A
   command of theirs ends at its time limit, as before.
 - The rules and much of the wording follow OpenCode (MIT): `packages/core/src/tool/plugin/shell.ts`,
   `shell/result.ts` and PR #63699, read at `c3a0e3dea16b`. Its issue #55981 (a report beside the
@@ -566,8 +566,21 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
   needs confirmation and leaves it staged. Changes made by Bash commands are not undone.
 - Recovered drafts fill an empty message box. Extra drafts stay below the conversation with
   **Put in the message box** and **Discard**. They stay out of the send queue.
-- `/subagents N` sets how many subagents run at once, 4 by default. They use the tab's model,
-  unless the call or an agent file names another. A workflow's agents take the same places.
+- `/subagents N` saves a limit of 1–16 in this chat, in a `native-subagent-limit` history record.
+  New chats use **Settings › Native agent › Subagents at once**, initially 4. Lowering the limit
+  leaves running agents alone. A workflow's agents take the same places.
+- Use **Stop** in the agent row to stop just that Task. Open a running Task to send a message
+  after the current step. The parent can use KillShell and SendMessage with its ID. Messages
+  from the parent grant no permissions. A child message draft stays in the open pane.
+- **Send without stopping** moves a foreground command or Task into the background. The agent
+  reads queued text at its next step and receives the result when the work ends. For other
+  calls the message waits. **Stop and send now** also stops the tab's subagents and workflows.
+- Type `/tell` to list open native tabs in this window. Use `/tell NUMBER message` to wake an
+  idle tab. On first use, insert `confirm ` before the number in the returned draft to send
+  the exact text you reviewed. Each press sends one message. There are no automatic replies.
+  A tab message identifies its source and cannot approve a request.
+- Start a command with `!` in an idle native tab. It runs through the Bash permission and
+  sandbox checks and returns its result without asking a model.
 - `/mcp` lists the tab's MCP servers, and `/mcp allow NAME` lets one of the folder's
   `.mcp.json` servers run.
 - `/compact` writes a summary and goes on from it in the same session (below).

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Native chats remember their subagent limit. Set the default in Settings, stop or message
+  one Task, and send a queued message while a command or Task continues in the background.
+  Use `/tell` to message another open tab and `!` to run a command with the usual permissions.
+
 - Reopened native chats show their context size, marking estimates with ≈. Large native chats warn before you send into a cold cache. Choose **Compact here** or **Continue here**. Opening a chat alone never starts a summary.
 
 - Native subagent cards show the effort chosen for the task, including after a resume or restart.

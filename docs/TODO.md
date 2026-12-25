@@ -176,9 +176,6 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
   - Left of finding 74: "Open a copy" from a native row in the Sessions list.
   - Wording: text that still says OpenCode in a native tab, for example `app/pointer.rs:207`, `termapp.rs:523`, `tabs.rs:203`,
     `switch_update.rs:471`, `view/opencode/mod.rs:75`, `view/opencode/asks/layout.rs:63`. A last sweep before the release.
-- **Subagents** (owner, 2026-12-22 and 23), not started: message a running subagent, which reads it after its current step; stop one;
-  message another open tab. With no free place a new subagent is refused at once instead of waiting in a queue
-  (`crates/agent/src/subagents.rs`).
 - **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25), not started. Switch sends no
   service tier today. To do:
   - Find out from the signed-in model list, or from Codex's source, which models have a fast tier, how a request asks for it
@@ -223,6 +220,11 @@ Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined o
 - claude-workers items (2026-12-14): closing lost jobs and cancelling a queued job are done there; the concurrency limit, a shared MCP bridge, same-account jobs as subagents (on hold for anthropics/claude-code#97074) and `codexCommand`'s labels are tracked in claude-workers' own `docs/TODO.md` (4b8a170). A queued job can be cancelled by writing `<WORKERS_STATE_DIR>/<job id>.cancel`.
 
 ## Completed follow-ups
+
+- Native subagent limits survive reopen. Full tabs refuse new Tasks while workflows wait.
+  Stop or message one Task, move a foreground wait into the background, send a confirmed
+  message to another idle tab, or run a command with `!`. Checked with scripted models
+  and session files. No live provider or interactive Windows check.
 
 - Restored native context, the shared Claude idle warning and native subagent effort cards.
   Checked with scripted requests, real journals and offscreen frames at two widths. No live
