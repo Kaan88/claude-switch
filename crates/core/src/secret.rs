@@ -138,9 +138,41 @@ fn count(name: &str) -> String {
     format!("Claude Switch native agent/{name}#n")
 }
 
+/// A read/modify/write of one long value, serialized with every other store writer.
+/// Unlike best-effort cleanup, a conditional update must fail if the other process
+/// has not released its lock. Keep network calls outside this guard.
+pub struct LongChange<'a> {
+    _writing: Writing,
+    roots: &'a crate::Roots,
+    name: String,
+}
+
+pub fn change_long(roots: &crate::Roots, name: String) -> io::Result<LongChange<'_>> {
+    let guard = writing(roots);
+    if guard._across.is_none() {
+        return Err(io::Error::other("The credential store is busy."));
+    }
+    Ok(LongChange { _writing: guard, roots, name })
+}
+
+impl LongChange<'_> {
+    pub fn save(&self, value: &str) -> io::Result<()> {
+        save_pieces(self.roots, &self.name, value)
+    }
+
+    pub fn remove(&self) -> io::Result<()> {
+        remove_pieces(self.roots, &self.name)
+    }
+}
+
 /// Saves a value too long for one entry (a ChatGPT sign-in's tokens), in pieces under `name`.
 /// A reader at any moment sees the old value or the new one whole, never a mix.
 pub fn save_long(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()> {
+    let _writing = writing(roots);
+    save_pieces(roots, name, value)
+}
+
+fn save_pieces(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()> {
     if value.is_empty() || value.contains(['\n', '\r', '\0']) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "The value is empty or has a line break."));
     }
@@ -153,7 +185,6 @@ pub fn save_long(roots: &crate::Roots, name: &str, value: &str) -> io::Result<()
     if !value.is_ascii() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "The value is not plain text."));
     }
-    let _writing = writing(roots);
     let (old_n, old_gen) = read_count(roots, name)?;
     let new_gen = match old_gen {
         Some(1) => 0,
@@ -207,6 +238,21 @@ pub fn read_long(roots: &crate::Roots, name: &str) -> io::Result<Option<String>>
     read_pieces(roots, name, false)
 }
 
+/// Only malformed metadata and persistently absent pieces are repairable.
+/// Native store errors, including InvalidData, must propagate unchanged.
+#[derive(Debug)]
+struct Damaged(&'static str);
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for Damaged {}
+
+pub fn damaged_long(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<Damaged>())
+}
+
 /// Like [`read_long`], but only an absent count means no value. A sign-in with an
 /// unreadable piece must not look like a sign-out or be overwritten as a new account.
 pub fn read_long_checked(roots: &crate::Roots, name: &str) -> io::Result<Option<String>> {
@@ -218,8 +264,9 @@ fn read_pieces(roots: &crate::Roots, name: &str, checked: bool) -> io::Result<Op
     loop {
         let Some(count) = entry::read_dated(roots, &count(name))? else { return Ok(None) };
         let (n, generation) = counted(&count.value);
-        if checked && (n == 0 || (count.value.contains('@') && generation.is_none())) {
-            return Err(io::Error::other("The saved entry has an invalid count."));
+        if checked && (n == 0 || count.value.trim() != generation.map_or_else(|| n.to_string(), |g| format!("{n}@{g}")))
+        {
+            return Err(io::Error::other(Damaged("The saved entry has an invalid count.")));
         }
         if n == 0 {
             return Ok(None);
@@ -233,7 +280,7 @@ fn read_pieces(roots: &crate::Roots, name: &str, checked: bool) -> io::Result<Op
         }
         if whole.is_some() || std::time::Instant::now() >= until {
             if checked && whole.is_none() {
-                return Err(io::Error::other("The saved entry is incomplete."));
+                return Err(io::Error::other(Damaged("The saved entry is incomplete.")));
             }
             return Ok(whole);
         }
@@ -248,6 +295,10 @@ fn read_pieces(roots: &crate::Roots, name: &str, checked: bool) -> io::Result<Op
 /// Removes a long value and its pieces; nothing to remove is not an error.
 pub fn remove_long(roots: &crate::Roots, name: &str) -> io::Result<()> {
     let _writing = writing(roots);
+    remove_pieces(roots, name)
+}
+
+fn remove_pieces(roots: &crate::Roots, name: &str) -> io::Result<()> {
     let (n, generation) = read_count(roots, name)?;
     // The count goes first: without it nothing is read. Every generation is looked through, since
     // a save or a removal that stopped part way leaves pieces no count tells of.
@@ -558,6 +609,13 @@ pub mod testing {
         /// guard's name alone, also for reads by other threads.
         pub fn unreliable_reads(&self, short: &str, stale: bool) -> Unreliable {
             self.shown_wrongly(short, stale.then(|| self.read(short).unwrap().unwrap()))
+        }
+
+        /// Fail a read of the ChatGPT sign-in count without changing the sign-in.
+        pub fn unavailable_sign_in(&self, short: &str) -> Unreliable {
+            let target = super::count(&crate::config::chatgpt_secret(&self.endpoint(short)));
+            fixture::begin(&target, None);
+            Unreliable(target)
         }
 
         /// The store shows `value`, as one written before anything the test saved.

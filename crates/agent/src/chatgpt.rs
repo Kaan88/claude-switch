@@ -502,6 +502,8 @@ fn revoke_once(revoke_url: &str, grant: &Grant, timeout: Duration) -> Result<(),
     })
 }
 
+type SaveRenewal = dyn Fn(&Grant, &Grant) -> Result<bool, String> + Send + Sync;
+
 /// A signed-in account as a request's credentials: the access token, refreshed shortly before it
 /// ends (one refresh at a time), each new grant handed to `save`.
 pub struct Signed {
@@ -509,7 +511,7 @@ pub struct Signed {
     grant: tokio::sync::Mutex<Grant>,
     pub(crate) registration: ring::digest::Digest,
     token_url: String,
-    save: Box<dyn Fn(&Grant) + Send + Sync>,
+    save: Box<SaveRenewal>,
     /// Signed out: no more tokens, refreshes or saves.
     ended: std::sync::atomic::AtomicBool,
     pub(crate) budget: Option<Arc<InputBudget>>,
@@ -535,6 +537,25 @@ impl Signed {
         save: impl Fn(&Grant) + Send + Sync + 'static,
         budget: Option<Arc<InputBudget>>,
     ) -> Arc<Signed> {
+        Self::with_checked_save(
+            grant,
+            token_url,
+            move |_, next| {
+                save(next);
+                Ok(true)
+            },
+            budget,
+        )
+    }
+
+    /// A rotating credential is saved only while its previous value is still current.
+    /// False means another process replaced the sign-in and this handle must end.
+    pub fn with_checked_save(
+        grant: Grant,
+        token_url: String,
+        save: impl Fn(&Grant, &Grant) -> Result<bool, String> + Send + Sync + 'static,
+        budget: Option<Arc<InputBudget>>,
+    ) -> Arc<Signed> {
         // Dynamic registration is bound to the user and workspace and kept across refreshes.
         let registration = ring::digest::digest(
             &ring::digest::SHA256,
@@ -555,6 +576,11 @@ impl Signed {
             budget,
             plain_responses: Default::default(),
         })
+    }
+
+    /// Credential workers compare the store against the latest completed rotation.
+    pub fn inspect<T>(&self, f: impl FnOnce(&Grant) -> T) -> T {
+        f(&self.grant.blocking_lock())
     }
 
     /// Ends this sign-in everywhere it is used: the tabs holding it get no more tokens, and a
@@ -606,7 +632,20 @@ impl Signed {
                 if signed.is_ended() {
                     return Err(SIGNED_OUT.into());
                 }
-                (signed.save)(&new);
+                let writer = signed.clone();
+                let previous = grant.clone();
+                let new = tokio::task::spawn_blocking(move || {
+                    if writer.is_ended() || !(writer.save)(&previous, &new)? {
+                        writer.end();
+                        return Err(SIGNED_OUT.to_owned());
+                    }
+                    Ok(new)
+                })
+                .await
+                .map_err(|_| "The refresh could not be saved")??;
+                if signed.is_ended() {
+                    return Err(SIGNED_OUT.into());
+                }
                 *grant = new;
             }
             Ok(grant.access.clone())
