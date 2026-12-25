@@ -495,7 +495,10 @@ mod imp {
     #[cfg(any(test, feature = "test-support"))]
     pub(super) fn of_a_test(target: &str) -> bool {
         let Some(name) = target.strip_prefix("Claude Switch native agent/") else { return false };
-        let mut words = name.strip_prefix("chatgpt/").unwrap_or(name).splitn(4, ' ');
+        // A sign-in's, a search provider's and a known provider's names have a word in front.
+        let kinds = ["chatgpt/", "search/", "provider/"];
+        let name = kinds.iter().find_map(|kind| name.strip_prefix(kind)).unwrap_or(name);
+        let mut words = name.splitn(4, ' ');
         let number = |word: Option<&str>| word.is_some_and(|w| w.parse::<u64>().is_ok());
         words.next() == Some("test") && number(words.next()) && number(words.next()) && words.next().is_some()
     }
@@ -754,7 +757,9 @@ mod tests {
         super::save_long(&roots, &sign_in, "tokens").unwrap();
         assert_eq!(keys.read("A").unwrap().as_deref(), Some("sk-one"));
         assert_eq!(super::read_long(&roots, &sign_in).unwrap().as_deref(), Some("tokens"));
-        for target in [super::target(&keys.endpoint("A")), super::count(&sign_in)] {
+        let search = super::target(&crate::config::search_secret(&keys.endpoint("A")));
+        let provider = super::target(&format!("provider/{}", keys.endpoint("A")));
+        for target in [super::target(&keys.endpoint("A")), super::count(&sign_in), search, provider] {
             assert!(super::imp::of_a_test(&target), "{target}");
             assert!(!super::imp::in_credential_manager(&target).unwrap(), "{target}");
         }

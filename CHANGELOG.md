@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Reading a provider's model list no longer fails when it is the first thing Switch does on the network after it starts.
 - In native chats, subagents, worker jobs and workflows in **Agents** open in place with their facts, latest text and buttons. **Stop…** is inside the box and asks first. A subagent has a details page with its usage and result.
 - Send a message to a running worker job from its page. Switch says when it was not sent and when the worker may have got it without confirming, and keeps the draft in both cases.
 - **Other jobs** is now only in the main menu, under **Agents › Other jobs**. Ending a worker job is called **Stop** everywhere.
