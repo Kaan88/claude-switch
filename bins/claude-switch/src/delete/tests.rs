@@ -786,6 +786,15 @@ fn in_place_to(r: &mut Real, new: &str, delete: bool, done: bool) {
 /// As `in_place_to`, with the early link (the tab followed the new session before the first
 /// message) made first when `early`.
 fn in_place_steps(r: &mut Real, new: &str, delete: bool, early: bool, done: bool) {
+    in_place_named(r, (ID, "Old", "Old continued"), new, (delete, early, done));
+}
+
+fn in_place_named(
+    r: &mut Real,
+    (from, from_name, name): (&str, &str, &str),
+    new: &str,
+    (delete, early, done): (bool, bool, bool),
+) {
     use crate::handover_in_place::{InPlace, Seen, Stage};
     let cwd = PathBuf::from(r"C:\work\delete-test");
     if done && !new.eq_ignore_ascii_case(ID) {
@@ -795,9 +804,9 @@ fn in_place_steps(r: &mut Real, new: &str, delete: bool, early: bool, done: bool
     let blank = crate::tabs::NewTab { label: "t".into(), color: [0; 3], session: Some(new.into()), account: None };
     let tab = r.st.tabs.open(blank, crate::term::Term::empty((8, 4)));
     r.st.tabs.get_mut(tab).unwrap().in_place = Some(InPlace {
-        from_session: ID.into(),
-        from_name: "Old".into(),
-        name: "Old continued".into(),
+        from_session: from.into(),
+        from_name: from_name.into(),
+        name: name.into(),
         prompt: "## Goal".into(),
         saved: PathBuf::from("h.md"),
         file_prompt: false,
@@ -967,6 +976,48 @@ fn new_tab_request_with_prompt(r: &Real, program_ok: bool, prompt: &str) -> crat
     req.coverage = claude_switch_core::handed_over::Coverage::capture(&r.transcript, stamp.covered_bytes(), NEW, false)
         .map(|cov| cov.for_prompt(prompt));
     req
+}
+
+/// The head of a notice about a session that a handover continued, in a new tab and in the same one,
+/// and again after a second handover. Switch hands the suggested name to Claude Code, whose
+/// `custom-title` record says nothing about who gave it.
+#[test]
+fn a_notice_after_a_handover_shows_only_a_name_the_user_gave() {
+    const THIRD: &str = "dddddddd-0000-4000-8000-000000000004";
+    for in_place in [false, true] {
+        for (given, typed, place) in
+            [(None, None, "garden"), (Some("My beds"), None, "My beds"), (None, Some("Bed four"), "Bed four")]
+        {
+            let mut r = real("notice-name");
+            let garden = r.root.join("garden");
+            std::fs::create_dir_all(&garden).unwrap();
+            r.st.sessions[0].cwd.clone_from(&garden);
+            if let Some(name) = given {
+                assert!(r.st.rename_session(ID, name));
+            }
+            let mut typed = typed;
+            for (from, new) in [(ID, NEW), (NEW, THIRD)] {
+                let title = r.st.title_of(&r.st.sessions[r.st.by_id[from]]).to_owned();
+                let name = typed.take().map_or_else(|| crate::compact_open::names::suggest(&title), str::to_owned);
+                if in_place {
+                    in_place_named(&mut r, (from, &title, &name), new, (false, true, true));
+                } else {
+                    let mut request = new_tab_request(&r, true);
+                    request.launch = claude_switch_core::launch::shell(&garden);
+                    (request.id, request.parent) = (new.into(), from.into());
+                    (request.from, request.name) = (title, name.clone());
+                    r.st.open_handover_tab(request).unwrap();
+                }
+                let file = r.root.join(format!("{new}.jsonl"));
+                let row = Session { title: name, named: true, cwd: garden.clone(), ..session(&r.st, new, &file) };
+                r.st.by_id.insert(new.into(), r.st.sessions.len());
+                r.st.sessions.push(row);
+                assert_eq!(r.st.session_place(new).as_deref(), Some(place), "in place {in_place}, {new}");
+            }
+            assert!(r.st.rename_session(NEW, "Renamed later"));
+            assert_eq!(r.st.session_place(NEW).as_deref(), Some("Renamed later"), "in place {in_place}");
+        }
+    }
 }
 
 fn delivered_turn(prompt: &str) -> String {

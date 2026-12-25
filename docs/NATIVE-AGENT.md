@@ -644,7 +644,7 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
 
 - The chat key route uses the window keymap for the palette and New session. With the keyboard in a terminal or its drawer, Ctrl+K and Ctrl+N go to the program.
 
-- A notification's head says what happened, then where. What happened is "Needs permission", "Question", "Finished", "Finished, 2 still running" (commands and subagents that go on after the turn), "Stopped", "Paused" (the limit of model calls) or "Failed". Where is the name you gave the chat, else its project's folder. A worktree under `.claude/worktrees` counts as its project. The automatic name is never in it. A long name is cut to what Windows shows. The body has the first waiting question or permission, the failure or the start of a plain-text answer. Switch masks both before display. Turn off ‘Show native chat text in notifications’ to get "Waiting for you" as the body.
+- A notification's head says what happened, then where. What happened is "Needs permission", "Question", "Finished", "Finished, 2 still running" (commands and subagents that go on after the turn), "Stopped", "Paused" (the limit of model calls) or "Failed". Where is the name you gave the chat, else its project's folder. The name can also come from a chat you named and then handed over or copied. A name that Switch suggested for a handover or copy is not used. A worktree under `.claude/worktrees` counts as its project. The automatic name is never in it. A long name is cut to what Windows shows. The body has the first waiting question or permission, the failure or the start of a plain-text answer. Switch masks both before display. Turn off ‘Show native chat text in notifications’ to get "Waiting for you" as the body.
 
 - After the writer answers, Switch adds live command and subagent IDs and recent worktree, branch and commit names found in successful Git tool exchanges. Switch reads plain commands using the Bash or PowerShell parser for the platform. It records a worktree creation only when the command’s success follows from the exit status. For example, a later successful git status on a separate line proves nothing about the creation. Switch skips ambiguous combined output and accepts a starred branch only from git branch. This is a masked, bounded list of observations. It does not query Git or add those records to an outside writer’s request.
 
@@ -696,8 +696,8 @@ Explicit reset fields in provider errors, timestamps and Claude's local reset no
     The name then stays as it is.
   - A name you gave, in Switch or as a `custom-title` record, is never replaced, also when it comes
     while a request runs, and the model is not asked to name such a chat. A handover in the same tab
-    gives it to the new session. Copies and handovers that Switch named in its marks count as named
-    by you.
+    gives it to the new session. A name that Switch saved for a copy or a handover to a new tab is
+    not replaced either.
 - `/model` and the model picker move the tab to another model or effort once its turn is over.
   A worker reads the conversation while the old tab keeps the draft and file lock.
   Switch checks the file and the selected endpoint again before handing the writer over.

@@ -840,18 +840,15 @@ fn project(folder: &std::path::Path) -> Option<String> {
     let tree = |pair: &[&std::ffi::OsStr]| {
         pair[1].eq_ignore_ascii_case(".claude") && pair[2].eq_ignore_ascii_case("worktrees")
     };
-    let name = names.windows(3).find(|part| tree(part)).map(|part| part[0]).or(names.last().copied())?;
-    Some(name.to_string_lossy().into_owned())
-}
-
-/// The name in a chat's own file that was given to it, as with Claude Code's `/rename`.
-fn given_name(session: &claude_switch_core::Session) -> Option<String> {
-    (session.named && !session.title.trim().is_empty()).then(|| session.title.clone())
+    let name = names.windows(3).find(|part| tree(part)).map(|part| part[0]).or(names.last().copied());
+    // A drive's root has only its path.
+    let name = name.unwrap_or(folder.as_os_str());
+    (!name.is_empty()).then(|| name.to_string_lossy().into_owned())
 }
 
 impl AppState {
     /// Where a notice about `tab` comes from: the name the user gave the chat, else its project.
-    /// Never the name a model gave it, which says neither and can be out of date.
+    /// Never a name made from a title, which says neither and can be out of date.
     pub(crate) fn notice_place(&self, tab: &Tab) -> Option<String> {
         let id = tab.session.as_deref().or_else(|| tab.native_session_id());
         let native = self.native_session(tab.id);
@@ -863,9 +860,7 @@ impl AppState {
         let place = tab
             .rename
             .clone()
-            .or_else(|| self.marks.name(id?).map(str::to_owned))
-            .or_else(|| native.as_ref()?.user_title())
-            .or_else(|| given_name(listed?))
+            .or_else(|| self.given_name(id?))
             .or_else(|| project(tab.cwd.as_deref().or(tab.folder.as_deref())?))
             .or_else(|| project(&listed?.cwd))?;
         Some(native.map_or(place.clone(), |session| session.mask_ended_text(&place)))
@@ -877,8 +872,7 @@ impl AppState {
             return self.notice_place(tab);
         }
         let listed = || self.by_id.get(id).and_then(|&i| self.sessions.get(i));
-        let named = self.marks.name(id).map(str::to_owned);
-        named.or_else(|| given_name(listed()?)).or_else(|| project(&listed()?.cwd))
+        self.given_name(id).or_else(|| project(&listed()?.cwd))
     }
 
     /// The head and the body of a notice about `tab`.
@@ -1008,6 +1002,8 @@ mod tests {
         );
     }
 
+    const ROOT: &str = if cfg!(windows) { r"C:\" } else { "/" };
+
     #[test]
     fn a_notices_place_is_the_project_also_in_its_worktrees() {
         let root = std::path::Path::new("projects").join("claude-switch");
@@ -1019,6 +1015,8 @@ mod tests {
         }
         assert_eq!(project(&root.join(".claude")).as_deref(), Some(".claude"));
         assert_eq!(project(std::path::Path::new("")), None);
+        // A drive's root has no name of its own.
+        assert_eq!(project(std::path::Path::new(ROOT)).as_deref(), Some(ROOT));
     }
 
     #[test]
@@ -1127,13 +1125,16 @@ mod tests {
         assert_eq!(head(&st, claude), "garden");
         // A shell has no chat and no project: its own title says what rang.
         assert_eq!(head(&st, shell), "Generated title");
+        st.tabs.get_mut(claude).unwrap().cwd = Some(ROOT.into());
+        assert_eq!(head(&st, claude), ROOT);
         st.tabs.get_mut(claude).unwrap().rename = Some("n".repeat(100));
         assert_eq!(head(&st, claude), format!("{}…", "n".repeat(62)), "cut to what Windows shows");
     }
 
-    /// A name given with Claude Code's own `/rename` is the user's, a title it made is not.
+    /// A `custom-title` record does not say who gave the name: Switch hands Claude Code names that it
+    /// took from a generated title. Only the marks say it.
     #[test]
-    fn a_name_from_claude_codes_rename_is_the_place() {
+    fn a_custom_title_alone_is_not_the_place() {
         let mut st = AppState::new(crate::source::Source::Demo, Some(true), Default::default());
         let mut listed = crate::demo::scan(&st.config).sessions.remove(0);
         listed.id = "s1".into();
@@ -1142,7 +1143,7 @@ mod tests {
         let id = st.tabs.open(new, crate::term::Term::empty(st.grid));
         st.tabs.get_mut(id).unwrap().attention.signal(false, Some(Happened::Finished));
         for (named, title, place) in
-            [(false, "Generated title", "garden"), (true, "My garden", "My garden"), (true, " ", "garden")]
+            [(false, "Generated title", "garden"), (true, "Handed on title", "garden"), (true, " ", "garden")]
         {
             listed.named = named;
             listed.title = title.into();
@@ -1157,6 +1158,8 @@ mod tests {
             st.tabs.get_mut(id).unwrap().attention.transcript = Some(listed.clone());
             assert_eq!(head(&st), format!("Finished · {place}"), "not listed yet");
         }
+        st.marks.rename("s1", &listed.file, "My garden");
+        assert_eq!(st.notice(st.tabs.get(id).unwrap()).0, "Finished · My garden");
         st.tabs.get_mut(id).unwrap().rename = Some("Mine".into());
         assert_eq!(st.notice(st.tabs.get(id).unwrap()).0, "Finished · Mine");
     }

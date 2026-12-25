@@ -46,7 +46,7 @@
 - Native tabs and subagents use the endpoint’s picture support for each model. Text-only models receive a note in place of image data.
 - Crowded tabs stay clear of the view buttons. Very narrow tabs show a status dot.
 - Signing out hides ChatGPT models until you sign back in. Settings reports a failed endpoint removal.
-- Notifications say what happened and where: “Finished · my-project”, “Needs permission · my-project”. A name you gave the chat comes in place of the project’s, and the automatic name is no longer used there. When a native chat’s own model writes a compaction or handover summary, it renews the automatic name in the same request. A name you gave stays, also when the chat is handed over to a new session in the same tab. Choosing a different model reads long conversations in the background.
+- Notifications say what happened and where: “Finished · my-project”, “Needs permission · my-project”. A name you gave the chat comes in place of the project’s, also after a handover or in a copy. An automatic name is no longer used there, and neither is one given only with Claude Code’s own `/rename`. When a native chat’s own model writes a compaction or handover summary, it renews the automatic name in the same request. A name you gave stays, also when the chat is handed over to a new session in the same tab. Choosing a different model reads long conversations in the background.
 - Choose Plan in a native chat to inspect the project without running commands or
   changing its files. Edit the plan together, request changes or approve the saved
   version and start it in Ask or Edits.

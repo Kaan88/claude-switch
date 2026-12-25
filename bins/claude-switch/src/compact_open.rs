@@ -502,6 +502,10 @@ impl AppState {
         let old = self.marks.clone();
         let earlier = self.marks.handed_over_to(&request.parent).map(str::to_owned);
         let earlier_coverage = self.marks.handed_over_coverage(&request.parent);
+        // Claude Code is told every name alike, so the marks keep which one is the user's.
+        if self.hands_on_given_name(&request.parent, &request.from, &request.name) {
+            self.marks.set_given_name(&request.id, &request.name);
+        }
         let linked = self.marks.set_handover_from(&request.id, &request.from)
             && self.marks.set_parent(&request.id, &request.parent)
             && self.marks.set_handover_launch_name(&request.id, &request.name, claude_switch_core::usage::now_ms())

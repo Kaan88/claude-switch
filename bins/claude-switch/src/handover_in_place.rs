@@ -1125,7 +1125,8 @@ impl AppState {
             None => self.marks.clear_handed_over_coverage(from),
         }
         if let Some(file) = &file {
-            self.marks.rename(new, file, name);
+            let given = self.hands_on_given_name(from, from_name, name);
+            self.marks.carry_name(new, file, name, given);
         }
         // A pinned session's pin moves to its continuation, whether or not the old one is
         // deleted: with the link, never without it, and in the same save (the file never has
