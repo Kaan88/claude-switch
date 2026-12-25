@@ -89,31 +89,39 @@ pub(super) fn kept(sandbox: &Sandbox) -> Result<Kept, String> {
     }
     readonly.retain(|p| inside(p).is_some());
     readonly.sort();
+    let mut counts = std::collections::BTreeMap::new();
+    let mut total = 0;
+    let mut count = |path: &Path| -> Result<(), String> {
+        if let Some(root) = inside(path) {
+            *counts.entry(root).or_insert(0usize) += 1;
+        }
+        total += 1;
+        if total > MAX_PLACES {
+            let largest = counts
+                .iter()
+                .max_by_key(|(_, count)| **count)
+                .map_or_else(String::new, |(root, n)| format!(" {root:?} accounts for at least {n}."));
+            return Err(format!(
+                "The writable folders hold too many repositories and protected files (limit {MAX_PLACES}).{largest}"
+            ));
+        }
+        Ok(())
+    };
     for path in readonly {
         // Sorted, so what holds a path came before it. A root inside a kept folder is writable again,
         // so what is in that root stays by itself.
         if !out.readonly.iter().any(|r| path.starts_with(r) && inside(r) == inside(&path)) {
+            count(&path)?;
             out.readonly.push(path);
         }
     }
     out.absent.sort();
     out.absent.dedup();
-    out.absent.retain(|a| !out.readonly.iter().any(|r| a.starts_with(r) && inside(r) == inside(a)));
-    if out.readonly.len() + out.absent.len() > MAX_PLACES {
-        // Name the largest contributor even if the combined roots exceed the limit.
-        let mut counts = std::collections::BTreeMap::new();
-        for path in out.readonly.iter().chain(&out.absent) {
-            if let Some(root) = inside(path) {
-                *counts.entry(root).or_insert(0usize) += 1;
-            }
+    for path in std::mem::take(&mut out.absent) {
+        if !out.readonly.iter().any(|r| path.starts_with(r) && inside(r) == inside(&path)) {
+            count(&path)?;
+            out.absent.push(path);
         }
-        let largest = counts
-            .into_iter()
-            .max_by_key(|(_, count)| *count)
-            .map_or_else(String::new, |(root, n)| format!(" {root:?} accounts for {n}."));
-        return Err(format!(
-            "The writable folders hold too many repositories and protected files (limit {MAX_PLACES}).{largest}"
-        ));
     }
     let mut above = Vec::new();
     for path in out.readonly.iter().chain(&out.absent) {

@@ -323,15 +323,16 @@ skills, and the tools of the tab's MCP servers.
   - On Linux no command can run in a project inside `/tmp`.
   - Build caches you allowed, and the temporary folders, are not protected.
 - **Git outside, in Sandbox mode.** A command can still make a new repository in a subfolder, or put the
-  files of one there, and Git would run the programs its config names. Only in Sandbox mode, before a Git command runs outside,
-  Switch looks through the project and the extra folders and names on the card each repository that is new
-  or changed since you approved it. Saved and session approvals wait for that answer. The look reads about
-  200,000 files a second and happens twice, on asking and before the start; past a million files or ten
-  seconds it says so and asks each time. It covers Git, `gh` and scripts that mention Git. It cannot cover
+  files of one there, and Git would run the programs its config names. The Git check runs only in Sandbox mode.
+  Before a Git command runs outside, Switch looks through the project and the extra folders. The card
+  names each repository that is new or changed since you approved it. Saved and session approvals
+  wait for that answer. Switch scans once for the decision and again just before launch. In a Linux
+  debug build a 66,970-entry project took 90–175 ms per scan across nine runs. Past a million entries
+  or ten seconds Switch explains the limit and asks each time. It covers Git, `gh` and scripts that mention Git. It cannot cover
   Git in your own terminal or editor, nor programs that run Git by themselves, such as a build.
 - **Local services in Sandbox mode.** Linux blocks creating Unix sockets even for a program’s own
-  use. This can break Python 3.14 multiprocessing, `psql` over a local socket and Nix. Existing
-  socket pairs still work. The network switch does not change this. The Linux filter sees the socket
+  use. This can break Python 3.14 multiprocessing, `psql` over a local socket and Nix. The
+  `socketpair` call still works. The network switch does not change this. The Linux filter sees the socket
   family, not the destination. A general socket grant would also expose Docker, D-Bus and SSH agents.
   Commands that explicitly name a protected service such as Docker already ask for access and can
   reach services inside the sandbox once approved. That approval permits other Unix sockets too.

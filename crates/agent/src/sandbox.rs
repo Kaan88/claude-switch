@@ -115,7 +115,7 @@ const ALLOW_FOLDER: &str = " Write inside the working folder instead if the tool
      folder, the user can allow it under Settings › Native agent › Folders that commands may also write to in auto \
      mode, and the command then runs in the sandbox.";
 
-pub(crate) const SOCKET_NOTE: &str = "Linux Sandbox mode blocks Unix sockets by default, even a program's own. \
+pub(crate) const SOCKET_NOTE: &str = "Linux Sandbox mode blocks Unix sockets by default, even a program's own. The socketpair call still works. \
     This can break Python 3.14 multiprocessing, psql over a local socket and Nix. Enabling network access does not \
     change this.";
 
