@@ -6,7 +6,7 @@
 //! takes what the bridge's own state file says of it (label, worker and folder, no effort). Shared
 //! by every pane of the window.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use claude_switch_core::Roots;
 use claude_switch_core::bridge::{self, WorkerCall, calls::Calls};
 use claude_switch_core::marks::Marks;
-use claude_switch_core::transcript::McpTask;
+use claude_switch_core::transcript::{McpStatus, McpTask};
 
 /// How long a same-stamp miss is remembered before rereading both JSON files again.
 const MISS_RETRY_MS: u64 = 5_000;
@@ -49,6 +49,8 @@ pub(crate) struct Store {
     /// What the bridge's file said of a job without a kept call, cached with its file stamp so
     /// appearance, edits and removal all invalidate it.
     bridge: HashMap<String, BridgeRead>,
+    /// Running jobs whose branch was looked up ([`Store::note_branches`]).
+    noted: HashSet<bridge::ledger::Key>,
     /// The last time a missing-job lookup forced a reread of unchanged files at a given
     /// `(calls_stamp, marks_stamp)` pair. One value rather than per job, so any number of
     /// unresolved jobs stays throttled to at most one forced reread per [`MISS_RETRY_MS`].
@@ -93,6 +95,7 @@ pub(crate) fn fill(tasks: &mut [McpTask], session: Option<&str>, record: bool) {
     let Ok(mut guard) = STORE.lock() else { return };
     if let Some(store) = guard.as_mut() {
         store.fill(tasks, session, record, &dirs, claude_switch_core::usage::now_ms());
+        store.note_branches(tasks, &dirs);
         HAS_PENDING.store(store.has_pending(), Ordering::Release);
     }
 }
@@ -107,12 +110,28 @@ impl Store {
             marks: None,
             marks_stamp: None,
             bridge: HashMap::new(),
+            noted: HashSet::new(),
             last_miss_reload: None,
         }
     }
 
     pub(crate) fn has_pending(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Writes down the branch each running job started on, once: by the time the Workers tab is
+    /// opened, the job's worktree may be gone (`bridge::ledger`).
+    fn note_branches(&mut self, tasks: &[McpTask], bridge_dirs: &[PathBuf]) {
+        for task in tasks.iter().filter(|t| t.status == McpStatus::Running && is_job(&t.job)) {
+            for dir in bridge_dirs {
+                let key = bridge::ledger::key(dir, &task.job);
+                if !self.noted.contains(&key)
+                    && bridge::ledger::note_branch(&bridge::ledger::path(&self.roots), dir, &task.job)
+                {
+                    self.noted.insert(key);
+                }
+            }
+        }
     }
 
     fn reload_calls(&mut self, path: &Path, stamp: Option<FileStamp>) {
@@ -258,7 +277,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
 
     use claude_switch_core::bridge::calls::KEPT;
-    use claude_switch_core::transcript::{ItemId, McpStatus};
+    use claude_switch_core::transcript::ItemId;
 
     const S1: &str = "11111111-1111-4111-8111-111111111111";
     const S2: &str = "22222222-2222-4222-8222-222222222222";
@@ -344,6 +363,34 @@ mod tests {
         let from_bridge = later[1].worker_call.as_deref().unwrap();
         assert_eq!((from_bridge.worker.as_deref(), from_bridge.effort.as_deref()), (Some("flash"), None));
         assert_eq!(later[2].worker_call, None);
+    }
+
+    #[test]
+    fn a_running_jobs_branch_is_written_down_once_before_its_worktree_goes() {
+        let env = TestEnv::new("branch");
+        let repo = env.dir.join("repo");
+        std::fs::create_dir_all(repo.join(".git/logs")).unwrap();
+        std::fs::create_dir_all(&env.roots.appdata).unwrap();
+        std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/feat/one\n").unwrap();
+        let log = format!("{} {} T <t@example.com> 100 +0000\tclone: from x\n", "0".repeat(40), "1".repeat(40));
+        std::fs::write(repo.join(".git/logs/HEAD"), log).unwrap();
+        let state = |status: &str| {
+            let file = serde_json::json!({"id": "job_ab_1", "status": status, "started": 200_000, "directory": repo});
+            std::fs::write(env.bridge_dir.join("job_ab_1.json"), file.to_string()).unwrap();
+        };
+        let kept = || std::fs::read_to_string(bridge::ledger::path(&env.roots)).unwrap_or_default();
+        let (mut store, dirs) = (env.store(), std::slice::from_ref(&env.bridge_dir));
+        let tasks = [task("job_ab_1", None), task("job_ab_9", None)];
+        state("queued");
+        store.note_branches(&tasks, dirs);
+        assert_eq!(kept(), "", "not started: asked again later");
+        state("running");
+        store.note_branches(&tasks, dirs);
+        assert!(kept().contains("feat/one"), "{}", kept());
+        let before = kept();
+        std::fs::remove_dir_all(&repo).unwrap();
+        store.note_branches(&tasks, dirs);
+        assert_eq!((kept(), store.noted.len()), (before, 1));
     }
 
     #[test]

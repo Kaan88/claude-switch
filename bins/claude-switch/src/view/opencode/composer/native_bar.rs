@@ -9,6 +9,7 @@ use mdshared_ui::theme::Palette;
 
 use crate::native_chat_tab::NativeMode;
 use crate::opencode_chat::types::{ModelRef, Status};
+use crate::text_hint::TextHint as _;
 use crate::view::chat::Control;
 use crate::view::chat::composer::{
     COMPACT_LABEL, EFFORT_CHIP_MAX, HANDOVER_LABEL, compact_model, draw_effort_pill, own_chip_fit, tokens,
@@ -81,7 +82,9 @@ pub(super) enum OverflowItem {
 
 enum PlannedKind {
     State(ToolbarHit, bool),
-    Effort(String),
+    /// Its level, and whether workflows are on for the chat: the chip is then purple, as a Claude
+    /// tab's is while Ultracode is on.
+    Effort(String, bool),
     Pill(ToolbarHit, bool),
 }
 
@@ -137,35 +140,54 @@ pub(super) fn default_effort_label(default: Option<&str>) -> String {
 }
 
 pub(super) fn native_context_label(status: &Status) -> String {
-    match status.panels.context.tokens {
-        Some(n) => format!("Context {}", tokens(n)),
+    let context = &status.panels.context;
+    match context.tokens {
+        Some(n) => {
+            format!("Context {}", claude_switch_core::rollover::size_label(tokens(n), context.tokens_estimated))
+        }
         None => "Context —".into(),
     }
 }
 
+/// The effort menu's last entry in a native chat, where a Claude tab's has Ultracode: the agent
+/// may start workflows by itself (`claude_switch_agent::workflows`). Off, it runs one only when
+/// the user asks.
+pub(in crate::view::opencode) const WORKFLOWS_LABEL: &str = "Workflows";
+const WORKFLOWS_HINT: &str = "the agent starts them by itself";
+
 pub(super) fn build_effort_cascade(status: &Status, anchor: Rect) -> Cascade<PickerChoice> {
-    let Some(cur) = &status.model else {
-        let nodes = vec![MarkedNode::new(Item::new(PickerChoice::Empty, "No model selected").enabled(false))];
-        return Cascade::new_marked(nodes, anchor).min_width(170.0).keys_cancel_wait(true);
-    };
-    let variants = current_model_variants(status);
-    if variants.is_empty() {
-        let nodes =
-            vec![MarkedNode::new(Item::new(PickerChoice::Empty, "No effort levels for this model").enabled(false))];
-        return Cascade::new_marked(nodes, anchor).min_width(210.0).keys_cancel_wait(true);
+    let mut nodes = Vec::new();
+    let mut width: f32 = 160.0;
+    match &status.model {
+        None => {
+            nodes.push(MarkedNode::new(Item::new(PickerChoice::Empty, "No model selected").enabled(false)));
+            width = 170.0;
+        }
+        Some(_) if current_model_variants(status).is_empty() => {
+            let none = Item::new(PickerChoice::Empty, "No effort levels for this model").enabled(false);
+            nodes.push(MarkedNode::new(none));
+            width = 210.0;
+        }
+        Some(cur) => {
+            let cur_variant = cur.variant.as_deref().filter(|v| !v.is_empty());
+            let default_ref = ModelRef { provider: cur.provider.clone(), id: cur.id.clone(), variant: None };
+            let label = default_effort_label(default_effort(status));
+            nodes
+                .push(MarkedNode::new(Item::new(PickerChoice::Model(default_ref), label).radio(cur_variant.is_none())));
+            for v in current_model_variants(status) {
+                let v_ref = ModelRef { provider: cur.provider.clone(), id: cur.id.clone(), variant: Some(v.clone()) };
+                nodes.push(MarkedNode::new(
+                    Item::new(PickerChoice::Model(v_ref), v.clone()).radio(cur_variant == Some(v.as_str())),
+                ));
+            }
+        }
     }
-    let cur_variant = cur.variant.as_deref().filter(|v| !v.is_empty());
-    let mut nodes = Vec::with_capacity(variants.len() + 1);
-    let default_ref = ModelRef { provider: cur.provider.clone(), id: cur.id.clone(), variant: None };
-    let label = default_effort_label(default_effort(status));
-    nodes.push(MarkedNode::new(Item::new(PickerChoice::Model(default_ref), label).radio(cur_variant.is_none())));
-    for v in variants {
-        let v_ref = ModelRef { provider: cur.provider.clone(), id: cur.id.clone(), variant: Some(v.clone()) };
-        nodes.push(MarkedNode::new(
-            Item::new(PickerChoice::Model(v_ref), v.clone()).radio(cur_variant == Some(v.as_str())),
-        ));
+    if let Some(on) = status.native_workflows {
+        let item = Item::new(PickerChoice::Workflows(!on), WORKFLOWS_LABEL).text_hint(WORKFLOWS_HINT).checked(on).sep();
+        nodes.push(MarkedNode::new(item));
+        width = width.max(250.0);
     }
-    Cascade::new_marked(nodes, anchor).min_width(160.0).keys_cancel_wait(true)
+    Cascade::new_marked(nodes, anchor).min_width(width).keys_cancel_wait(true)
 }
 
 pub(super) fn build_overflow_cascade(
@@ -242,7 +264,7 @@ impl Composer {
                     PlannedChip {
                         label,
                         width,
-                        kind: PlannedKind::Effort(level),
+                        kind: PlannedKind::Effort(level, status.native_workflows == Some(true)),
                         overflow: OverflowItem::Effort,
                         is_own: false,
                     }
@@ -418,10 +440,10 @@ impl Composer {
             PlannedKind::State(hit, picked) => {
                 self.draw_toolbar_pill(p, pal, rect, &chip.label, *hit, *picked, true);
             }
-            PlannedKind::Effort(level) => {
+            PlannedKind::Effort(level, workflows) => {
                 let hit = ToolbarHit::Effort;
                 let picked = self.picker_kind() == Some(PickerKind::Effort);
-                draw_effort_pill(p, pal, rect, &chip.label, level, self.hover == Some(hit), picked, false);
+                draw_effort_pill(p, pal, rect, &chip.label, level, self.hover == Some(hit), picked, *workflows);
                 self.hits.push((rect, hit));
             }
             PlannedKind::Pill(hit, picked) => {
@@ -516,5 +538,20 @@ impl Composer {
             right_x -= attach_w;
             self.draw_panel_pill(p, pal, Rect::new(right_x, pill_y, attach_w, CHIP_H), "Attach…", ToolbarHit::Attach);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_context_button_marks_an_estimate_and_never_shows_unknown_as_zero() {
+        let mut status = Status::default();
+        assert_eq!(native_context_label(&status), "Context —");
+        status.panels.context.tokens = Some(12_340);
+        assert_eq!(native_context_label(&status), "Context 12.3k");
+        status.panels.context.tokens_estimated = true;
+        assert_eq!(native_context_label(&status), "Context ≈12.3k");
     }
 }

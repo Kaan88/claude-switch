@@ -1,22 +1,27 @@
 //! Local handover facts and the data-only boundary for an injected summarizer.
 use crate::Session;
-use crate::transcript::handover::{self, Entry};
+use crate::transcript::handover::{self, Entry, Reading, Snapshot};
 use crate::transcript::{Task, TaskStatus};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io;
 
+mod finished;
 mod focus;
+mod newest;
 mod parts;
 mod storage;
+pub(crate) mod withheld;
+pub use finished::{Finished, Fit};
 pub use focus::{FOCUS_MAX, FocusKind, clean_focus};
+pub use newest::Newest;
 pub use parts::{PARTS_BUSY, forget_parts_since};
 pub use storage::{
     AUTO_PERCENT, AUTO_TOKENS, AutoHandover, ContinueIn, DEFAULT_IDLE_TOKENS, DEFAULT_TOKENS, HandoverMarker,
     HandoverNote, HardPoint, IDLE_TOKENS, Preferences, discard_unopened, export, list, mark_opened, mark_unopened,
-    provider, release_owner, save, save_unopened, save_unopened_replacing, settle_opened, stored_notes, unopened,
-    unopened_left,
+    note_in_use, provider, recycle_note, release_owner, save, save_unopened, save_unopened_replacing, settle_opened,
+    stored_notes, unopened, unopened_left,
 };
 
 /// A native marker whose writer supplied no useful facts even on retry.
@@ -88,7 +93,8 @@ struct Calls {
 
 #[derive(Default)]
 struct Turn {
-    prompt: Option<(Option<String>, String)>,
+    /// Where it is recorded, when, and its text.
+    prompt: Option<(u64, Option<String>, String)>,
     work: Vec<Work>,
 }
 
@@ -139,12 +145,15 @@ pub struct Handover {
     files: Vec<(String, usize)>,
     commands: VecDeque<String>,
     calls: Calls,
-    /// The transcript's length when it was read: a prompt recorded at or past it came later.
-    basis: u64,
-    /// Unbound SHA-256 digest of the exact `basis` bytes read to generate this handover (Blocker 2).
-    source_digest: Option<crate::handed_over::SourceDigest>,
+    /// The transcript as it was read: its length (a prompt recorded at or past it came later), the
+    /// digest of exactly those bytes, and what of it no longer counts.
+    read: Snapshot,
     /// The goal Claude Switch keeps for the session (`goal`), which the handover names.
     goal: Option<String>,
+    /// The messages as they were, for [`Self::newest`].
+    pieces: newest::Pieces,
+    /// The newest messages word for word, in place of the last turns' answers.
+    newest: Option<Newest>,
 }
 
 impl Handover {
@@ -155,16 +164,22 @@ impl Handover {
     /// As [`Self::read_cancel`], with the notices of background work the native agent left
     /// unanswered: a handover to another session is the only way they reach its model.
     pub fn read_cancel(session: Session, name: String, cancelled: impl Fn() -> bool) -> io::Result<Self> {
-        Self::reading(session, name, cancelled, true)
+        Self::reading(session, name, cancelled, Reading { notices: true, newest: None })
     }
 
     /// For a summary the session goes on from: it tells of an unanswered notice of background
     /// work itself, so the summary does not carry it twice.
     pub fn read_for_compaction(session: Session, name: String, cancelled: impl Fn() -> bool) -> io::Result<Self> {
-        Self::reading(session, name, cancelled, false)
+        Self::reading(session, name, cancelled, Reading::default())
     }
 
-    fn reading(mut session: Session, name: String, cancelled: impl Fn() -> bool, notices: bool) -> io::Result<Self> {
+    /// As [`Self::read_cancel`], with the messages for [`Self::newest`] and what became of the
+    /// first `since` bytes, which a finished summary was made from ([`Finished::fits`]).
+    pub fn read_since(session: Session, name: String, since: u64, cancelled: impl Fn() -> bool) -> io::Result<Self> {
+        Self::reading(session, name, cancelled, Reading { notices: true, newest: Some(since) })
+    }
+
+    fn reading(mut session: Session, name: String, cancelled: impl Fn() -> bool, want: Reading) -> io::Result<Self> {
         session.file = std::path::absolute(&session.file)?;
         let mut turns = vec![Turn::default()];
         let mut files = BTreeMap::<String, (usize, usize)>::new();
@@ -172,14 +187,13 @@ impl Handover {
         let mut tools = HashMap::<String, &str>::new();
         let mut calls = Calls::default();
         let mut order = 0;
-        let (tasks, basis, source_digest) = handover::read(&session.file, cancelled, notices, |entry| {
+        let mut pieces = newest::Pieces::default();
+        let mut read = handover::read(&session.file, cancelled, want, |at, entry| {
+            let Some(entry) = pieces.take(at, entry, want.newest.is_some()) else { return };
             let turn = turns.last_mut().expect("initial turn");
             match entry {
-                // A reminder Switch sent for the session's goal is not the user's prompt: its work
-                // stays with the turn before, and the goal itself gets its own section.
-                Entry::Prompt(_, text) if crate::goal::is_nudge(&text) => {}
                 Entry::Prompt(time, text) => {
-                    turns.push(Turn { prompt: Some((time, cut_prompt(&text))), ..Turn::default() });
+                    turns.push(Turn { prompt: Some((at, time, cut_prompt(&text))), ..Turn::default() });
                 }
                 // The native agent's notice that background work ended, which the model never
                 // read: kept apart from fixed tool categories so external-writer consent omits it.
@@ -195,7 +209,7 @@ impl Handover {
                         turn.work.push(Work::Answer(safe));
                     }
                 }
-                Entry::Tool { id, kind, path, command } if tools.insert(id.clone(), kind).is_none() => {
+                Entry::Tool { id, kind, path, command, .. } if tools.insert(id.clone(), kind).is_none() => {
                     match kind {
                         "Delegate" => calls.delegated += 1,
                         "Write" | "Edit" => {
@@ -222,7 +236,7 @@ impl Handover {
                     }
                     turn.work.push(Work::Tool(format!("Tool {kind}")));
                 }
-                Entry::Tool { .. } => {}
+                Entry::Tool { .. } | Entry::Result { .. } | Entry::Came(..) | Entry::Compacted => {}
                 // The native agent replaced its conversation: only what follows counts.
                 Entry::Reset => {
                     turns = vec![Turn::default()];
@@ -249,13 +263,14 @@ impl Handover {
             session,
             name,
             turns,
-            tasks,
+            tasks: std::mem::take(&mut read.tasks),
             files,
             commands,
             calls,
-            basis,
-            source_digest,
+            read,
+            pieces,
             goal: None,
+            newest: None,
             parts: None,
             summary_only: false,
             defer_context: false,
@@ -264,7 +279,7 @@ impl Handover {
     }
 
     pub fn source_digest(&self) -> Option<&crate::handed_over::SourceDigest> {
-        self.source_digest.as_ref()
+        self.read.source.as_ref()
     }
 
     /// Native consent covers assistant text, focus and fixed tool categories.
@@ -285,10 +300,46 @@ impl Handover {
         self
     }
 
+    /// The newest messages as they were, read with [`Self::read_since`]: everything recorded at or
+    /// past `since`, and before it as many whole messages as fit in `tokens`; one that alone is too
+    /// long for that is shortened. What the user, a background report or the agent said since is
+    /// never cut. Of tool results only those the agent has not answered yet, and the failed ones, are
+    /// copied; they are cut, and more so once what came in passes `limit` bytes.
+    /// `on_top` is the agent's note the handover already starts with: it is not repeated.
+    pub fn newest(&mut self, since: u64, tokens: usize, limit: usize, on_top: Option<&str>) -> Newest {
+        std::mem::take(&mut self.pieces).newest(since, tokens, limit, on_top)
+    }
+
+    pub fn with_newest(mut self, newest: Newest) -> Self {
+        self.newest = Some(newest);
+        self
+    }
+
+    /// Where the damaged records are that this leaves out. For [`Self::read_since`].
+    pub fn damaged(&self) -> &[u64] {
+        &self.read.damaged
+    }
+
+    /// Whether the record at `at` is no longer part of the conversation: undone by a rewind, or
+    /// before Claude Code's last compaction.
+    pub fn gone(&self, at: u64) -> bool {
+        self.read.gone(at)
+    }
+
+    /// Whether this answer is still on the active branch and no later instruction superseded it.
+    pub fn current_note(&self, at: u64, note: &str) -> bool {
+        !self.gone(at) && self.pieces.current_note(at, note)
+    }
+
+    /// Whether the user wrote a message at or past `at`. For [`Self::read_since`].
+    pub fn user_since(&self, at: u64) -> bool {
+        self.pieces.user_since(at)
+    }
+
     /// The transcript's length when this was read. A handover made from it is stale once the
     /// session has a prompt recorded at or past this offset.
     pub fn basis(&self) -> u64 {
-        self.basis
+        self.read.size
     }
 
     pub fn focus(&self) -> Option<&str> {
@@ -573,16 +624,34 @@ impl Handover {
         }
         out.push_str("\n## Last 15 shell commands\n\n");
         for command in &self.commands {
-            let _ = writeln!(out, "    {command}");
+            let _ = writeln!(out, "    {}", withheld::text(command));
         }
         out.push_str("\n## User prompts (verbatim)\n\n");
-        for (time, prompt) in self.turns.iter().filter_map(|turn| turn.prompt.as_ref()) {
+        let below = |at: &u64| self.newest.as_ref().is_some_and(|newest| newest.shown.contains(at));
+        for (at, time, prompt) in self.turns.iter().filter_map(|turn| turn.prompt.as_ref()) {
+            // Whole among the newest messages.
+            if below(at) {
+                continue;
+            }
             let _ = writeln!(out, "### {}\n", time.as_deref().unwrap_or("unknown time"));
             verbatim(&mut out, prompt);
         }
+        if let Some(newest) = &self.newest {
+            if !newest.shown.is_empty() {
+                out.push_str("The newest prompts are among the messages below.\n");
+            }
+            out.push_str("\n## Newest messages (as they were; most tool results are only in the transcript)\n\n");
+            out.push_str(&newest.text);
+            return out;
+        }
         out.push_str("\n## Last 6 turns (assistant text only)\n\n");
-        for turn in &self.turns[self.turns.len().saturating_sub(6)..] {
-            let answers = turn.answers();
+        let last = &self.turns[self.turns.len().saturating_sub(6)..];
+        // Only the current rollover note: a chat woken often ends every turn with another one.
+        let note = |text: &&str| crate::rollover::marker(text).is_some();
+        let notes: Vec<_> = last.iter().flat_map(Turn::answers).filter(note).collect();
+        let old = &notes[..crate::rollover::current(&notes).start];
+        for turn in last {
+            let answers = turn.answers().filter(|text| !old.iter().any(|o| std::ptr::eq(*o, *text)));
             if answers.clone().next().is_some() {
                 verbatim_parts(&mut out, answers);
             }
@@ -614,7 +683,7 @@ fn cut_prompt(text: &str) -> String {
         .map_or_else(|| text.into(), |(i, _)| format!("{}\n[prompt cut at 4000 characters]", &text[..i]))
 }
 
-fn without_reminders(mut text: &str) -> String {
+pub(crate) fn without_reminders(mut text: &str) -> String {
     let mut result = String::new();
     while let Some((before, after)) = text.split_once("<system-reminder") {
         result.push_str(before);

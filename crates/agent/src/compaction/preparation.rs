@@ -28,6 +28,8 @@ struct State {
     /// makes no further request, and none starts.
     summaries: usize,
     closed: bool,
+    /// A restored file alone must not pay for a writer on the first prompt.
+    awaiting_answer: bool,
     /// How long the file was when a writer last read it.
     scanned: u64,
     /// The writer that failed. It is not tried again, only the one other settings give.
@@ -36,7 +38,11 @@ struct State {
 
 impl State {
     fn due(&self, size: u64) -> bool {
-        self.writer.is_none() && self.summaries == 0 && !self.closed && size >= self.scanned.saturating_add(GROWTH)
+        !self.awaiting_answer
+            && self.writer.is_none()
+            && self.summaries == 0
+            && !self.closed
+            && size >= self.scanned.saturating_add(GROWTH)
     }
 
     fn end_writer(&self) {
@@ -47,6 +53,19 @@ impl State {
 }
 
 impl Preparation {
+    pub fn restored(&self) {
+        self.state.lock().unwrap().awaiting_answer = true;
+    }
+
+    pub fn answered(&self) {
+        self.state.lock().unwrap().awaiting_answer = false;
+    }
+
+    pub fn writing(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.writer.is_some() || state.summaries != 0
+    }
+
     /// Whether a writer may start for a file of `size`. Cheap: asked before each inference.
     pub fn due(&self, size: u64) -> bool {
         self.state.lock().unwrap().due(size)

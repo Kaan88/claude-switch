@@ -23,13 +23,14 @@ use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+#[derive(Clone, Debug)]
 struct Node {
     offset: u64,
     parent: Option<String>,
     start: TurnStart,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TurnStart {
     None,
     /// A typed prompt can replace (or be replaced by) a sibling.
@@ -38,7 +39,7 @@ enum TurnStart {
     Delivery,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Active {
     nodes: HashMap<String, Node>,
     dirty: bool,
@@ -185,6 +186,11 @@ impl Active {
         self.hidden.contains(&offset)
     }
 
+    /// What [`Self::hides`] as of the last [`Self::finish`].
+    pub(super) fn hidden(&self) -> &BTreeSet<u64> {
+        &self.hidden
+    }
+
     /// Works out the branch again after new records; true when what is hidden changed.
     pub(super) fn finish(&mut self) -> bool {
         if !std::mem::take(&mut self.dirty) {
@@ -239,6 +245,7 @@ impl Active {
             }
             // Up through the parents to the chain, the start or the slice's edge.
             let mut path = vec![uuid.as_str()];
+            let mut visiting = HashSet::from([uuid.as_str()]);
             let verdict = loop {
                 let here = path[path.len() - 1];
                 if let Some(&known) = verdicts.get(here) {
@@ -261,7 +268,7 @@ impl Active {
                     Some(parent) if chain.contains_key(parent) => {
                         break if replaced(chain[parent]) { Verdict::Hide } else { Verdict::Keep };
                     }
-                    Some(parent) if self.nodes.contains_key(parent) && !path.contains(&parent) => path.push(parent),
+                    Some(parent) if self.nodes.contains_key(parent) && visiting.insert(parent) => path.push(parent),
                     Some(_) => break Verdict::Keep,
                     // A first prompt replaced by a rewind to the start of the conversation.
                     None => break if start.is_some_and(replaced) { Verdict::Hide } else { Verdict::Keep },
@@ -279,6 +286,39 @@ impl Active {
     }
 }
 
+/// Whether a record delivers something that came in by itself, and whether the chat shows it.
+fn delivered(value: &serde_json::Value) -> (bool, bool) {
+    use super::{LineKind, incoming};
+    if value["type"] != "user" {
+        return (false, false);
+    }
+    let task = incoming::task_payload(LineKind::User, value);
+    let (incoming, notice) = incoming::delivery(LineKind::User, value, task);
+    (incoming, notice.is_some())
+}
+
+/// The active branch of a whole transcript fed in order, for the duplicate check.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Branch(Active);
+
+impl Branch {
+    pub(crate) fn record(&mut self, offset: u64, value: &serde_json::Value) {
+        if value["type"] == "last-prompt" {
+            if value["rewound"] == true {
+                self.0.rewind(offset, value["leafUuid"].as_str().unwrap_or_default());
+            }
+            return;
+        }
+        let (incoming, shown) = delivered(value);
+        self.0.value(offset, value, incoming, shown);
+    }
+
+    /// The records a rewind left behind.
+    pub(crate) fn left(self) -> BTreeSet<u64> {
+        self.0.compute()
+    }
+}
+
 /// Conversation records retained by the transcript reader, including tool
 /// results and turns that a later notice bypasses. Feed a whole file in order.
 #[derive(Default)]
@@ -286,6 +326,14 @@ pub struct ConversationHistory {
     active: Active,
     turns: Vec<String>,
     records: Vec<(u64, [u8; 32])>,
+    /// The session's names: Claude Code writes the name again after every turn, and once in a copy.
+    names: HashSet<[u8; 32]>,
+    /// The newest record's UUID.
+    last: Option<String>,
+    /// Tool results linked to their call or to the record right before them.
+    results: HashSet<String>,
+    /// The prompts, with their index in `records`.
+    prompts: crate::duplicates::Prompts,
     calls: crate::records::Calls,
     uncertain: bool,
 }
@@ -294,12 +342,32 @@ impl ConversationHistory {
     /// Record a parsed line without building the display items. For a destructive
     /// copy check, unlike a paged view, missing or ambiguous links rule out proof.
     pub fn record(&mut self, offset: u64, value: &serde_json::Value) {
-        use super::{LineKind, incoming};
         // Keep the ordered proof separate from the message IDs used to
         // recognize partial forks. Enqueues and resume metadata can lack IDs.
         self.calls.add(value);
-        match crate::duplicates::fork_digest(value) {
-            Ok(Some(digest)) => self.records.push((offset, digest)),
+        // Claude Code writes a copy as one line: the result of one of several calls made together
+        // hangs off the record before it there, not off its call. It names that call either way.
+        let (call, mut parent) = (&value["sourceToolAssistantUUID"], &value["parentUuid"]);
+        let id = value["uuid"].as_str().filter(|id| !id.is_empty());
+        if value["type"] == "user"
+            && call.is_string()
+            && parent.is_string()
+            && (parent == call || parent.as_str() == self.last.as_deref())
+        {
+            parent = call;
+            self.results.extend(id.map(str::to_owned));
+        }
+        if let Some(id) = id {
+            self.last = Some(id.to_owned());
+        }
+        match crate::duplicates::fork_digest_at(value, &value["cwd"], parent) {
+            Ok(Some(digest)) if value["type"] == "custom-title" && value["customTitle"].is_string() && id.is_none() => {
+                self.names.insert(digest);
+            }
+            Ok(Some(digest)) => {
+                self.prompts.note(self.records.len(), value);
+                self.records.push((offset, digest));
+            }
             Ok(None) => {}
             Err(()) => self.uncertain = true,
         }
@@ -319,14 +387,9 @@ impl ConversationHistory {
             self.uncertain |= turn;
             return;
         };
-        let (incoming, notice) = if value["type"] == "user" {
-            let task = incoming::task_payload(LineKind::User, value);
-            incoming::delivery(LineKind::User, value, task)
-        } else {
-            (false, None)
-        };
+        let (incoming, shown) = delivered(value);
         self.uncertain |= self.active.nodes.contains_key(id);
-        self.active.value(offset, value, incoming, notice.is_some());
+        self.active.value(offset, value, incoming, shown);
         let Some(node) = self.active.nodes.get(id) else {
             self.uncertain = true;
             return;
@@ -354,23 +417,33 @@ impl ConversationHistory {
     }
 
     /// Require the retained turns in order and consistent links where the two
-    /// histories share records (including intervening compaction boundaries).
+    /// histories share records (including intervening compaction boundaries). A
+    /// record of a queued or last prompt need not be in the copy when it only
+    /// repeats a retained message of the original: that message is required. Every name the original
+    /// had must be in the copy, at any place.
     pub fn covers(&mut self, original: &mut Self) -> bool {
         // A call only its announcement tells of is nowhere else to be compared.
         if self.uncertain
             || original.uncertain
             || !original.calls.all_recorded()
             || original.retained().next().is_none()
+            || !original.names.is_subset(&self.names)
         {
             return false;
         }
         let covered = {
             let mut copied = self.retained_records();
-            original.retained_records().all(|record| copied.any(|other| other == record))
+            original.active.finish();
+            let retained = |at: usize| !original.active.hides(original.records[at].0);
+            let repeated = original.prompts.repeated(retained);
+            (original.records.iter().enumerate())
+                .filter(|(at, _)| retained(*at) && !repeated.contains(at))
+                .all(|(_, (_, record))| copied.any(|other| other == record))
         };
         covered
             && original.active.nodes.iter().all(|(id, node)| {
                 original.active.hides(node.offset)
+                    || original.results.contains(id) && self.results.contains(id)
                     || self.active.nodes.get(id).is_none_or(|other| other.parent == node.parent)
             })
     }

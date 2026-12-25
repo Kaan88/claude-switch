@@ -57,6 +57,15 @@ pub fn read_unbound(roots: &Roots, name: &str) -> io::Result<Option<String>> {
     Ok(super::read(roots, name)?.filter(|value| !value.starts_with(PREFIX)))
 }
 
+/// The key alone, whatever address it was saved for and though its removal waits: to take it out
+/// of a text, never to send it.
+pub fn read_key(roots: &Roots, name: &str) -> io::Result<Option<String>> {
+    Ok(super::read(roots, name)?.map(|value| match value.strip_prefix(PREFIX).and_then(|s| s.split_once(' ')) {
+        Some((_, key)) => key.to_owned(),
+        None => value,
+    }))
+}
+
 /// Takes a lock another window may hold for the moment its own change takes.
 fn in_turn(path: &Path) -> io::Result<util::Held> {
     util::lock_beside_until(path, Instant::now() + super::LONGEST_WAIT, || true).map_err(|e| match e {

@@ -124,6 +124,75 @@ pub(crate) fn owner_session(scratch: &Path, id: &str) -> (crate::state::AppState
     (app, login)
 }
 
+/// A session and its untouched copy as Claude Code 2.1.332 wrote them, under these ids. The
+/// original ends where the copy was made. What `/fork` alone writes, to tell its background copy
+/// where it comes from, is left out: Switch opens its copies with `--fork-session`, and real ones
+/// do not have it.
+pub(crate) fn recorded_fork(original: &str, copy: &str) -> (String, String) {
+    const FROM: &str = "b251c8e6-184e-48ea-a1db-c43a9618612d";
+    const TO: &str = "d356e845-f0ad-412a-a14a-bd7e652ebc66";
+    let old = include_str!(
+        "../../../crates/core/src/transcript/fixtures/fork-2.1.332/b251c8e6-184e-48ea-a1db-c43a9618612d.jsonl"
+    );
+    let new = include_str!(
+        "../../../crates/core/src/transcript/fixtures/fork-2.1.332/d356e845-f0ad-412a-a14a-bd7e652ebc66.jsonl"
+    );
+    let named = |line: &str| format!("{}\n", line.replace(FROM, original).replace(TO, copy));
+    let old: String = old.lines().take_while(|line| !line.contains("<command-name>/fork")).map(named).collect();
+    let new: String = new.lines().filter(|line| !line.contains("<fork-source>")).map(named).collect();
+    assert!(old.contains("alpha") && new.contains("requestSessionId") && !old.contains("requestSessionId"));
+    (old, new)
+}
+
+/// A made-up session and its untouched copy, in the shape `--fork-session` gives newer copies: the
+/// name once and not after every turn, the results of calls made together in one line with the
+/// rest, and a file snippet that also says how its path is shown.
+pub(crate) fn made_up_fork(original: &str, copy: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+    use serde_json::json;
+    let name = |id: &str| json!({"type":"custom-title","customTitle":"Parser","sessionId":id});
+    let call = |uuid: &str, parent: &str, id: &str| {
+        json!({"type":"assistant","uuid":uuid,"parentUuid":parent,"message":{"role":"assistant","content":[
+            {"type":"tool_use","id":id,"name":"Read","input":{"file_path":format!("{id}.txt")}}]}})
+    };
+    let result = |uuid: &str, call: &str, id: &str| {
+        json!({"type":"user","uuid":uuid,"parentUuid":call,"sourceToolAssistantUUID":call,"message":{"role":"user",
+            "content":[{"type":"tool_result","tool_use_id":id,"content":format!("text of {id}")}]}})
+    };
+    let mut chat = vec![
+        json!({"type":"user","uuid":"u1","parentUuid":null,"message":{"role":"user","content":"Read both."}}),
+        call("c1", "u1", "one"),
+        call("c2", "c1", "two"),
+        result("r1", "c1", "one"),
+        result("r2", "c2", "two"),
+        json!({"type":"attachment","uuid":"e1","parentUuid":"r2",
+            "attachment":{"type":"edited_text_file","filename":"/w/src/one.txt","snippet":"1 one"}}),
+        json!({"type":"assistant","uuid":"a1","parentUuid":"e1","message":{"role":"assistant",
+            "content":[{"type":"text","text":"Both read."}]}}),
+    ];
+    for record in &mut chat {
+        record["sessionId"] = json!(original);
+        record["cwd"] = json!("/w");
+    }
+    let mut copied = chat.clone();
+    for record in &mut copied {
+        record["forkedFrom"] = json!({"sessionId":original,"messageUuid":record["uuid"]});
+        record["sessionId"] = json!(copy);
+    }
+    copied[3]["parentUuid"] = json!("c2");
+    copied[4]["parentUuid"] = json!("r1");
+    copied[5]["attachment"]["displayPath"] = json!("src/one.txt");
+    copied.push(name(copy));
+    chat.insert(1, name(original));
+    chat.insert(5, name(original));
+    chat.push(name(original));
+    (chat, copied)
+}
+
+/// Records as a transcript has them.
+pub(crate) fn lines(records: &[serde_json::Value]) -> String {
+    records.iter().map(|record| format!("{record}\n")).collect()
+}
+
 #[test]
 fn a_scratch_folder_is_its_own_and_goes_when_dropped() {
     let (a, b) = (Scratch::created("cs-scratch"), Scratch::new("cs-scratch"));

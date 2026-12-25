@@ -36,6 +36,39 @@ fn only_the_bridges_state_file_names_are_jobs() {
 }
 
 #[test]
+fn a_text_that_only_names_a_key_is_kept_and_one_with_a_value_is_hidden() {
+    for text in [
+        "api_key is logged when the request fails",
+        "The `api_key` and `access_token` fields are never cleared",
+        "The check drops refresh_token) and apikey, then stops.",
+        "x-api-key is missing from the request",
+        "access_token_expires is compared as text",
+        "No test covers a missing API_KEY",
+        "The code never reads api_key:",
+    ] {
+        assert_eq!(protected(text, 300), text);
+    }
+    for text in [
+        "api_key=hunter",
+        "OPENAI_API_KEY_2 = \"hunter\"",
+        "{\"access_token\": \"hunter\"}",
+        "{\\\"refresh_token\\\":\\\"hunter\\\"}",
+        "x-api-key: hunter",
+        "os.environ['API_KEY'] = 'hunter'",
+        "<apikey>hunter</apikey>",
+        "run it with --api-key hunter",
+        "tool --openai-api-key hunter",
+        "api_key abcd1234",
+        "the access_token was leaked as abcd1234",
+        "access_token is written to the log in full, for example eyJhbGciOiJIUzI1NiJ9.e30.x",
+        "refresh_token AbCdEfGhIjKlMnOpQrStUv",
+        "Authorization: Bearer hunter",
+    ] {
+        assert_eq!(protected(text, 300), GONE, "{text}");
+    }
+}
+
+#[test]
 fn the_job_files_texts_are_one_bounded_line_without_control_characters() {
     let t = TempDir::new("bridge-plain");
     let long = format!("C:\\work\\{}", "d".repeat(5_000));

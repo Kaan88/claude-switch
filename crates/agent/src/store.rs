@@ -118,7 +118,8 @@ impl MachineSession for Loaded {
 
 /// Told about every change, after it is stored: the session front turns them into events.
 pub trait Observer: Send + Sync {
-    fn usage(&self, usage: &ProviderUsage);
+    /// Returns the measured context of this call, after splitting gateway totals.
+    fn usage(&self, usage: &ProviderUsage) -> Option<u64>;
     /// A message sent while the turn ran is in the conversation.
     fn steered(&self, message: &Message);
 }
@@ -280,12 +281,16 @@ impl Store {
     }
 
     pub(crate) fn snapshot_before(&self, boundary: Option<&str>) -> Conversation {
+        self.with_before(boundary, |messages| Conversation::new_unvalidated(messages.iter().cloned()))
+    }
+
+    pub(crate) fn with_before<T>(&self, boundary: Option<&str>, read: impl FnOnce(&[Message]) -> T) -> T {
         let conversation = self.conversation.lock().unwrap();
         let messages = conversation.messages();
         let end = boundary.map_or(messages.len(), |id| {
             messages.iter().position(|message| message.id.as_deref() == Some(id)).unwrap_or(0)
         });
-        Conversation::new_unvalidated(messages[..end].iter().cloned())
+        read(&messages[..end])
     }
 
     pub(crate) fn has_submission(&self, id: &str) -> bool {
@@ -469,10 +474,11 @@ impl EffectHandler<Loaded, Effect> for Store {
         let mut batch: Vec<(Message, Option<ProviderUsage>)> = Vec::new();
         let mut unsaved = self.pending.lock().unwrap();
         let mut usage: Option<ProviderUsage> = None;
+        let mut measured = None;
         for effect in effects.iter_mut() {
             match effect {
                 Effect::Usage(u) => {
-                    self.observer.usage(u);
+                    measured = self.observer.usage(u);
                     usage = Some((**u).clone());
                 }
                 Effect::Conversation(ConversationEffect::AppendMessage(m)) => {
@@ -518,6 +524,11 @@ impl EffectHandler<Loaded, Effect> for Store {
                         }
                         _ => {
                             let u = if m.role == rmcp::model::Role::Assistant { usage.take() } else { None };
+                            if u.is_some()
+                                && let Some(tokens) = measured.take()
+                            {
+                                m.metadata.set_operation_note("native", "context", serde_json::json!(tokens));
+                            }
                             batch.push((m.clone(), u));
                         }
                     }

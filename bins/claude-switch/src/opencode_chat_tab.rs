@@ -168,6 +168,7 @@ pub trait ChatPane {
         None
     }
 
+    fn set_idle_notice(&mut self, _notice: Option<&'static str>) {}
     fn sync_composer_prefs(&mut self, _prefs: crate::view::opencode::NativeComposerPrefs) {}
     fn restore_side_question(&mut self, _side: crate::view::opencode::btw::SideQuestion) {}
     fn cancel_side_question(&mut self) {}
@@ -1130,33 +1131,43 @@ impl AppState {
     pub fn draw_opencode_chat(&mut self, cx: &mut Cx<'_, Msg>, p: &mut Painter, area: Rect, pal: &Palette) {
         self.opencode_chat_area = area;
         let now = cx.now();
-        let damage = crate::view::draw_chat_frame(cx, |motion| {
-            let ctx = DrawCtx {
-                now,
-                mouse: self.background_pointer(),
-                focused: self.window_focused && self.nothing_over(),
-                usage_open: self.usage.popup.open,
-                motion,
-                blink: self.blink,
-                diff: look::Diff::from_ansi(&self.term_colours.0.ansi),
-                scheme: self.term_colours.0,
-                reading: Reading::from_key(&self.win_file.chat_reading),
-                high_contrast: self.high_contrast,
-            };
-            let prefs = self.tabs.shown().filter(|t| t.native.is_some()).map(|t| self.native_composer_prefs(t));
-            let Some(tab) = self.tabs.shown_mut() else { return (None, None) };
-            let Some(pane) = tab.opencode_chat.as_mut() else { return (None, None) };
-            if let Some(prefs) = prefs {
-                pane.sync_composer_prefs(prefs);
-            }
-            if tab.native.is_some() {
-                let point = tab.auto.effective_point(self.config.compact.auto_point);
-                pane.native_compaction(&self.config, point);
-            }
-            let moving = pane.draw(p, pal, area, ctx);
-            (pane.deadline(), (motion && moving).then_some(area))
-        });
+        let damage =
+            crate::view::draw_chat_frame(cx, |motion| self.draw_opencode_chat_frame(p, area, pal, now, motion));
         self.animation.regions.extend(damage);
+    }
+
+    pub(crate) fn draw_opencode_chat_frame(
+        &mut self,
+        p: &mut Painter,
+        area: Rect,
+        pal: &Palette,
+        now: Instant,
+        motion: bool,
+    ) -> (Option<Instant>, Option<Rect>) {
+        let ctx = DrawCtx {
+            now,
+            mouse: self.background_pointer(),
+            focused: self.window_focused && self.nothing_over(),
+            usage_open: self.usage.popup.open,
+            motion,
+            blink: self.blink,
+            diff: look::Diff::from_ansi(&self.term_colours.0.ansi),
+            scheme: self.term_colours.0,
+            reading: Reading::from_key(&self.win_file.chat_reading),
+            high_contrast: self.high_contrast,
+        };
+        let prefs = self.tabs.shown().filter(|t| t.native.is_some()).map(|t| self.native_composer_prefs(t));
+        let Some(tab) = self.tabs.shown_mut() else { return (None, None) };
+        let Some(pane) = tab.opencode_chat.as_mut() else { return (None, None) };
+        if let Some(prefs) = prefs {
+            pane.sync_composer_prefs(prefs);
+        }
+        if tab.native.is_some() {
+            let point = tab.auto.effective_point(self.config.compact.auto_point);
+            pane.native_compaction(&self.config, point);
+        }
+        let moving = pane.draw(p, pal, area, ctx);
+        (pane.deadline(), (motion && moving).then_some(area))
     }
 
     pub fn opencode_chat_key(&mut self, cx: &mut Cx<'_, Msg>, k: &KeyPress) {

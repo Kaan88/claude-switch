@@ -245,6 +245,96 @@ fn what_cannot_go_to_the_recycle_bin_is_kept_before_anything_moves() {
     assert_eq!(bin.0.removed_permanently().len(), 2);
 }
 
+/// Past its limit the shell deletes the oldest things in the bin for good.
+#[test]
+fn a_bin_without_room_keeps_the_whole_session_and_never_leads_to_a_permanent_delete() {
+    let old = "x".repeat(1000);
+    let s = setup("delete-full-bin");
+    put(&s.t.0.join("bin/old"), &old);
+    let own = size_of(&s.transcript) + size_of(&s.folder);
+    // The transcript alone would fit.
+    for (limit, why) in [
+        (Ok(1000 + own - 1), "has no room for it"),
+        (Err("Switch could not read how full the Recycle Bin is"), "could not read how full"),
+    ] {
+        let bin = s.bin().with_limit(limit);
+        let e = delete_unattended(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap_err().to_string();
+        assert!(e.contains(why) && e.contains("Nothing was deleted"), "{e}");
+        let asked = delete_manual(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(()));
+        assert!(matches!(&asked, Err(ManualError::Refused(e)) if e.to_string().contains(why)), "{asked:?}");
+        assert!(bin.moved().is_empty() && bin.removed_permanently().is_empty());
+        assert!(s.transcript.is_file() && s.folder.is_dir());
+    }
+    let bin = s.bin().with_limit(Ok(1000 + own));
+    delete(&s.roots, &s.config, ID, &s.transcript, &bin, || Ok(())).unwrap();
+    assert_eq!(bin.moved().len(), 2);
+    assert_eq!(std::fs::read_to_string(s.t.0.join("bin/old")).unwrap(), old);
+}
+
+#[test]
+fn items_that_fit_alone_but_not_together_do_not_all_go() {
+    let t = TempDir::new("bin-batch");
+    let file = |name: &str, size: usize| {
+        let path = t.0.join(name);
+        put(&path, &"x".repeat(size));
+        path
+    };
+    let bin = FolderBin::new(t.0.join("bin"), t.0.clone()).with_limit(Ok(100));
+    let (first, second, grows) = (file("first", 60), file("second", 60), file("grows", 10));
+    bin.recycle_only(&first).unwrap();
+    let e = bin.recycle_only(&second).unwrap_err().to_string();
+    assert!(e.contains("has no room for it: it needs 60 bytes, and 60 bytes of 100 bytes are taken"), "{e}");
+    // It fits when it is first looked at, and no longer after the last check.
+    let grow = || std::fs::write(&grows, "x".repeat(41));
+    let e = bin.recycle_only_if(&grows, &grow).unwrap_err().to_string();
+    assert!(e.contains("has no room"), "{e}");
+    let bigger_bin = || std::fs::write(t.0.join("bin/other"), "x".repeat(20));
+    let small = file("small", 30);
+    let e = bin.recycle_only_if(&small, &bigger_bin).unwrap_err().to_string();
+    assert!(e.contains("has no room"), "{e}");
+    assert!(second.is_file() && grows.is_file() && small.is_file());
+    assert_eq!(bin.moved(), [first]);
+}
+
+/// A full bin on one drive says nothing about another drive's.
+#[test]
+fn each_drive_has_a_bin_of_its_own() {
+    struct Drives(FolderBin, FolderBin);
+    impl Drives {
+        fn of(&self, path: &Path) -> &FolderBin {
+            if path.starts_with(&self.0.allowed) { &self.0 } else { &self.1 }
+        }
+    }
+    impl Bin for Drives {
+        fn recycle(&self, path: &Path) -> io::Result<()> {
+            self.of(path).recycle(path)
+        }
+        fn room(&self, path: &Path) -> io::Result<Option<Room>> {
+            self.of(path).room(path)
+        }
+    }
+    let t = TempDir::new("bin-drives");
+    let drive = |name: &str, limit| {
+        put(&t.0.join(name).join("item"), &"x".repeat(60));
+        FolderBin::new(t.0.join(name).join("bin"), t.0.join(name)).with_limit(limit)
+    };
+    let bins = Drives(drive("c", Ok(50)), drive("d", Ok(100)));
+    assert!(bins.recycle_only(&t.0.join("c/item")).is_err());
+    bins.recycle_only(&t.0.join("d/item")).unwrap();
+    assert!(t.0.join("c/item").is_file() && !t.0.join("d/item").exists());
+}
+
+/// Only reads. What cannot be read is an error, never "no limit".
+#[cfg(windows)]
+#[test]
+fn the_real_bin_tells_its_room_or_that_it_cannot() {
+    match RecycleBin.room(&std::env::temp_dir()) {
+        Ok(room) => assert!(room.expect("a bin of Windows has a limit").drive.ends_with(":\\")),
+        Err(e) => assert!(e.to_string().contains("could not"), "{e}"),
+    }
+    assert!(RecycleBin.room(Path::new(r"\\?\UNC\no-such-host.invalid\share\file")).is_err());
+}
+
 #[cfg(windows)]
 #[test]
 fn recycle_bin_refuses_paths_past_too_long_instead_of_removing_for_good() {
@@ -256,6 +346,7 @@ fn recycle_bin_refuses_paths_past_too_long_instead_of_removing_for_good() {
     assert!(super::longest_path(&root) >= super::TOO_LONG);
     let bin = RecycleBin;
     assert!(bin.check(&[root.as_path()]).is_err(), "check must refuse paths >= TOO_LONG");
+    assert!(bin.check_recycle_only(&root).is_err() && bin.recycle_only(&root).is_err());
     assert!(bin.recycle(&root).is_err(), "recycle must never silently remove_for_good");
     assert!(file.is_file(), "nothing was removed");
     super::remove_for_good(&root).unwrap();
@@ -424,4 +515,50 @@ fn native_delete_refuses_ambiguous_ids_and_claude_uuids() {
     put(&bogus, "{\"type\":\"user\"}\n");
     let err = delete_unattended(&roots, &config, ID, &bogus, &bin, || Ok(())).unwrap_err();
     assert!(bogus.is_file() && bin.moved().is_empty(), "err={err}");
+}
+
+/// Never a copy that is then deleted: across drives nothing moves.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_linux_trash_takes_a_folder_by_a_rename_or_not_at_all() {
+    use std::os::unix::fs::MetadataExt as _;
+    let t = crate::util::testing::TempDir::new("trash-rename");
+    let trash = t.0.join("Trash");
+    let make = |at: &std::path::Path| {
+        std::fs::create_dir_all(at).unwrap();
+        std::fs::write(at.join("a file"), "kept").unwrap();
+        at.to_owned()
+    };
+    for (n, name) in ["some folder", "some folder.2"].into_iter().enumerate() {
+        let folder = make(&t.0.join(format!("work-{n}")).join("some folder"));
+        rename_into_trash(&folder, &trash, &|| Ok(())).unwrap();
+        assert!(!folder.exists());
+        assert_eq!(std::fs::read_to_string(trash.join("files").join(name).join("a file")).unwrap(), "kept");
+        let note = std::fs::read_to_string(trash.join("info").join(format!("{name}.trashinfo"))).unwrap();
+        assert!(note.starts_with("[Trash Info]\nPath=/") && note.contains("some%20folder\nDeletionDate=20"), "{note}");
+    }
+    // Another file system, where this computer has one to write to.
+    let shm = std::path::Path::new("/dev/shm");
+    if std::fs::metadata(shm).is_ok_and(|m| m.dev() != std::fs::metadata(&t.0).unwrap().dev()) {
+        let folder = make(&shm.join(format!("switch-trash-{}", std::process::id())));
+        let result = rename_into_trash(&folder, &trash, &|| Ok(()));
+        let whole = folder.join("a file").is_file();
+        std::fs::remove_dir_all(&folder).unwrap();
+        assert!(result.unwrap_err().to_string().contains("another drive") && whole);
+        assert_eq!(std::fs::read_dir(trash.join("info")).unwrap().count(), 2, "no note is left of it");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn bin_check_rechecks_trash_name_on_rename() {
+    let t = TempDir::new("trash-occupied");
+    let from = t.0.join("handover.md");
+    let to = t.0.join("Trash/files/handover.md");
+    put(&from, "newer");
+    // Another program claimed the file name after Switch claimed its .trashinfo.
+    put(&to, "only copy");
+    assert_eq!(rename_trash_entry(&from, &to).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read_to_string(&from).unwrap(), "newer");
+    assert_eq!(std::fs::read_to_string(&to).unwrap(), "only copy");
 }

@@ -94,6 +94,18 @@ pub(crate) fn stop(tab: &Tab) -> Option<Stop> {
     Some(Stop { key: id.offset, resets: from_stream.or(from_text) })
 }
 
+/// The tab stopped on a limit of its whole account that has not reset yet.
+pub(crate) fn account_stopped(tab: &Tab, wall: i64) -> bool {
+    stop(tab).filter(|stop| stop.resets.is_some_and(|at| at > wall)).is_some_and(|stop| {
+        tab.pane.as_ref().is_some_and(|pane| {
+            pane.model.items.iter().any(|(id, item)| {
+                id.offset == stop.key
+                    && matches!(&item.kind, ItemKind::Notice { text, .. } if limit::is_account_limit_text(text))
+            })
+        })
+    })
+}
+
 /// Claude answered or called a tool between two stops.
 fn progressed(tab: &Tab, from: u64, to: u64) -> bool {
     tab.pane.as_ref().is_some_and(|pane| {

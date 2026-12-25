@@ -182,6 +182,8 @@ enum Phase {
 pub struct Compact {
     pub(crate) session: Session,
     source_tab: Option<u64>,
+    /// The tab's account is out of usage: Claude writes on the chosen one (`writes_elsewhere`).
+    elsewhere: bool,
     /// A tab runs this session as the chosen account with "This tab, fresh session": continues
     /// there via `/clear` + handover note.
     pub(super) in_place: bool,
@@ -212,7 +214,10 @@ pub struct Compact {
     /// Said under the writer: who writes and why (`refresh_note`).
     note: Option<String>,
     accounts: Vec<(String, String)>,
+    /// The chosen one; past the end while none is.
     account: usize,
+    /// Accounts with only paid extra usage left: their rows say so.
+    paid: Vec<String>,
     default_agent: Option<String>,
     /// The agent the session ran as (`--agent`, from its transcript's `agent-setting`): what a
     /// new tab starts as, before the Settings default (owner, 2026-12-04). In place keeps it anyway.
@@ -481,6 +486,7 @@ impl AppState {
         }
         let mut dialog = Compact::new_with_tab(self, session, account, source_tab);
         dialog.source_version = source_version;
+        let notice = if account.is_none() && !history { self.account_to_start().1 } else { None };
         if history {
             dialog.phase = Phase::History;
             if let Source::Real(roots) = &self.source {
@@ -499,6 +505,9 @@ impl AppState {
             self.compact.models = Some(listed);
         } else if !dialog.compact_in_place {
             dialog.load(self, false);
+        }
+        if let Some(notice) = notice.filter(|_| dialog.message.is_none()) {
+            dialog.message = Some((notice, false));
         }
         self.dialog = Some(Dialog::Compact(Box::new(dialog)));
     }
@@ -615,8 +624,8 @@ impl Compact {
 
     fn new_with_tab(st: &AppState, session: Session, account: Option<&str>, source_tab: Option<u64>) -> Self {
         let accounts: Vec<_> = st.config.accounts.iter().map(|a| (a.slug.clone(), a.name.clone())).collect();
-        let account = account.unwrap_or(&st.current().slug);
-        let account = accounts.iter().position(|(slug, _)| slug == account).unwrap_or(0);
+        let account = account.map(str::to_owned).or_else(|| st.account_to_start().0);
+        let account = account.map_or(accounts.len(), |a| accounts.iter().position(|(slug, _)| *slug == a).unwrap_or(0));
         let name = st.title_of(&session).to_owned();
         let suggested_name = names::suggest(&name);
         let mut new_name = crate::fieldmouse::undoable();
@@ -636,6 +645,7 @@ impl Compact {
         let desktop = if st.source.is_demo() { is_native_source } else { cfg!(windows) && !st.desktop_missing() };
         let mut this = Self {
             source_tab,
+            elsewhere: false,
             in_place: false,
             compact_in_place: false,
             session,
@@ -646,6 +656,7 @@ impl Compact {
             name_hit: None,
             accounts,
             account,
+            paid: Vec::new(),
             default_agent: st.config.compact.default_agent.clone(),
             session_agent,
             json_offered: st.config.chat.engine() == claude_switch_core::config::ChatEngine::Terminal,
@@ -695,6 +706,7 @@ impl Compact {
         this.reset_agents();
         this.check_in_place(st);
         this.refresh_note(st);
+        this.refresh_paid(st);
         this
     }
 
@@ -736,13 +748,70 @@ impl Compact {
         (self.job.is_none() && self.models.is_empty()).then_some("No handover writer is available.")
     }
 
+    /// Notes which accounts have only paid extra usage left now.
+    pub(super) fn refresh_paid(&mut self, st: &AppState) {
+        self.paid = self.accounts.iter().filter(|(slug, _)| st.usage.only_paid(slug)).map(|a| a.0.clone()).collect();
+    }
+
+    /// How account `i` reads in the list and once chosen.
+    pub(crate) fn account_label(&self, i: usize) -> std::borrow::Cow<'_, str> {
+        match self.accounts.get(i) {
+            Some((slug, name)) if self.paid.contains(slug) => format!("{name} (uses paid extra usage)").into(),
+            Some((_, name)) => name.as_str().into(),
+            None => "Choose an account".into(),
+        }
+    }
+
+    /// How writer `i` reads in the dialog: Claude with the account it writes on.
+    pub(crate) fn writer(&self, i: usize) -> std::borrow::Cow<'_, str> {
+        match self.accounts.get(self.account) {
+            Some((_, name)) if self.elsewhere && self.models[i] == CLAUDE_ENTRY => {
+                format!("Claude (Haiku, on {name})").into()
+            }
+            _ => writer_label(&self.models[i]),
+        }
+    }
+
     /// What the dialog says about the writer under its choice (Claude is named where it is used).
     pub(crate) fn refresh_note(&mut self, st: &AppState) {
+        self.elsewhere = self.writes_elsewhere(st);
         self.note = self.models.get(self.model).filter(|m| *m == CLAUDE_ENTRY).map(|_| {
+            let Some((slug, name)) = self.accounts.get(self.account) else {
+                return "Choose the account to open as first: Claude writes the summary with it.".into();
+            };
+            if self.elsewhere && st.usage.only_paid(slug) {
+                return format!("Claude writes the summary with Haiku as {name}, on paid extra usage.");
+            }
+            if self.elsewhere {
+                return format!("Claude writes the summary with Haiku as {name}, whose plan pays.");
+            }
             st.config.helpers.why_claude(&st.config.compact).unwrap_or_else(|| {
                 "Claude writes the summary with Haiku on the account that owns the session (your plan pays).".into()
             })
         });
+    }
+
+    /// The accounts Claude writes on, in order: the one the session's tab runs as, then the one it
+    /// opens as ("Hand over to X": the account at its limit may not answer). One known to be out
+    /// of usage is not asked, and none is while no account is chosen.
+    pub(crate) fn writers(&self, st: &AppState) -> Vec<claude_switch_core::Account> {
+        let Some((opens_as, _)) = self.accounts.get(self.account) else { return Vec::new() };
+        let runs_as = self.source_tab.and_then(|tab| st.tabs.get(tab)?.account.clone());
+        let runs_as = runs_as.filter(|_| !self.writes_elsewhere(st));
+        claude_switch_core::helpers::writer_accounts(&st.config, runs_as.as_deref(), opens_as)
+            .into_iter()
+            .cloned()
+            .collect()
+    }
+
+    /// The tab's account is out of usage, or has only paid extra usage left, and another one is
+    /// chosen: only that one is asked to write.
+    fn writes_elsewhere(&self, st: &AppState) -> bool {
+        self.source_tab.is_some_and(|tab| {
+            let runs_as = st.tabs.get(tab).and_then(|t| t.account.as_deref());
+            let opens_as = self.accounts.get(self.account).map(|a| a.0.as_str());
+            runs_as.is_some_and(|own| Some(own) != opens_as && (st.usage.only_paid(own) || st.tab_out_of_usage(tab)))
+        })
     }
 
     fn error(&mut self, text: String) {
@@ -861,6 +930,7 @@ impl Compact {
         }
         let account = self.accounts.get(self.account).map(|a| a.0.as_str());
         if self.import.is_none()
+            && account.is_some()
             && let Some(tab) = st.compact_in_place_target(&self.session.id, account, self.source_tab)
         {
             if let Some(job) = self.job.take() {
@@ -955,6 +1025,9 @@ impl Compact {
             self.error(why);
             return;
         }
+        if self.accounts.get(self.account).is_none() {
+            return self.error("Choose an account.".into());
+        }
         self.message = None;
         self.tried_opencode = false;
         self.model = 0;
@@ -964,14 +1037,7 @@ impl Compact {
         }
         let Some(data) = self.data.clone() else { return };
         let Source::Real(roots) = &st.source else { return };
-        // The account the session's tab runs as, then the one it opens as ("Hand over to X":
-        // the account at its limit may not answer).
-        let runs_as = self.source_tab.and_then(|tab| st.tabs.get(tab)?.account.clone());
-        let opens_as = self.accounts.get(self.account).map_or(st.config.current.clone(), |a| a.0.clone());
-        let accounts: Vec<_> = claude_switch_core::helpers::writer_accounts(&st.config, runs_as.as_deref(), &opens_as)
-            .into_iter()
-            .cloned()
-            .collect();
+        let accounts = self.writers(st);
         self.phase = Phase::Setup;
         let cli_dir = self
             .accounts
@@ -1872,6 +1938,7 @@ impl Compact {
             .flat_map(|e| e.models.iter().map(move |m| (e.name.clone(), m.id.clone())))
             .collect();
         self.native = !self.native_targets.is_empty();
+        self.refresh_paid(st);
         self.choice = None;
         self.settle_until = settle_from.map(|at| at + crate::handover_jobs::SETTLE);
         self.unfocused = settle_from.is_some();
@@ -1918,6 +1985,11 @@ impl Compact {
 
     pub(crate) fn is_compact_in_place(&self) -> bool {
         self.compact_in_place
+    }
+
+    pub(crate) fn choose_account_for_test(&mut self, st: &mut AppState, i: usize) {
+        self.pick(Choice::Account, st);
+        self.choose(st, i);
     }
 
     pub(crate) fn select_model_for_test(&mut self, i: usize) {

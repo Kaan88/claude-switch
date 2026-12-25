@@ -347,7 +347,7 @@ pub fn provider(model: &str) -> Option<&str> {
         .then_some(id)
 }
 
-fn directory(roots: &Roots, create: bool) -> io::Result<PathBuf> {
+pub(super) fn directory(roots: &Roots, create: bool) -> io::Result<PathBuf> {
     let parent = roots.config_file().parent().expect("config parent").to_owned();
     let dir = parent.join("handover");
     if create {
@@ -383,7 +383,7 @@ fn reparse(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
@@ -845,8 +845,8 @@ pub struct HandoverNote {
     pub marker: HandoverMarker,
 }
 
-/// Finds saved handover notes independently of transcript discovery. An absent marker can
-/// suggest delivery, but the CLI also saves unmarked notes before attempting delivery.
+/// Finds saved handover notes independently of transcript discovery. An absent marker can suggest
+/// delivery, but `compact --save` marks nothing, and older versions did not mark what `--open` saved.
 pub fn stored_notes(roots: &Roots) -> io::Result<Vec<HandoverNote>> {
     let dir = match directory(roots, false) {
         Ok(dir) => dir,
@@ -872,6 +872,48 @@ pub fn stored_notes(roots: &Roots) -> io::Result<Vec<HandoverNote>> {
     }
     found.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(found)
+}
+
+/// A note this new may still be on its way to the session it opens.
+const NOTE_REST: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Why the kept handover at `path` may still be needed; `None` when nothing says so. `active` says
+/// whether a session runs, is open, or was handed over to one that does.
+pub fn note_in_use(roots: &Roots, path: &Path, active: &dyn Fn(&str) -> bool) -> Option<&'static str> {
+    let Some(id) = kept_id(roots, path) else { return Some("It is not a saved handover note.") };
+    if !fs::symlink_metadata(path.with_extension(UNOPENED)).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+        return Some("It was not opened yet.");
+    }
+    if active(&id) {
+        return Some("Its session, or the one it was handed over to, is open.");
+    }
+    let age = fs::symlink_metadata(path).and_then(|meta| meta.modified()).ok().and_then(|at| at.elapsed().ok());
+    if age.is_none_or(|age| age < NOTE_REST) { Some("It was saved in the last 24 hours.") } else { None }
+}
+
+/// Moves a kept handover nobody needs any more to the Recycle Bin, or says why it stays.
+pub fn recycle_note(
+    roots: &Roots,
+    path: &Path,
+    active: &dyn Fn() -> Result<std::collections::HashSet<String>, String>,
+    go_on: &dyn Fn() -> Result<(), String>,
+    bin: &dyn crate::delete::Bin,
+) -> Result<(), String> {
+    let dir = directory(roots, false).map_err(|e| format!("The notes could not be read ({e})."))?;
+    let _lock = crate::util::lock_beside(&dir.join("retention")).map_err(|e| format!("The notes are in use ({e})."))?;
+    let held = crate::delete::Held::open(path).map_err(|_| "It is no longer there.".to_owned())?;
+    let may_go = || {
+        let sessions = active()?;
+        if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !reparse(&meta)) {
+            return Err("It is no longer there.".into());
+        }
+        if let Some(why) = note_in_use(roots, path, &|id| sessions.contains(&id.to_ascii_lowercase())) {
+            return Err(why.into());
+        }
+        go_on()
+    };
+    may_go()?;
+    held.recycle(bin, may_go)
 }
 
 /// Publish a new Markdown file atomically; never replace any existing path.

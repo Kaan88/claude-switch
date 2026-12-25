@@ -4889,6 +4889,24 @@ impl AppState {
             .while_current(move || !live.endpoint_changed.load(Ordering::Acquire))
     }
 
+    /// The Claude account that writes a native tab's summary: the current one, but nobody chose it for
+    /// this, so not while only paid extra usage is left there.
+    fn summary_owners(
+        roots: &claude_switch_core::Roots,
+        settings: &claude_switch_core::Config,
+    ) -> Vec<claude_switch_core::Account> {
+        use claude_switch_core::usage;
+        if settings.accounts.is_empty() {
+            return Vec::new();
+        }
+        let readings = usage::load_cache(&roots.config_file().with_file_name(usage::CACHE_NAME));
+        claude_switch_core::helpers::writer_accounts(settings, None, &settings.current)
+            .into_iter()
+            .filter(|a| !readings.get(&a.slug).is_some_and(|r| r.only_paid(usage::now_ms())))
+            .cloned()
+            .collect()
+    }
+
     fn resolve_writer(
         roots: &claude_switch_core::Roots,
         automatic: bool,
@@ -4907,14 +4925,7 @@ impl AppState {
             Writer::Claude => None,
         });
         // Tests never start this machine's Claude Code.
-        let owners: Vec<claude_switch_core::Account> = if settings.accounts.is_empty() || cfg!(test) {
-            Vec::new()
-        } else {
-            claude_switch_core::helpers::writer_accounts(&settings, None, &settings.current)
-                .into_iter()
-                .cloned()
-                .collect()
-        };
+        let owners = if cfg!(test) { Vec::new() } else { Self::summary_owners(&roots, &settings) };
         let background = opencode_model.is_some() || !owners.is_empty();
         let policy = claude_switch_agent::compaction::Policy::new(
             prefs.auto_point,
@@ -4973,8 +4984,9 @@ impl AppState {
 
     /// Starts writing a summary of native tab `id`'s conversation off the window thread, with the
     /// handover writer in Settings, as Claude tabs' handovers: the chosen OpenCode model, then
-    /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch,
-    /// no Claude Code), the tab's own model does; its endpoint already has the conversation.
+    /// Claude (Haiku) on the current account. When neither writes it (no Claude account in Switch or
+    /// only paid extra usage left on it, no Claude Code), the tab's own model does; its endpoint
+    /// already has the conversation.
     fn native_summary_job(
         &self,
         id: u64,
@@ -5094,7 +5106,7 @@ impl AppState {
         {
             // The port holds the session once the messages have gone: a goal they wait for starts first.
             s.handing_over(!sends_wait);
-            let has_children = s.has_active_children();
+            let (has_children, paused) = (s.has_active_children(), s.has_paused_workflow());
             let Some(live) = self.native_lives.get_mut(&id) else {
                 return;
             };
@@ -5102,6 +5114,8 @@ impl AppState {
             live.meter.handover_waiting.store(true, Ordering::Release);
             let msg = if sends_wait {
                 crate::native_chat::HANDOVER_WAITS_FOR_SENDS
+            } else if paused {
+                crate::native_chat::HANDOVER_WAITS_FOR_PAUSED_WORKFLOW
             } else if has_children {
                 crate::native_chat::HANDOVER_WAITS_FOR_CHILDREN
             } else {
@@ -5589,6 +5603,55 @@ impl AppState {
                 let _ = claude_switch_core::compact::mark_unopened(roots, saved);
             }
         }
+    }
+
+    pub(crate) fn native_idle_sample<'a>(
+        &self,
+        tab: &'a crate::tabs::Tab,
+    ) -> Option<crate::auto_handover::IdleChat<'a>> {
+        use crate::opencode_chat::types::{RunState, SendState};
+        let native = tab.native.as_ref()?;
+        let live = self.native_lives.get(&tab.id)?;
+        let endpoint = self.bound_endpoint(live).ok().filter(|e| keeps_cache(e))?;
+        let pane = tab.opencode_chat.as_ref()?;
+        let status = pane.attention_status()?;
+        let meter = &live.meter;
+        let session = meter.session()?;
+        let context = status.panels.context.tokens.filter(|n| *n > 0)?;
+        let usage_ms = session.last_request_ms()?;
+        let ended = meter.idle.load(Ordering::Relaxed) && status.run == RunState::Idle && meter.session_at_rest();
+        // Another window writes a read-only chat, and what is shown here may be behind it.
+        let busy = !ended
+            || session.is_read_only()
+            || live.writing()
+            || meter.sends_wait.load(Ordering::Acquire)
+            || meter.is_suspended()
+            || meter.compact.load(Ordering::Relaxed)
+            || meter.history_changed.load(Ordering::Relaxed)
+            || session.has_events()
+            || session.writing_summary()
+            || session.staged_message_id().is_some()
+            || status.revert.is_some()
+            || status.revert_busy.is_some()
+            || status.native_switch_waiting
+            || status.native_writing
+            || status.native_handover_waiting
+            || !status.asks.is_empty()
+            || !status.native_line.is_empty()
+            || pane.awaiting_checkpoint()
+            || status
+                .outgoing
+                .iter()
+                .any(|o| !matches!(o.state, SendState::Held | SendState::Failed(_) | SendState::Draft));
+        Some(crate::auto_handover::IdleChat {
+            session: &native.session,
+            context,
+            estimated: status.panels.context.tokens_estimated,
+            usage_ms,
+            ttl: endpoint.cold_wait(),
+            ended,
+            busy,
+        })
     }
 
     /// The handover point (Settings › Handovers: when and whether) for each native tab: offered

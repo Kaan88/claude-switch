@@ -276,6 +276,7 @@ pub struct OpenCodePane {
     port: Box<dyn Port>,
     /// The pane of a native agent tab (`set_native`).
     native: bool,
+    idle_notice: Option<&'static str>,
     folder: PathBuf,
     model: Model,
     ui: Ui,
@@ -410,6 +411,7 @@ impl OpenCodePane {
         };
         let mut pane = Self {
             native: false,
+            idle_notice: None,
             port,
             folder: attach.folder,
             model: Model::in_memory(),
@@ -2330,6 +2332,9 @@ impl OpenCodePane {
                 Some(PaneEvent::Redraw)
             }
             ComposerAction::Send { prompt: text, cleanup } => {
+                if self.hold_for_idle_offer() {
+                    return Some(PaneEvent::Redraw);
+                }
                 if cleanup == composer::DraftCleanup::Keep {
                     if self.status.revert.is_some() {
                         self.composer
@@ -2466,6 +2471,12 @@ impl OpenCodePane {
                 } else {
                     let why = self.port.change_refused();
                     self.composer.model_command_refused(why.unwrap_or("Could not change model right now — try again."));
+                }
+                Some(PaneEvent::Redraw)
+            }
+            ComposerAction::Workflows(on) => {
+                if !self.port.send(Command::Workflows(on)) {
+                    self.composer.set_notice("Could not change that right now — try again.");
                 }
                 Some(PaneEvent::Redraw)
             }
@@ -2690,7 +2701,17 @@ impl OpenCodePane {
         self.handle_panel_event(event?)
     }
 
+    // All ordinary sends pass here before staging, clearing the draft or stopping a turn.
+    fn hold_for_idle_offer(&mut self) -> bool {
+        let Some(notice) = self.idle_notice else { return false };
+        self.composer.set_notice(notice);
+        true
+    }
+
     fn confirm_send(&mut self, text: PromptText, outgoing: Option<String>, now: Instant) -> bool {
+        if outgoing.is_some() && self.hold_for_idle_offer() {
+            return true;
+        }
         let Some(rev) = self.status.revert.clone() else { return false };
         if self.status.revert_busy.is_some() {
             self.composer.set_notice("Wait for the current undo/redo to finish before sending.");
@@ -4186,6 +4207,15 @@ impl ChatPane for OpenCodePane {
     #[cfg(test)]
     fn take_side_question(&mut self) -> Option<btw::SideQuestion> {
         Some(std::mem::take(&mut self.side_question))
+    }
+
+    fn set_idle_notice(&mut self, notice: Option<&'static str>) {
+        if let Some(old) = self.idle_notice
+            && notice != Some(old)
+        {
+            self.composer.drop_notice(old);
+        }
+        self.idle_notice = notice;
     }
 
     fn sync_composer_prefs(&mut self, prefs: NativeComposerPrefs) {

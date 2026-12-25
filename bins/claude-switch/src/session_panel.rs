@@ -612,8 +612,9 @@ impl AppState {
             )
         } else {
             format!(
-                "Send the first and up to three recent prompts from {count} {sessions} to Claude (up to 500 characters each). This uses a little of the {} account’s usage. Review each suggestion before saving.",
-                a.name
+                "Send the first and up to three recent prompts from {count} {sessions} to Claude (up to 500 characters each). This uses a little of the {} account’s usage. Review each suggestion before saving.{}",
+                a.name,
+                self.paid_note(&a.slug)
             )
         };
         if self.config.suggest_topics {

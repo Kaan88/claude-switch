@@ -183,6 +183,7 @@ struct State {
     /// The current turn's model calls that came without a count, since the last one that had a
     /// count, as the file has them when it was read ([`History::uncounted`]).
     uncounted: u32,
+    request_ms: u64,
     /// All that this instance read and wrote: the file as long as no other program touches it.
     digest: ring::digest::Context,
     /// The file's time after our last write, when the time before that write was ours too. A time
@@ -999,6 +1000,7 @@ impl History {
             title,
             complete,
             uncounted,
+            request_ms,
             told,
             cost,
             children,
@@ -1011,6 +1013,7 @@ impl History {
             parent,
             submissions,
             uncounted,
+            request_ms,
             end: complete.then(|| end.clone()),
             separated: None,
             digest,
@@ -1458,10 +1461,17 @@ impl History {
 
     /// The call budget (`session::Calls`), as a record of its own: the count goes on after a
     /// restart.
-    pub(crate) fn save_calls(&self, counts: [u32; 4]) -> io::Result<()> {
+    pub(crate) fn save_calls(&self, counts: [u32; 4], request_ms: Option<u64>) -> io::Result<()> {
         let mut state = self.state.lock().unwrap();
-        let record = json!({"type": "native-budget", "calls": counts.into_iter().map(u64::from).sum::<u64>(), "counts": counts, "parentUuid": state.parent});
+        let mut record = json!({"type": "native-budget", "calls": counts.into_iter().map(u64::from).sum::<u64>(), "counts": counts, "parentUuid": state.parent});
+        if let Some(ms) = request_ms {
+            record["request_ms"] = json!(ms);
+        }
         self.write(&mut state, record, false)
+    }
+
+    pub(crate) fn opening_request_ms(&self) -> u64 {
+        self.state.lock().unwrap().request_ms
     }
 
     /// A subagent started, went on or ended. A record that cannot be written waits: it is tried
@@ -1980,6 +1990,7 @@ struct LoadedHistory {
     title: Option<String>,
     complete: bool,
     uncounted: u32,
+    request_ms: u64,
     /// The notices about instruction files shown before, by their keys.
     told: Vec<String>,
     cost: RecordedCost,
@@ -2077,6 +2088,7 @@ fn read<R: Read + Seek>(
     let (mut custom, mut ai) = (None, None);
     // Whether each message's answer kept a count, as the conversation grows.
     let mut counted: Vec<bool> = Vec::new();
+    let mut request_ms = None;
     let mut line = Vec::new();
     let mut offset = 0;
     let mut understood = true;
@@ -2131,6 +2143,9 @@ fn read<R: Read + Seek>(
         if record["type"] == "native-budget"
             && let Some(n) = record["calls"].as_u64()
         {
+            if let Some(ms) = record["request_ms"].as_u64() {
+                request_ms = Some(ms);
+            }
             *calls =
                 serde_json::from_value(record["counts"].clone()).unwrap_or([n.min(u32::MAX as u64) as u32, 0, 0, 0]);
         }
@@ -2166,7 +2181,7 @@ fn read<R: Read + Seek>(
             told.retain(|k| !passed.contains(&k.as_str()));
         }
         match parse(&record) {
-            Some(Line::Message(m)) => {
+            Some(Line::Message(mut m)) => {
                 // A short write can leave a whole notice and only half of the submission that
                 // releases it. Ignore that prefix.
                 if let Some((id, notice)) = prefix.take()
@@ -2185,14 +2200,18 @@ fn read<R: Read + Seek>(
                     submissions.insert(id.to_owned());
                 }
                 *users += u64::from(crate::news::own(&m));
-                conversation.push(m);
                 let usage = &record["message"]["usage"];
-                counted.push(
-                    record["type"] == "assistant"
-                        && ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
-                            .iter()
-                            .any(|field| usage[field].as_i64().is_some_and(|n| n > 0)),
-                );
+                let has_count = record["type"] == "assistant"
+                    && ["input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"]
+                        .iter()
+                        .any(|field| usage[field].as_i64().is_some_and(|n| n > 0));
+                // An older writer can append to a new file. Mark an unsplit count as
+                // unknown so opening cannot fall back to a measurement from before it.
+                if has_count && m.metadata.operation_note("native", "context").is_none() {
+                    m.metadata.set_operation_note("native", "context", Value::Null);
+                }
+                counted.push(has_count);
+                conversation.push(m);
                 if record["type"] == "assistant" {
                     if let Some(nanos) = record["native_cost_nanos"].as_u64() {
                         cost.nanos = cost.nanos.saturating_add(nanos);
@@ -2266,7 +2285,18 @@ fn read<R: Read + Seek>(
     digest.update(&rest);
     prefer_saved_results(&mut conversation, &mut counted);
     let uncounted = uncounted_in_turn(&conversation, &counted);
+    // An older build stores no request clock, also when it goes on with a chat that has one, and a
+    // fork has none of its source's. The newest kept answer then tells of the later request. The
+    // newest, not the latest: the clock may have moved back since an earlier one.
+    let answered_ms = conversation
+        .messages()
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant && !m.is_compaction_summary())
+        .map_or(0, |m| (m.created.max(0) as u64).saturating_mul(1000));
+    let request_ms = request_ms.unwrap_or(0).max(answered_ms);
     Ok(LoadedHistory {
+        request_ms,
         conversation,
         environment,
         parent,
@@ -2430,7 +2460,7 @@ mod fork_tests {
             let mut message = Message::user().with_text(id);
             message.id = Some(id.into());
             source.message(&message, None).unwrap();
-            source.save_calls([1, 2, 3, 4]).unwrap();
+            source.save_calls([1, 2, 3, 4], None).unwrap();
         }
         drop(source);
         History::fork_before(&original, &fork, "fork", "two").unwrap();
@@ -2532,6 +2562,26 @@ mod writer_tests {
 
     fn path() -> PathBuf {
         std::env::temp_dir().join(format!("cs-history-writer-{}", uuid::Uuid::new_v4())).join("session.jsonl")
+    }
+
+    #[test]
+    fn an_answer_of_an_older_build_is_newer_than_the_saved_request_clock() {
+        let path = path();
+        let open = || History::open(&path, "s", Path::new("."), "test", Default::default()).unwrap().0;
+        // `clock`: what the build saves with the call; none in an older one.
+        let turn = |clock: Option<u64>, answered: i64| {
+            let file = open();
+            file.save_calls([1, 0, 0, 0], clock).unwrap();
+            let mut answer = Message::assistant().with_text("Done.");
+            answer.created = answered;
+            file.message(&answer, None).unwrap();
+            drop(file);
+            open().opening_request_ms()
+        };
+        assert_eq!(turn(Some(1_000_500), 1_000), 1_000_500);
+        assert_eq!(turn(None, 9_000), 9_000_000, "the older build used the cache last");
+        assert_eq!(turn(Some(5_000_500), 5_000), 5_000_500, "the clock moved back since");
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]

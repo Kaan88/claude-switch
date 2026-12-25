@@ -549,6 +549,15 @@ impl AppState {
             );
             return false;
         }
+        if self.housekeeping_holds_close(std::time::Instant::now()) {
+            self.error(
+                "Not closed yet",
+                "Housekeeping was moving something to the Recycle Bin. It stops now, and what did not go yet stays. \
+                 Close again in a moment."
+                    .into(),
+            );
+            return false;
+        }
         let n = self.tabs.running();
         let (native_live, native_active_tabs) = self.native_work_total(self.tabs.list.iter());
         let mut work = crate::tabs::OpenCodeWork::total(self.tabs.list.iter().filter(|t| t.native.is_none()));

@@ -299,7 +299,7 @@ pub(super) fn reopen_for_recycle(file: &File) -> io::Result<File> {
 }
 
 #[cfg(windows)]
-pub(super) fn final_path(file: &File) -> io::Result<PathBuf> {
+pub(crate) fn final_path(file: &File) -> io::Result<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::{ffi::OsStringExt as _, io::AsRawHandle as _};
     use windows_sys::Win32::Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW};

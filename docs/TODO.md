@@ -1,6 +1,6 @@
 # Where this stands and what is next
 
-Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md` first. Line numbers under "Open" are those of 562bfffc (main on 2026-12-22).
+Updated 2026-12-25. m7 is in main (#217); #221, #222, #224 and #228 are joined on `integrate/cloud-tracks`. Read `DESIGN.md` first. Line numbers under "Open" are those of 562bfffc (main on 2026-12-22).
 
 ## State
 
@@ -12,10 +12,16 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   tabs. OpenCode tabs keep working but are not improved; they go once native tabs have proved themselves (see "Open"). Native
   and OpenCode tabs share one pane, `view/opencode`, so a fault in it counts for native tabs too.
 - **Compatibility checks:** the daily `cli-compat` run works again (the owner renewed its token on 2026-12-18). The newest
-  Claude Code version that passed is 2.1.355. OpenCode's run has failed since 2026-12-20 on 2.6.6 (issue #181). By hand:
+  Claude Code version that passed is 2.1.358 (#227). OpenCode's run fails on 2.6.6 and 2.6.7 (issues #181 and #190). By hand:
   `tools/cli-compat.ps1` and `tools/publish-claude-code-ok.ps1`, both PowerShell 7. A scheduled Claude Code run needs the
   secret `CLAUDE_CODE_OAUTH_TOKEN`, or `ANTHROPIC_API_KEY` as the fallback.
-- **CI** runs on Windows, Ubuntu and macOS.
+- **CI** runs on Windows, Ubuntu and macOS. On main a macOS test about links in the temporary folder failed on 2026-12-24;
+  the newest run (df4e874f) passed on Windows and Linux, and its macOS job was cancelled, so whether it still fails is open.
+- **Linux tests on the owner's PC:** run them with the normal `HOME`. Its Inter fonts lie in `~/.local/share/fonts`; with a
+  temporary home the message bar's labels are drawn wider and 26 layout tests fail ("Handover exceeds 64").
+
+- **Cloud session, prepared 2026-12-25:** branch `cloud/next-work`, its `TASK.md` holds nearly everything under "Open" for five chats.
+  The owner starts it. Each step ends in a draft pull request that is checked here before a merge. Look there before starting an item.
 
 ### How to work from here
 
@@ -44,38 +50,28 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Bugs
 
-- **An automatic handover never lands in a chat that keeps being woken** (built in #215, which needs one more round and main
-  taken in; put off by the owner, who no longer uses Claude tabs, until native tabs are satisfactory) (owner, 2026-12-20: "handover failed on this chat
-  overnight. context is at 774k"). To see it: a Claude tab past its handover point whose background jobs report every few
-  minutes. Read in the code (2026-12-22): a turn that starts while the summary is written makes the summary count as out of date.
-  Where jobs can still report, it is dropped without a word and a new one is paid for after 30 s, with pauses growing to
-  16 min, without end (`auto_handover.rs:2965` `auto_retry_changed`, `:1902` `job_retry_delay`). Without such jobs Switch gives
-  up after the third and asks with the dialog (`:2919` `auto_failed`). To do:
-  - Log why a summary was dropped, and say it in the tab.
-  - Let it land: hold back reports of background jobs while the summary is written and deliver them to the continued session, or
-    add what came in since to the finished summary instead of throwing it away.
-  - At the hard limit, hand over with the last finished summary plus the newest turns rather than letting the chat grow.
-  - The summary repeats every rollover note of the last turns (126 KB of 180 KB in the owner's case): keep only the newest
-    (`crates/core/src/rollover.rs:155` `compose`).
-
-- **Clean up duplicates finds almost nothing, and the row it finds cannot be ticked** (built in #208, not merged) (owner, 2026-12-22). Cause of the first
-  (2026-12-22): `crates/core/src/duplicates.rs:56` ignores only `sessionId` and `timestamp` when it compares two records, but
-  real copies also differ in `requestSessionId`, `promptId`, `slug`, `forkedFrom` and `turnAttributionKey`. Of seven pairs on
-  the owner's PC where one conversation holds the other, none match today and all seven match without those five fields (working
-  folder and record links were left out of that count). `fork_digest` (`:452`) uses the same comparison, so "Copy and continue"
-  probably keeps an original for the same reason. The row: `bins/claude-switch/src/duplicates.rs:879` `toggle_key` highlights a
-  row that has a reason not to be deleted (`:266` `row_block`) but does not tick it. Say the reason at the row.
-
 - **The scrollbar of the model picker cannot be dragged** (owner, 2026-12-22). It is the toolkit's: its menu draws one and takes no
   press on it. The toolkit branch `menu-scrollbar` is unfinished. The wheel's direction is fixed (#206).
 
-- **OpenCode 2.6.6 fails the compatibility check** (issue #181, since 2026-12-20). Find out whether anything breaks for a user.
+- **With many tabs open the rightmost tab hides the toggles** at the right end of the tab strip, in a native tab (owner,
+  2026-12-24, with pictures). To see it: open tabs until the strip is full. The strip is drawn in `tabs.rs`; the cause is
+  not found yet.
+
+- **OpenCode 2.6.6 and 2.6.7 fail the compatibility check** (issues #181 and #190, since 2026-12-20). Find out whether anything breaks for a user.
   OpenCode tabs are only kept working until they are removed.
 
-- **"Open a copy, then delete the original…" does not check that the copy is complete.** Read in the code: `delete.rs`,
-  `copy_written`, looks only for the copy's id and the original's last message, so an original whose copy lacks earlier messages,
-  or its subagent and tool output files, goes to the Recycle Bin. Fixed on `fix/accounts-just-work` (30e8c383), not merged.
+- **ChatGPT's models stay in the picker after signing out** (native tabs; owner, 2026-12-25, with a picture; seen in m7, not for
+  the exe being built then). Sign out deletes the sign-in, but the endpoint and its saved models stay in the settings. The picker
+  lists them without asking whether anyone is signed in, and its refresh ends in "Couldn't refresh models (ChatGPT)"
+  (`native_page.rs` `sign_out`, `native_chat_tab/model_refresh.rs`). To do:
+  - While signed out, show one line "Sign in to ChatGPT" in place of the models and the note, and start no refresh.
+  - Keep the endpoint in Settings, so that signing in again brings the models back.
+  - Test: sign out, open the picker; sign in again, open it.
 
+- **A removed ChatGPT endpoint was there again later** (owner, 2026-12-25: sure that he had removed it all before; a second
+  Remove worked). Cause not found and not reproduced. To look at: Remove returns early when the saved key entry cannot be cleared
+  (`native_page.rs`, `REMOVE` and `remove_own_key`), and whether a refused or older settings save, another window or a model
+  refresh can write the endpoint back. A Remove that fails has to say so.
 - **The `/subagents` limit is lost when a chat is closed** (native tabs; owner, 2026-12-24). To see it: set `/subagents 10`,
   close the chat and open it again: the limit is 4. Cause: only the command calls `set_subagent_limit` (`native_chat.rs`), and
   every session starts at `DEFAULT_LIMIT` (`crates/agent/src/subagents.rs`). To do:
@@ -85,27 +81,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ### Asked for by the owner
 
-- **Opening a session in another account should just work, without the question about copying the chat** (built on `fix/accounts-just-work`; needs main, a review and a full run) (owner,
-  2026-12-20: "the new prompt about copying the chat still pops up instead of automatically being handled"). Choosing the
-  account is already the yes. Two questions exist; end both:
-  - Switch's own "Open as …? Copy and continue" (`actions/account.rs:83` `offer_noticed_copy`, `:113` `offer_account_copy`,
-    `:130` `account_copy_card`; `actions.rs:1616` `ask_waiting_resume`). Where the user picked the account, start the
-    `--fork-session` copy at once and say so in a small note with Undo.
-  - Claude Code's "This session belongs to another account. Send a message to see your options." (since 2.1.339), in a tab that
-    resumed the original instead of a copy (waiting tabs, restored tabs, the folder's default account, a login changed from a
-    shell). Start such a tab as a copy from the beginning.
-
-  Keep: the copy takes name and pin, and the original goes to the Recycle Bin only once the copy is verified (`account_copy.rs`).
-  Still ask where the account was not the user's choice, since the chat's text then goes to another account without their saying
-  so. The copy starts with a cold cache.
-
-- **Automatic handover when the tab's account is out of usage** (owner, 2026-12-18). To see it: let a tab reach its handover
-  point on an account at its weekly limit. The summary is written only by the tab's own account (`auto_handover.rs:2780`,
-  `crates/core/src/helpers.rs:214` `writer_accounts`), so it fails with "You've hit your weekly limit", the card says "Handover stopped" and the
-  dialog comes up. Instead: when the account is known to be out of usage (the limit reader or the failure's text), skip that
-  try and open the dialog with "Hand over to <another account>" preselected; that account, or the writer chosen in Settings,
-  writes the summary. The dialog's account and consent rules stay.
-
 - **Signing in to another account from a plain shell replaces the main account's login** (owner, 2026-12-20: "changing
   sign in of claude from windows shell breaks main account login"). The first account is `~/.claude` and `~/.claude.json`
   (`crates/core/src/accounts.rs:29` `claude_json`, `crates/core/src/lib.rs:120` `primary_cli_dir`), which `claude` also uses in any shell without
@@ -114,14 +89,11 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
     move (login, `.claude.json`, trust, MCP servers, running tabs, the macOS Keychain item, shared sessions and settings).
   - (b) notice that the main login changed outside Switch, say so, and offer "Sign in again as …" or "Keep the new one". Small.
 
-- **Claude tabs' handovers: recent messages word for word, summaries in the background** (owner, 2026-12-20: "yes"). Together
-  with the first bug above. Native tabs have it since #174, and the shared parts are in `crates/core/src/compact`: keep the
-  newest part of the chat, tool results included, as it was (growing with the model's window), and write the summary ahead of
-  time, so that a handover is quick and a retry does not start over.
-
-- **Housekeeping is one long list with no way to act on it** (built in #208, not merged) (owner, 2026-12-22). `housekeeping.rs:511` `click` offers copy, open
-  folder, fold a group and look again. It needs actions per row and for a selection, and grouping or filters. Nothing is
-  deleted for good: use the Recycle Bin and ask first.
+- **Remove Git worktrees in Housekeeping** (cut from `fix/housekeeping` after two reviews, 2026-12-23). They are listed only.
+  Conditions of both reviews: the folder is held and its identity, HEAD, registration, lock, merged and pushed state and any
+  unfinished operation are checked again right before the move; a rest period, since an agent in the repository's root can
+  work in a worktree by path; commits only the worktree's own reflog knows keep it; files Git ignores are counted and named
+  in the question; no repository inside it, below `target` neither; and one real worktree moved by hand on Windows.
 
 - **Brave as a second search service in native tabs** (built on `feat/brave-search`; needs a review and a full run) (owner, 2026-12-22). `crates/agent/src/tools/search.rs` has Brave's web
   search as one of the providers, one used at a time. SearXNG stays first. To add: Brave takes over when SearXNG fails or finds
@@ -134,23 +106,8 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   read-only review can be enforced. Then all Sol, Astra and Neon jobs (Neon: owner, 2026-12-22). The bridge is switched off for
   native tabs only when nothing needs it; Claude Code and OpenCode have their own entries, which stay.
 
-- **Spending limits well: six changes** (partly built on `feat/usage-facts`) (owner, 2026-12-20). From a study of the owner's own jobs; the full plans with risks and
-  tests are on the owner's PC in `Desktop\temp_claude\usage-guide-2026-12-20` (`SWITCH-IDEAS.md`, `METHOD.md`). In this order:
-  1. **What a job, a session and a branch really used.** A worker's final counter covers its whole session, so a reused session
-     shows many times the job's own use. Show this job, session and branch apart, with fresh input, cached input, output, model
-     and effort, and say when the data are incomplete. Count each response once and only turns this job started.
-     `crates/core/src/bridge.rs:211` `Job::parse`, `:323` `scan_all`; `bridge/log/codex.rs:17` `observe`; `worker_calls.rs:87`
-     `fill`; `workers_tab.rs:866` `detail_facts`, `:977` `draw_details`.
-  2. **One current note per handover.** Part of the first bug and of the Claude tabs' handovers above.
-  3. **Reviews and fixes as one list.** Per change: the findings, their evidence, what the reviewer said to each fix, the reviewed
-     commit; two ready briefs (full review, check of the fixes), and "Resolve disagreement" after two failed passes. A clean
-     reply alone never allows a merge. Needs 1.
-  4. **Suggest a plan and effort before a job starts,** from the usage readings Switch already has; never switch by itself.
-     `crates/core/src/workers.rs:126` `bills`, `:199` `job_effort`; `workers_page.rs`, `usage.rs`, `usage_warnings.rs`.
-  5. **Workers' routine reports in one digest** (about every five minutes); failures, questions and blockers at once. Needs the
-     worker bridge: hiding rows in the app does not stop a turn. No report may get lost, a handover included.
-  6. **"Continue" or "Fresh with a brief"** before a large session goes on, from the last request's size, not the lifetime count.
-     A hint only, and a small fix usually belongs in the same session. Needs 1.
+- **Spending limits well, one item left from the study of 2026-12-20.** Group routine reports in the workers bridge.
+  Failures, questions and blockers still need immediate delivery, including during a handover.
 
 - **Go over Settings as a whole with the owner** (layout A picked by the owner, 2026-12-22; to be built after the OpenCode tabs are gone) (owner, 2026-12-20): "it probably needs reorganization and redesign." Not to be
   started alone. Bring an inventory of every page and setting, and a proposal with pictures. To look at: what applies to Claude
@@ -183,9 +140,6 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   session; Review handover; plain terminal tabs apart from sessions, with a choice of shell.
 ### Claude Code 2.1.332 to 2.1.353
 
-- **"Claude Code's own point" assumes 95% of 1M** (`auto_handover.rs:48`, text in `dialogs/settings.rs:188`); the default window is
-  becoming 400K (since 2.1.334, compacting near 367K). `alias_key` (`auto_handover.rs:1408`) maps `sonnet` to 4.6 and `haiku` to
-  4.5; both are 5.5 now.
 - **Worth considering** are the `Interrupt` hook (2.1.335), hooks that get the model and the window size (2.1.345)
   and `earlier_results` in `claude -p` output (2.1.353), in case the workers' reader loses answers without it.
 
@@ -207,12 +161,12 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   (#184: session lists, search, hiding, details, archive). The numbers below are the audit's.
   - **New plan** (2026-12-23, `notes/audit-fable-1223.md` on the owner's PC): native tabs move onto the Claude chat's message rows,
     transcript decoder and Details pages, with Claude's wording; only the message bar and the permission cards stay their own. It
-    replaces the order below. The Workers tab's facts go into the side panel. Links and opening a subagent (11, 54) come with
-    #209.
-  - Transcript, 16 not started: what a permission card shows, with diffs (5); actions and times on answers in between (9);
-    detailed timeline (10); subagent rows (11); running and finished times (30, 31); patches and tool details (32); waiting,
+    replaces the order below. The Workers tab's facts go into the side panel. Links and opening a subagent (11, 54) are
+    merged (#209).
+  - Transcript, 14 not started: what a permission card shows, with diffs (5); actions and times on answers in between (9);
+    detailed timeline (10); running and finished times (30, 31); patches and tool details (32); waiting,
     denied and interrupted calls (34-36); Undo under a prompt (44); "copied" said too early (50); branch after an answer (53);
-    file links and chips (54); pictures from tools (55); who a queued prompt was from (56).
+    pictures from tools (55); who a queued prompt was from (56).
   - Panels, 13 not started: files of the whole session (16); shells one can look into (17); cost and reasoning (29); goal and limit
     details (39, 40); from a task to its place (58); tasks after an undo (59); the first panel shown (60); a shell sent to the
     background (62); background MCP calls (63); recovery of a failed MCP server (64); outputs (65); unfinished work from the
@@ -225,8 +179,15 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **Subagents** (owner, 2026-12-22 and 23), not started: message a running subagent, which reads it after its current step; stop one;
   message another open tab. With no free place a new subagent is refused at once instead of waiting in a queue
   (`crates/agent/src/subagents.rs`).
-- **Plan mode with a plan both sides can edit, and workflows ("ultracode")** (owner, 2026-12-22), not started. Workflows begin with
-  a measurement: one real task in a single chat, with subagents and as a workflow. Low usage is a requirement.
+- **Fast versions of the GPT models for subagents, with the ChatGPT sign-in** (owner, 2026-12-25), not started. Switch sends no
+  service tier today. To do:
+  - Find out from the signed-in model list, or from Codex's source, which models have a fast tier, how a request asks for it
+    and what it costs of the plan. Offer it only where the account has it.
+  - The models offered to the Task tool include the fast version, named as such and with what is known of its extra cost. The
+    agent picks it only when the user or an agent file asks for it.
+  - The subagent's card shows that it ran fast, also after a restart and a resume.
+  - Test: a fast subagent's requests carry the tier; the tab's own requests and other endpoints' stay as they are.
+- **Plan mode with a plan both sides can edit** (owner, 2026-12-22), not started.
 - **Pictures through the gateway, and models that take none:** #186.
 - **Remote mode: native tabs from the phone. PUT OFF by the owner** (2026-12-24: "it's pretty useless right now ... defer this
   feature"). Start nothing here until he asks. R1, read only, is in main (#201), off by default. #213 with six more fixes stays an
@@ -239,7 +200,7 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - **For the owner's PC:** the memory comparison (N9 and L8; steps in `docs/NATIVE-AGENT-PLAN.md`, section 7), Browse with Chrome and
   Firefox on Windows, and the one-off conversion of the old OpenCode history (`crates/agent/examples/convert_opencode`, a dry run
   unless `--write` is given; tried on sample rows only).
-- **Remove the OpenCode tabs**: approved by the owner (2026-12-23), built in #211 (draft), after m7. No notice and no offer to
+- **Remove the OpenCode tabs**: approved by the owner (2026-12-23), built in #211 (draft); m7 is merged, so it can go on. No notice and no offer to
   convert ("no need. forget them and remove code"). Left: one round for its three reviews, with that notice taken out.
 - **Reviews to catch up on** (owner, 2026-12-24: one Opus round and merge, thorough reviews later): #205, #207, #209 and the fixes
   made on `integrate/m7`. They were merged after a full Windows run without waiting for Linux: look at main's own run.
@@ -254,6 +215,13 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 - 62. Dark outline on dim glyphs in a translucent terminal: app side done; needs the toolkit's uniform default background under `BackgroundOpacity` (row CS26 of markdown-shared-rs's roadmap).
 - Turning an MCP server off per folder, and an "Artifacts tools" switch per tab: not built; needs one logged run of Claude Code first, to pick `--disallowedTools` or the connector setting.
 
+## Ideas, not planned
+
+The owner's ideas (2026-12-25: "todo ideas, not actual todos"). Start nothing here until he asks.
+
+- **Voice input:** either transcription into the message box or a live voice chat.
+- **A computer control skill,** with which the agent operates the computer.
+
 ## Belongs elsewhere
 
 - **A message sent during a turn looks like tool output to the model** (owner, 2026-12-23), through the gateway. Switch wraps it in a
@@ -263,15 +231,41 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
 
 ## Completed follow-ups
 
-- Native memory round, B, E and N. Measured saved-session allocations, preview capacity and WebFetch
-  connections in release builds. See `docs/OPENCODE-BORROW.md` for results and the work that depends
-  on the shared transcript changes. No owner-PC comparison against OpenCode or Windows window trial.
+- Restored native context, the shared Claude idle warning and native subagent effort cards.
+  Checked with scripted requests, real journals and offscreen frames at two widths. No live
+  provider, real cache expiry or running Windows window check.
 
 - **Claude Code 2.1.332 to 2.1.353** (#223). Chat recognizes the auto mode retry prompt and Code Mode calls, checks
   `claude agents` before reporting a possible wait and opens `/changelog` and `/workflows` in the terminal. Further accounts
   share `rules` and can sync notification previews. The recorded second form page (`ask340_form_page2.ansi`) now accepts
   a typed answer after its exact echo. See `tools/screen-recorder/README.md` for the three checks still needing a real
   CLI on the owner's PC. The retry prompt, Code Mode and live agent list have no new recordings. No Windows window test.
+- **Worker usage and suggestions** (study items 1, 3, 4 and 6). Workers shows the job, session and branch
+  separately, tracks review findings per change and offers continuation briefs. Settings suggests workers and
+  effort from local readings or a temporary estimate. Nobody checked this with a live bridge, compared savings
+  on real jobs or tried it in a running Windows window.
+- **Handovers in busy Claude tabs and account copies** (#222). A summary can finish while reports
+  come in. Switch keeps it, adds the recent messages and queued instructions, and checks that the
+  latest note still applies. This includes spending idea 2, Claude Code's own compaction point and
+  the new model aliases. When an account runs out, Switch offers another account before continuing.
+  Picking an account by name starts a copy with Undo. Recycling an original needs a whole copy of
+  the conversation and its files. Untested in a running Windows window, with live accounts or with
+  an overnight stream of background reports.
+
+- Native memory round, B, E and N. Measured saved-session allocations, preview capacity and WebFetch
+  connections in release builds. See `docs/OPENCODE-BORROW.md` for results and the work that depends
+  on the shared transcript changes. No owner-PC comparison against OpenCode or Windows window trial.
+
+- **Housekeeping final checks** (2026-12-24). The worker rechecks build contents, the Git index, former
+  worktree markers, handover notes, active sessions and cancellation after the bin check. Linux Trash names
+  are claimed without replacement. Tests use temporary projects and a test bin. Nobody tried this revision
+  in a running Windows window or with the system Recycle Bin.
+
+- **Workflows in native tabs** (owner, 2026-12-22 and 24; `feat/workflows`): the Workflow tool, its engine, limits, progress in
+  the Agents tab, pause, stop and resume, and the **Workflows** choice in the effort menu ([NATIVE-WORKFLOWS.md](NATIVE-WORKFLOWS.md),
+  with the measurement it began with). Tested against the fake endpoint (`crates/agent/tests/workflows.rs`) and measured with the
+  headless program on a real endpoint. Not tried in a running window. Left out on purpose, listed in the document: waiting out a
+  usage limit, saving a run's plan from its card, stopping a single agent.
 
 - Context windows keep overrides, endpoint reports and cleared bounds separately. Settings, chats and
   subagents look up catalogue and base values when needed. Tests cover both kinds of names through
@@ -594,8 +588,15 @@ Updated 2026-12-24 for the combined m7 branch (`integrate/m7`). Read `DESIGN.md`
   folders, worktrees, former worktrees, handover notes, orphaned marks: path-based Recycle Bin and Trash, no git
   commands that can write, unmarked pre-delivery notes, forgotten import sources), so nothing is removed; each
   group's hint now says why it is list-only, and DESIGN.md records the blockers per kind. Checked: `cargo test
-  --workspace` (3,254 passed), CI on Windows and Linux, CodeQL. Not checked: the page on real data. Removal needs
-  handle-based recycling first; reopen only with that.
+  --workspace` (3,254 passed), CI on Windows and Linux, CodeQL. Not checked: the page on real data. Replaced on
+  2026-12-22 (next item).
+- **Housekeeping can act, and Clean up duplicates says why** (owner, 2026-12-22, `fix/housekeeping`): Housekeeping
+  has a filter, a selection and Remove… to the Recycle Bin for handover notes, empty former worktrees and, on Windows,
+  cargo build folders, after one question that names every path and with each item checked again right before the move. Clean up
+  duplicates compares what a fork really shares, lists pairs that are almost the same with what is missing, and a row that
+  cannot be ticked shows its reason on a click. Checked: the tests of both pages and their core modules, clippy, pictures of
+  both pages, and the real Windows Recycle Bin with small folders made for it. Not checked: the live window, a real Trash on
+  Linux or macOS.
 - **A refused ChatGPT handover is offered again after a restart** (merged 2026-12-14, PR #66): the submitted text is
   saved unopened before the shell call and settled only when the shell accepts the link; the active mark holds a
   flat `covers:` list of earlier revisions (only plain kept handovers of the same session). Checked: `cargo test

@@ -22,6 +22,7 @@ pub(crate) use preparation::Preparation;
 pub(crate) use request::Capture;
 pub(crate) use running::Running;
 pub use running::{Policy, SUMMARY_FAILED, WRITER_CHANGED, running_point, threshold};
+pub(crate) use running::{fixed_tokens, message_tokens};
 
 /// What the model reads after the summary.
 pub const CONTINUATION: &str = "Your context was compacted. Here is a summary of the conversation so \

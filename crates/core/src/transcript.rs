@@ -27,6 +27,7 @@ const EARLIER_BYTES: u64 = 8 * 1024 * 1024;
 const EARLIER_ITEMS: usize = 20;
 const EARLIER_PROMPTS: usize = 3;
 mod active;
+pub(crate) use active::Branch;
 pub use active::ConversationHistory;
 mod background;
 mod chat;
@@ -37,7 +38,7 @@ pub use background::{
 mod decode;
 mod denial;
 pub use denial::{Denial, DenialKind};
-mod incoming;
+pub(crate) mod incoming;
 mod local;
 pub use local::escape_len;
 mod native_tasks;

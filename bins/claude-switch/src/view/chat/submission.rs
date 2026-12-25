@@ -1086,7 +1086,7 @@ impl AppState {
 
     #[cfg(test)]
     pub(super) fn advance_submission(tab: &mut Tab, now: Instant, may_write: bool) -> bool {
-        Self::advance_submission_in_tab(tab, now, may_write, may_write, None)
+        Self::advance_submission_in_tab(tab, now, may_write, may_write, false, None)
     }
 
     /// `decided`: the gate's decision the tick just made, at `now`, with nothing changed since. The
@@ -1096,15 +1096,22 @@ impl AppState {
         now: Instant,
         may_write: bool,
         may_rename: bool,
+        only_minimized: bool,
         decided: Option<(Gate, Option<super::Reason>)>,
     ) -> bool {
         tab.pane.as_mut().unwrap().chat.tick_decision = decided;
-        let changed = Self::advance_submission_steps(tab, now, may_write, may_rename);
+        let changed = Self::advance_submission_steps(tab, now, may_write, may_rename, only_minimized);
         tab.pane.as_mut().unwrap().chat.tick_decision = None;
         settle_job_clear(tab) | changed
     }
 
-    fn advance_submission_steps(tab: &mut Tab, now: Instant, may_write: bool, may_rename: bool) -> bool {
+    fn advance_submission_steps(
+        tab: &mut Tab,
+        now: Instant,
+        may_write: bool,
+        may_rename: bool,
+        only_minimized: bool,
+    ) -> bool {
         if super::in_place::own_first_message(tab) && super::in_place::first_target_changed(tab) {
             let chat = &mut tab.pane.as_mut().unwrap().chat;
             if chat.goal_echo_pending() {
@@ -1131,6 +1138,17 @@ impl AppState {
         if advance_image(tab, now, may_write) {
             return true;
         }
+        // Only the handover's own text or clearance can use its window exception.
+        // Ordinary questions, images and effort changes above keep their usual gate.
+        let may_write = may_write
+            || only_minimized && matches!(tab.auto.note, Some(crate::auto_handover::Note::Sending { .. }))
+            || tab.in_place.as_ref().is_some_and(|job| {
+                job.seen.unattended
+                    && (super::in_place::own_first_message(tab)
+                        || tab.pane.as_ref().is_some_and(|p| {
+                            p.chat.job_clear.as_ref().is_some_and(|clear| clear.guard.job == job.token)
+                        }))
+            });
         tab.pane.as_mut().unwrap().chat.staging.hold_echo(now, may_write);
         let chat = &mut tab.pane.as_mut().unwrap().chat;
         if let Some(wait) = &mut chat.staging.lines
