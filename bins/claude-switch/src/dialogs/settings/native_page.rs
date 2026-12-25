@@ -83,6 +83,7 @@ pub(super) const IMPORT_MCP: u32 = 15093;
 const ALLOWED: u32 = 15100;
 /// The browser switch: Browse in Switch's MCP list, on or off.
 pub(super) const BROWSER: u32 = 15095;
+pub(super) const CARD_REVIEWER: u32 = 15096;
 pub(super) const GOAL_REVIEWER: u32 = 15097;
 pub(super) const AUTO_TAB: u32 = 15098;
 pub(super) const AUTO_NETWORK_TAB: u32 = 15099;
@@ -207,6 +208,7 @@ pub(crate) struct Read {
     pub(crate) auto_check: Option<AutoCheckJob>,
     pub(crate) auto_check_generation: u64,
     caches: Vec<claude_switch_agent::sandbox::caches::Cache>,
+    review_job: Option<Job<()>>,
     cache_job: Option<Job<Vec<claude_switch_agent::sandbox::caches::Cache>>>,
     signing_in: Option<String>,
     revoking: Vec<(String, Job<Result<bool, String>>)>,
@@ -266,7 +268,10 @@ pub(super) fn owns(id: u32) -> bool {
         || id >= FIRST
         || (RULE..RULE + SHOWN_RULES as u32).contains(&id)
         || (MCP_FIRST..=BROWSER).contains(&id)
-        || matches!(id, GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB | AUTO_EXTRA_SITE_INPUT | AUTO_EXTRA_SITE_ADD)
+        || matches!(
+            id,
+            CARD_REVIEWER | GOAL_REVIEWER | AUTO_TAB | AUTO_NETWORK_TAB | AUTO_EXTRA_SITE_INPUT | AUTO_EXTRA_SITE_ADD
+        )
         || (AUTO_WRITABLE_ADD..AUTO_WRITABLE_CACHE + SHOWN_CACHES as u32).contains(&id)
         || (AUTO_EXTRA_SITE_REMOVE..AUTO_EXTRA_SITE_REMOVE + SHOWN_AUTO_EXTRA_SITES as u32).contains(&id)
         || (ALLOWED..ALLOWED + SHOWN_ALLOWED as u32).contains(&id)
@@ -381,6 +386,33 @@ pub(super) fn rows_with_auto_offered(st: &AppState, auto_offered: bool) -> Vec<R
     }
     rows.extend(native_providers::add_rows(st));
     rows.push(Row::choice(GOAL_REVIEWER, "Goal reviewer", &names, selected).help("Use the tab’s endpoint."));
+    rows.push(Row::header("Reviewed mode · Compare decisions on this PC"));
+    rows.push(Row::header("You decide every card. Reviews run in the background."));
+    rows.push(Row::header("Only tabs on the selected endpoint use this model."));
+    rows.push(Row::header("It receives the tool category, known command family,"));
+    rows.push(Row::header("risk flags and whether the command leaves the sandbox."));
+    rows.push(Row::header("No raw arguments, file contents or keys in the prompt."));
+    rows.push(Row::header("Up to 20 paid calls per tab, 10 seconds each."));
+    let mut options = vec!["Off"];
+    options.extend(labels.iter().map(String::as_str));
+    let agent = &st.config.native_agent;
+    let selected = agent.card_reviewer.as_ref().map_or(0, |(_, model)| {
+        models.iter().position(|(name, id)| id == model && agent.card_reviewer_for(name).is_some()).map_or_else(
+            || {
+                options.push("Unavailable");
+                options.len() - 1
+            },
+            |index| index + 1,
+        )
+    });
+    rows.push(
+        Row::choice(CARD_REVIEWER, "Permission reviewer", &options, selected).help("Logs only. Never approves a tool."),
+    );
+    if let Some(folder) = st.native_private_folders().first() {
+        for line in crate::native_chat::review_log::lines(folder) {
+            rows.push(Row::header(line));
+        }
+    }
     rows.extend(auto_mode_rows(st, auto_offered));
     rows.extend(native_instructions::rows(st));
     rows.extend(rule_rows(st, auto_offered));
@@ -1276,6 +1308,10 @@ pub(super) fn load(st: &mut AppState) {
     key_jobs::load(st);
     st.native_page.instructions_file = None;
     native_instructions::load(st);
+    st.native_page.review_job =
+        st.native_private_folders().into_iter().next().and_then(|folder| {
+            Job::start(st.wake_fn(), move |_, _| crate::native_chat::review_log::refresh(&folder)).ok()
+        });
     st.native_page.caches.clear();
     st.native_page.cache_job = match st.source {
         crate::source::Source::Real(_) if auto_mode_offered() => {
@@ -1304,6 +1340,17 @@ pub(super) fn apply(st: &mut AppState, id: u32, value: Option<Value>) {
         (ADD, None) if native_providers::adding(st) => native_providers::add(st),
         (ADD, None) => add(st),
         (ADD_CHATGPT, None) => add_chatgpt(st),
+        (CARD_REVIEWER, Some(Value::Choice(c))) => {
+            st.config.native_agent.card_reviewer = if c == 0 {
+                None
+            } else {
+                let Some((name, model)) = reviewers(st).get(c - 1).cloned() else { return };
+                let Some(endpoint) = st.config.native_agent.endpoints.iter().find(|e| e.name == name) else { return };
+                Some((endpoint.identity_fingerprint(), model))
+            };
+            st.sync_card_reviewers();
+            save(st);
+        }
         (GOAL_REVIEWER, Some(Value::Choice(c))) => {
             st.config.native_agent.goal_reviewer = if c == 0 {
                 None
@@ -1828,6 +1875,11 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         refresh(st);
         revoked = true;
     }
+    let reviews = st.native_page.review_job.as_ref().is_some_and(|job| !job.running());
+    if reviews {
+        st.native_page.review_job = None;
+        refresh(st);
+    }
     let caches = st.native_page.cache_job.as_ref().and_then(|job| job.finished());
     let loaded = caches.is_some();
     if let Some(caches) = caches {
@@ -1835,7 +1887,7 @@ pub(crate) fn take_job(st: &mut AppState) -> bool {
         st.native_page.caches = caches.unwrap_or_default();
         refresh(st);
     }
-    let changed = loaded | revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st);
+    let changed = reviews | loaded | revoked | key_jobs::take(st) | take_endpoint_job(st) | take_auto_check_job(st);
     st.read_reset_windows();
     changed
 }
@@ -2382,6 +2434,22 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_permission_reviewer_updates_open_tabs_without_a_call() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("card-reviewer", &model);
+        let tab = st.open_native_agent_tab(&dir, None, None).unwrap();
+        opened(&mut st, &[tab]);
+        let rules = st.native_live_rules(tab).unwrap();
+        assert!(rules.read().unwrap().card_reviewer.is_none());
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(1)));
+        let fingerprint = st.config.native_agent.endpoints[0].identity_fingerprint();
+        assert_eq!(rules.read().unwrap().card_reviewer, Some((fingerprint, "sonnet".into())));
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(0)));
+        assert!(rules.read().unwrap().card_reviewer.is_none());
+        assert!(model.model_requests().is_empty());
+    }
+
+    #[test]
     fn a_wait_changed_on_the_page_is_judged_at_once_for_the_open_native_tabs() {
         let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
         let (mut st, dir) = real_state("setting", &model);
@@ -2682,6 +2750,23 @@ mod tests {
         apply(&mut st, id(0, REMOVE_KEY), None);
         wait(&mut st);
         assert_eq!(claude_switch_core::secret::read(&roots, "GPT").unwrap(), None);
+    }
+
+    #[test]
+    fn permission_reviewer_is_separate_opt_in_and_bound_to_the_destination() {
+        let mut st = demo();
+        add_one(&mut st, "Review", "http://example.invalid", 1);
+        st.config.native_agent.endpoints[0].models = vec![NativeModel { id: "small".into(), ..Default::default() }];
+        assert!(owns(CARD_REVIEWER));
+        assert!(st.config.native_agent.card_reviewer.is_none());
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(1)));
+        let fingerprint = st.config.native_agent.endpoints[0].identity_fingerprint();
+        assert_eq!(st.config.native_agent.card_reviewer_for("Review"), Some((fingerprint, "small".into())));
+        assert!(st.config.native_agent.goal_reviewer.is_none());
+        apply(&mut st, id(0, URL), Some(Value::Text("https://other.invalid".into())));
+        assert!(st.config.native_agent.card_reviewer_for("Review").is_none());
+        apply(&mut st, CARD_REVIEWER, Some(Value::Choice(0)));
+        assert!(st.config.native_agent.card_reviewer.is_none());
     }
 
     #[test]

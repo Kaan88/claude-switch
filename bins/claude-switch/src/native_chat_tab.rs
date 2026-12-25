@@ -551,6 +551,7 @@ impl AppState {
                 .filter_map(|site| claude_switch_agent::sandbox::allowlist::validate_site_entry(site).ok())
                 .collect();
         }
+        rules.card_reviewer = native_agent.card_reviewer_for(&native.endpoint);
         rules.approved_repositories = private_folders.first().map(|dir| dir.join("approved-git-repositories.json"));
         (rules, uncertain)
     }
@@ -734,6 +735,21 @@ impl AppState {
             self.config.native_agent.auto_extra_sites.remove(index);
             self.save_config();
             self.sync_native_rules(RulesFrom::Settings);
+        }
+    }
+
+    /// A review preference cannot grant a tool permission or settle a waiting card.
+    pub(crate) fn sync_card_reviewers(&self) {
+        let agent = &self.config.native_agent;
+        for live in self.native_lives.values() {
+            let reviewer = live
+                .endpoint
+                .as_ref()
+                .and_then(|opened| agent.endpoints.iter().find(|current| opened.fits(current)))
+                .and_then(|e| agent.card_reviewer_for(&e.name));
+            if live.rules.read().unwrap().card_reviewer != reviewer {
+                live.rules.write().unwrap().card_reviewer = reviewer;
+            }
         }
     }
 
@@ -5946,6 +5962,7 @@ impl AppState {
     /// one whose wait grew longer gets a later deadline for the window's next timer.
     pub(crate) fn native_endpoints_changed(&mut self, before: &[Endpoint]) {
         if self.config.native_agent.endpoints != before {
+            self.sync_card_reviewers();
             if self.config.native_agent.prune_learned_windows() && !self.config_damaged {
                 self.save_config();
             }

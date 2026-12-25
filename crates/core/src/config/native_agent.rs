@@ -593,6 +593,8 @@ pub struct OutsideRule {
 pub struct NativeAgent {
     /// Endpoint and model for tool-free goal reviews. None follows the tab.
     pub goal_reviewer: Option<(String, String)>,
+    /// Opt-in, advisory card review. Bound to the full endpoint identity and exact model.
+    pub card_reviewer: Option<(String, String)>,
     pub endpoints: Vec<Endpoint>,
     /// Context limits learned from provider refusals, stored apart from `Model.window`.
     pub learned_windows: Vec<LearnedWindow>,
@@ -1060,11 +1062,29 @@ impl NativeAgent {
             chatgpt_host_id,
             search,
             search_default,
+            card_reviewer: v["cardReviewer"].as_array().filter(|pair| pair.len() == 2).and_then(|pair| {
+                let identity = pair[0].as_str()?;
+                let model = pair[1].as_str()?;
+                (identity.len() == 64
+                    && identity.bytes().all(|b| b.is_ascii_hexdigit())
+                    && !model.is_empty()
+                    && model.len() <= 256
+                    && !model.chars().any(char::is_control))
+                .then(|| (identity.to_owned(), model.to_owned()))
+            }),
             goal_reviewer: v["goalReviewer"][0]
                 .as_str()
                 .zip(v["goalReviewer"][1].as_str())
                 .map(|(e, m)| (e.into(), m.into())),
         }
+    }
+
+    /// Never redirect a paid review to a replacement endpoint or an unlisted model.
+    pub fn card_reviewer_for(&self, name: &str) -> Option<(String, String)> {
+        let (identity, model) = self.card_reviewer.as_ref()?;
+        let endpoint = self.endpoints.iter().find(|e| e.name == name)?;
+        (endpoint.identity_fingerprint() == *identity && endpoint.models.iter().any(|m| m.id == *model))
+            .then(|| (identity.clone(), model.clone()))
     }
 
     pub fn unlisted_window(&self, endpoint: &Endpoint, model: &str) -> Option<ModelWindow> {
@@ -1403,6 +1423,7 @@ impl NativeAgent {
             "mcpImported": self.mcp_imported, "openNotice": self.open_notice, "mcpAllowed": allowed,
             "chatgptHostId": self.chatgpt_host_id,
             "search": search, "searchDefault": self.search_default, "goalReviewer": self.goal_reviewer,
+            "cardReviewer": self.card_reviewer,
         })
     }
 }
@@ -1584,6 +1605,28 @@ mod tests {
             assert_eq!(saved[index]["contextWindow"], size);
             assert_eq!(endpoint.resolve_window(&endpoint.models[index].id, None, None, |_| Some(400_000)), Some(size));
         }
+    }
+
+    #[test]
+    fn card_reviews_are_opt_in_and_stay_bound_to_the_selected_destination() {
+        assert!(NativeAgent::read(&json!({})).card_reviewer.is_none());
+        assert!(NativeAgent::read(&json!({"cardReviewer": ["Display name", "m"]})).card_reviewer.is_none());
+        let mut agent = NativeAgent::default();
+        let ep = Endpoint {
+            name: "Work".into(),
+            base_url: "https://example.org".into(),
+            models: vec![Model { id: "m".into(), ..Model::default() }],
+            ..Endpoint::default()
+        };
+        agent.card_reviewer = Some((ep.identity_fingerprint(), "m".into()));
+        agent.endpoints.push(ep);
+        let mut loaded = NativeAgent::read(&agent.json());
+        assert_eq!(loaded.card_reviewer_for("Work"), agent.card_reviewer);
+        assert_eq!(loaded.card_reviewer_for("Other"), None);
+        loaded.endpoints[0].base_url = "https://other.example.org".into();
+        assert_eq!(loaded.card_reviewer_for("Work"), None);
+        agent.endpoints[0].models.clear();
+        assert_eq!(agent.card_reviewer_for("Work"), None);
     }
 
     #[test]
