@@ -2834,6 +2834,16 @@ Continue.",
         Real::transcript_at(&r.root.clone(), NEW);
         r.tab().apply_live_identity(Some(NEW));
         let pane = r.tab().pane.as_mut().unwrap();
+        // Drain the file reader's initial reset before staging the prompt and
+        // pending Read. Otherwise it can erase them between the arrow and Enter.
+        pane.model.poll();
+        let until = Instant::now() + Duration::from_secs(3);
+        while !pane.model.loaded {
+            pane.model.collect();
+            assert!(Instant::now() < until, "initial handover transcript");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(pane.model.error.is_none(), "{:?}", pane.model.error);
         pane.model.items.insert(
             ItemId { offset: 1, block: 0 },
             Item {
