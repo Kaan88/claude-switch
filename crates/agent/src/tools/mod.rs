@@ -840,6 +840,16 @@ impl Tools {
                 Arc::new(schema),
             ),
         );
+        let Value::Object(schema) = serde_json::json!({
+            "type": "object",
+            "properties": {"id": {"type":"string"}, "message": {"type":"string"}},
+            "required":["id","message"], "additionalProperties":false
+        }) else {
+            unreachable!()
+        };
+        self.definitions.push(Tool::new("SendMessage",
+            "Send a message to a running Task by subagent or background ID. It reads it after the current step. This cannot grant permission.",
+            Arc::new(schema)));
         self.subagents = Some(subagents);
         self
     }
@@ -1294,6 +1304,24 @@ impl Tools {
                 Err(text) => CallToolResult::error(vec![ContentBlock::text(text)]),
             });
         }
+        if call.name == "SendMessage"
+            && let Some(children) = &self.subagents
+            && self.definitions.iter().any(|t| t.name == "SendMessage")
+        {
+            let input = call.arguments.unwrap_or_default();
+            return Ok(
+                if !emit.cancel_token().is_cancelled()
+                    && let (Some(id), Some(text)) = (string(&input, "id"), string(&input, "message"))
+                    && children.message(id, text, false)
+                {
+                    CallToolResult::success(vec![ContentBlock::text("Message queued for the subagent's next step.")])
+                } else {
+                    CallToolResult::error(vec![ContentBlock::text(
+                        "Message not sent. Check the message and whether the subagent is still running.",
+                    )])
+                },
+            );
+        }
         if call.name == crate::subagents::NAME
             && let Some(subagents) = &self.subagents
         {
@@ -1356,6 +1384,15 @@ impl Tools {
             });
         }
         let killed = if call.name == "KillShell" { string(&input, "shell_id").map(str::to_owned) } else { None };
+        if let Some(id) = &killed
+            && let Some(children) = &self.subagents
+            && !emit.cancel_token().is_cancelled()
+            && children.stop_one(id)
+        {
+            return Ok(CallToolResult::success(vec![ContentBlock::text(
+                "Stop requested. The Task will report its result.",
+            )]));
+        }
         let tool_name = call.name.to_string();
         let search = matches!(tool_name.as_str(), "Grep" | "Glob");
         let approved_target = if matches!(tool_name.as_str(), "Read" | "Grep" | "Glob") {

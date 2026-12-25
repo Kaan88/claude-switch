@@ -1158,7 +1158,17 @@ impl Port for NativePort {
         {
             return false;
         }
-        inner.command(command);
+        if let Command::MessageChild { id, text } = &command {
+            if inner.viewing.as_ref() != Some(id) || inner.changing_endpoint() || !inner.session.message_child(id, text)
+            {
+                inner.notice("Message not sent. Check that the subagent is still running.");
+                drop(inner);
+                (self.wake)();
+                return false;
+            }
+        } else {
+            inner.command(command);
+        }
         drop(inner);
         (self.wake)();
         true
@@ -2203,6 +2213,16 @@ impl Inner {
             Command::Resend { operation, id } => {
                 self.ack(operation);
                 self.send_held(&id);
+            }
+            Command::StopChild(id) => {
+                if !self.session.stop_child(&id) {
+                    self.notice("That subagent is no longer running.");
+                }
+            }
+            Command::MoveForeground { id } => {
+                if !self.session.move_foreground(&id) {
+                    self.notice("The message waits for the current step to finish.");
+                }
             }
             Command::SendNow { id } => {
                 if self.status.outgoing.iter().any(|o| o.id == id && o.state == SendState::Held) {
@@ -3409,9 +3429,14 @@ impl Inner {
         }
         self.refresh_bash_asks();
         self.refresh_ask_deadlines();
+        let movable = self.session.can_move_foreground();
+        if self.status.can_move_foreground != movable {
+            self.status.can_move_foreground = movable;
+            self.status_changed = true;
+        }
         let unsaved = self.session.children_unsaved();
         if unsaved && !self.children_unsaved {
-            self.notice("Could not save a subagent to this chat's history. Switch tries again with the next message.");
+            self.notice("Could not save subagent history or settings. Switch tries again with the next message.");
         }
         self.children_unsaved = unsaved;
         if self.session.take_lost_cost() {

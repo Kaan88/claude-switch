@@ -2685,7 +2685,7 @@ impl Handler for KillShell {
         "KillShell"
     }
     fn description(&self) -> &'static str {
-        "Ends a background shell and everything it started, by its ID."
+        "Ends a background shell and everything it started, or stops a running Task by background or subagent ID."
     }
     fn schema(&self) -> Value {
         json!({
@@ -2705,7 +2705,7 @@ impl Handler for KillShell {
             return Err("The result waits for a message from the user.".into());
         }
         if shell.is_agent() {
-            return Err("KillShell cannot stop a subagent.".into());
+            return Err("No running Task with this ID can be stopped here.".into());
         }
         if !cx.shells.terminate(&shell) {
             if shell.ending().is_none() {

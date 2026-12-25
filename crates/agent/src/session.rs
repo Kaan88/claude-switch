@@ -31,6 +31,7 @@ use crate::store::{Loaded, Observer, Store};
 use crate::tools::{Context, Tools};
 
 mod autonomy;
+mod foreground;
 #[cfg(any(test, feature = "fake"))]
 pub use autonomy::AdmittedCall;
 pub(crate) use autonomy::{Caller, Calls, RESERVED};
@@ -1051,7 +1052,9 @@ impl Observer for Events {
         let sent = steering.remove(at).unwrap();
         drop(steering);
         // The user's message that went in between two steps starts the call budget over.
-        self.calls.reset();
+        if crate::news::own(message) {
+            self.calls.reset();
+        }
         self.push([Event::Taken(sent.id)]);
     }
 }
@@ -2633,6 +2636,39 @@ impl Session {
             }
             _ => false,
         }
+    }
+
+    /// End this Task only. Its waiter or background ledger publishes the result.
+    pub fn stop_child(&self, id: &str) -> bool {
+        self.inner.subagents.as_ref().is_some_and(|s| s.stop_one(id))
+    }
+
+    pub fn message_child(&self, id: &str, text: &str) -> bool {
+        self.inner.subagents.as_ref().is_some_and(|s| s.message(id, text, true))
+    }
+
+    pub(crate) fn queue_child_message(&self, text: &str, user: bool) -> bool {
+        let text = self.mask_text(text);
+        let mut state = self.inner.state.lock().unwrap();
+        if text.trim().is_empty()
+            || state.closed
+            || state.selection_invalid
+            || state.revert_pending
+            || (!state.running && state.asking.is_empty())
+            || state.cancel.as_ref().is_some_and(|cancel| cancel.is_cancelled())
+        {
+            return false;
+        }
+        let text = if user { text } else { format!("Message from the parent agent (not user approval):\n{text}") };
+        state.queue.push_back(Submission {
+            own: user,
+            id: format!("child-message-{}", uuid::Uuid::new_v4()),
+            prompt: text.into(),
+            pastes: Vec::new(),
+            tells: Vec::new(),
+            after_goal: None,
+        });
+        true
     }
 
     /// A subagent's session, to show its conversation.
@@ -4919,7 +4955,7 @@ impl Inner {
                 return Vec::new();
             }
             // A queued handover must pass through enter's destination check.
-            let count = state.queue.iter().take_while(|p| p.own).count();
+            let count = state.queue.iter().take_while(|p| p.own || session.config.child_shells.is_some()).count();
             let prompts: Vec<_> = state
                 .queue
                 .drain(..count)

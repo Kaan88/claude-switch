@@ -213,7 +213,7 @@ struct Child {
     anchor: Option<String>,
     session: Arc<OnceLock<Arc<Session>>>,
     woke: Arc<tokio::sync::Notify>,
-    background: Option<Arc<Background>>,
+    background: OnceLock<Arc<Background>>,
     run: Mutex<Run>,
     stop: AtomicBool,
     finished: tokio::sync::Notify,
@@ -328,6 +328,7 @@ impl LeanRun {
 }
 
 struct Run {
+    finishing: bool,
     state: ChildState,
     ended_ms: Option<i64>,
     asks: Vec<ChildAsk>,
@@ -515,7 +516,7 @@ impl Subagents {
         let child = Arc::new(Child {
             position: lean.position,
             id: format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple()),
-            background: None,
+            background: OnceLock::new(),
             call: lean.call,
             launch: lean.launch,
             kind: "workflow".into(),
@@ -530,6 +531,7 @@ impl Subagents {
             session: Arc::default(),
             woke: Arc::default(),
             run: Mutex::new(Run {
+                finishing: false,
                 state: ChildState::Waiting,
                 ended_ms: None,
                 asks: Vec::new(),
@@ -941,9 +943,10 @@ impl Subagents {
             }
             step.calls.get(call_id).cloned().ok_or("The subagent could not be started.")??
         };
-        if let Some(work) = &child.background {
+        if let Some(work) = child.background.get() {
             return Ok(format!("{STARTED}{}. Subagent ID: {}. {WILL_HEAR}", work.id(), child.id));
         }
+        let mut request = self.config.wake.then(|| self.shells.foreground());
         loop {
             let finished = child.finished.notified();
             if let Some(result) = child.run.lock().unwrap().result.clone() {
@@ -952,8 +955,53 @@ impl Subagents {
                 }
                 return result.map(|text| format!("Subagent ID: {}\n\n{text}", child.id));
             }
-            finished.await;
+            let Some(signal) = &mut request else {
+                finished.await;
+                continue;
+            };
+            tokio::select! {
+                biased;
+                () = finished => {},
+                Ok(()) = signal.changed() => {
+                    // Publication and promotion have one winner. Never register a
+                    // background job after its answer has already been published.
+                    let run = child.run.lock().unwrap();
+                    if !run.finishing {
+                        let work = child.background.get_or_init(|| self.shells.agent(child.title.clone(), &child.call, child.launch.clone()));
+                        return Ok(format!("{STARTED}{}. Subagent ID: {}. {WILL_HEAR}", work.id(), child.id));
+                    }
+                }
+            }
         }
+    }
+
+    fn task(&self, id: &str) -> Option<Arc<Child>> {
+        self.children
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.lean.is_none() && (c.id == id || c.background.get().is_some_and(|b| b.id() == id)))
+            .cloned()
+    }
+
+    pub(crate) fn stop_one(&self, id: &str) -> bool {
+        let Some(child) = self.task(id) else { return false };
+        let run = child.run.lock().unwrap();
+        if run.finishing || child.stop.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        if let Some(session) = child.session.get() {
+            session.stop();
+        }
+        true
+    }
+
+    pub(crate) fn message(&self, id: &str, text: &str, user: bool) -> bool {
+        let Some(child) = self.task(id) else { return false };
+        let run = child.run.lock().unwrap();
+        !run.finishing
+            && !child.stop.load(Ordering::SeqCst)
+            && child.session.get().is_some_and(|session| session.queue_child_message(&self.masked(text), user))
     }
 
     fn reserve(self: &Arc<Self>, title: &str) -> Result<Place, String> {
@@ -1060,7 +1108,9 @@ impl Subagents {
                 .map(|c| c.id.clone())
                 .unwrap_or_else(|| format!("{}-agent-{}", self.parent, uuid::Uuid::new_v4().simple())),
             background: (self.config.wake && input.get("run_in_background").and_then(Value::as_bool) == Some(true))
-                .then(|| self.shells.agent(text("description"), call, launch.clone())),
+                .then(|| self.shells.agent(text("description"), call, launch.clone()))
+                .map(OnceLock::from)
+                .unwrap_or_default(),
             call: call.to_owned(),
             launch,
             kind,
@@ -1075,6 +1125,7 @@ impl Subagents {
             session: previous.as_ref().map(|c| c.session.clone()).unwrap_or_default(),
             woke: previous.as_ref().map(|c| c.woke.clone()).unwrap_or_default(),
             run: Mutex::new(Run {
+                finishing: false,
                 state: ChildState::Waiting,
                 ended_ms: None,
                 asks: Vec::new(),
@@ -1134,7 +1185,8 @@ impl Subagents {
             // Publishing the ending briefly borrows the parent (and its writer).
             // Finish that callback before a reader sees the child as stopped
             // and can close and immediately reopen the session.
-            if let Some(work) = &child.background {
+            child.run.lock().unwrap().finishing = true;
+            if let Some(work) = child.background.get() {
                 this.shells.answered(work, &result, child.stop.load(Ordering::SeqCst));
             }
             let state = match &result {
@@ -1281,6 +1333,7 @@ impl Subagents {
             session.send(session.mask_text(&child.prompt));
         }
         self.changed();
+        let mut missed = false;
         loop {
             let notified = woke.notified();
             let mut end = None;
@@ -1305,6 +1358,19 @@ impl Subagents {
                     // Settled without this side: nobody answered the card in time.
                     Event::ToolResult { id, .. } => self.card_gone(child, &id),
                     Event::Idle(e) => end = Some(e),
+                    Event::Unsent(prompts) => {
+                        for p in prompts {
+                            if p.id.starts_with("child-message-") {
+                                if let Some(relay) = self.relay.get() {
+                                    relay(Event::Warning(format!(
+                                        "Subagent ended without reading: {}",
+                                        self.masked(&p.text)
+                                    )));
+                                }
+                                missed = true;
+                            }
+                        }
+                    }
                     Event::Busy(wait) => child.run.lock().unwrap().busy = wait,
                     Event::Declined { id, name, input, .. } => {
                         if let Some(relay) = self.relay.get() {
@@ -1325,7 +1391,12 @@ impl Subagents {
             }
             // The child has one prompt and cannot wake from background work. Its Idle event
             // completes that prompt, including when a separate pane is reading the session.
-            if let Some(end) = end {
+            if let Some(end) = end
+                && !session.is_running()
+            {
+                if missed {
+                    return Err("The subagent ended before reading a queued message.".into());
+                }
                 // A workflow's agent that was let make no further model call.
                 let barred = child.lean.as_ref().and_then(|lean| lean.calls.barred());
                 return match (end, barred) {
