@@ -106,21 +106,23 @@ pub(super) fn resolve(st: &mut AppState, row: u32) -> Option<u32> {
 }
 /// A competing edit can refuse the save after Remove was pressed. Keep the
 /// shared key until the writer confirms that neither window's config uses it.
-pub(super) fn finish_search_keys(st: &mut AppState) {
+pub(super) fn finish_key_removals(st: &mut AppState) {
     if st.config_job.is_some() {
         return;
     }
     let mut kept = false;
-    for (key, keyed) in std::mem::take(&mut st.native_page.pending_search_keys) {
+    let search = std::mem::take(&mut st.native_page.pending_search_keys);
+    let endpoints = std::mem::take(&mut st.native_page.pending_endpoint_keys);
+    for ((key, keyed), is_search) in search.into_iter().map(|k| (k,true)).chain(endpoints.into_iter().map(|k| (k,false))) {
         if st.config_damaged
             || key_users(&st.saved_config().native_agent, &key) > 0
             || key_users(&st.config.native_agent, &key) > 0
         {
-            kept = true;
+            kept |= is_search;
             continue;
         }
         st.native_page.typed_keys.remove(&key);
-        st.search_key_gone(&key);
+        if is_search { st.search_key_gone(&key); }
         if keyed {
             remove_key(st, &key);
         }
@@ -279,9 +281,12 @@ mod tests {
     fn merge_change(a: &mut AppState, b: &mut AppState) {
         b.save_config();
         b.drain_config();
+        // Simulate a press from the previous draw while a merge updates the config.
+        let drawn = a.dialog.take();
         a.config.show_hidden = !a.config.show_hidden;
         a.save_config();
         a.drain_config();
+        a.dialog = drawn;
     }
 
     #[test]

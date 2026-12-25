@@ -179,6 +179,7 @@ pub(crate) struct Read {
     panel: layout::Panel,
     targets: std::cell::RefCell<removal::Targets>,
     pending_search_keys: Vec<(String, bool)>,
+    pending_endpoint_keys: Vec<(String, bool)>,
     pub(super) endpoint_slots: HashMap<String, usize>,
     pub(super) origin_binding_failed: bool,
     next_endpoint_slot: usize,
@@ -1772,15 +1773,12 @@ fn endpoint_change(st: &mut AppState, i: usize, part: u32, value: Option<Value>)
             if chatgpt && !sign_out(st, &name) {
                 return false;
             }
-            if !remove_own_key(st, &secret, !chatgpt) {
-                return false;
-            }
+            st.native_page.pending_endpoint_keys.push((secret, !chatgpt));
             st.config.native_agent.endpoints.remove(i);
             st.config.native_agent.prune_learned_windows();
             st.bump_native_endpoint_generation(&name);
             st.native_page.notes.remove(&name);
             st.native_page.model_notes.remove(&name);
-            st.native_page.typed_keys.remove(&secret);
             st.native_page.typed_models.remove(&name);
             save(st);
         }
@@ -1982,10 +1980,6 @@ fn key_users(agent: &claude_switch_core::config::NativeAgent, name: &str) -> usi
         .chain(search.map(|p| claude_switch_core::config::search_secret(&p.name)))
         .filter(|other| claude_switch_core::secret::same_entry(other, name))
         .count()
-}
-
-fn remove_own_key(st: &mut AppState, name: &str, keyed: bool) -> bool {
-    !keyed || key_users(&st.config.native_agent, name) > 1 || remove_key(st, name)
 }
 
 /// Reads the models (`models`) or tests the endpoint on a worker thread.
@@ -2365,7 +2359,7 @@ pub(super) fn sync_endpoint_rows(st: &mut AppState) {
 }
 
 pub(super) fn refresh_after_save(st: &mut AppState, before: &[Endpoint]) {
-    removal::finish_search_keys(st);
+    removal::finish_key_removals(st);
     if st.config.native_agent.endpoints == before {
         return;
     }

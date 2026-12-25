@@ -310,7 +310,8 @@ fn masked_command(st: &AppState, server: &NativeMcpServer) -> String {
             continue;
         }
         let flag = arg.split_once('=').map_or(arg.as_str(), |(key, _)| key);
-        if flag.starts_with('-') && credential_name(flag) {
+        let assignment = flag != arg && flag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+        if (flag.starts_with('-') || assignment) && credential_name(flag) {
             hide_next = flag == arg;
             words.push(if hide_next { flag.to_owned() } else { format!("{flag}=[hidden]") });
             continue;

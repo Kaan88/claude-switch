@@ -118,13 +118,20 @@ fn command_hides_credential_assignments_without_a_dash() {
     let server = NativeMcpServer {
         name: "fixture".into(),
         command: "docker".into(),
-        args: vec!["-e".into(), format!("LINEAR_KEY={}", 1), "-e".into(), "MODE=local".into()],
+        args: vec![
+            "-e".into(),
+            format!("LINEAR_KEY={}", 1),
+            "-e".into(),
+            "MODE=local".into(),
+            format!("https://example.invalid?key={}&mode=fast", 2),
+        ],
         env: vec![],
         enabled: false,
     };
     let shown = masked_command(&st, &server);
     assert!(shown.contains("LINEAR_KEY=[hidden]"));
     assert!(shown.contains("MODE=local"));
+    assert!(shown.contains("?key=[hidden]&mode=fast"));
 }
 
 #[test]

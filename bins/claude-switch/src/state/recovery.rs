@@ -164,13 +164,13 @@ impl AppState {
 
     fn config_applied(&mut self, sent: &Config, done: Option<ConfigResult>) {
         let remote = self.config.remote.clone();
-        let endpoints = self.config.native_agent.endpoints.clone();
+        let before = self.config.native_agent.clone();
         let removed: Vec<_> = self
             .config_baseline
             .native_agent
             .endpoints
             .iter()
-            .filter(|old| !endpoints.iter().any(|e| e.name == old.name))
+            .filter(|old| !before.endpoints.iter().any(|e| e.name == old.name))
             .map(|old| old.name.clone())
             .collect();
         let report = |st: &mut Self, message| {
@@ -273,8 +273,8 @@ impl AppState {
         }
         self.sync_card_reviewers();
         // A save can bring in another window's endpoints: the native tabs' waits are judged again.
-        crate::dialogs::refresh_native_endpoint_rows(self, &endpoints);
-        self.native_endpoints_changed(&endpoints);
+        crate::dialogs::refresh_native_rows_after_save(self, &before);
+        self.native_endpoints_changed(&before.endpoints);
         if self.config_damaged {
             self.configure_remote();
         } else if self.config.remote != remote {
