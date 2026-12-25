@@ -52,7 +52,7 @@ grep-searcher = "0.1"
 # pinned exactly, as Codex pins it.
 tree-sitter = "0.27.3"
 tree-sitter-bash = "0.25"
-tree-sitter-powershell = "=0.26.6"
+tree-sitter-powershell = "=0.26.4"
 regex = "1"
 shlex = "2.0"
 url = "2"
