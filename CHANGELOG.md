@@ -4,6 +4,13 @@
 
 - Reviewed mode can now compare your permission choices with a model’s suggestions on this PC. It starts off. The optional reviews use paid calls and never decide whether a tool runs.
 
+- Idle native tabs skip the history check when no background news is waiting.
+
+- Native Undo and Redo leave a redirected folder alone even when two names look identical. Writes to a link whose target name cannot be saved now stop safely.
+
+- OpenCode tabs have been removed. Save any unsent OpenCode drafts before updating. Switch skips those tabs silently and keeps previously converted native chats. OpenCode can still write summaries and search answers and run workers.
+- Native tabs let you review and discard unfinished answers from the tab menu before restarting for an update.
+
 - Native Sandbox mode protects Git metadata, worktrees and project settings. It asks before Git runs outside against new repositories and before deletes whose scope is uncertain. You can grant a build cache separately.
 - On macOS, sandboxed commands with full network access off can reach known package and Git sites and up to 64 exact hosts you add. Linux keeps the network off in that mode. Windows Sandbox mode stays locked.
 
@@ -23,6 +30,9 @@
 - Clearing a typed context window restores the last size reported for that model, even after a restart or removing and adding its name again. Without a report, Switch checks the catalogue and lets effort variants follow their base model. Editing another size no longer cancels the check.
 - Automatic model checks keep the list if the endpoint is unavailable or returns no models, and skip unverified addresses. Chats and subagents keep known sizes even if only one account lists the model.
 - When repeated summaries free too little space, the chat saves the last answer, skips its tool calls and explains how to continue.
+
+- Opening native sessions makes fewer copies of long conversations. Command previews use a smaller
+  rolling buffer for large bursts, and repeated WebFetch calls can reuse an open connection.
 
 - Restored ChatGPT tabs share one credential lookup. A damaged sign-in can be replaced or removed. Switch shortens long sign-in links and reports a browser launch failure.
 - Waiting reports leave goal and usage-limit controls available. If a turn ends before it can take a message, a goal set before that message starts first.

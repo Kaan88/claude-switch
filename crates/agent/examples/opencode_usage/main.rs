@@ -142,7 +142,7 @@ fn created(s: &Value) -> i64 {
     s["time"]["created"].as_i64().unwrap_or_default()
 }
 
-/// Every row of a listing, following its `cursor.next` (as `convert_opencode` does).
+/// Every row of a listing, following its `cursor.next`.
 fn pages(
     get: &dyn Fn(&str) -> Result<Value, String>,
     first: &str,

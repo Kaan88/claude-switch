@@ -1,7 +1,7 @@
 //! Codex tabs, and "In Codex CLI" and "In ChatGPT app" in the handover preview: the palette's
 //! "New Codex tab…" starts the owner's normal Codex CLI in a folder, and the handover preview
 //! sends the handover note as the first message of a new Codex CLI session or a new chat in the
-//! ChatGPT desktop app, each in the session's folder. Like "In OpenCode" the Claude session is
+//! ChatGPT desktop app, each in the session's folder. The Claude session is
 //! left as it is. See DESIGN.md, "Codex tabs".
 //!
 //! Codex CLI (checked with `codex --help`): `codex [OPTIONS] [PROMPT]` starts the interactive

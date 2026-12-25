@@ -1520,10 +1520,6 @@ impl Session {
         let policy = config.compaction.clone();
         let effective_window = Arc::new(Mutex::new(WindowState::new(config.context_window)));
         let store_window = effective_window.clone();
-        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
-            let window = store_window.lock().unwrap().value;
-            crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
-        });
         let temp_undo = file.is_none();
         let undo_dir = match &file {
             Some(f) => crate::undo::Undo::dir_for(f.path()),
@@ -1536,10 +1532,13 @@ impl Session {
         let undo = Arc::new(crate::undo::Undo::open(undo_dir));
         let writable = file.as_ref().is_none_or(|f| f.writer_status().is_ok());
         if writable {
-            let conversation = store.snapshot();
-            undo.forget_staged_unless(|id| conversation.messages().iter().any(|m| m.id.as_deref() == Some(id)));
+            undo.forget_staged_unless(|id| history.messages().iter().any(|m| m.id.as_deref() == Some(id)));
         }
         let images = Arc::new(AtomicBool::new(config.supports_pictures()));
+        let store = Store::new(id.clone(), history, Arc::new(events.clone()), file.clone(), move || {
+            let window = store_window.lock().unwrap().value;
+            crate::compaction::running_point(policy.as_ref().map(|p| p.point()).unwrap_or_default(), window)
+        });
         let scope = config
             .capture_scope
             .get_or_insert_with(|| crate::tools::capture_space::session_scope(file.as_deref().map(History::path)));
@@ -1639,7 +1638,7 @@ impl Session {
         }
         // Also where earlier work is not told of: a second command of the same ID would be taken for
         // the first, output already read included.
-        for id in crate::news::used_ids(&store.snapshot()).iter().chain(records.iter().map(|r| &r.id)) {
+        for id in store.read(crate::news::used_ids).iter().chain(records.iter().map(|r| &r.id)) {
             tools.context().shells.reserve(id);
         }
         if config.wake && writable {
@@ -1675,7 +1674,7 @@ impl Session {
         }
         // Calls that asked before the session was closed ask again: the conversation reopens
         // paused at them.
-        let asks = if writable { crate::approval::pending(&store.snapshot()) } else { Vec::new() };
+        let asks = if writable { store.read(crate::approval::pending) } else { Vec::new() };
         config.rules.track(tools.cx.bash_approvals.as_ref().unwrap());
         let ask_reasons = Arc::new(Mutex::new(HashMap::new()));
         {
@@ -2790,7 +2789,7 @@ impl Session {
             self.inner.titling.store(true, Ordering::SeqCst);
             return;
         }
-        let Some(prompt) = first_prompt(&self.inner.store.snapshot()) else { return };
+        let Some(prompt) = self.inner.store.read(first_prompt) else { return };
         let state = self.inner.state.lock().unwrap();
         if self.inner.admission(&state).is_err() || self.inner.titling.swap(true, Ordering::SeqCst) {
             return;
@@ -2868,7 +2867,7 @@ impl Session {
     /// cancels in-flight requests on Stop, and accounts for token/cost usage.
     pub fn suggest_next_prompt(&self) {
         let version = self.inner.store.version();
-        let Some((user, answer)) = last_exchange(&self.inner.store.snapshot()) else { return };
+        let Some((user, answer)) = self.inner.store.read(last_exchange) else { return };
         let state = self.inner.state.lock().unwrap();
         if state.closed
             || state.quiet
@@ -3278,7 +3277,7 @@ impl Session {
         }
         let config = &self.inner.config;
         let now = config.rules.read().unwrap().clone();
-        for call in crate::approval::pending(&self.inner.store.snapshot()) {
+        for call in self.inner.store.read(crate::approval::pending) {
             let servers = self.inner.tools.servers_for(&call.id);
             let allows = |rules: &crate::rules::Rules| {
                 let servers = servers.iter().map(|(s, fp)| (s.as_str(), fp.as_str()));
@@ -3310,6 +3309,7 @@ impl Session {
         {
             return false;
         }
+        let pending = || self.inner.store.read(crate::approval::pending).into_iter().find(|a| a.id == id);
         let scope = {
             let config = &self.inner.config;
             let rules = config.rules.read().unwrap();
@@ -3318,9 +3318,7 @@ impl Session {
                 if config.refuse_tools || config.unattended.is_some() {
                     return false;
                 }
-                let Some(call) =
-                    crate::approval::pending(&self.inner.store.snapshot()).into_iter().find(|a| a.id == id)
-                else {
+                let Some(call) = pending() else {
                     return false;
                 };
                 if call.name.starts_with(crate::mcp::PREFIX) && self.inner.tools.bound_mcp_is_current(id) != Some(true)
@@ -3378,9 +3376,7 @@ impl Session {
             && match self.inner.tools.bound_mcp_is_current(id) {
                 Some(current) => !current,
                 // No binding at all: refuse only for an MCP call, never guess its server.
-                None => crate::approval::pending(&self.inner.store.snapshot())
-                    .iter()
-                    .any(|a| a.id == id && a.name.starts_with(crate::mcp::PREFIX)),
+                None => pending().is_some_and(|call| call.name.starts_with(crate::mcp::PREFIX)),
             };
         let effective_answer = if mcp_changed {
             Answer::Error(
@@ -3390,16 +3386,12 @@ impl Session {
             answer
         };
         let approved_read_target = if matches!(effective_answer, Answer::Once | Answer::ForSession) && !by_rule {
-            crate::approval::pending(&self.inner.store.snapshot())
-                .into_iter()
-                .find(|a| a.id == id)
+            pending()
                 .and_then(|call| Self::approved_read_target_for_call(&self.inner.config.cwd, &call.name, &call.input))
         } else {
             None
         };
-        let unanswered = (effective_answer == Answer::Unanswered)
-            .then(|| crate::approval::pending(&self.inner.store.snapshot()).into_iter().find(|a| a.id == id))
-            .flatten();
+        let unanswered = (effective_answer == Answer::Unanswered).then(pending).flatten();
         state.asking.remove(at);
         state.deadlines.remove(id);
         self.inner.ask_reasons.lock().unwrap().remove(id);
@@ -3516,7 +3508,7 @@ impl Session {
 
     /// `looked` runs between the look at the waiting calls and the change of their reasons.
     fn refresh_ask_reasons_after(&self, looked: impl FnOnce()) {
-        let pending = crate::approval::pending(&self.inner.store.snapshot());
+        let pending = self.inner.store.read(crate::approval::pending);
         // Which repositories are new does not follow from the rules. Taken before the reasons: the
         // approval step locks these two in that order.
         let git: std::collections::HashSet<String> = {
@@ -3560,15 +3552,16 @@ impl Session {
 
     /// The message that carries `result` for the waiting call `id`.
     fn result_message(&self, id: &str, result: CallToolResult) -> Option<Message> {
-        let conversation = self.inner.store.snapshot();
-        let request = conversation.messages().iter().rev().find_map(|m| {
-            m.content.iter().find_map(|c| match c {
-                MessageContent::ToolRequest(r) if r.id == id => Some(r.clone()),
-                _ => None,
+        let metadata = self.inner.store.read(|conversation| {
+            conversation.messages().iter().rev().find_map(|m| {
+                m.content.iter().find_map(|c| match c {
+                    MessageContent::ToolRequest(r) if r.id == id => Some(r.metadata.clone()),
+                    _ => None,
+                })
             })
         })?;
         let mut message = Message::user().with_generated_id_if_missing();
-        message.add_tool_response_with_metadata(request.id.clone(), Ok(result), request.metadata.as_ref());
+        message.add_tool_response_with_metadata(id.to_owned(), Ok(result), metadata.as_ref());
         Some(message)
     }
 
@@ -4039,10 +4032,11 @@ impl Session {
 
     /// Position and creation time of a terminal usage failure, for restoring a scheduled retry.
     pub fn last_usage_stop(&self) -> Option<(usize, i64)> {
-        let history = self.inner.store.snapshot();
-        let last = history.messages().last()?;
-        matches!(event::end_of(Some(last)), End::Failed { kind: event::Failure::Exhausted, .. })
-            .then_some((history.messages().len(), last.created))
+        self.inner.store.read(|history| {
+            let last = history.messages().last()?;
+            matches!(event::end_of(Some(last)), End::Failed { kind: event::Failure::Exhausted, .. })
+                .then_some((history.messages().len(), last.created))
+        })
     }
 
     pub(crate) fn prepare_child(&self) -> Result<(), String> {
@@ -4597,7 +4591,7 @@ impl Inner {
     }
 
     fn may_wake(&self, state: &State) -> bool {
-        self.wake_admission(state).is_ok() && self.has_news()
+        self.has_news() && self.wake_admission(state).is_ok()
     }
 
     /// Whether the program may start automatic work now: a goal's round, a review or a wake.
@@ -4823,7 +4817,7 @@ impl Inner {
             };
             if end == End::Stopped
                 && !self.state.lock().unwrap().closed
-                && !crate::approval::pending(&self.store.snapshot()).is_empty()
+                && !self.store.read(crate::approval::pending).is_empty()
             {
                 self.close_asks().await;
             }
@@ -5231,6 +5225,29 @@ mod tests {
             assert!(Instant::now() < until, "the turn did not end");
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn no_news_skips_history_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = Config::new(Format::Anthropic, "http://127.0.0.1:1", Secret::new("k"), "sonnet");
+        config.cwd = dir.path().to_owned();
+        config.claude_home = None;
+        config.wake = true;
+        let session = Session::open_file("s", config, &dir.path().join("s.jsonl"), Arc::new(|| ())).unwrap();
+        let inner = &session.inner;
+        let checks = &inner.file.as_ref().unwrap().verification_calls;
+        let before = checks.load(Ordering::Relaxed);
+        {
+            // A newly opened tab is quiet. Make sure admission alone would check its file.
+            let mut state = inner.state.lock().unwrap();
+            state.quiet = false;
+            inner.wake_admission(&state).unwrap();
+        }
+        assert_eq!(checks.load(Ordering::Relaxed), before + 1);
+        assert!(!inner.has_news());
+        assert!(!session.will_wake_for_news());
+        assert_eq!(checks.load(Ordering::Relaxed), before + 1);
     }
 
     #[test]

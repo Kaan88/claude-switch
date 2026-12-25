@@ -369,7 +369,7 @@ impl Asks {
                 "Scroll to review the full scope and choose an action"
             }
         } else {
-            "Show the full scope to approve, or review it in OpenCode's terminal"
+            "Show the full scope to approve"
         };
         let hw = p.measure(Face::Ui, 12.0, hint);
         p.text(Face::Ui, 12.0, (x + w - hw).max(x), y + FOOT_H / 2.0, hint, pal.muted, w);

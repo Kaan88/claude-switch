@@ -90,14 +90,7 @@ fn holds(roots: &Roots, id: &str, path: &Path, text: &str) -> bool {
     file.take(text.len() as u64 + 1).read_to_end(&mut bytes).is_ok() && bytes == text.as_bytes()
 }
 
-pub fn keep(roots: &Roots, id: &str, text: &str, previous: Option<&Path>) -> Result<PathBuf, String> {
-    if let Some(path) = previous.filter(|path| holds(roots, id, path, text)) {
-        return Ok(path.to_owned());
-    }
-    compact::save(roots, id, text).map_err(|e| format!("Could not keep the handover: {e}"))
-}
-
-/// [`keep`] for a handover about to be opened by a call that can fail later (the shell's): the
+/// Keeps a handover about to be opened by a call that can fail later (the shell's): the
 /// exact text is saved marked as not yet opened, so a failure leaves it offered at the next
 /// start. When replacing an earlier revision of the same review, the new mark covers every
 /// earlier revision of that review and retires their marks under one lock. The caller settles it
@@ -1266,10 +1259,10 @@ mod tests {
             ("## Short\n\nText with \"quotes\" and \\slashes.\n😺".to_owned(), false, None),
             ("## Long\n\nlong private marker 😺\n".repeat(1000), true, Some("workshop:nested:reviewer")),
         ] {
-            let saved = keep(&roots, "source-id", &text, previous.as_deref()).unwrap();
+            let saved = keep_unopened(&roots, "source-id", &text, previous.as_deref()).unwrap();
             assert!(saved.to_str().unwrap().contains(' '), "a path with spaces: its read rule is one argument");
             assert_ne!(previous.as_ref(), Some(&saved), "edited text needs a new revision");
-            assert_eq!(keep(&roots, "source-id", &text, Some(&saved)).unwrap(), saved);
+            assert_eq!(keep_unopened(&roots, "source-id", &text, Some(&saved)).unwrap(), saved);
             assert_eq!(std::fs::read_to_string(&saved).unwrap(), text);
             let mut spec = launch::shell(fake.parent().unwrap());
             spec.program = fake.clone();

@@ -40,7 +40,6 @@ fn new_codex_tab_asks_for_a_folder_only_and_opens_a_tab_that_is_no_claude_sessio
     let tab = st.tabs.shown().expect("the new tab is shown");
     assert!(tab.codex, "a Codex tab");
     assert_eq!(tab.folder.as_deref(), Some(folder.as_path()), "its folder is kept once, in Tab::folder");
-    assert!(tab.opencode.is_none());
     assert!(tab.session.is_none() && tab.account.is_none() && tab.pane.is_none() && tab.cwd.is_none());
     assert!(tab.label.starts_with("Codex · "));
     assert!(tab.term.screen.row_text(0).contains("new session"), "no first prompt");
@@ -263,7 +262,6 @@ fn a_background_codex_tab_attaches_with_its_folder_beside_the_handovers_source()
     let tab = st.tabs.shown().expect("the new tab is shown");
     assert!(tab.codex);
     assert_eq!(tab.folder.as_deref(), Some(&*folder), "kept once, in Tab::folder");
-    assert!(tab.opencode.is_none());
     assert!(tab.session.is_none() && tab.account.is_none() && tab.pane.is_none() && tab.cwd.is_none());
     assert!(tab.label.starts_with("Codex · "));
     let ids: Vec<_> = st.tabs.list.iter().map(|t| t.id).collect();

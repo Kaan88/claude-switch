@@ -295,7 +295,6 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
     let id = st.tabs.open(t, crate::term::Term::empty((10, 10)));
     let tab = st.tabs.get_mut(id).unwrap();
     tab.folder = Some(dir.to_path_buf());
-    tab.opencode = Some(dir.to_path_buf());
     tab.native = Some(native);
     tab.opencode_chat = Some(Box::new(pane));
     st.tabs.active = Some(id);
@@ -376,7 +375,6 @@ fn native_mode_button_opens_mains_tab_mode_menu() {
     let id = st.tabs.open(t, crate::term::Term::empty((10, 10)));
     let tab = st.tabs.get_mut(id).unwrap();
     tab.folder = Some(dir.to_path_buf());
-    tab.opencode = Some(dir.to_path_buf());
     tab.native = Some(crate::native_chat_tab::NativeTab {
         scheduled: None,
         session: "sess-mode".into(),
@@ -2332,7 +2330,6 @@ fn native_clear_warns_on_attachments_pending_pictures_unfinished_answers_and_rec
     let id = st.tabs.open(t, crate::term::Term::empty((10, 10)));
     let tab = st.tabs.get_mut(id).unwrap();
     tab.folder = Some(dir.clone());
-    tab.opencode = Some(dir.clone());
     tab.native = Some(NativeTab {
         endpoint: "Demo".into(),
         model: "claude-sonnet-5-5".into(),

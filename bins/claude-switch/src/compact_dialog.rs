@@ -23,9 +23,6 @@ use std::time::Instant;
 pub const COMMAND: u32 = 913;
 pub const LABEL: &str = "Hand over…";
 const MODEL: u32 = 10;
-/// Said in the handover window when OpenCode, which writes the summary, is not installed.
-/// "In OpenCode" with "Delete the original session afterwards" ticked: the original stays.
-pub(crate) const OPENCODE_KEEPS: &str = "The original session was kept: In OpenCode never deletes it, as Switch cannot check that OpenCode took the handover.";
 /// The same for "In native agent".
 pub(crate) const NATIVE_KEEPS: &str = "The original session was kept: In native agent never deletes it.";
 /// The same for "In Claude Desktop".
@@ -71,7 +68,6 @@ const PREV: u32 = 17;
 const NEXT: u32 = 18;
 const AGENT: u32 = 19;
 pub(crate) const NAME_FIELD: u32 = 20;
-const OPENCODE: u32 = 21;
 pub(crate) const DELETE_ORIGINAL: u32 = 22;
 /// The review's “More ▾”: Copy and Save as… when the footer has no room for them.
 const MORE: u32 = 23;
@@ -262,7 +258,7 @@ pub struct Compact {
     open_in_at: Option<Rect>,
     /// `job` writes the handover: the dialog closes and it goes on in the background.
     generating: bool,
-    /// The handover was opened (in the CLI or OpenCode): closing does not keep it.
+    /// The handover was opened (in the CLI or elsewhere): closing does not keep it.
     acted: bool,
     /// Queued background Codex opening id while "In Codex CLI" is starting (`codex_open`).
     opening_codex: Option<u64>,
@@ -1250,32 +1246,6 @@ impl Compact {
         Ok(())
     }
 
-    /// The handover as the first prompt of a new OpenCode tab in the session's folder, kept as
-    /// for a Claude handover (the long-text rule names that file).
-    fn open_in_opencode(&mut self, st: &mut AppState) -> Result<(), String> {
-        st.verify_handover_source(self.source_tab, &self.session.id, self.source_version, self.session.is_native())?;
-        if let Some(why) = st.handover_continuing(&self.session.id) {
-            return Err(why);
-        }
-        st.auto_give_way(&self.session.id);
-        compact_open::validate_prompt(&self.preview.text)?;
-        let saved = match &st.source {
-            Source::Real(roots) => {
-                let saved = compact_open::keep(roots, &self.session.id, &self.preview.text, self.saved.as_deref())?;
-                self.saved = Some(saved.clone());
-                saved
-            }
-            Source::Demo => PathBuf::from("demo-handover.md"),
-        };
-        st.continue_in_opencode(&self.session, &self.preview.text, &saved)?;
-        // Never deleted here: Switch cannot check that OpenCode took the handover (the Claude
-        // paths delete only after such a check), so the box does not apply to In OpenCode.
-        if self.delete_original {
-            st.toast(OPENCODE_KEEPS.into(), Instant::now());
-        }
-        Ok(())
-    }
-
     /// "In native agent": a new native tab in the session's folder, the handover its first message.
     /// Switch changes nothing about the original automatically (no archive, no deletion, no moved
     /// pin): both sessions are linked, and the original offers a plain "Archive" action once the
@@ -1411,7 +1381,7 @@ impl Compact {
         })
     }
 
-    /// "In Codex CLI" / "In ChatGPT app": like In OpenCode, the original is never deleted here.
+    /// "In Codex CLI" / "In ChatGPT app": the original is never deleted here.
     /// Returns `true` when already opened synchronously (demo ChatGPT or demo Codex); `false`
     /// when a real opening was queued off the window thread (the review stays marked unopened
     /// until the shell accepts the ChatGPT link or the Codex tab attaches).
@@ -1484,9 +1454,7 @@ impl Compact {
     /// False closes the dialog; the caller hands it to `AppState::compact_closed`, which keeps
     /// a handover being written, or a written one not acted on, and cancels anything else.
     pub fn click(&mut self, st: &mut AppState, now: Instant, id: u32, x: f32) -> bool {
-        if self.settling(now)
-            && matches!(id, OK | OPENCODE | CODEX | CHATGPT | NATIVE | DESKTOP | DELETE_ORIGINAL | JSON_BOX)
-        {
+        if self.settling(now) && matches!(id, OK | CODEX | CHATGPT | NATIVE | DESKTOP | DELETE_ORIGINAL | JSON_BOX) {
             return true;
         }
         match id {
@@ -1498,14 +1466,6 @@ impl Compact {
                 }
             }
             OK if self.phase == Phase::Preview && self.choice.is_none() => match self.open(st, now) {
-                Ok(()) => {
-                    self.acted = true;
-                    self.opened(st);
-                    return false;
-                }
-                Err(e) => self.error(e),
-            },
-            OPENCODE if self.phase == Phase::Preview && self.choice.is_none() => match self.open_in_opencode(st) {
                 Ok(()) => {
                     self.acted = true;
                     self.opened(st);
@@ -1821,7 +1781,7 @@ impl Compact {
         }
     }
 
-    /// Opened (in the CLI, OpenCode, Codex or ChatGPT): the kept file is no longer offered at the
+    /// Opened (in the CLI, Codex or ChatGPT): the kept file is no longer offered at the
     /// next start, and the copy saved on arrival goes when what was opened was kept as another
     /// (edited) file.
     pub(crate) fn opened(&mut self, st: &AppState) {

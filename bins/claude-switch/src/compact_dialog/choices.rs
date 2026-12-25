@@ -29,11 +29,10 @@ impl Compact {
             return format!("Continues in this tab, which keeps its process and the agent “{own}”.");
         }
         let account = self.accounts.get(self.account).map_or("this account", |a| a.1.as_str());
-        let opencode = "In OpenCode starts without it (OpenCode does not run Claude Code agents).";
         match self.agent_name() {
-            Some(name) if name == own => format!("Keeps the session's agent “{own}”. {opencode}"),
+            Some(name) if name == own => format!("Keeps the session's agent “{own}”."),
             _ if self.agents_loaded && !self.agents.iter().any(|a| a.name == own) => format!(
-                "The session ran as “{own}”, which was not found for {account} in its folder, so the new chat starts as {}. {opencode}",
+                "The session ran as “{own}”, which was not found for {account} in its folder, so the new chat starts as {}.",
                 self.agent_label()
             ),
             _ => format!("The session ran as “{own}”; the new chat starts as {} as chosen.", self.agent_label()),

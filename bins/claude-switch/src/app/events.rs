@@ -53,7 +53,6 @@ impl App for AppState {
         };
         crate::keytrace::begin(what, key);
         self.handle_event(cx, event);
-        self.oc_history.end_event();
         if self.release_held_open(cx.now()) {
             cx.request_redraw_all();
         }
@@ -183,10 +182,6 @@ impl AppState {
     }
 
     fn handle_event(&mut self, cx: &mut Cx<'_, Msg>, event: Event) {
-        if self.oc_history.hold_input(&event) {
-            cx.request_redraw_all();
-            return;
-        }
         if matches!(event, Event::Wake(_)) {
             self.chat_clipboard_tick(cx);
         }
@@ -353,9 +348,6 @@ impl AppState {
             }
             Event::Wake(now) => {
                 use crate::keytrace::time;
-                if self.oc_history.deadline().is_some_and(|at| now >= at) && self.collect_opencode_history() {
-                    cx.request_redraw_all();
-                }
                 if self.palette.as_mut().is_some_and(|p| crate::fieldmouse::with_gfx(|gfx| p.tick_text(now, gfx))) {
                     cx.request_redraw_all();
                 }
@@ -532,9 +524,6 @@ impl AppState {
     }
 
     fn handle_raw(&mut self, cx: &mut Cx<'_, Msg>, event: &winit::event::WindowEvent) {
-        if let winit::event::WindowEvent::KeyboardInput { event, is_synthetic: false, .. } = event {
-            self.oc_history.physical_key(event.physical_key, event.state.is_pressed(), event.repeat);
-        }
         // The host reduces only key presses; a held Space's peek ends on its release.
         if let winit::event::WindowEvent::KeyboardInput { event, .. } = event
             && event.state == winit::event::ElementState::Released
@@ -588,7 +577,6 @@ impl AppState {
                     | time("take_background_handovers", || self.take_background_handovers())
                     | time("autosave_collect", || self.autosave_collect(cx.now()))
                     | time("collect_marks", || self.collect_marks())
-                    | time("take_opencode_job", || self.take_opencode_job(cx.now()))
                     | time("take_new_session_job", || self.take_new_session_job(cx.now()))
                     | time("take_codex_openings", || self.take_codex_openings(cx.now()))
                     | time("take_duplicates_jobs", || self.take_duplicates_jobs(cx.now()))
@@ -753,9 +741,6 @@ impl AppState {
         if self.switch_update.applying() {
             return true;
         }
-        if self.opencode.restart_pending() {
-            return true;
-        }
         if self.cancel_compact_work() {
             return true;
         }
@@ -913,12 +898,6 @@ impl AppState {
                 cx.request_redraw_all();
                 return;
             }
-        }
-        // The OpenCode server this process started goes when the last window quits (not for an
-        // update restart, nor while another window may use it); `main` stops it, bounded, once
-        // the window has gone (docs/OPENCODE-CHAT.md, "Decisions", item 8).
-        if !restarting && self.last_switch_window() {
-            crate::opencode_chat::link::exit::arm();
         }
         self.autosave_closed();
         // Every JSON tab's Claude Code ends as a closed tab's does (the user confirmed "Its program

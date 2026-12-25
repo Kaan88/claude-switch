@@ -1,7 +1,7 @@
 //! WebFetch (roadmap M5 L5): one web page as text. HTML comes back as Markdown, other text as it
 //! is; nothing else is read. It asks first, like a command, since the address leaves the computer.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -68,14 +68,48 @@ fn same_fetch_host(a: &url::Url, b: &url::Url) -> bool {
     }
 }
 
-fn fetch(url: url::Url) -> Output {
+// Only the transport is shared. Each approved call handles its own URL and redirects.
+#[derive(Default)]
+struct ClientCache(std::sync::Mutex<Option<(Instant, reqwest::Client)>>);
+
+impl ClientCache {
+    fn get(
+        &self,
+        clock: impl FnOnce() -> Instant,
+        build: impl FnOnce() -> Result<reqwest::Client, String>,
+    ) -> Result<reqwest::Client, String> {
+        let mut slot = self.0.lock().unwrap();
+        let now = clock();
+        // Proxy discovery runs when reqwest builds the client. Expire from construction,
+        // even under continuous traffic. Existing fetches retain their own cheap clone.
+        if let Some((built, client)) = slot.as_ref()
+            && now.duration_since(*built) < Duration::from_secs(60)
+        {
+            return Ok(client.clone());
+        }
+        let client = build()?;
+        *slot = Some((now, client.clone()));
+        Ok(client)
+    }
+}
+
+fn build_client() -> Result<reqwest::Client, String> {
     crate::runtime::install_crypto();
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    // Keep the loopback harness local even on machines with a system proxy.
+    #[cfg(test)]
+    let builder = builder.no_proxy();
+    builder
         .timeout(LIMIT)
         .redirect(reqwest::redirect::Policy::none())
         .user_agent(concat!("claude-switch/", env!("CARGO_PKG_VERSION")))
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+fn fetch(url: url::Url) -> Output {
+    static CLIENT: ClientCache = ClientCache(std::sync::Mutex::new(None));
+    let client = CLIENT.get(Instant::now, build_client)?;
     crate::runtime::get().block_on(async {
         let mut current = url.clone();
         let mut hops = 0usize;
@@ -163,6 +197,93 @@ fn fetch(url: url::Url) -> Output {
 #[cfg(test)]
 mod tests {
     use super::same_fetch_server;
+
+    #[test]
+    fn webfetch_renews_proxy_settings_after_a_minute() {
+        use std::cell::Cell;
+        use std::time::{Duration, Instant};
+        let start = Instant::now();
+        let cache = super::ClientCache::default();
+        let builds = Cell::new(0);
+        let at = |seconds| {
+            cache.get(
+                || start + Duration::from_secs(seconds),
+                || {
+                    builds.set(builds.get() + 1);
+                    super::build_client()
+                },
+            )
+        };
+        let first = at(0).unwrap();
+        at(59).unwrap();
+        assert_eq!(builds.get(), 1);
+        at(60).unwrap();
+        assert_eq!(builds.get(), 2);
+        at(119).unwrap();
+        assert_eq!(builds.get(), 2);
+        // A failed refresh must not return the stale transport or poison the next attempt.
+        let expired = start + Duration::from_secs(120);
+        assert!(cache.get(|| expired, || Err("proxy unavailable".into())).is_err());
+        at(120).unwrap();
+        assert_eq!(builds.get(), 3);
+        drop(first);
+    }
+
+    #[test]
+    #[ignore = "memory_harness: count local HTTP connections for repeated WebFetch calls"]
+    fn memory_harness_webfetch_keep_alive() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::TcpListener;
+
+        const REQUESTS: usize = 8;
+        let runtime = crate::runtime::get();
+        let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
+        let address = listener.local_addr().unwrap();
+        let (stop, mut done) = tokio::sync::oneshot::channel();
+        let server = runtime.spawn(async move {
+            // Hyper can open another connection before a previous one returns to the pool.
+            // Keep accepting while idle connections wait for their next request.
+            let mut clients = tokio::task::JoinSet::new();
+            let mut sockets = 0;
+            loop {
+                let (stream, _) = tokio::select! {
+                    _ = &mut done => break,
+                    result = listener.accept() => result.unwrap(),
+                };
+                sockets += 1;
+                clients.spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap() == 0 {
+                            break;
+                        }
+                        let page = line.strip_prefix("GET /page/").unwrap().strip_suffix(" HTTP/1.1\r\n").unwrap();
+                        let page = page.to_owned();
+                        loop {
+                            line.clear();
+                            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+                            if line == "\r\n" {
+                                break;
+                            }
+                        }
+                        let reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{page}", page.len());
+                        reader.get_mut().write_all(reply.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+            clients.shutdown().await;
+            sockets
+        });
+        for n in 0..REQUESTS {
+            let url = format!("http://{address}/page/{n}");
+            assert_eq!(super::fetch(url.parse().unwrap()).unwrap(), format!("{url}\n\n{n}"));
+        }
+        stop.send(()).unwrap();
+        let sockets = runtime.block_on(server).unwrap();
+        println!("WebFetch: {REQUESTS} pages, {sockets} TCP connections");
+        assert!(sockets < REQUESTS, "no connection was reused");
+    }
 
     #[test]
     fn a_redirect_stays_with_the_server_or_goes_to_its_https() {
