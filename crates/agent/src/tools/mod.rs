@@ -1360,6 +1360,7 @@ impl Tools {
         let cancel = emit.cancel_token().clone();
         let patch = std::sync::Arc::new(std::sync::OnceLock::new());
         let applied = patch.clone();
+        let keys = self.history_redactor.clone();
         let work = move || {
             let _edit = if writes { cx.undo.as_ref().map(|undo| undo.edits.lock().unwrap()) } else { None };
             crate::panics::point(cx.session_id(), "file tool");
@@ -1370,8 +1371,9 @@ impl Tools {
                 "Write" => {
                     write::Write::call_checked(&cx, &input, rule_write).map(|text| vec![ContentBlock::text(text)])
                 }
-                "Edit" => edit::Edit::recorded(&cx, &input, rule_write, |value| {
-                    let _ = applied.set(value);
+                "Edit" => edit::Edit::recorded(&cx, &input, rule_write, |before, after, old, new| {
+                    let keys = keys.held().clone();
+                    let _ = applied.set(edit::applied(before, after, old, new, &keys));
                 })
                 .map(|text| vec![ContentBlock::text(text)]),
                 "Grep" => grep::Grep

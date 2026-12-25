@@ -61,3 +61,85 @@ impl Memory {
         Details { tasks: self.view.tasks, results: self.results }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call(i: usize) -> Value {
+        json!({"type":"tool_use","id":format!("call-{i}"),"name":"Bash","input":{"command":format!("echo {i}")}})
+    }
+    fn response(i: usize) -> Value {
+        json!({"type":"user","timestamp":"2026-01-01T11:00:02.000Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":format!("call-{i}"),"content":format!("result {i}"),"is_error":false}]}})
+    }
+    const START: &str = "2026-01-01T11:00:00.000Z";
+
+    #[test]
+    fn tool_results_stay_with_their_call_across_reused_ids() {
+        let mut memory = Memory::new();
+        let at = ItemId { offset: 1, block: 2 };
+        let first = memory.assistant(at, Some(START), call(0), Some(response(0))).unwrap();
+        let next = memory.assistant(ItemId { offset: 3, block: 0 }, Some(START), call(0), None).unwrap();
+        assert!(matches!(first.kind, ItemKind::Tool { duration_ms: Some(2000), state: ToolState::Ok, .. }));
+        assert!(matches!(next.kind, ItemKind::Tool { duration_ms: None, state: ToolState::Running, .. }));
+        assert_eq!(memory.finish().results[&at].text, "result 0");
+    }
+
+    /// Run with --ignored --nocapture. No wall-clock threshold on shared builders.
+    #[test]
+    #[ignore = "manual comparison of the same 500 tool calls decoded from a warm file and from memory"]
+    fn decoder_file_and_memory() {
+        use std::time::Instant;
+        const N: usize = 500;
+        let path = std::env::temp_dir().join(format!("switch-decoder-{}.jsonl", std::process::id()));
+        let mut file = File::create_new(&path).unwrap();
+        use std::io::Write;
+        for i in 0..N {
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"assistant","timestamp":START,"message":{"role":"assistant","content":[call(i)]}})
+            )
+            .unwrap();
+            writeln!(file, "{}", response(i)).unwrap();
+        }
+        drop(file);
+        let disk = || {
+            let mut reader = Reader::open(&path, 8 * 1024 * 1024).unwrap();
+            while reader.has_earlier() {
+                reader.earlier().unwrap();
+            }
+            reader.items().map(|(_, item)| item.clone()).collect::<Vec<_>>()
+        };
+        let memory = || {
+            let mut decoder = Memory::new();
+            let items = (0..N)
+                .map(|i| {
+                    decoder
+                        .assistant(ItemId { offset: i as u64, block: 0 }, Some(START), call(i), Some(response(i)))
+                        .unwrap()
+                })
+                .collect::<Vec<_>>();
+            std::hint::black_box(decoder.finish());
+            items
+        };
+        assert_eq!(disk(), memory());
+        let mut file_times = Vec::new();
+        let mut memory_times = Vec::new();
+        for _ in 0..11 {
+            let start = Instant::now();
+            assert_eq!(std::hint::black_box(disk()).len(), N);
+            file_times.push(start.elapsed());
+            let start = Instant::now();
+            assert_eq!(std::hint::black_box(memory()).len(), N);
+            memory_times.push(start.elapsed());
+        }
+        fs::remove_file(path).unwrap();
+        file_times.sort();
+        memory_times.sort();
+        eprintln!(
+            "500 tool calls, median of 11: file {:?}, in-memory including construction {:?}",
+            file_times[5], memory_times[5]
+        );
+    }
+}

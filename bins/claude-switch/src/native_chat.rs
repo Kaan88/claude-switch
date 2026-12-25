@@ -737,6 +737,7 @@ struct Inner {
     /// The tool calls shown as running, newest first: read from the items at each whole build,
     /// not looked for again at every drain.
     running: Vec<Step>,
+    pictures: decoder::Pictures,
     /// Updates that go out before the next items and status (text put back).
     early: Vec<Update>,
     context_window: Option<u64>,
@@ -1062,6 +1063,7 @@ impl NativePort {
             kept: live::Kept::default(),
             live: Vec::new(),
             running: Vec::new(),
+            pictures: Default::default(),
             forms: Default::default(),
             outside_asks: Default::default(),
             ask_calls: Default::default(),
@@ -3796,6 +3798,7 @@ impl Inner {
     /// started ("started job_… on worker …" in its answer), before a staged undo. The pane reads
     /// each job's state file (roadmap M4 A5).
     fn worker_runs(&mut self, shown: &[claude_switch_agent::shown::Shown], undone: Option<usize>) {
+        self.worker_dirs();
         let runs = worker_runs_of(shown, undone);
         let same = runs.len() == self.status.panels.workers.len()
             && runs.iter().zip(&self.status.panels.workers).all(|(a, b)| a.job == b.job && a.call == b.call);
@@ -3805,8 +3808,17 @@ impl Inner {
         }
     }
 
+    fn worker_dirs(&mut self) {
+        let dirs = self.session.worker_state_dirs();
+        if dirs != self.status.worker_dirs {
+            self.status.worker_dirs = dirs;
+            self.status_changed = true;
+        }
+    }
+
     /// The MCP panel: the tab's servers as they stand, then the folder's that wait for `/mcp allow`.
     fn mcp_panel(&mut self) {
+        self.worker_dirs();
         use claude_switch_agent::mcp::ServerState;
         let mut rows: Vec<McpServer> = self
             .session
@@ -3991,8 +4003,14 @@ impl Inner {
         // One read from its file never changes: asked for again only while it is being read.
         let version = if self.past_child.is_some() && child.is_none() { 0 } else { version };
         self.child_built = Some((id, version));
-        let mut items =
-            self.decoded(decoder::Conversation::decode(shown.as_deref().unwrap_or_default(), running, 0, 0, None));
+        let mut items = self.decoded(decoder::Conversation::decode(
+            shown.as_deref().unwrap_or_default(),
+            running,
+            0,
+            0,
+            None,
+            &mut Default::default(),
+        ));
         for s in shown.as_deref().unwrap_or_default() {
             let id = ItemId { offset: s.message as u64, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
@@ -4139,7 +4157,8 @@ impl Inner {
             let id = ItemId { offset: s.message as u64 + 1, block: s.block };
             message_ids.insert(id.offset, s.message_id.clone().unwrap_or_else(|| format!("native-{}", s.message)));
         }
-        let mut items = self.decoded(decoder::Conversation::decode(&shown, running, 1, cutoff, undone));
+        let decoded = decoder::Conversation::decode(&shown, running, 1, cutoff, undone, &mut self.pictures);
+        let mut items = self.decoded(decoded);
         let stored = message_ids.clone();
         // Streamed pieces of messages the stored conversation does not have yet.
         self.live.retain(|(m, _, _)| !known.contains(m));

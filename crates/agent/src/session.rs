@@ -3127,6 +3127,10 @@ impl Session {
         self.inner.prepare()
     }
 
+    pub fn worker_state_dirs(&self) -> Vec<std::path::PathBuf> {
+        self.inner.config.shared_mcp.as_ref().map(|m| m.worker_state_dirs()).unwrap_or_default()
+    }
+
     pub fn mask_revision(&self) -> usize {
         self.inner.used.held().revision()
     }
@@ -3627,6 +3631,7 @@ impl Session {
             let inner = self.inner.clone();
             crate::runtime::get().spawn(async move {
                 inner.close_asks().await;
+                inner.mark_interrupted();
                 inner.finish(End::Stopped, None);
             });
         }
@@ -4766,6 +4771,17 @@ impl Inner {
         }
     }
 
+    fn mark_interrupted(&self) {
+        if self.state.lock().unwrap().closed {
+            return;
+        }
+        // UI-only. Never inject a synthetic prompt into the model's context.
+        let mut marker = Message::assistant().with_generated_id_if_missing();
+        marker.metadata.agent_visible = false;
+        marker.metadata.set_operation_note("native", "interrupted", true.into());
+        let _ = self.store.append(marker);
+    }
+
     async fn turns(self: &Arc<Self>, mut cancel: CancellationToken) {
         loop {
             let Some(end) = self.turn(cancel.clone()).await else {
@@ -4779,12 +4795,8 @@ impl Inner {
                 self.close_asks().await;
             }
 
-            if end == End::Stopped && !self.state.lock().unwrap().closed {
-                // A UI-only boundary. Never inject a fake prompt into the model's context.
-                let mut marker = Message::assistant().with_generated_id_if_missing();
-                marker.metadata.agent_visible = false;
-                marker.metadata.set_operation_note("native", "interrupted", true.into());
-                let _ = self.store.append(marker);
+            if end == End::Stopped {
+                self.mark_interrupted();
             }
             if let Some(routing) = &self.config.chatgpt_turn {
                 routing.clear();

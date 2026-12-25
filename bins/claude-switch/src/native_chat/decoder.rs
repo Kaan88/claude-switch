@@ -4,6 +4,7 @@ use super::*;
 use claude_switch_core::transcript::{Denial, DenialKind, Details, Memory, TaskStatus, timestamp_ms};
 use serde_json::json;
 
+pub(super) type Pictures = BTreeMap<(String, usize), Vec<claude_switch_core::transcript::Picture>>;
 #[derive(Default)]
 pub(super) struct Conversation {
     pub items: BTreeMap<ItemId, Item>,
@@ -12,7 +13,20 @@ pub(super) struct Conversation {
 }
 
 impl Conversation {
-    pub fn decode(shown: &[Shown], running: bool, base: u64, cutoff: usize, undone: Option<usize>) -> Self {
+    pub fn decode(
+        shown: &[Shown],
+        running: bool,
+        base: u64,
+        cutoff: usize,
+        undone: Option<usize>,
+        cache: &mut Pictures,
+    ) -> Self {
+        let mut previous = std::mem::take(cache);
+        let boundary = shown
+            .iter()
+            .rev()
+            .find(|s| s.trace.interrupted || matches!(s.kind, ShownKind::Prompt(_)) && !s.trace.queued)
+            .map_or(0, |s| s.message);
         let mut reader = Memory::new();
         let mut conversation = Self::default();
         for s in shown.iter().take_while(|s| undone.is_none_or(|at| s.message < at)) {
@@ -63,13 +77,24 @@ impl Conversation {
                                     rule_source: None,
                                 }));
                             }
+                            if *failed
+                                && exit_code.is_none()
+                                && matches!(
+                                    text.as_str(),
+                                    "Tool call was interrupted before completing"
+                                        | "The tool was stopped before it ran."
+                                        | "The wait was stopped."
+                                )
+                            {
+                                *denial = Some(stopped());
+                            }
                             if card.is_none() && !text.is_empty() {
                                 *card = Some(ToolCard::Shell {
                                     command: summary.clone(),
                                     result: text.lines().take(10).map(|l| l.chars().take(180).collect()).collect(),
                                 });
                             }
-                        } else if !running || s.inherited {
+                        } else if !running || s.inherited || s.message < boundary {
                             *state = ToolState::Failed;
                             *denial = Some(stopped());
                         }
@@ -89,29 +114,26 @@ impl Conversation {
             if s.message < cutoff {
                 continue;
             }
-            if s.trace.interrupted {
-                for item in conversation.items.values_mut().rev() {
-                    match &mut item.kind {
-                        ItemKind::Prompt { .. } => break,
-                        ItemKind::Tool { state: ToolState::Failed, denial, .. } if denial.is_none() => {
-                            *denial = Some(stopped())
-                        }
-                        _ => {}
-                    }
-                    if matches!(item.kind, ItemKind::Tool { .. }) {
-                        break;
-                    }
-                }
-            }
             let mut item = Item { timestamp, kind };
-            if let ItemKind::Tool { pictures, .. } | ItemKind::Prompt { pictures, .. } = &mut item.kind {
-                *pictures = s
-                    .pictures
-                    .iter()
-                    .filter_map(|(media, data)| {
-                        Some(claude_switch_core::transcript::Picture::inline(media, STANDARD.decode(data).ok()?))
-                    })
-                    .collect();
+            if !s.pictures.is_empty()
+                && let ItemKind::Tool { pictures, .. } | ItemKind::Prompt { pictures, .. } = &mut item.kind
+            {
+                let decode = || {
+                    s.pictures
+                        .iter()
+                        .filter_map(|(media, data)| {
+                            Some(claude_switch_core::transcript::Picture::inline(media, STANDARD.decode(data).ok()?))
+                        })
+                        .collect()
+                };
+                *pictures = if let Some(id) = &s.message_id {
+                    let key = (id.clone(), s.block);
+                    let bytes = previous.remove(&key).unwrap_or_else(decode);
+                    cache.insert(key, bytes.clone());
+                    bytes
+                } else {
+                    decode()
+                };
             }
             conversation.items.insert(at, item);
         }

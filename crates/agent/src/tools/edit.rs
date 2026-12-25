@@ -44,13 +44,13 @@ impl Handler for Edit {
 
 impl Edit {
     pub(super) fn call_checked(cx: &Context, input: &serde_json::Map<String, Value>, rule_authorized: bool) -> Output {
-        Self::recorded(cx, input, rule_authorized, |_| {})
+        Self::recorded(cx, input, rule_authorized, |_, _, _, _| {})
     }
     pub(super) fn recorded(
         cx: &Context,
         input: &serde_json::Map<String, Value>,
         rule_authorized: bool,
-        record: impl FnOnce(Value),
+        record: impl FnOnce(&str, &str, &str, &str),
     ) -> Output {
         let raw_path = string(input, "file_path").ok_or("file_path is required.")?;
         let named = cx.resolve(raw_path);
@@ -93,7 +93,7 @@ impl Edit {
         cx.after_change(&path, &out);
         cx.note_written(&path, &out);
         let link = where_it_is(&named, &path)?;
-        record(applied(text, &changed));
+        record(text, &changed, old, new);
         Ok(if count == 1 {
             format!("Edited {}.{link}{names}", shown(&path))
         } else {
@@ -104,18 +104,85 @@ impl Edit {
 
 /// Only record lines that actually changed. In particular the whitespace-tolerant
 /// matcher may have removed different bytes than the ones in the model's input.
-fn applied(before: &str, after: &str) -> Value {
-    let prefix = before.lines().zip(after.lines()).take_while(|(a, b)| a == b).count();
-    let old = before.lines().skip(prefix).collect::<Vec<_>>();
-    let new = after.lines().skip(prefix).collect::<Vec<_>>();
-    let suffix = old.iter().rev().zip(new.iter().rev()).take_while(|(a, b)| a == b).count();
-    let mut lines = Vec::new();
-    for (sign, part) in [('-', &old[..old.len() - suffix]), ('+', &new[..new.len() - suffix])] {
-        for line in part.iter().take(60) {
-            lines.push(format!("{sign}{}", line.chars().take(240).collect::<String>()));
+pub(super) fn applied(before: &str, after: &str, old: &str, new: &str, keys: &crate::redact::Redactor) -> Value {
+    // Match positions use the same newline normalization as replace(). Keep separate
+    // replacements as separate hunks: unchanged lines between them do not belong here.
+    let text = before.replace("\r\n", "\n");
+    let old = old.replace("\r\n", "\n");
+    let new = new.replace("\r\n", "\n");
+    let lines = |s: &str| s.matches('\n').count();
+    let mut spans: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+    let (mut prev, mut row, mut next) = (0, 0, 0);
+    for (at, _) in text.match_indices(&old) {
+        let gap = lines(&text[prev..at]);
+        row += gap;
+        next += gap;
+        let a = row..row + lines(&old) + 1;
+        let b = next..next + lines(&new) + 1;
+        row = a.end - 1;
+        next = b.end - 1;
+        prev = at + old.len();
+        if let Some((last, to)) = spans.last_mut()
+            && last.end >= a.start
+        {
+            last.end = a.end;
+            to.end = b.end;
+        } else {
+            spans.push((a, b));
+            if spans.len() > 60 {
+                break;
+            }
         }
     }
-    json!([{"oldStart":prefix+1,"newStart":prefix+1,"lines":lines}])
+    let masked_before = keys.text(before);
+    let masked_after = keys.text(after);
+    let before = masked_before.lines().collect::<Vec<_>>();
+    let after = masked_after.lines().collect::<Vec<_>>();
+    if spans.is_empty() {
+        // Whitespace-tolerant match: compare the bytes we really replaced.
+        spans.push((0..before.len(), 0..after.len()));
+    }
+    let mut hunks = Vec::new();
+    let mut room = 61;
+    for (mut a, mut b) in spans {
+        a.end = a.end.min(before.len());
+        b.end = b.end.min(after.len());
+        while !a.is_empty() && !b.is_empty() && before[a.start] == after[b.start] {
+            a.start += 1;
+            b.start += 1;
+        }
+        while !a.is_empty() && !b.is_empty() && before[a.end - 1] == after[b.end - 1] {
+            a.end -= 1;
+            b.end -= 1;
+        }
+        let mut lines = Vec::new();
+        for (sign, part) in
+            [('-', before.get(a.clone()).unwrap_or_default()), ('+', after.get(b.clone()).unwrap_or_default())]
+        {
+            for line in part.iter().take(room) {
+                lines.push(format!("{sign}{}", line.chars().take(240).collect::<String>()));
+                room -= 1;
+            }
+        }
+        if !lines.is_empty() {
+            hunks.push(json!({"oldStart":a.start+1,"newStart":b.start+1,"lines":lines}));
+        }
+        if room == 0 {
+            break;
+        }
+    }
+    Value::Array(hunks)
+}
+
+#[test]
+fn applied_hunks_keep_matching_lines_and_exclude_untouched_text() {
+    let patch = applied("a X\nuntouched\nb X", "a Y\nuntouched\nb Y", "X", "Y", &Default::default());
+    assert_eq!(
+        patch,
+        json!([{"oldStart":1,"newStart":1,"lines":["-a X","+a Y"]},{"oldStart":3,"newStart":3,"lines":["-b X","+b Y"]}])
+    );
+    let patch = applied("header\n    line  \n", "header\nreplacement\n", "line", "replacement", &Default::default());
+    assert_eq!(patch[0]["lines"], json!(["-    line  ", "+replacement"]));
 }
 
 /// A text as the model sees it (Read shows no `\r`), and its line ends.

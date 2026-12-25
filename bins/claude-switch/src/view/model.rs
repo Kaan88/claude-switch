@@ -1099,9 +1099,7 @@ impl Model {
             return None;
         }
         match &self.items.get(&id)?.kind {
-            ItemKind::Prompt { uuid: Some(uuid), synthetic: false, queued: false, .. } if !uuid.is_empty() => {
-                Some(uuid)
-            }
+            ItemKind::Prompt { uuid: Some(uuid), synthetic: false, .. } if !uuid.is_empty() => Some(uuid),
             ItemKind::Assistant { thought: false, .. } => {
                 let message = self.native_message_ids.get(&id.offset)?;
                 let fallback = message.strip_prefix("native-").is_some_and(|n| n.parse::<u64>().is_ok());
