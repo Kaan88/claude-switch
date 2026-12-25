@@ -95,7 +95,7 @@ impl AppState {
                         return Err("Choose a reviewer on this tab’s endpoint.".into());
                     }
                     if !e.models.iter().any(|m| m.id == *model) {
-                        return Err("Choose a goal reviewer in Settings › Native agent.".into());
+                        return Err("Choose a goal reviewer in Settings › Native tabs › Models.".into());
                     }
                     Ok(super::agent_config_at(e, String::new(), model, None))
                 })

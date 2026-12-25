@@ -611,7 +611,7 @@ impl AppState {
     ) -> Option<&'static str> {
         let crate::source::Source::Real(_) = &self.source else { return Some("the demo runs no Claude Code") };
         if !once && self.config.chat.engine() != ChatEngine::Json {
-            return Some("Settings › Chat talks to Claude Code through the terminal");
+            return Some("Settings › Claude tabs › Chat talks to Claude Code through the terminal");
         }
         if !session_launch(l) {
             return Some("this launch is not a Claude Code session");
