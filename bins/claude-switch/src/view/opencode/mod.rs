@@ -368,6 +368,10 @@ pub(crate) struct PaneUiState {
     side_question: btw::SideQuestion,
 }
 
+fn shows_compaction(status: &Status) -> bool {
+    status.compaction.is_active() || (status.native_writing && !status.native_handover_writing)
+}
+
 impl OpenCodePane {
     pub(crate) fn arm_handover_as(&mut self, id: String) {
         self.handover = Some((Unsent::new(id, self.composer.prompt()), false));
@@ -577,9 +581,8 @@ impl OpenCodePane {
                 Update::Status(st) => {
                     self.model.set_streaming(&st.streaming);
                     let was_running = matches!(self.status.run, RunState::Running | RunState::Stopping)
-                        || self.status.compaction.is_active();
-                    let now_running =
-                        matches!(st.run, RunState::Running | RunState::Stopping) || st.compaction.is_active();
+                        || shows_compaction(&self.status);
+                    let now_running = matches!(st.run, RunState::Running | RunState::Stopping) || shows_compaction(&st);
                     if !was_running && now_running {
                         self.turn_started = Some(Instant::now());
                     } else if !now_running {
@@ -1580,7 +1583,7 @@ impl OpenCodePane {
             && self.status.asks.is_empty()
             && !self.revert.is_open()
             && self.status.revert.is_none()
-            && !self.status.compaction.is_active()
+            && !shows_compaction(&self.status)
     }
 
     fn empty_conversation_line(&self) -> Option<&'static str> {
@@ -1664,14 +1667,16 @@ impl OpenCodePane {
             let agents = panels.children.iter().filter(|c| c.state.active()).count();
             let workers = panels.workers.iter().filter(|w| w.live()).count();
             self.ui.set_running_work(agents, workers);
-            if agents == 0 && workers > 0 && self.status.run == RunState::Idle && !self.status.compaction.is_active() {
+            if agents == 0 && workers > 0 && self.status.run == RunState::Idle && !shows_compaction(&self.status) {
                 // The answer is complete, and the count needs its line.
                 idle_work = Some(if workers == 1 { "A worker is running" } else { "Workers are running" });
             }
         }
         if self.model.agent.is_some()
             || idle_work.is_some()
-            || self.status.panels.children.iter().any(|c| c.state.active()) && self.status.run == RunState::Idle
+            || !shows_compaction(&self.status)
+                && self.status.panels.children.iter().any(|c| c.state.active())
+                && self.status.run == RunState::Idle
         {
             let waiting = self.model.agent.is_none();
             let label = idle_work.unwrap_or("Waiting for subagents");
@@ -1680,7 +1685,7 @@ impl OpenCodePane {
             self.working_deadline = None;
             return;
         }
-        let compacting = self.status.compaction.is_active();
+        let compacting = shows_compaction(&self.status);
         if compacting || matches!(self.status.run, RunState::Running | RunState::Stopping) {
             let since = *self.turn_started.get_or_insert(now);
             let age = now.saturating_duration_since(since).as_secs();

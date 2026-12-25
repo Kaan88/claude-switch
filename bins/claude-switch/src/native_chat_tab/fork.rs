@@ -62,7 +62,7 @@ impl AppState {
         let Some(opened) = self.native_lives.get(&tab).and_then(|live| live.endpoint.clone()) else { return };
         let prompt = prompt.to_owned();
         match Job::start(self.wake_fn(), move |_, _| {
-            History::fork_before(&source, &target, &native.session, &prompt).map_err(|e| e.to_string())?;
+            History::branch_at(&source, &target, &native.session, &prompt, true).map_err(|e| e.to_string())?;
             Ok(Fork { folder, native, draft, source: opened })
         }) {
             Ok(job) => self.native_forks.push(job),

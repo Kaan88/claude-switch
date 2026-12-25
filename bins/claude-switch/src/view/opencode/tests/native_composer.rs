@@ -2762,3 +2762,14 @@ fn idle_offer_guards_the_button_and_send_now_but_allows_compact() {
     pane.key(Some(&KeyName::Enter), Mods::default(), None, false, now);
     assert!(matches!(port.take_commands().as_slice(), [Command::Compact { .. }]));
 }
+
+#[test]
+fn automatic_summary_has_a_working_clock_but_handover_is_separate() {
+    let mut status = native_status();
+    status.native_writing = true;
+    let (mut pane, _) = make_native_pane(status.clone());
+    assert!(pane.working_label_for_test(Instant::now()).unwrap().starts_with("Compacting…"));
+    status.native_handover_writing = true;
+    let (mut pane, _) = make_native_pane(status);
+    assert!(pane.working_label_for_test(Instant::now()).is_none());
+}

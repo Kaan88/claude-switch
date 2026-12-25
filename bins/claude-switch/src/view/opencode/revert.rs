@@ -288,7 +288,7 @@ impl RevertCard {
         let mut y = area.y + TOP_PAD;
 
         let title = match &state.kind {
-            CardKind::Undo { .. } => "Undo to before",
+            CardKind::Undo { .. } => "Rewind to before",
             CardKind::CommitSend { .. } => "Keep undo and send message?",
             CardKind::Redo { .. } => "Redo and restore files?",
         };
