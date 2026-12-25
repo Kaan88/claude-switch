@@ -9,10 +9,10 @@ pub(in super::super) const INSTRUCTIONS: &str = "Native instructions";
 
 pub(super) const OPEN_PROVIDER: u32 = 19;
 const OPEN_SEARCH: u32 = 7;
-pub(super) const BACK: u32 = 15800;
-pub(super) const NEW_PROVIDER: u32 = 15801;
-pub(super) const SEARCH: u32 = 15802;
-pub(super) const SERVER: u32 = 15803;
+pub(in super::super) const BACK: u32 = 15800;
+pub(in super::super) const NEW_PROVIDER: u32 = 15801;
+pub(in super::super) const SEARCH: u32 = 15802;
+pub(in super::super) const SERVER: u32 = 15803;
 const MODELS_NOTE: u32 = 15804;
 const PERMISSIONS_NOTE: u32 = 15805;
 const TOOLS_NOTE: u32 = 15806;
