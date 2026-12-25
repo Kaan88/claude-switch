@@ -3278,6 +3278,42 @@ mod tests {
     }
 
     #[test]
+    fn outside_rule_remove_actions_reach_the_native_page() {
+        let mut st = demo();
+        st.config.native_agent.outside_sandbox_rules = (0..SHOWN_OUTSIDE_RULES)
+            .map(|i| claude_switch_core::config::NativeOutsideRule { folder: None, pattern: format!("tool{i}") })
+            .collect();
+        for slot in (0..SHOWN_OUTSIDE_RULES).rev() {
+            let id = OUTSIDE_RULE + slot as u32;
+            assert!(owns(id), "Remove must reach the native settings page");
+            apply(&mut st, id, None);
+        }
+        assert!(st.config.native_agent.outside_sandbox_rules.is_empty());
+    }
+
+    #[test]
+    fn saved_writable_folder_shows_why_cargo_home_is_unused() {
+        let model = claude_switch_agent::fake::FakeModel::start(Vec::new());
+        let (mut st, dir) = real_state("unused-folder", &model);
+        let path = dir.join(".cargo");
+        std::fs::create_dir(&path).unwrap();
+        let folder = path.to_string_lossy().to_string();
+        st.config.native_agent.auto_writable.push(folder.clone());
+        load(&mut st);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while st.native_page.cache_job.is_some() {
+            assert!(Instant::now() < deadline);
+            take_job(&mut st);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let rows = auto_mode_rows(&st, true);
+        assert!(rows.iter().any(|row| matches!(row, Row::Action { id, label, .. }
+            if *id == AUTO_WRITABLE_REMOVE && label.starts_with("Unused") && label.contains(&folder))));
+        assert!(rows.iter().any(|row| matches!(row, Row::Header(line) if line.contains("registry or git"))));
+        assert_eq!(st.config.native_agent.auto_writable, [folder]);
+    }
+
+    #[test]
     fn auto_writable_and_outside_rules_hide_when_locked_unless_entries_are_saved() {
         // Locked (not offered) with no saved entries: neither section is shown.
         assert!(auto_writable_rows_for(&[], false).is_empty());
