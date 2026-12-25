@@ -53,7 +53,7 @@ impl AppState {
 
 /// Native rows can point at an exact folder. A row that only knows an ID
 /// cannot open either job when two folders use it, so keep both accessible.
-fn other_jobs<'a>(jobs: &'a [Job], chat: Option<&Tab>, _reachable: impl Fn(&Path) -> bool) -> Vec<&'a Job> {
+fn other_jobs<'a>(jobs: &'a [Job], chat: Option<&Tab>, reachable: impl Fn(&Path) -> bool) -> Vec<&'a Job> {
     let mut rows: HashMap<&str, (Option<&Path>, usize)> = HashMap::new();
     if let Some(tab) = chat {
         if let Some(native) = &tab.opencode_chat {
@@ -76,8 +76,8 @@ fn other_jobs<'a>(jobs: &'a [Job], chat: Option<&Tab>, _reachable: impl Fn(&Path
     jobs.iter()
         .filter(|job| match rows.get(job.id.as_str()) {
             None => true,
-            Some((Some(dir), _)) => !same_dir(&job.dir, dir),
-            Some((None, count)) => *count != 1,
+            Some((Some(dir), _)) => !same_dir(&job.dir, dir) || !reachable(&job.dir),
+            Some((None, count)) => *count != 1 || !reachable(&job.dir),
         })
         .collect()
 }
@@ -89,7 +89,7 @@ pub(super) fn link(p: &mut Painter, pal: &Palette, r: Rect, hot: bool) {
 pub(crate) fn draw(st: &mut AppState, p: &mut Painter, area: Rect) {
     let pal = *st.pal();
     let chat = st.tabs.active.and_then(|id| st.tabs.get(id));
-    let jobs = other_jobs(st.workers.inventory(), chat, |_| true);
+    let jobs = other_jobs(st.workers.inventory(), chat, |dir| st.workers.reachable_from_chat(dir));
     let back = if chat.is_some() { "‹ Back" } else { "‹ Sessions" };
     let Some(page) = &mut st.tabs.other_jobs else { return };
     let clip = p.clip(area);

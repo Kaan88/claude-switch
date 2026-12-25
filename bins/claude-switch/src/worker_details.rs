@@ -35,7 +35,7 @@ const PAD: f32 = 24.0;
 const LABEL_W: f32 = 104.0;
 
 /// Every job, and the listed ones.
-type Jobs = (Arc<Vec<BridgeJob>>, Vec<BridgeJob>, Option<Redactor>);
+type Jobs = (Arc<Vec<BridgeJob>>, Vec<BridgeJob>, Option<Redactor>, Vec<PathBuf>);
 /// The folders read, whether one of them exists, and their jobs.
 type ScanResult = (Vec<PathBuf>, bool, io::Result<Jobs>);
 
@@ -143,6 +143,9 @@ pub struct WorkerDetails {
     /// The folders follow the configs (`bridge_folders`); otherwise `dirs` stays as given.
     configured: bool,
     project: Vec<PathBuf>,
+    // A direct chat row only scans configured folders and its own approved project.
+    configured_dirs: Vec<PathBuf>,
+    chat_project: Vec<PathBuf>,
     /// A look at the configs for the folders, while the tab is hidden.
     look: Option<Job<(Vec<PathBuf>, bool)>>,
     /// One of the folders existed when last looked at (off the window's thread).
@@ -419,6 +422,10 @@ impl WorkerDetails {
         self.demo.is_some() || self.present
     }
 
+    pub(crate) fn reachable_from_chat(&self, dir: &Path) -> bool {
+        self.configured_dirs.iter().chain(&self.chat_project).any(|d| bridge::folders::same_dir(d, dir))
+    }
+
     pub(crate) fn inventory(&self) -> &[BridgeJob] {
         &self.all
     }
@@ -490,6 +497,7 @@ impl WorkerDetails {
             let (masks, keys, roots) = (self.masks.clone(), self.keys.clone(), self.roots.clone());
             self.scan = Job::start(wake.clone(), move |_, _| {
                 let mut dirs = if configured { crate::bridge_folders::dirs() } else { dirs };
+                let configured_dirs = dirs.clone();
                 for dir in project {
                     if !dirs.iter().any(|d| bridge::folders::same_dir(d, &dir)) {
                         dirs.push(dir);
@@ -508,7 +516,7 @@ impl WorkerDetails {
                     keys.hide(&mut all, &masks, || roots.as_ref().map_or_else(|| Ok(Redactor::default()), saved_keys));
                     let pending = all.iter().take_while(|j| j.pending()).count();
                     let listed = all.iter().take(pending + ENDED).cloned().collect();
-                    (Arc::new(all), listed, keys.failed.is_none().then(|| keys.masks.clone()))
+                    (Arc::new(all), listed, keys.failed.is_none().then(|| keys.masks.clone()), configured_dirs)
                 });
                 (dirs, present, jobs)
             })
@@ -537,7 +545,7 @@ impl WorkerDetails {
             match result {
                 Some((dirs, present, Ok(jobs))) => {
                     (self.dirs, self.present) = (dirs, present);
-                    (self.all, self.jobs, self.output_masks) = jobs;
+                    (self.all, self.jobs, self.output_masks, self.configured_dirs) = jobs;
                     self.error = None;
                 }
                 Some((dirs, present, Err(e))) => {
@@ -931,6 +939,12 @@ impl AppState {
             let mut project: Vec<_> = self.worker_sessions().iter().flat_map(|s| s.worker_state_dirs()).collect();
             project.sort();
             project.dedup();
+            self.workers.chat_project = self
+                .tabs
+                .active
+                .and_then(|id| self.native_session(id))
+                .map(|s| s.worker_state_dirs())
+                .unwrap_or_default();
             self.workers.set_project(project);
             self.workers.add_masks(&masks);
             self.workers.poll(move || wake());
