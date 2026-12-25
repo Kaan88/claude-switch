@@ -123,3 +123,42 @@ fn a_reviewer_that_does_not_answer_times_out_without_settling_the_card() {
     assert!(session.is_asking());
     assert_eq!(model.model_requests().len(), 2);
 }
+
+#[test]
+fn a_workflow_review_cannot_answer_the_child_or_spend_its_step_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan =
+        json!({"plan":{"steps":[{"id":"note","agent":{"prompt":"Write a note.","tools":["Write"],"max_calls":2}}]}});
+    let model = FakeModel::start(vec![
+        fake::anthropic_turn(&[], &[Call("w", "Workflow", plan)], Tokens::default()),
+        fake::anthropic_turn(
+            &[],
+            &[Call("write", "Write", json!({"file_path":"note.txt","content":"made"}))],
+            Tokens::default(),
+        ),
+        fake::anthropic_turn(&["DENY"], &[], Tokens::default()),
+        fake::anthropic_turn(&["Written."], &[], Tokens::default()),
+        fake::anthropic_turn(&["Done."], &[], Tokens::default()),
+    ]);
+    let mut config = Config::new(Format::Anthropic, &model.url, Secret::new("k"), "sonnet");
+    config.endpoint_id = Some("endpoint".into());
+    config.subagent_models = vec!["small".into()];
+    config.claude_home = None;
+    config.cwd = dir.path().to_owned();
+    let parent = Session::open("parent", config, Default::default(), Arc::new(|| ())).unwrap();
+    enable(&parent);
+    parent.send("go");
+    wait_for(|| parent.children().iter().any(|child| !child.asks.is_empty()));
+    let child = parent.children().remove(0);
+    let session = parent.child(&child.id).unwrap();
+    let mut data = facts();
+    data["subagent"] = json!(true);
+    data["category"] = json!("Write");
+    assert_eq!(session.review_card("write", "small", data), Some(false));
+    assert!(session.is_asking());
+    assert!(!dir.path().join("note.txt").exists());
+    parent.answer_child(&child.id, "write", Answer::Once);
+    wait_for(|| model.model_requests().len() == 5 && !parent.has_active_children());
+    assert_eq!(std::fs::read_to_string(dir.path().join("note.txt")).unwrap(), "made");
+    parent.close();
+}
