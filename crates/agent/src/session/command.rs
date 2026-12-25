@@ -1,6 +1,7 @@
 //! A command typed in the native composer is one explicit Bash call. Keep it on the same
 //! approval and execution path as a model request, including across a permission pause.
 use super::{ActionError, Arc, Budget, Caller, End, Event, Inner, Message, Session, Turn, event, panics};
+use crate::panics::Held as _;
 use crate::store::{Effect, Loaded};
 use anyhow::Result;
 use async_trait::async_trait;
@@ -66,6 +67,9 @@ impl Session {
         if text.strip_prefix('!').is_none_or(|cmd| cmd.trim().is_empty()) {
             return Err(ActionError::Changed("Type a command after !."));
         }
+        if self.rules().read().unwrap().plan {
+            return Err(ActionError::Changed("Commands cannot run in Plan mode."));
+        }
         if self.inner.caller != Caller::Parent || !self.inner.tools.names().iter().any(|n| n == "Bash") {
             return Err(ActionError::Changed("Shell commands are unavailable here."));
         }
@@ -85,6 +89,7 @@ impl Session {
         {
             return Err(ActionError::Changed("Wait for the chat to be idle before running a command."));
         }
+        self.inner.bash_approvals().held().clear_turn_refusals();
         let cancel = state.start();
         drop(state);
         let inner = self.inner.clone();

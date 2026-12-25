@@ -556,6 +556,14 @@ impl Subagents {
         &self.config.subagent_models
     }
 
+    /// A workflow can schedule agents without another model tool call or approval.
+    pub(crate) fn check_workflow_mode(&self) -> Result<(), String> {
+        if self.config.rules.read().unwrap().plan_denies(crate::workflows::NAME) {
+            return Err(crate::rules::PLAN_ONLY.into());
+        }
+        Ok(())
+    }
+
     /// Why no automatic work starts now, where it does not: the user's Stop holds it until their
     /// next message, or the turn's budget is spent.
     pub(crate) fn not_now(&self) -> Option<String> {
@@ -613,6 +621,7 @@ impl Subagents {
 
     /// Starts a workflow's agent. Unlike Task, it waits for a place.
     pub(crate) fn start_lean(self: &Arc<Self>, lean: Lean) -> Result<LeanRun, NoStart> {
+        self.check_workflow_mode().map_err(NoStart::Why)?;
         let mut children = self.children.lock().unwrap();
         if self.is_closing() {
             return Err(NoStart::Closing);
@@ -1417,6 +1426,8 @@ impl Subagents {
             },
         };
         if let Some(lean) = &child.lean {
+            // The mode may have changed while this step waited for a place.
+            self.check_workflow_mode()?;
             (lean.started)();
         }
         self.run_child(child).await

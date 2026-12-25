@@ -356,7 +356,7 @@ fn native_clear_asks_before_stopping_work_and_starts_fresh_session() {
 
 #[test]
 fn native_mode_button_opens_mains_tab_mode_menu() {
-    use crate::native_chat_tab::{NATIVE_ALL_TOOLS, NATIVE_ASK, NATIVE_AUTO, NATIVE_EDITS, NATIVE_OPEN};
+    use crate::native_chat_tab::{NATIVE_ALL_TOOLS, NATIVE_ASK, NATIVE_AUTO, NATIVE_EDITS, NATIVE_OPEN, NATIVE_PLAN};
 
     let mut st = crate::state::AppState::new(crate::source::Source::Demo, Some(true), Default::default());
     let dir = crate::testing::Scratch::created("cs-native-mode-menu");
@@ -398,9 +398,13 @@ fn native_mode_button_opens_mains_tab_mode_menu() {
         tab_slice.iter().map(|i| (i.id, i.label.as_str(), i.enabled, i.checked)).collect::<Vec<_>>(),
         "Mode button menu must match main's tab menu wording, state, and row IDs exactly"
     );
-    let ids = [NATIVE_ASK, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO, NATIVE_ALL_TOOLS];
+    let ids = [NATIVE_ASK, NATIVE_PLAN, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO, NATIVE_ALL_TOOLS];
     let rows: Vec<u32> = mode_items.iter().map(|i| i.id).filter(|i| ids.contains(i)).collect();
-    assert_eq!(rows, [NATIVE_ASK, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO], "the four modes and no old switch");
+    assert_eq!(
+        rows,
+        [NATIVE_ASK, NATIVE_PLAN, NATIVE_EDITS, NATIVE_OPEN, NATIVE_AUTO],
+        "the five modes and no old switch"
+    );
     #[cfg(windows)]
     {
         let auto_row = mode_items.iter().find(|i| i.id == NATIVE_AUTO).unwrap();

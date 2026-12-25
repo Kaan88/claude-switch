@@ -67,6 +67,10 @@ pub enum HostAction {
         draft: DraftText,
     },
     OpenModeMenu([i32; 4]),
+    AcceptPlan {
+        revision: u64,
+        mode: crate::native_chat_tab::NativeMode,
+    },
     PickMode(crate::view::opencode::NativeMode),
     Handover,
     Clear {
@@ -120,6 +124,13 @@ pub struct Drained {
 /// Method shapes mirror how `view::Pane` receives draw, keys, clipboard, pointer, wheel, focus,
 /// lost press, and timer deadlines so `view::opencode::OpenCodePane` drops in without host rewrites.
 pub trait ChatPane {
+    /// An unsaved edit or feedback draft would be lost on a fresh session.
+    fn has_plan_draft(&self) -> bool {
+        false
+    }
+    #[cfg(test)]
+    fn stage_plan_draft(&mut self) {}
+
     #[cfg(test)]
     fn pick_native_model(&mut self, _model: crate::opencode_chat::types::ModelRef) {
         unreachable!()
@@ -915,6 +926,7 @@ impl AppState {
                 HostAction::OpenModeMenu([x, y, w, h]) => {
                     self.open_native_mode_menu(tab_id, Rect::new(x as f32, y as f32, w as f32, h as f32));
                 }
+                HostAction::AcceptPlan { revision, mode } => self.accept_native_plan(tab_id, revision, mode),
                 HostAction::PickMode(mode) => self.set_native_mode(tab_id, mode),
                 HostAction::Handover => self.ask_tab_compact(tab_id, None),
                 HostAction::Clear { from_editor } => self.ask_native_clear(tab_id, from_editor),

@@ -130,6 +130,8 @@ pub struct Cache {
     /// Native destination tabs waiting for their first prompt to be accepted by the send gate so
     /// an active goal is copied (and the original's paused) and any saved handover note settled.
     pub(crate) pending_native_handovers: std::collections::HashMap<String, PendingNativeHandover>,
+    /// The opening worker captures this plan source before the new tab can send.
+    pub(crate) opening_plan: Option<(String, crate::native_chat_tab::PlanSource)>,
     /// Native "Open a copy" transcript duplication running off the window thread (L11).
     pub(crate) copy_job: Option<Job<Result<NativeCopyDone, String>>>,
 }

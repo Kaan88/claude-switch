@@ -2746,10 +2746,18 @@ mod tests {
         let mut other = AppState::new(st.source.clone(), None, Default::default());
         apply(&mut other, CARD_REVIEWER, Some(Value::Choice(0)));
         other.drain_config();
+        // The open page shows it too.
+        st.dialog = Some(super::super::settings_page(&mut st, Some(PERMISSIONS)));
+        let shown = |st: &AppState| match &st.dialog {
+            Some(Dialog::Settings(page)) => page.form.value(CARD_REVIEWER),
+            _ => None,
+        };
+        assert_eq!(shown(&st), Some(Value::Choice(1)));
         st.follow_native_settings();
         st.drain_config();
         assert!(st.config.native_agent.card_reviewer.is_none());
         assert!(rules.read().unwrap().card_reviewer.is_none());
+        assert_eq!(shown(&st), Some(Value::Choice(0)));
     }
 
     #[test]

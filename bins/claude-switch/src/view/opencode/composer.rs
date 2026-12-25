@@ -2817,6 +2817,7 @@ impl Composer {
 fn resolve_permissions_arg(arg: &str) -> Result<NativeMode, String> {
     let q = arg.trim().to_ascii_lowercase();
     match q.as_str() {
+        "plan" => Ok(NativeMode::Plan),
         "ask" => Ok(NativeMode::Ask),
         "edits" | "edit" | "accept-edits" => Ok(NativeMode::Edits),
         // The words this command took before the tab had one mode still mean the nearest one.

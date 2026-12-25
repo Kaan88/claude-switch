@@ -127,6 +127,8 @@ enum CommandRuleKind {
 
 #[derive(Debug, Clone, Default)]
 pub struct Rules {
+    /// Plan mode permits local inspection and edits of the plan document only.
+    pub plan: bool,
     commands: Vec<(Vec<String>, CommandRuleKind)>,
     /// The texts of the rules for one exact command, which may be a whole script.
     exact_texts: Vec<String>,
@@ -963,7 +965,20 @@ pub fn mcp_call<'a>(name: &'a str, servers: impl Iterator<Item = &'a str>) -> Op
     (matches.next().is_none() && !tool.is_empty() && !tool.contains('/')).then_some((server, tool))
 }
 
+pub(crate) const PLAN_OFF: &str = "Plan mode is off. Only the user can enable it to read or edit the shared plan.";
+pub(crate) const PLAN_ONLY: &str =
+    "Plan mode allows only local reads and changes to the plan. Wait for the user to accept the plan.";
+
 impl Rules {
+    /// New tools are unavailable in Plan until explicitly reviewed for side effects.
+    pub(crate) fn permits_in_plan(name: &str) -> bool {
+        matches!(name, "Read" | "Grep" | "Glob" | crate::tools::recall::NAME | "PlanRead" | "PlanEdit")
+    }
+
+    pub fn plan_denies(&self, name: &str) -> bool {
+        self.plan && !Self::permits_in_plan(name)
+    }
+
     pub(crate) fn allows_call<'a>(
         &self,
         cwd: &Path,
@@ -1000,6 +1015,9 @@ impl Rules {
         servers: impl IntoIterator<Item = (&'a str, &'a str)>,
         project_ready: bool,
     ) -> (bool, Option<String>) {
+        if self.plan_denies(name) {
+            return (false, Some(PLAN_ONLY.into()));
+        }
         let env = EnvView::process();
         let reason = self.ask_reason_with_env_and_project_ready(cwd, shell, name, input, &env, project_ready);
         if self.allows_with_reason_and_project_ready(cwd, shell, name, input, reason.as_deref(), project_ready, &env) {
@@ -1013,7 +1031,7 @@ impl Rules {
     }
 
     pub fn allows_mcp(&self, server: &str, tool: &str, fingerprint: &str) -> bool {
-        if fingerprint.is_empty() {
+        if self.plan || fingerprint.is_empty() {
             return false;
         }
         self.mcp_servers.iter().any(|(s, fp)| s == server && fp == fingerprint)
@@ -1161,6 +1179,9 @@ impl Rules {
 
     /// Whether `raw_url` targets an exact host present in `self.web_domains`.
     pub fn allows_web_fetch(&self, raw_url: &str) -> bool {
+        if self.plan {
+            return false;
+        }
         let Some(host) = web_fetch_domain(raw_url) else {
             return false;
         };
@@ -1434,6 +1455,9 @@ impl Rules {
         env: &EnvView,
         project_ready: bool,
     ) -> Option<String> {
+        if self.plan_denies(name) {
+            return Some(PLAN_ONLY.into());
+        }
         if self.open {
             return self.open_reason(cwd, name, input, env);
         }
@@ -1777,6 +1801,9 @@ impl Rules {
         project_ready: bool,
         env: &EnvView,
     ) -> bool {
+        if self.plan_denies(name) {
+            return false;
+        }
         if self.open {
             // A question is for the user in every mode.
             return name != crate::tools::question::NAME && reason.is_none();

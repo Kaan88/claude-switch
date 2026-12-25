@@ -66,6 +66,10 @@ impl FakePort {
 }
 
 impl Port for FakePort {
+    fn mask_plan_text(&self, text: &str) -> String {
+        text.replace("test-private-marker", "[masked]")
+    }
+
     fn send(&self, command: Command) -> bool {
         let mut inner = self.inner.lock().unwrap();
         if inner.reject_sends {
@@ -4562,4 +4566,255 @@ fn native_shell_badge_and_tail_follow_the_launch_call_only() {
     pane.drain();
     assert!(pane.model.shells.is_empty());
     assert!(!pane.model.shell_tails.contains_key(&tool));
+}
+
+#[test]
+fn native_plan_editor_keeps_conflicts_and_sends_the_reviewed_revision() {
+    use super::NativeMode;
+    use claude_switch_agent::plan::Plan;
+    let port = FakePort::new();
+    let mut st = ready_status();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    pane.set_native();
+    let now = Instant::now();
+    let draw = |pane: &mut OpenCodePane| {
+        draw_frame(pane, &dark_pal(), 1050., 720., 1., now);
+    };
+    let button = |pane: &mut OpenCodePane, name: &str| {
+        draw(pane);
+        let rect = pane.plan.button(name, &pane.status).unwrap_or_else(|| panic!("missing {name}"));
+        click(pane, rect, now)
+    };
+    let mut update = |pane: &mut OpenCodePane, revision, text: &str, saved| {
+        st.native_plan = Some(Plan { revision, text: text.to_owned(), saved });
+        port.push_status(st.clone());
+        pane.drain();
+        draw(pane);
+    };
+    update(&mut pane, 1, "Plan A", true);
+    let field = pane.plan.editor_rect();
+    click(&mut pane, field, now);
+    pane.paste("\nMy edit", None, now);
+    let draft = pane.plan.field().text().to_owned();
+    assert!(draft.contains("My edit"));
+    assert_eq!(pane.draft(), "draft");
+    button(&mut pane, "Save plan");
+    assert_eq!(port.take_commands(), vec![Command::SavePlan { revision: 1, text: draft.clone() }]);
+    update(&mut pane, 2, "Agent edit", true);
+    assert_eq!(pane.plan.field().text(), draft);
+    assert!(pane.plan.button("Accept plan", &pane.status).is_none());
+    button(&mut pane, "View latest and keep draft");
+    assert_eq!(pane.plan.field().text(), "Agent edit");
+    let field = pane.plan.editor_rect();
+    click(&mut pane, field, now);
+    pane.text("This comparison is read only", now);
+    assert_eq!(pane.plan.field().text(), "Agent edit");
+    update(&mut pane, 3, "Another agent edit", true);
+    button(&mut pane, "Restore my draft");
+    assert_eq!(pane.plan.field().text(), draft);
+    button(&mut pane, "Save plan");
+    assert_eq!(port.take_commands(), vec![Command::SavePlan { revision: 3, text: draft.clone() }]);
+    update(&mut pane, 4, &draft, false);
+    assert!(pane.plan.button("Accept plan", &pane.status).is_none());
+    update(&mut pane, 4, &draft, true);
+    button(&mut pane, "Request changes");
+    draw(&mut pane);
+    pane.text("Add tests", now);
+    port.set_reject_sends(true);
+    button(&mut pane, "Send feedback");
+    assert_eq!(pane.plan.field().text(), "Add tests");
+    port.set_reject_sends(false);
+    button(&mut pane, "Send feedback");
+    assert_eq!(port.take_commands(), vec![Command::RejectPlan { revision: 4, reason: "Add tests".to_owned() }]);
+    button(&mut pane, "Accept plan");
+    draw(&mut pane);
+    let old = pane.plan.button("Start · Ask", &pane.status).unwrap();
+    pane.pointer_press(old.cx(), old.cy(), Button::Left, 1, Mods::default(), now);
+    update(&mut pane, 5, "New plan", true);
+    let release = pane.pointer_release(old.cx(), old.cy(), Button::Left, Mods::default(), now);
+    assert!(!matches!(release, Some(PaneEvent::AcceptPlan { .. })));
+    button(&mut pane, "Accept plan");
+    assert_eq!(
+        button(&mut pane, "Start · Edits"),
+        Some(PaneEvent::AcceptPlan { revision: 5, mode: NativeMode::Edits })
+    );
+}
+
+#[test]
+fn native_plan_editor_refreshes_masked_text_without_dropping_edits() {
+    let mut st = ready_status();
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "".into());
+    pane.set_native();
+    let plan = claude_switch_agent::plan::Plan { revision: 1, text: "Old text".into(), saved: true };
+    st.native_plan = Some(plan);
+    port.push_status(st.clone());
+    pane.drain();
+    st.native_plan.as_mut().unwrap().text = "Masked text".into();
+    port.push_status(st.clone());
+    pane.drain();
+    assert_eq!(pane.plan.field().text(), "Masked text");
+    pane.plan.field_mut().set_text("Edited test-private-marker");
+    port.push_status(st);
+    pane.drain();
+    assert_eq!(pane.plan.field().text(), "Edited [masked]");
+    assert!(!pane.plan.field().can_undo());
+}
+
+fn editor_update(pane: &mut OpenCodePane, port: &FakePort, revision: u64, text: &str) {
+    let mut st = ready_status();
+    st.native_plan = Some(claude_switch_agent::plan::Plan { revision, text: text.into(), saved: true });
+    port.push_status(st);
+    pane.drain();
+    draw_frame(pane, &dark_pal(), 1050., 720., 1., Instant::now());
+}
+
+#[test]
+fn native_plan_editor_preserves_focus_undo_and_edits_during_save() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    pane.set_native();
+    let now = Instant::now();
+    let text = "a long plan\n".repeat(100);
+    editor_update(&mut pane, &port, 1, &text);
+    let field = pane.plan.editor_rect();
+    click(&mut pane, field, now);
+    pane.plan.field_mut().set_caret(text.len());
+    pane.text("edit", now);
+    let save = |pane: &mut OpenCodePane| {
+        draw_frame(pane, &dark_pal(), 1050., 720., 1., now);
+        let r = pane.plan.button("Save plan", &pane.status).unwrap();
+        click(pane, r, now);
+    };
+    save(&mut pane);
+    let visible = |pane: &mut OpenCodePane| {
+        let area = mdshared_ui::textarea::Area::new(pane.plan.editor_rect(), Face::Ui, 14., 1.);
+        pane.plan.field_mut().visible_range(&mut Gfx::new(), area)
+    };
+    let scrolled = visible(&mut pane);
+    assert!(scrolled.start > 0);
+    let caret = pane.plan.field().caret();
+    let saved = pane.plan.field().text().to_owned();
+    editor_update(&mut pane, &port, 2, &saved);
+    assert!(pane.plan.focused && pane.plan.field().can_undo());
+    assert_eq!(pane.plan.field().caret(), caret);
+    assert_eq!(visible(&mut pane), scrolled);
+    pane.text(" more", now);
+    save(&mut pane);
+    let saved = pane.plan.field().text().to_owned();
+    pane.text(" later", now);
+    editor_update(&mut pane, &port, 3, &saved);
+    assert_eq!(pane.plan.field().text(), format!("{saved} later"));
+    assert!(pane.plan.button("Save plan", &pane.status).is_some());
+    assert_eq!(pane.draft(), "draft");
+}
+
+#[test]
+fn native_plan_editor_keys_and_all_allowed_start_buttons() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    pane.set_native();
+    pane.composer.native_prefs.all_tools = true;
+    let now = Instant::now();
+    editor_update(&mut pane, &port, 1, "Plan");
+    let press = |p: &mut OpenCodePane, name| p.key(Some(&name), Mods::default(), None, false, now);
+    press(&mut pane, KeyName::F(7));
+    assert!(pane.plan.focused);
+    editor_update(&mut pane, &port, 2, "Changed");
+    assert!(pane.plan.focused);
+    pane.text("x", now);
+    let saved = pane.plan.field().text().to_owned();
+    pane.key(Some(&KeyName::Char('s')), Mods { ctrl: true, ..Default::default() }, None, false, now);
+    assert_eq!(port.take_commands(), vec![Command::SavePlan { revision: 2, text: saved.clone() }]);
+    editor_update(&mut pane, &port, 3, &saved);
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Enter);
+    pane.text("More detail", now);
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Enter);
+    assert_eq!(port.take_commands(), vec![Command::RejectPlan { revision: 3, reason: "More detail".into() }]);
+    press(&mut pane, KeyName::F(7));
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Tab);
+    assert_eq!(press(&mut pane, KeyName::Enter), Some(PaneEvent::Redraw));
+    draw_frame(&mut pane, &dark_pal(), 1050., 720., 1., now);
+    for label in ["Start · Ask · all allowed", "Start · Edits · all allowed"] {
+        assert!(pane.plan.button(label, &pane.status).is_some());
+    }
+    press(&mut pane, KeyName::Tab);
+    assert_eq!(pane.key(Some(&KeyName::Enter), Mods::default(), None, true, now), Some(PaneEvent::Redraw));
+    assert_eq!(
+        press(&mut pane, KeyName::Enter),
+        Some(PaneEvent::AcceptPlan { revision: 3, mode: super::NativeMode::Ask })
+    );
+    assert_eq!(pane.draft(), "draft");
+}
+
+#[test]
+fn native_plan_editor_blank_document_has_an_edit_menu() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), String::new());
+    pane.set_native();
+    editor_update(&mut pane, &port, 0, "");
+    let field = pane.plan.editor_rect();
+    pane.pointer_press(field.cx(), field.cy(), Button::Right, 1, Mods::default(), Instant::now());
+    assert!(pane.plan.field().menu_open());
+}
+
+#[test]
+fn native_plan_editor_reopens_feedback_only_after_reviewing_the_changed_plan() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    pane.set_native();
+    let now = Instant::now();
+    editor_update(&mut pane, &port, 1, "First");
+    let request = |p: &mut OpenCodePane| {
+        let r = p.plan.button("Request changes", &p.status).unwrap();
+        click(p, r, now);
+    };
+    request(&mut pane);
+    pane.text("Please add tests", now);
+    let press = |p: &mut OpenCodePane, name| p.key(Some(&name), Mods::default(), None, false, now);
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Tab);
+    editor_update(&mut pane, &port, 2, "Revised");
+    assert!(pane.plan.focused);
+    assert_eq!(pane.plan.field().text(), "Revised");
+    assert!(pane.plan.button("Send feedback", &pane.status).is_none());
+    assert!(port.take_commands().is_empty());
+    request(&mut pane);
+    assert_eq!(pane.plan.field().text(), "Please add tests");
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Tab);
+    press(&mut pane, KeyName::Enter);
+    assert_eq!(port.take_commands(), vec![Command::RejectPlan { revision: 2, reason: "Please add tests".into() }]);
+    assert_eq!(pane.draft(), "draft");
+}
+
+#[test]
+fn native_plan_start_clears_feedback_left_by_back() {
+    let port = FakePort::new();
+    let mut pane = OpenCodePane::new(Box::new(port.clone()), PathBuf::from("/repo"), "draft".into());
+    pane.set_native();
+    editor_update(&mut pane, &port, 1, "Reviewed");
+    let now = Instant::now();
+    let button = |p: &mut OpenCodePane, label| {
+        draw_frame(p, &dark_pal(), 1050., 720., 1., now);
+        let r = p.plan.button(label, &p.status).unwrap();
+        click(p, r, now)
+    };
+    button(&mut pane, "Request changes");
+    pane.text("Add tests", now);
+    button(&mut pane, "Back");
+    assert!(pane.plan.has_draft());
+    button(&mut pane, "Accept plan");
+    assert!(pane.plan.has_draft(), "acceptance can still be cancelled");
+    assert_eq!(
+        button(&mut pane, "Start · Ask"),
+        Some(PaneEvent::AcceptPlan { revision: 1, mode: super::NativeMode::Ask })
+    );
+    assert!(!pane.plan.has_draft(), "a hidden note must not block handover");
+    assert_eq!(pane.draft(), "draft");
+    assert!(port.take_commands().is_empty());
 }

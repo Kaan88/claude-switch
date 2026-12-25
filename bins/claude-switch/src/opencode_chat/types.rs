@@ -808,6 +808,7 @@ pub struct Status {
     pub sending_now: bool,
     /// A native step can keep its command or subagent running while reading a queued message.
     pub can_move_foreground: bool,
+    pub native_plan: Option<claude_switch_agent::plan::Plan>,
     /// Oldest first; the pane shows the first and how many wait.
     pub asks: Vec<Ask>,
     pub answers: AnswerProgress,
@@ -895,6 +896,14 @@ pub enum Update {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Panel(crate::opencode_chat::panels::PanelRequest),
+    SavePlan {
+        revision: u64,
+        text: String,
+    },
+    RejectPlan {
+        revision: u64,
+        reason: String,
+    },
     ViewChild(Option<String>),
     /// Pauses, resumes or stops the workflow `id` of a native chat.
     Workflow {
@@ -1073,6 +1082,9 @@ impl SendTarget {
 /// The window's end of a chat. Nothing here blocks; dropping it detaches the tab and leaves the
 /// session running in OpenCode.
 pub trait Port: Send {
+    fn mask_plan_text(&self, text: &str) -> String {
+        text.to_owned()
+    }
     fn remote_parent(&self) -> Option<crate::remote::Parent> {
         None
     }

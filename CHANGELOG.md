@@ -26,6 +26,10 @@
 - Crowded tabs stay clear of the view buttons. Very narrow tabs show a status dot.
 - Signing out hides ChatGPT models until you sign back in. Settings reports a failed endpoint removal.
 - A native chat can update its automatic title when the subject changes. Choosing a different model reads long conversations in the background.
+- Choose Plan in a native chat to inspect the project without running commands or
+  changing its files. Edit the plan together, request changes or approve the saved
+  version and start it in Ask or Edits.
+
 - Native chats remember their subagent limit. Set the default in Settings, stop or message
   one Task, and send a queued message while a command or Task continues in the background.
   Use `/tell` to message another open tab and `!` to run a command with the usual permissions.

@@ -12,6 +12,7 @@ pub(crate) mod btw;
 mod child_box;
 mod composer;
 mod panel;
+mod plan;
 #[cfg(test)]
 pub(crate) use panel::PanelState;
 mod revert;
@@ -121,6 +122,10 @@ pub enum PaneEvent {
     },
     OpenModeMenu([i32; 4]),
     PickMode(NativeMode),
+    AcceptPlan {
+        revision: u64,
+        mode: NativeMode,
+    },
     Handover,
     Clear {
         from_editor: bool,
@@ -208,6 +213,8 @@ enum ImeSurface {
     Find,
     Asks,
     Child,
+    Plan,
+    PlanFeedback,
     PickerFilter,
 }
 
@@ -311,6 +318,7 @@ pub struct OpenCodePane {
     defer_checkpoint: bool,
     composer: Composer,
     child_box: child_box::ChildBox,
+    plan: plan::Card,
     handover: Option<(Unsent, bool)>,
     browse_on_ready: bool,
     asks: Asks,
@@ -372,6 +380,7 @@ pub struct OpenCodePane {
 pub(crate) struct PaneUiState {
     composer: Composer,
     child_box: child_box::ChildBox,
+    plan: plan::Card,
     pub(crate) anchor: Option<crate::view::ChatAnchor>,
     reading_offset: Option<f32>,
     find: Option<crate::view::ui::ConvFind>,
@@ -440,6 +449,7 @@ impl OpenCodePane {
             defer_checkpoint: false,
             composer: Composer::new(draft),
             child_box: Default::default(),
+            plan: Default::default(),
             handover: None,
             browse_on_ready: false,
             asks: Asks::default(),
@@ -674,6 +684,7 @@ impl OpenCodePane {
                         self.composer.set_notice(reason);
                     }
                     self.status = *st;
+                    self.plan.sync(&self.status, self.port.as_ref());
                     if held {
                         self.settle_target_notice();
                     }
@@ -1044,6 +1055,7 @@ impl OpenCodePane {
             self.panel.deadline(),
             self.revert.deadline(),
             self.child_box.input.deadline(),
+            self.plan.field().deadline(),
             self.find_input.deadline(),
             self.working_deadline,
             self.workers.deadline(),
@@ -1084,6 +1096,7 @@ impl OpenCodePane {
         if let Some(ev) = self.asks.tick(now) {
             changed |= self.handle_ask_event(Some(ev)).is_some();
         }
+        changed |= self.plan.tick(now);
         changed |= self.revert.tick(now);
         self.workers.tick(now);
         if self.child_box.input.deadline().is_some() {
@@ -1126,6 +1139,8 @@ impl OpenCodePane {
             ImeSurface::PickerFilter
         } else if self.asks.has_focus() {
             ImeSurface::Asks
+        } else if self.plan.focused {
+            if self.plan.feedback_open() { ImeSurface::PlanFeedback } else { ImeSurface::Plan }
         } else if self.child_box.focused {
             ImeSurface::Child
         } else if self.model.agent.is_some() {
@@ -1136,7 +1151,8 @@ impl OpenCodePane {
     }
 
     pub fn has_preedit(&self) -> bool {
-        self.child_box.field.preedit().is_some()
+        self.plan.field().preedit().is_some()
+            || self.child_box.field.preedit().is_some()
             || self.composer.has_preedit()
             || self.asks.has_preedit()
             || self.ui.find().is_some_and(|f| f.field.preedit().is_some())
@@ -1144,6 +1160,7 @@ impl OpenCodePane {
 
     pub fn clear_all_preedits(&mut self) -> bool {
         let mut cleared = self.composer.clear_all_preedits();
+        cleared |= self.plan.clear_preedits();
         cleared |= self.child_box.input.preedit(&mut self.child_box.field, None).redraw();
         cleared |= self.asks.preedit(None).is_some();
         if let Some(find) = self.ui.find_mut() {
@@ -1179,6 +1196,9 @@ impl OpenCodePane {
         if self.asks.has_focus() {
             return self.asks.ime_rect();
         }
+        if self.plan.focused {
+            return self.plan.caret;
+        }
         if self.child_box.focused {
             return Some(self.child_box.rect);
         }
@@ -1211,6 +1231,7 @@ impl OpenCodePane {
             || self.welcome_pressed.take().is_some();
         changed |= self.composer.cancel();
         changed |= self.side_question.cancel();
+        changed |= self.plan.cancel();
         changed |= self.child_box.cancel();
         changed |= self.find_input.cancel();
         changed |= self.revert.cancel_press();
@@ -1291,6 +1312,7 @@ impl OpenCodePane {
         let side_area =
             if side_w > 0.0 { Rect::new(main_area.right(), area.y, side_w, area.h) } else { Rect::default() };
 
+        let main_area = self.draw_plan(p, pal, main_area, focused);
         let column = self.ui.column_for(main_area.x, main_area.w);
         let (_, box_w) = Composer::column_box(main_area, column);
 
@@ -1493,6 +1515,7 @@ impl OpenCodePane {
 
         // 3. Composer box.
         let composer_focused = focused
+            && !self.plan.focused
             && self.outgoing_focus.is_none()
             && !self.find_focused()
             && !self.asks.has_focus()
@@ -1600,6 +1623,9 @@ impl OpenCodePane {
         // 6. Overlays drawn LAST: conversation menu, find field edit menu, composer pickers/menu, panel modals.
         if let Some(menu) = &mut self.conv_menu {
             menu.draw_in(p, pal, area);
+        }
+        if self.plan.field().menu_open() {
+            self.plan.field_mut().draw_menu(p, pal, area);
         }
         if self.child_box.input.menu_open() {
             self.child_box.input.draw_menu(p, pal, area);
@@ -2262,6 +2288,7 @@ impl OpenCodePane {
 
     fn popup_above_asks(&self) -> bool {
         self.conv_menu.is_some()
+            || self.plan.field().menu_open()
             || self.child_box.input.menu_open()
             || self.find_input.menu_open()
             || self.composer.popup_open()
@@ -3180,6 +3207,9 @@ impl OpenCodePane {
         if let Some(c) = self.asks.cursor_at(x, y) {
             return c;
         }
+        if let Some(c) = self.plan.cursor((x, y)) {
+            return c;
+        }
         if let Some(c) = self.child_box.cursor(x, y) {
             return c;
         }
@@ -3211,6 +3241,7 @@ impl OpenCodePane {
         let covered = self.ui.overlay_open()
             || self.panel.overlay_open()
             || self.conv_menu.is_some()
+            || self.plan.field().menu_open()
             || self.child_box.input.menu_open()
             || self.find_input.menu_open()
             || self.asks.menu_open()
@@ -3236,6 +3267,9 @@ impl OpenCodePane {
         }
         if let Some(menu) = &mut self.conv_menu {
             return menu.pointer(x, y).then_some(PaneEvent::Redraw);
+        }
+        if self.plan.pointer((x, y), now) {
+            return Some(PaneEvent::Redraw);
         }
         if self.child_box.input.menu_open() || self.child_box.input.is_dragging() {
             let b = &mut self.child_box;
@@ -3414,6 +3448,15 @@ impl OpenCodePane {
             return self.handle_composer_action(act, now);
         }
 
+        if self.plan.press((x, y), button, mods, now) {
+            self.ui.blur();
+            self.ui.pointer_lost();
+            self.asks.clear_focus();
+            if let Some(find) = self.ui.find_mut() {
+                find.focused = false;
+            }
+            return Some(PaneEvent::Redraw);
+        }
         // 5. Find bar.
         if let Some(ctrl) = self.hit_find(x, y) {
             self.revert.close();
@@ -3580,6 +3623,11 @@ impl OpenCodePane {
         if let Some(ev) = self.panel.pointer_release(x, y, button, &self.status.panels) {
             return self.handle_panel_event(ev);
         }
+        if button == Button::Left
+            && let Some(event) = self.plan.release((x, y), now, &self.status, self.port.as_ref())
+        {
+            return Some(event);
+        }
         if button == Button::Left && self.child_box.release((x, y), now, &self.status, self.port.as_ref()) {
             return Some(PaneEvent::Redraw);
         }
@@ -3697,6 +3745,9 @@ impl OpenCodePane {
         // Open menus and pickers may lie over the side panel, so it comes after them.
         if let Some(menu) = &mut self.conv_menu {
             return menu.scroll_by(-dy).then_some(PaneEvent::Redraw);
+        }
+        if (self.plan.field().menu_open() || !self.popup_open()) && self.plan.wheel((x, y), (dx, dy)) {
+            return Some(PaneEvent::Redraw);
         }
         if self.child_box.input.menu_open() {
             return self.child_box.input.wheel((x, y), dy).redraw().then_some(PaneEvent::Redraw);
@@ -3819,6 +3870,10 @@ impl OpenCodePane {
             return Some(PaneEvent::Redraw);
         }
 
+        if self.plan.field().menu_open() {
+            self.plan.key(name, mods, text, repeat);
+            return Some(PaneEvent::Redraw);
+        }
         if self.child_box.input.menu_open() {
             self.child_box.key(name, mods, text, repeat, &self.status, self.port.as_ref());
             return Some(PaneEvent::Redraw);
@@ -3883,6 +3938,17 @@ impl OpenCodePane {
                 return self.handle_revert_action(act);
             }
             return Some(PaneEvent::Redraw);
+        }
+
+        if name == Some(&KeyName::F(7)) && mods.none() && self.status.native_plan.is_some() && self.plan.enter_editor()
+        {
+            self.ui.blur();
+            self.ui.pointer_lost();
+            return Some(PaneEvent::Redraw);
+        }
+        if self.plan.focused {
+            let key = KeyPress { name: name.cloned(), mods, text: text.map(str::to_owned), repeat };
+            return self.plan.focused_key(&key, &self.status, self.port.as_ref());
         }
 
         let takes_next_prompt = tab
@@ -4013,6 +4079,10 @@ impl OpenCodePane {
             let ev = self.asks.key(&kp, now);
             return self.handle_ask_event(ev);
         }
+        if self.plan.focused {
+            self.plan.key(Some(&KeyName::F(10)), Mods { shift: true, ..Default::default() }, None, false);
+            return Some(PaneEvent::Redraw);
+        }
         if self.child_box.focused {
             self.child_box.key(
                 Some(&KeyName::F(10)),
@@ -4055,6 +4125,12 @@ impl OpenCodePane {
             let ev = self.asks.text(text, now);
             return self.handle_ask_event(ev);
         }
+        if self.plan.focused && !self.plan.editing() {
+            return Some(PaneEvent::Redraw);
+        }
+        if self.plan.focused {
+            return self.plan.field_mut().text_input(text).redraw().then_some(PaneEvent::Redraw);
+        }
         if self.child_box.focused {
             return self.child_box.input.text(&mut self.child_box.field, text).redraw().then_some(PaneEvent::Redraw);
         }
@@ -4088,6 +4164,12 @@ impl OpenCodePane {
         if self.asks.has_focus() && !self.composer.popup_open() {
             let ev = self.asks.paste(text, now);
             return self.handle_ask_event(ev);
+        }
+        if self.plan.focused && !self.plan.editing() {
+            return Some(PaneEvent::Redraw);
+        }
+        if self.plan.focused {
+            return self.plan.field_mut().text_input(text).redraw().then_some(PaneEvent::Redraw);
         }
         if self.child_box.focused {
             return self.child_box.input.text(&mut self.child_box.field, text).redraw().then_some(PaneEvent::Redraw);
@@ -4123,6 +4205,12 @@ impl OpenCodePane {
         if self.asks.has_focus() && !self.composer.popup_open() {
             let ev = self.asks.preedit(preedit);
             return self.handle_ask_event(ev);
+        }
+        if self.plan.focused && !self.plan.editing() {
+            return Some(PaneEvent::Redraw);
+        }
+        if self.plan.focused {
+            return self.plan.field_mut().preedit_input(preedit).redraw().then_some(PaneEvent::Redraw);
         }
         if self.child_box.focused {
             return self
@@ -4306,6 +4394,7 @@ fn pane_event_to_outcome(ev: Option<PaneEvent>, save: bool, checkpoint_send: boo
             PaneEvent::DiffComment(location) => out.actions.push(HostAction::DiffComment(location)),
             PaneEvent::Fork { prompt, draft } => out.actions.push(HostAction::Fork { prompt, draft }),
             PaneEvent::OpenModeMenu(anchor) => out.actions.push(HostAction::OpenModeMenu(anchor)),
+            PaneEvent::AcceptPlan { revision, mode } => out.actions.push(HostAction::AcceptPlan { revision, mode }),
             PaneEvent::PickMode(mode) => out.actions.push(HostAction::PickMode(mode)),
             PaneEvent::Handover => out.actions.push(HostAction::Handover),
             PaneEvent::Clear { from_editor } => out.actions.push(HostAction::Clear { from_editor }),
@@ -4329,6 +4418,15 @@ impl OpenCodePane {
 }
 
 impl ChatPane for OpenCodePane {
+    fn has_plan_draft(&self) -> bool {
+        self.plan.has_draft()
+    }
+
+    #[cfg(test)]
+    fn stage_plan_draft(&mut self) {
+        self.plan.field_mut().set_text("A pending plan edit");
+    }
+
     fn remote_parent(&self) -> Option<crate::remote::Parent> {
         self.port.remote_parent()
     }
@@ -4413,6 +4511,7 @@ impl ChatPane for OpenCodePane {
     }
 
     fn sync_composer_prefs(&mut self, prefs: NativeComposerPrefs) {
+        self.plan.sync_rules(prefs.all_tools);
         self.composer.native_prefs = prefs;
     }
 
@@ -4436,7 +4535,9 @@ impl ChatPane for OpenCodePane {
         let side_question = std::mem::take(&mut self.side_question);
         self.child_box.switch(None);
         let child_box = std::mem::take(&mut self.child_box);
-        Some(PaneUiState { composer, child_box, anchor, reading_offset, find, panel, side_question })
+        self.plan.cancel();
+        let plan = std::mem::take(&mut self.plan);
+        Some(PaneUiState { composer, child_box, plan, anchor, reading_offset, find, panel, side_question })
     }
 
     fn restore_ui_state(&mut self, mut state: crate::view::opencode::PaneUiState, keep_composer: bool) {
@@ -4450,6 +4551,10 @@ impl ChatPane for OpenCodePane {
             }
             state.composer.follow_folder(&self.composer);
             self.composer = state.composer;
+        }
+        if keep_composer {
+            self.plan = state.plan;
+            self.plan.sync(&self.status, self.port.as_ref());
         }
         self.child_box = state.child_box;
         self.child_box.switch(self.model.agent.as_ref());
