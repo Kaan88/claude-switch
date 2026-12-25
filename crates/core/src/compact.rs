@@ -804,10 +804,12 @@ fn summarize_step(
     Err(format!("{step} returned no readable handover fields after two attempts."))
 }
 
-/// Own-model answers share the handover fields and add unabridged findings.
-pub fn own_summary(answer: &str) -> Option<String> {
+/// Own-model answers share the handover fields and add unabridged findings. Beside the summary comes
+/// the answer's `title`, if it has one: it is no part of the summary.
+pub fn own_summary(answer: &str) -> Option<(String, Option<String>)> {
     let keys = std::array::from_fn::<_, { FIELDS + 1 }, _>(|i| KEYS.get(i).copied().unwrap_or("findings"));
-    let fields = parse_fields(answer, keys, sendable)?;
+    let (fields, object) = parse_fields(answer, keys, sendable)?;
+    let title = object["title"].as_str().filter(|title| usable(title)).map(str::to_owned);
     let (findings, base) = fields.split_last()?;
     if !says_something(findings) && !informative(base.try_into().expect("handover fields")) {
         return None;
@@ -820,14 +822,19 @@ pub fn own_summary(answer: &str) -> Option<String> {
         }
         out.push('\n');
     }
-    Some(out)
+    Some((out, title))
 }
 
 fn fields(answer: &str) -> Option<[String; FIELDS]> {
-    parse_fields(answer, KEYS, cut_field)
+    parse_fields(answer, KEYS, cut_field).map(|(fields, _)| fields)
 }
 
-fn parse_fields<const N: usize>(mut answer: &str, keys: [&str; N], clean: fn(&str) -> String) -> Option<[String; N]> {
+/// The fields, and the object they were in.
+fn parse_fields<const N: usize>(
+    mut answer: &str,
+    keys: [&str; N],
+    clean: fn(&str) -> String,
+) -> Option<([String; N], Value)> {
     // Some models put their reasoning in the text stream, including example objects.
     loop {
         answer = answer.trim_start();
@@ -844,7 +851,7 @@ fn parse_fields<const N: usize>(mut answer: &str, keys: [&str; N], clean: fn(&st
     // The candidate with the most of the keys wins, the later one on a tie: the answer can
     // follow an illustrative object, and prose after the answer can quote a partial object (a
     // config like {"instructions": ...}) that must not replace it.
-    let mut best: Option<(usize, [String; N])> = None;
+    let mut best: Option<(usize, [String; N], Value)> = None;
     while let Some(at) = answer.find('{') {
         let mut json = serde_json::Deserializer::from_str(&answer[at..]).into_iter::<Value>();
         if let Some(Ok(object)) = json.next() {
@@ -862,7 +869,7 @@ fn parse_fields<const N: usize>(mut answer: &str, keys: [&str; N], clean: fn(&st
                 let count = key_count(candidate);
                 // Even an all-unknown object is the answer when it is at least as complete; it
                 // must not fall back to facts in an earlier, sparser example.
-                if best.as_ref().is_none_or(|(most, _)| count >= *most) {
+                if best.as_ref().is_none_or(|(most, ..)| count >= *most) {
                     best = Some((
                         count,
                         keys.map(|key| {
@@ -871,6 +878,7 @@ fn parse_fields<const N: usize>(mut answer: &str, keys: [&str; N], clean: fn(&st
                                 .filter(|s| usable(s))
                                 .unwrap_or_else(|| "unknown".into())
                         }),
+                        candidate.clone(),
                     ));
                 }
             }
@@ -879,7 +887,7 @@ fn parse_fields<const N: usize>(mut answer: &str, keys: [&str; N], clean: fn(&st
             answer = &answer[at + 1..];
         }
     }
-    best.map(|(_, fields)| fields)
+    best.map(|(_, fields, object)| (fields, object))
 }
 
 /// A field's text: a string, or a list of strings (some models answer with one) as a Markdown list.

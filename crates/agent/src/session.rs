@@ -33,7 +33,6 @@ use crate::tools::{Context, Tools};
 mod autonomy;
 pub(crate) mod command;
 mod foreground;
-mod naming;
 mod planning;
 #[cfg(any(test, feature = "fake"))]
 pub use autonomy::AdmittedCall;
@@ -115,6 +114,10 @@ impl Inner {
         }
     }
 }
+
+const TITLER: &str = "You name chat sessions. Reply with a title for the conversation that starts with the \
+user's message below: at most eight words, in the language of the message, no quotes, no full stop, \
+nothing else.";
 
 const NEXT_PROMPT: &str = "You suggest one short follow-up prompt the user might send next after this \
 conversation turn. Reply with a single plain-text prompt under 100 characters, in the user's \
@@ -450,7 +453,7 @@ struct Inner {
     workflows: Option<Arc<crate::workflows::Workflows>>,
     /// The undo folder is a temporary one (a session kept in memory): removed with the session.
     temp_undo: bool,
-    /// A title request is out: one at a time.
+    /// A title request is out or done: asked once per session.
     titling: Arc<AtomicBool>,
     /// The user named the chat in the window ([`Session::set_user_named`]).
     user_named: AtomicBool,
@@ -1299,7 +1302,7 @@ impl Session {
             subagents,            // waited for before switching; what they cost is carried below
             workflows: _,         // waited for with them; the next session reads their state files
             temp_undo: _,         // dropped: file-backed sessions always have temp_undo == false
-            titling: _,           // dropped: the old session's request ends with close_cancel
+            titling: _,           // dropped: derived from file.title().is_some() in with_store
             user_named,           // carried: the chat keeps its name
             notes: _,             // carried by Meter::inherit_notices -> inherit_instruction_notes
             streamed_saved: _,    // dropped: switch_model requires !state.running
@@ -1482,6 +1485,7 @@ impl Session {
             file.users.load(Ordering::Acquire),
             old_title != title || old_undo != self.staged(),
         );
+        self.inner.titling.store(title.is_some(), Ordering::SeqCst);
         for ask in asks.iter().filter(|ask| ask.name.starts_with(crate::mcp::PREFIX)) {
             self.inner.tools.bind_restored_mcp(&ask.id, ask.mcp.as_ref());
         }
@@ -1808,6 +1812,7 @@ impl Session {
             events.push(asks.into_iter().map(|a| Event::Ask { id: a.id, name: a.name, input: a.input }));
         }
         let state = Arc::new(Mutex::new(state));
+        let titling = Arc::new(AtomicBool::new(file.as_ref().is_some_and(|f| f.title().is_some())));
         let cwd_id = claude_switch_core::config::permission_folder_key(&config.cwd);
         let opening_context = if file.is_some() && !config.child {
             store.with_before(undo.staged_message_id().as_deref(), |active| {
@@ -1848,7 +1853,7 @@ impl Session {
             file,
             undo,
             temp_undo,
-            titling: Arc::default(),
+            titling,
             user_named: AtomicBool::new(false),
             suggested_version: Mutex::new(None),
             streamed_saved: AtomicBool::new(true),
@@ -2303,7 +2308,11 @@ impl Session {
             .and_then(|()| self.inner.save_news().map_err(anyhow::Error::msg));
         drop(gate);
         self.inner.wake_soon();
-        saved.map_err(|e| format!("Could not save the compaction: {e}"))
+        saved.map_err(|e| format!("Could not save the compaction: {e}"))?;
+        if let Some(title) = summary.title.clone() {
+            self.inner.rename_later(title);
+        }
+        Ok(())
     }
 
     /// The conversation as this session has it, for a summary written from it.
@@ -3001,6 +3010,96 @@ impl Session {
 
     pub fn take_lost_cost(&self) -> bool {
         self.inner.file.as_ref().is_some_and(|f| f.take_lost_cost())
+    }
+
+    /// Asks the model, once, for a short title from the first prompt, with no tools, and saves
+    /// it in the history (`Event::Title` when it comes). Nothing for a session kept in memory,
+    /// one with no prompt yet, or one the user named. A failed request leaves it untitled. A later
+    /// name comes only with a summary the model writes anyway (`Inner::rename_later`).
+    pub fn name_itself(&self) {
+        let Some(file) = self.inner.file.clone() else { return };
+        if file.writer_status().is_err() || self.inner.user_named.load(Ordering::SeqCst) {
+            return;
+        }
+        if file.title().is_some() {
+            self.inner.titling.store(true, Ordering::SeqCst);
+            return;
+        }
+        let Some(prompt) = self.inner.store.read(first_prompt) else { return };
+        let state = self.inner.state.lock().unwrap();
+        if self.inner.admission(&state).is_err() || self.inner.titling.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // The title takes a model call of the tab's budget too.
+        if self.inner.calls.calling(Caller::Title).is_err() {
+            self.inner.titling.store(false, Ordering::Release);
+            return;
+        }
+        let stop_cancel = state.idle_summary.clone();
+        drop(state);
+        let inner = self.inner.clone();
+        let titling = self.inner.titling.clone();
+        let close_cancel = self.inner.close_cancel.clone();
+        let weak = Arc::downgrade(&inner);
+        crate::runtime::get().spawn(async move {
+            if close_cancel.is_cancelled() {
+                return;
+            }
+            if stop_cancel.is_cancelled() {
+                titling.store(false, Ordering::SeqCst);
+                return;
+            }
+            // Its own client, outside the conversation's: under the session's name, this one-off
+            // history would end the gateway's kept process and its cache. With the key in use,
+            // as the turn's own request has it; a key not there yet is tried again later.
+            let config = match inner.own_config() {
+                Ok(config) => config,
+                Err(_) => {
+                    titling.store(false, Ordering::SeqCst);
+                    return;
+                }
+            };
+            if close_cancel.is_cancelled() {
+                return;
+            }
+            if stop_cancel.is_cancelled() {
+                titling.store(false, Ordering::SeqCst);
+                return;
+            }
+            panics::point(&inner.id, "title");
+            let Ok(client) = provider::build(&config) else { return };
+            let asks = [Message::user().with_text(inner.redactor().text(&prompt).into_owned())];
+            drop(inner);
+            let (reply, usage) = tokio::select! {
+                biased;
+                _ = close_cancel.cancelled() => return,
+                _ = stop_cancel.cancelled() => {
+                    titling.store(false, Ordering::SeqCst);
+                    return;
+                }
+                res = client.provider.complete(&client.model, TITLER, &asks, &[]) => match res {
+                    Ok(answer) => answer,
+                    Err(_) => return,
+                },
+            };
+            // Only the session that asked still holds its file: one that was replaced on a model
+            // change, or that another program wrote to, stays as it is.
+            let Some(inner) = weak.upgrade() else { return };
+            inner.events.push([Event::OtherUsage(Usage::from_provider(&usage, 1))]);
+            let Some(title) = clean_title(&inner.redactor().text(&reply.as_concat_text())) else { return };
+            crate::runtime::waiting(|| inner.rename(&title, None, || !stop_cancel.is_cancelled()));
+        });
+    }
+
+    /// The window's word on whether the user gave the chat a name there, which the file does not
+    /// have. While they did, no name of the model's is asked for or taken.
+    pub fn set_user_named(&self, named: bool) {
+        self.inner.user_named.store(named, Ordering::SeqCst);
+    }
+
+    /// The name the user gave the chat in its file.
+    pub fn user_title(&self) -> Option<String> {
+        self.inner.file.as_ref()?.user_title()
     }
 
     /// Asks the model, once per idle conversation version, for a short next-prompt suggestion with
@@ -4709,6 +4808,7 @@ impl Inner {
         // Check after any wait and immediately before the checkpoint becomes
         // a submission. A refusal returns the same id for explicit review.
         let mut verified = None;
+        let title = binding.as_ref().and_then(|binding| binding.summary.title.clone());
         if let Some(binding) = binding {
             if self.state.lock().unwrap().cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
                 self.refuse_handover(End::Stopped, submission);
@@ -4769,6 +4869,10 @@ impl Inner {
                     routing.clear();
                 }
                 self.events.push([Event::Taken(submission.id)]);
+                // The new session's first name is its handover's.
+                if let Some(title) = title {
+                    self.rename(&title, None, || true);
+                }
                 true
             }
             Err(e) => {
@@ -5076,6 +5180,32 @@ impl Inner {
         let _ = self.store.append(marker);
     }
 
+    /// Gives the chat the model's `title` in place of its `old` one. A name the user gave stays,
+    /// also one that comes meanwhile, and so does any other name than `old`.
+    fn rename(&self, title: &str, old: Option<&str>, wanted: impl FnOnce() -> bool) {
+        let Some(file) = self.file.as_ref().filter(|_| !self.config.child) else { return };
+        let title = self.redactor().text(title).into_owned();
+        if old == Some(title.as_str()) {
+            return;
+        }
+        let wanted = || !self.close_cancel.is_cancelled() && !self.user_named.load(Ordering::SeqCst) && wanted();
+        if file.update_title(old, &title, wanted).is_ok() {
+            self.titling.store(true, Ordering::SeqCst);
+            self.events.push([Event::Title(title)]);
+        }
+    }
+
+    /// The name that came with a summary, in the background: nothing waits for it, and a name that
+    /// cannot be saved is left out.
+    fn rename_later(self: &Arc<Self>, title: String) {
+        let weak = Arc::downgrade(self);
+        crate::runtime::get().spawn_blocking(move || {
+            let Some(inner) = weak.upgrade() else { return };
+            let old = inner.file.as_ref().and_then(|file| file.title());
+            inner.rename(&title, old.as_deref(), || true);
+        });
+    }
+
     async fn turns(self: &Arc<Self>, mut cancel: CancellationToken) {
         loop {
             let Some(end) = self.turn(cancel.clone()).await else {
@@ -5216,6 +5346,10 @@ impl Inner {
                         Some(capture) => inner.current_handover(capture),
                         None => inner.summary_client(),
                     })
+                },
+                named: {
+                    let inner = self.clone();
+                    Arc::new(move |title| inner.rename_later(title))
                 },
                 file: file.path().to_owned(),
                 config: {

@@ -1619,6 +1619,10 @@ fn reopening_bounds_archive_requests_and_consolidates_the_checkpoint() {
     assert!(requests[0].json()["messages"].to_string().contains("previous-checkpoint"));
     assert!(requests[2].json()["messages"].to_string().contains("Consolidate into at most"));
     assert!(written.text.contains("consolidated-progress") && written.text.len() < 2_000);
+    // The name is asked for once, with the newest part.
+    let titled =
+        requests.iter().map(|r| r.json()["messages"].to_string().contains("string field to the object, title"));
+    assert_eq!(titled.collect::<Vec<_>>(), [false, true, false]);
     let model = FakeModel::start(vec![body(&big), body(&big), body(&"long progress ".repeat(1_350))]);
     let Err(error) = write_reopened(&dir, &model, 32_000) else {
         panic!("An oversized checkpoint was accepted");

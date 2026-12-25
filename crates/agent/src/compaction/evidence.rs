@@ -32,13 +32,16 @@ const NOT_IN_PARTS: &str = "The tab's model writes no summary parts in the backg
 #[derive(Clone)]
 pub struct Written {
     pub text: String,
+    /// The present work in a few words, for the chat's name: the tab's own model gives it beside its
+    /// summary. No part of `text`.
+    pub title: Option<String>,
     pub(super) archived_findings: Vec<String>,
     destination: Option<Box<Config>>,
 }
 
 impl From<String> for Written {
     fn from(text: String) -> Self {
-        Self { text, archived_findings: Vec::new(), destination: None }
+        Self { text, title: None, archived_findings: Vec::new(), destination: None }
     }
 }
 
@@ -162,6 +165,8 @@ pub struct Evidence {
     pub(super) public: Handover,
     pub(super) source: Snapshot,
     pub(super) point: Option<u64>,
+    /// The title of the newest answer that had one: of a summary in parts, the latest part's.
+    pub(super) title: std::sync::Mutex<Option<String>>,
 }
 
 impl Deref for Evidence {
@@ -219,7 +224,7 @@ impl Evidence {
             super::records::append(&mut text, &self.source.history, self.source.active.as_ref(), &redact);
         }
         let text = redact.text(&text).into_owned();
-        Ok(Written { text, archived_findings, destination: None })
+        Ok(Written { text, title: self.title.held().take(), archived_findings, destination: None })
     }
     /// Resolve after fallback. The immutable destination checked here is
     /// passed to every send, including retries and merges.
@@ -363,8 +368,11 @@ Focus for this summary: {focus}"
                         }
                     };
                     if answer.get_tool_request_ids().is_empty()
-                        && let Some(summary) = own_summary(&redact.debug_text(&answer.as_concat_text()))
+                        && let Some((summary, title)) = own_summary(&redact.debug_text(&answer.as_concat_text()))
                     {
+                        if let Some(title) = title.as_deref().and_then(crate::session::clean_title) {
+                            *self.title.held() = Some(title);
+                        }
                         return Ok(Some(summary));
                     }
                     messages.pop();
@@ -403,6 +411,7 @@ Focus for this summary: {focus}"
             }
             self.public.finish_own_summary(summary).map(|s| redact.debug_text(&s))
         };
+        let titled = format!("{prompt}\n{TITLE}");
         if let Some((request, suffix)) = capture.latest(history) {
             // The just-finished exchange is absent from the cached request. Append it before the
             // instruction so even a result the model has yet to read can make it into the summary.
@@ -412,12 +421,12 @@ Focus for this summary: {focus}"
             let size = super::running::fixed_tokens(&request.system, &request.tools)
                 + messages.iter().map(super::running::message_tokens).sum::<u64>()
                 + super::text_weight(&format!(
-                    "{prompt}
+                    "{titled}
 {RETRY}"
                 ))
                 .div_ceil(3) as u64;
             if size + reserve as u64 <= window {
-                match ask(&request.model, &request.system, &messages, &request.tools, &prompt, true) {
+                match ask(&request.model, &request.system, &messages, &request.tools, &titled, true) {
                     Ok(summary) => return finish(summary),
                     Err(e) if super::overflow::is_provider_context_too_long(&e) => {}
                     Err(e) => return Err(redact.debug_text(&e.to_string())),
@@ -439,8 +448,9 @@ Focus for this summary: {focus}"
             if depth == 0 {
                 remaining.set(remaining.get() + 1);
             }
+            let asked = if queue.is_empty() { &titled } else { &prompt };
             let text = format!(
-                "{prompt}
+                "{asked}
 
 Conversation excerpt:
 {part}"
@@ -517,6 +527,10 @@ const INSTRUCTION: &str = "Write a checkpoint for the model that will continue t
     needed later. Copy numbers, names, paths, decisions and errors exactly, including facts found only in tool results. \
     Carry forward still-relevant details from any previous checkpoint. Switch keeps previous Findings separately. \
     Use unknown for missing information.";
+/// Asks for the chat's name beside the summary: in the request with the whole conversation, or in the
+/// last of its parts, which has the newest work. The size of the other parts does not count it.
+const TITLE: &str = "Add one more string field to the object, title: at most eight words, in the user's language, \
+    that name the present work, not a passing side question.";
 const RETRY: &str = "Extract concrete facts and return the requested JSON checkpoint as text. Do not call tools.";
 
 pub(super) fn clean<T: serde::Serialize + serde::de::DeserializeOwned>(

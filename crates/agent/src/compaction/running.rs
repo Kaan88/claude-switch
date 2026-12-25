@@ -111,7 +111,7 @@ impl Policy {
             }
             Ok(())
         });
-        let evidence = Evidence { public: data.defer_context(), source, point };
+        let evidence = Evidence { public: data.defer_context(), source, point, title: Default::default() };
         if evidence.is_checkpoint() && !evidence.preparing_parts() {
             evidence.checkpoint_limits()?;
         }
@@ -191,6 +191,9 @@ pub const SUMMARY_FAILED: &str =
 
 pub(crate) type Current = dyn Fn() -> Result<(Config, Arc<Capture>), String> + Send + Sync;
 
+/// Takes the name that came with a summary.
+pub(crate) type Named = dyn Fn(String) + Send + Sync;
+
 pub(crate) struct Running {
     pub active: super::records::Active,
     /// The user was told that the window is not known and too small as assumed.
@@ -198,6 +201,7 @@ pub(crate) struct Running {
     pub parts: Arc<Preparation>,
     pub runner: InferenceRunner<'static, Loaded, Effect>,
     pub current: Arc<Current>,
+    pub named: Arc<Named>,
     pub verified: Option<Arc<Capture>>,
     pub file: PathBuf,
     pub config: Config,
@@ -352,7 +356,10 @@ impl Running {
             })
             .await;
             match result {
-                Ok(Ok(summary)) if !summary.text.trim().is_empty() => {
+                Ok(Ok(mut summary)) if !summary.text.trim().is_empty() => {
+                    if let Some(title) = summary.title.take() {
+                        (self.named)(title);
+                    }
                     let note = super::marker(conversation, &summary, &self.config);
                     self.check_point.store(point, Ordering::Release);
                     self.usage.reset();
