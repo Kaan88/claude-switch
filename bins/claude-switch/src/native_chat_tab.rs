@@ -1079,7 +1079,6 @@ impl AppState {
     fn switch_native_models(&mut self) {
         let mut due = Vec::new();
         for (id, live) in &self.native_lives {
-            self.queue_chatgpt_rebind(*id, live);
             let mut choice = live.meter.switch.lock().unwrap();
             // Invalidate the pick before refreshing the list. Neither the original
             // tab nor a same-named replacement owns the next submission.
@@ -1132,18 +1131,7 @@ impl AppState {
             }
         }
         for (id, m) in due {
-            let rebind = self.native_session(id).is_some_and(|s| s.chatgpt_sign_in_ended())
-                && self
-                    .tabs
-                    .get(id)
-                    .and_then(|t| t.native.as_ref())
-                    .is_some_and(|n| n.endpoint == m.provider && n.model == m.id && n.effort == m.variant);
-            let switched = if rebind {
-                self.switch_native_model_kind(id, m.clone(), true)
-            } else {
-                self.switch_native_model(id, m.clone())
-            };
-            if let Err(why) = switched {
+            if let Err(why) = self.switch_native_model(id, m.clone()) {
                 if let Some(live) = self.native_lives.get(&id)
                     && live.meter.session().and_then(|s| s.history_file()).is_some_and(|f| f.replay_changed())
                 {
@@ -1200,10 +1188,19 @@ impl AppState {
             return Err("The demo keeps one model.".into());
         }
         let endpoint = self.endpoint(&m.provider)?;
-        if !mcp_only && !endpoint.models.iter().any(|x| x.id == m.id) {
+        let session = self.native_session(id).ok_or("The tab is still getting ready.")?;
+        // Re-authentication can precede the model list refresh. Preserve the
+        // existing choice and its schedule even when the model is unlisted.
+        let rebind = endpoint.chatgpt
+            && session.chatgpt_sign_in_ended()
+            && self
+                .tabs
+                .get(id)
+                .and_then(|t| t.native.as_ref())
+                .is_some_and(|n| n.endpoint == m.provider && n.model == m.id && n.effort == m.variant);
+        if !mcp_only && !rebind && !endpoint.models.iter().any(|x| x.id == m.id) {
             return Err(format!("{} has no model {} now.", endpoint.name, m.id));
         }
-        let session = self.native_session(id).ok_or("The tab is still getting ready.")?;
         // Leave the writer and pane in place until the new endpoint passes
         // validation. Re-enter through the normal idle and checkpoint gates.
         let wake = self.opencode_chat_wake();
@@ -1251,7 +1248,7 @@ impl AppState {
         let carried_cost =
             tab.opencode_chat.as_ref().and_then(|old| old.attention_status()).map(|s| s.panels.context.clone());
         let native = NativeTab {
-            scheduled: if mcp_only { old.scheduled.clone() } else { None },
+            scheduled: if mcp_only || rebind { old.scheduled.clone() } else { None },
             endpoint: endpoint.name.clone(),
             model: m.id.clone(),
             effort: m.variant.clone(),
@@ -5898,6 +5895,10 @@ impl AppState {
 
     /// Pushes the live config's model list and refresh note into every open native tab.
     pub(crate) fn sync_open_native_models(&mut self) -> bool {
+        // Account updates arrive here. Never retry a refused reopen on each frame.
+        for (&id, live) in &self.native_lives {
+            self.queue_chatgpt_rebind(id, live);
+        }
         let models = self.native_models();
         let note = self.native_model_refresh_note();
         let mut changed = false;
