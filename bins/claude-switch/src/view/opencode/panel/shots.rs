@@ -1482,3 +1482,24 @@ fn native_details_route_session_files_tasks_and_outputs_beside_turn_diffs() {
     assert_eq!(rows(&mut pane, Side::Tasks).len(), 3, "expanded task has a jump button too");
     assert_eq!(rows(&mut pane, Side::Outputs).len(), 1);
 }
+
+#[test]
+fn show_worker_call_refuses_an_ambiguous_or_unloaded_native_launch() {
+    use crate::opencode_chat_tab::ChatPane;
+    let mut pane = worker_pane();
+    pane.set_native();
+    let run = pane.status.panels.workers[0].clone();
+    let mut tool = crate::view::opencode::tests::edit_tool_item();
+    if let ItemKind::Tool { id, name, card, .. } = &mut tool.kind {
+        *id = run.call.clone();
+        *name = "mcp__workers__run".into();
+        *card = None;
+    }
+    let at = |offset| ItemId { offset, block: 0 };
+    assert!(!pane.show_worker_call(&run.job));
+    pane.model.set_items([(at(3), tool.clone())]);
+    assert!(pane.show_worker_call(&run.job));
+    assert!(!pane.show_worker_call("unrelated"));
+    pane.model.set_items([(at(3), tool.clone()), (at(10), tool)]);
+    assert!(!pane.show_worker_call(&run.job));
+}

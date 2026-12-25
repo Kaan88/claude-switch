@@ -201,6 +201,18 @@ fn own_from_chunked(path: &Path, launch: i64, chunk: usize) -> u64 {
 }
 
 impl Pane {
+    /// Use the MCP task's launch item, even when the result has its own row.
+    pub(crate) fn show_worker_call(&mut self, job: &str) -> bool {
+        if self.model.agent.is_some() {
+            return false;
+        }
+        let Some(task) = self.model.mcp_tasks.iter().find(|task| task.job == job && chat::side::worker_job(task))
+        else {
+            return false;
+        };
+        self.model.items.contains_key(&task.tool) && self.ui.jump_to_tool(&self.model, task.tool)
+    }
+
     /// Tests: the agents as the transcript lists them.
     #[cfg(test)]
     pub(crate) fn agents_mut(&mut self) -> &mut Vec<claude_switch_core::transcript::Subagent> {

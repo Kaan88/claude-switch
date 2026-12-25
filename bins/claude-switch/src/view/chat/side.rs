@@ -14,6 +14,7 @@ use super::super::model::Model;
 use super::super::scroll::{Press, Scrollbar, Visibility};
 use super::Side;
 
+pub(in crate::view) use extra::worker_job;
 pub(in crate::view) use paint::Frame;
 pub(in crate::view) use workflows::agent_header;
 
