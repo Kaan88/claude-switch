@@ -477,6 +477,45 @@ mod tests {
     }
 
     #[test]
+    fn package_and_build_operations_are_not_direct_file_removals() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        for script in [
+            "make clean",
+            "cargo clean",
+            "mvn clean install",
+            "npm uninstall example",
+            "pip uninstall example",
+            "rmdir build",
+        ] {
+            assert!(!asks(&sandbox_mode(), dir.path(), Shell::Bash, script), "{script}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_plain_absolute_removal_can_use_the_sandbox_temp_folder() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let temporary = dir.path().join("result.txt");
+        std::fs::write(&temporary, "test").unwrap();
+        let path = temporary.display();
+        assert!(!asks(&sandbox_mode(), work.path(), Shell::Bash, &format!("rm '{path}'")));
+        assert!(asks(&sandbox_mode(), work.path(), Shell::Bash, &format!("rm -f '{path}'")));
+    }
+
+    #[test]
+    fn an_unbounded_delete_cannot_offer_always() {
+        let _sb = SandboxOverride::availability(Availability::Ready);
+        let dir = tempfile::tempdir().unwrap();
+        let rules = sandbox_mode();
+        let input = json!({"command":"rm ../other"});
+        assert!(!rules.allows(dir.path(), Shell::Bash, "Bash", &input));
+        assert!(rules.would_save(dir.path(), Shell::Bash, "Bash", &input).is_empty());
+    }
+
+    #[test]
     fn plain_removals_outside_the_project_ask_even_with_a_broad_grant() {
         let _sb = SandboxOverride::availability(Availability::Ready);
         let dir = tempfile::tempdir().unwrap();
