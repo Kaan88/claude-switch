@@ -1667,3 +1667,50 @@ fn an_agent_whose_step_names_no_effort_shows_the_chats() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_running_workflow_agent_honors_refreshed_picture_support() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP9sAAAAASUVORK5CYII=";
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("one.png"), STANDARD.decode(png).unwrap()).unwrap();
+    for supported in [false, true] {
+        let plan = json!({"steps": [{"id":"inspect", "agent":{
+            "prompt":"Read one.png", "model":"haiku", "tools":["Read"]
+        }}]});
+        let (release, gate) = mpsc::channel();
+        let gate = Mutex::new(Some(gate));
+        let model = model(vec![workflow("run", json!({"plan":plan})), say("Finished.")], move |_| {
+            if let Some(gate) = gate.lock().unwrap().take() {
+                let read = fake::anthropic_turn(
+                    &[],
+                    &[Call("picture", "Read", json!({"file_path":"one.png"}))],
+                    Tokens::default(),
+                );
+                Reply::Gate(gate, Box::new(read))
+            } else {
+                say("Checked.")
+            }
+        });
+        let (s, wake) = open(&model, dir.path(), |config| {
+            config.model_images.insert("sonnet".into(), true);
+            config.model_images.insert("haiku".into(), !supported);
+        });
+        s.send("Run the workflow.");
+        until(&s, &wake, "workflow agent request", |_, _| !requests(&model).1.is_empty());
+        // The endpoint refresh arrives while the step is still waiting for its first answer.
+        s.set_model_images(std::collections::HashMap::from([("sonnet".into(), true), ("haiku".into(), supported)]));
+        release.send(()).unwrap();
+        until(&s, &wake, "workflow finished", idle);
+        let (chat, agents) = requests(&model);
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[1]["model"], "haiku");
+        assert_eq!(tools_of(&agents[0]), ["Read"]);
+        let wire = asked(&agents[1]);
+        assert!(wire.contains("picture"));
+        assert_eq!(wire.contains(png), supported);
+        assert_eq!(wire.contains("image/png"), supported);
+        assert_eq!(wire.contains("no confirmed picture support"), !supported);
+        assert!(chat.iter().all(|body| !asked(body).contains(png)));
+    }
+}
