@@ -232,7 +232,11 @@ impl Card {
                 self.focused = false;
             }
             Act::Save => {
-                port.send(Command::SavePlan { revision, text: self.doc.text().to_owned() });
+                // A refusal leaves the draft editable. Only a matching status update
+                // confirms a successful save and advances the local revision.
+                if !port.send(Command::SavePlan { revision, text: self.doc.text().to_owned() }) {
+                    self.focused = true;
+                }
             }
             Act::Latest => {
                 self.draft = Some(std::mem::take(&mut self.doc));
