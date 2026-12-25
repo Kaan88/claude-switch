@@ -213,12 +213,21 @@ pub(crate) async fn run_in_step(
     let shell = super::shells::spawn(cx, request_id, &command, about, prepared.command, sandbox_run, &gate)?;
     // Ends the command when this future is dropped (the turn was stopped).
     let mut end_on_drop = EndOnDrop(Some(shell.clone()));
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    let in_time = tokio::time::timeout(remaining, shell.wait()).await.is_ok();
+    let mut foreground = cx.wake.then(|| cx.shells.foreground());
+    let (in_time, waited) = match &mut foreground {
+        Some(wait) => tokio::select! {
+            biased;
+            () = shell.wait() => (true, None),
+            Ok(()) = wait.changed() => (false, None),
+            () = tokio::time::sleep_until(deadline) => (false, Some(timeout)),
+        },
+        None => (tokio::time::timeout_at(deadline, shell.wait()).await.is_ok(), None),
+    };
+    drop(foreground);
     if !in_time && cx.wake {
         end_on_drop.0 = None;
         let moved = super::shells::MOVED_LIMIT;
-        return Ok(super::shells::off_runtime(|| cx.shells.take_over(&shell, timeout, moved, step, cancel)));
+        return Ok(super::shells::off_runtime(|| cx.shells.take_over(&shell, waited, moved, step, cancel)));
     }
     if !in_time {
         shell.kill();
