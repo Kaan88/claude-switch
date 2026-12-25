@@ -194,6 +194,19 @@ pub(crate) fn complete_metered(
     request(config, system, prompt, false, clean_error)
 }
 
+/// One tool-free permission observation. Never send the conversation, retry a bad verdict,
+/// or keep an error body. Drop the provider future when the time budget runs out.
+pub(crate) fn card_verdict(config: &Config, system: &str, prompt: &str) -> Option<(String, crate::Usage)> {
+    let client = crate::provider::build(config).ok()?;
+    crate::runtime::get().block_on(async {
+        let model = client.model.with_max_tokens(Some(16));
+        let messages = [Message::user().with_text(prompt)];
+        let request = client.provider.complete(&model, system, &messages, &[]);
+        let (reply, usage) = tokio::time::timeout(Duration::from_secs(10), request).await.ok()?.ok()?;
+        Some((reply.as_concat_text(), crate::Usage::from_provider(&usage, 1)))
+    })
+}
+
 /// Only native summaries opt in to the shorter answer budget.
 pub fn summarize(config: &Config, system: &str, prompt: &str) -> Result<String, String> {
     request(config, system, prompt, true, |e| clean(config, e)).map(|(text, _)| text)
