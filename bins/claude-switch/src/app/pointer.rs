@@ -204,13 +204,26 @@ impl AppState {
                                         } else {
                                             format!("{who} · native agent")
                                         };
-                                        let goal = self.native_goal(id).filter(|g| !g.is_empty()).map(|g| {
-                                            if self.native_goal_active(id) {
-                                                format!("Goal: {g}")
-                                            } else {
-                                                format!("Goal (paused): {g}")
+                                        let status = chat.attention_status();
+                                        let limit = status.and_then(|s| s.native_limit.as_ref()).map(|line| {
+                                            match (&line.time, line.armed) {
+                                                (Some(time), true) => format!("Usage limit · Will continue at {time}"),
+                                                (Some(time), false) => format!("Usage limit · Available at {time}"),
+                                                _ => "Usage limit".to_owned(),
                                             }
                                         });
+                                        let goal = status
+                                            .and_then(|s| s.native_goal.as_ref())
+                                            .map(|line| format!("{} · {}", line.title, line.detail))
+                                            .or_else(|| {
+                                                self.native_goal(id).filter(|g| !g.is_empty()).map(|g| {
+                                                    if self.native_goal_active(id) {
+                                                        format!("Goal: {g}")
+                                                    } else {
+                                                        format!("Goal (paused): {g}")
+                                                    }
+                                                })
+                                            });
                                         let handover = tab.auto.point.map(|p| {
                                             format!(
                                                 "Hand over at {} (tab override)",
@@ -218,7 +231,7 @@ impl AppState {
                                             )
                                         });
                                         let parts: Vec<String> =
-                                            [Some(base), goal, handover].into_iter().flatten().collect();
+                                            [Some(base), limit, goal, handover].into_iter().flatten().collect();
                                         return Some(parts.join(" · "));
                                     }
                                     return None;

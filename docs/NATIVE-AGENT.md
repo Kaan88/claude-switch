@@ -514,6 +514,7 @@ The saved tab carries the choice across a restart. If the tab is more than 30 mi
 Explicit reset fields in provider errors, timestamps and Claude's local reset notices are supported. An ordinary retry delay does not count as a reset time.
 
 ## In the tab
+- Native tabs retain unfinished answers and rejection reasons after the card closes. Choose **Review unfinished work…** in the tab menu to copy or discard them before restarting. Saved tab recovery skips old OpenCode tabs. See [OpenCode tabs](OPENCODE-CHAT.md).
 - Task lists each endpoint model once. Its default is the current chat model unless a named agent specifies another. A child that names the chat model uses its live context window and available efforts.
 
 - During a turn, queued messages join at the next step. An unstarted goal reserves the next automatic turn, so a reports-only turn cannot get ahead of it. If the final answer has no further step, the tab takes back the whole queue in order, including messages sent while a goal was replaced. A handover waits for those messages. While idle, the goal and messages keep their send order. Waiting reports leave the goal and usage-limit buttons available.

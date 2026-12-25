@@ -951,11 +951,13 @@ fn failed_open_then_chatgpt_covers_and_settles_original_unopened_revision() {
     let edited = dialog.arrived.clone().unwrap();
     assert_ne!(edited, original);
     assert_eq!(dialog.saved.as_ref(), Some(&edited));
-    assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), edited)]);
+    assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), edited.clone())]);
 
     // Now submit to ChatGPT (`keep_for_elsewhere`): the newly marked file must cover both
     // earlier ones and retire their marks immediately, and settling it leaves nothing unopened.
+    dialog.preview.set("## Goal\n\nEdited again for ChatGPT.".into());
     let submitted = dialog.keep_for_elsewhere(&mut st).unwrap();
+    assert_ne!(submitted, edited);
     assert_eq!(compact::unopened(&roots).unwrap(), [(source.id.clone(), submitted.clone())]);
     compact::settle_opened(&roots, &submitted).unwrap();
     assert!(compact::unopened(&roots).unwrap().is_empty(), "settling retires the whole covered set");

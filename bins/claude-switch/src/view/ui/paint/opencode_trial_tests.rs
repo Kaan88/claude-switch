@@ -1458,10 +1458,12 @@ fn native_prompt_actions_skip_transient_answers_and_child_chats() {
         draw_ui(ui, model, &DARK, 500., 700., 1.);
         ui.rows.iter().map(|r| r.actions.map(|a| (a.rewind, a.branch))).collect::<Vec<_>>()
     };
-    model.native_message_ids =
-        [(ID_ANSWER.offset, "native-2".into())].into_iter().collect::<std::collections::BTreeMap<_, _>>().into();
+    model.native_message_ids = [(ItemId { block: ID_ANSWER.block + 1, ..ID_ANSWER }, "anchor".into())]
+        .into_iter()
+        .collect::<std::collections::BTreeMap<_, _>>()
+        .into();
     assert_eq!(draw(&mut ui, &mut model), [Some((true, true)), Some((false, false))]);
-    Arc::make_mut(&mut model.native_message_ids).insert(ID_ANSWER.offset, "answer".into());
+    Arc::make_mut(&mut model.native_message_ids).insert(ID_ANSWER, "answer".into());
     model.set_streaming(&[ID_ANSWER]);
     assert_eq!(draw(&mut ui, &mut model), [Some((true, true)), Some((false, false))]);
     model.set_streaming(&[]);

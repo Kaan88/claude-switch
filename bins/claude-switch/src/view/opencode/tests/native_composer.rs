@@ -2799,3 +2799,14 @@ fn the_native_effort_menu_turns_workflows_on_and_off_for_the_chat() {
     let (pane, _) = open(&status);
     assert_eq!(pane.composer.picker_menu_items(0), [("No effort levels for this model", false), ("Workflows", true)]);
 }
+
+#[test]
+fn automatic_summary_has_a_working_clock_but_handover_is_separate() {
+    let mut status = native_status();
+    status.native_writing = true;
+    let (mut pane, _) = make_native_pane(status.clone());
+    assert!(pane.working_label_for_test(Instant::now()).unwrap().starts_with("Compacting…"));
+    status.native_handover_writing = true;
+    let (mut pane, _) = make_native_pane(status);
+    assert!(pane.working_label_for_test(Instant::now()).is_none());
+}

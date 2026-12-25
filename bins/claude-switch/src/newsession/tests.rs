@@ -308,8 +308,11 @@ fn the_wheel_and_the_scrollbar_scroll_and_only_rows_in_view_take_a_click() {
 
 #[test]
 fn a_small_window_shows_fewer_rows_and_keeps_the_footer() {
-    for size in [(760.0, 480.0), (900.0, 700.0)] {
+    for (native, size) in [(false, (760.0, 480.0)), (true, (760.0, 480.0)), (false, (900.0, 700.0))] {
         let mut st = state_with(&numbered(30));
+        if native {
+            st.dialog = Some(super::super::new_native_dialog(&st));
+        }
         let (_, hits) = paint(&mut st, size, 1.0);
         let rows = row_hits(&hits);
         assert!((4..=ROWS).contains(&rows.len()), "{} rows", rows.len());
@@ -527,6 +530,12 @@ fn open_in_json_mode_is_offered_off_with_the_setting_on_the_terminal_only() {
     }
     dialogs::click(&mut st, Instant::now(), JSON_BOX, 0.0);
     assert!(!picker(&st).json);
+
+    st.config.chat.engine = None;
+    st.dialog = Some(super::super::new_native_dialog(&st));
+    assert!(!picker(&st).json_offered);
+    let (_, hits) = paint(&mut st, (900.0, 700.0), 1.0);
+    assert!(hit(&hits, JSON_BOX).is_none());
 }
 
 #[test]

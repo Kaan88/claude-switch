@@ -807,9 +807,20 @@ impl History {
         result
     }
 
-    /// Copies the journal up to the selected prompt, using the history as it was when that
-    /// prompt arrived. A later compaction or undo must not rewrite the new session's prefix.
+    /// Copy the journal before the selected prompt. A later compaction or undo must
+    /// not rewrite the new session's prefix.
     pub fn fork_before(source: &Path, target: &Path, session: &str, prompt: &str) -> io::Result<()> {
+        Self::branch_at(source, target, session, prompt, false)
+    }
+
+    /// A branch reopens a prompt for editing, or keeps a completed answer.
+    pub fn branch_at(
+        source: &Path,
+        target: &Path,
+        session: &str,
+        prompt: &str,
+        include_answer: bool,
+    ) -> io::Result<()> {
         let mut input = BufReader::new(File::open(source)?);
         let dir = target.parent().ok_or_else(|| io::Error::other("The fork has no history folder."))?;
         std::fs::create_dir_all(dir)?;
@@ -822,13 +833,15 @@ impl History {
                 line.clear();
                 let read = input.read_until(b'\n', &mut line)? as u64;
                 if read == 0 {
-                    return Err(io::Error::new(io::ErrorKind::NotFound, "The prompt is no longer in the journal."));
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "The message is no longer in the journal."));
                 }
                 let at = offset;
                 offset += read;
                 let Ok(mut record) = serde_json::from_slice::<Value>(&line) else { continue };
                 let kind = record["type"].as_str();
-                if kind == Some("user") && record["native"]["id"].as_str() == Some(prompt) {
+                let selected = record["native"]["id"].as_str() == Some(prompt);
+                let end_here = selected && include_answer && kind == Some("assistant");
+                if selected && kind == Some("user") {
                     break;
                 }
                 if !matches!(kind, Some("user" | "assistant" | OWN_TYPE)) {
@@ -850,6 +863,18 @@ impl History {
                 record["sessionId"] = json!(session);
                 serde_json::to_writer(&mut output, &record).map_err(io::Error::other)?;
                 output.write_all(b"\n")?;
+                if end_here {
+                    // IDs from providers can be reused after a retry or rewind.
+                    // Never publish a branch at a different occurrence.
+                    for later in std::io::Read::by_ref(&mut input).lines() {
+                        if let Ok(record) = serde_json::from_str::<Value>(&later?)
+                            && record["native"]["id"].as_str() == Some(prompt)
+                        {
+                            return Err(io::Error::other("This message ID occurs more than once."));
+                        }
+                    }
+                    break;
+                }
             }
             serde_json::to_writer(&mut output, &json!({"type": OWN_TYPE, "op": FORK_PREFIX, "sessionId": session}))
                 .map_err(io::Error::other)?;
@@ -2412,7 +2437,7 @@ mod fork_tests {
         for message in [Message::user().with_text("First question"), reply, Message::user().with_text("Later")] {
             source.message(&message, None).unwrap();
         }
-        History::fork_before(&path, &target, "branch", "answer").unwrap();
+        History::branch_at(&path, &target, "branch", "answer", true).unwrap();
         let (fork, prefix) = History::open(&target, "branch", &dir, "test", Default::default()).unwrap();
         assert_eq!(prefix.messages().len(), 2);
         assert_eq!(prefix.messages()[1].id.as_deref(), Some("answer"));
