@@ -327,6 +327,31 @@ mod tests {
     }
 
     #[test]
+    fn pending_sandbox_approval_never_gains_writable_folders() {
+        let input = serde_json::json!({"command": "echo sample"});
+        let cache = tempfile::tempdir().unwrap();
+        let added = tempfile::tempdir().unwrap();
+        let cache = cache.path().canonicalize().unwrap();
+        let added = added.path().canonicalize().unwrap();
+        for network in [false, true] {
+            let mut rules = Rules::default();
+            rules.auto = true;
+            rules.auto_network = network;
+            rules.auto_writable = vec![cache.clone()];
+            let approved = Scope::new(Path::new("."), &rules, &input).unwrap();
+            assert!(approved.sandbox.as_ref().unwrap().writable.contains(&cache));
+            rules.auto_writable.push(added.clone());
+            let pending = approved.clone().tighten(&rules);
+            assert!(approved.same_decision(&pending));
+            rules.auto_writable.clear();
+            let revoked = pending.tighten(&rules);
+            assert!(!revoked.sandbox.as_ref().unwrap().writable.contains(&cache));
+            rules.auto_writable.push(cache.clone());
+            assert!(revoked.same_decision(&revoked.clone().tighten(&rules)));
+        }
+    }
+
+    #[test]
     fn only_sandbox_mode_has_sites_and_an_approval_gets_no_new_ones() {
         let input = serde_json::json!({"command": "echo sample"});
         let sites = |scope: &Scope| scope.sandbox.as_ref().and_then(|s| s.sites.clone());
