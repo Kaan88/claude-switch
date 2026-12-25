@@ -380,6 +380,7 @@ pub(super) struct PaintedLayout {
     pub(super) approval_at_top: bool,
     approval_pages: Vec<f32>,
     page_past_preview: bool,
+    well_step: f32,
     pub(super) well_over: f32,
     pub(super) hits: Vec<(Rect, Hit)>,
     pub(super) focus_spans: Vec<(FocusTarget, f32, f32)>,
@@ -1179,7 +1180,7 @@ impl Asks {
             && well.contains(x, y)
             && self.painted.well_over > 0.5
         {
-            let limit = (well.h - layout::WELL_BAR_H - 2.0 * layout::WELL_PAD_Y - layout::WELL_LINE).max(1.0);
+            let limit = self.painted.well_step;
             let next = (self.well_scroll + delta.clamp(-limit, limit)).clamp(0.0, self.painted.well_over);
             if next != self.well_scroll {
                 self.well_scroll = next;
@@ -1308,7 +1309,8 @@ impl Asks {
                 // In short cards, let the user page straight to the choices after seeing the
                 // resources. Expanding the preview gives it keyboard paging again.
                 if self.painted.well_over > 0.5 && !self.painted.page_past_preview {
-                    let next = (self.well_scroll + step).clamp(0.0, self.painted.well_over);
+                    let inner_step = sign * step.abs().min(self.painted.well_step);
+                    let next = (self.well_scroll + inner_step).clamp(0.0, self.painted.well_over);
                     if next != self.well_scroll {
                         self.well_scroll = next;
                         self.pressed = None;

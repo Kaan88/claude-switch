@@ -257,10 +257,7 @@ impl Asks {
             painted.well_rect = Some(well_rect);
             self.draw_well(p, pal, well_rect, well, well_over, body_origin_y, painted, record.then_some(viewport));
             reviewed &= self.permission_review.resources.covers(well.resource_end);
-            // Bring a clipped first resource into view before paging inside the preview.
-            let below = well_rect.y + WELL_PAD_Y + WELL_LINE > viewport.bottom();
-            painted.page_past_preview =
-                minimum > area.h && well.preview_count > 0 && !self.well_expanded && (below || reviewed);
+            painted.page_past_preview = minimum > area.h && well.preview_count > 0 && !self.well_expanded && reviewed;
             scope_end += well.total_h + WELL_GAP;
         }
 
@@ -408,6 +405,10 @@ impl Asks {
         // Paint only the lines intersecting the visible viewport (fast even for 200+ resources).
         let visible = intersect(text_view, painted.body_rect);
         let review_clip = review_view.map(|outer| intersect(text_view, outer));
+        // Leave one full line of overlap even when the outer card clips the well.
+        // With less than two lines visible, move the outer card first instead.
+        let height = review_clip.unwrap_or(visible).h;
+        painted.well_step = if height >= 2.0 * WELL_LINE { height - WELL_LINE } else { 0.0 };
         let first_line = ((self.well_scroll + (visible.y - text_view.y)) / WELL_LINE).floor().max(0.0) as usize;
         let visible_lines = (visible.h / WELL_LINE).ceil() as usize + 2;
         let end_line = (first_line + visible_lines).min(well.lines.len());
