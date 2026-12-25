@@ -15,7 +15,7 @@ use crate::view::model::Model;
 
 /// A mark's length, and its length while pointed at.
 const LEN: f32 = 7.0;
-const HOT_LEN: f32 = 10.0;
+const HOT_LEN: f32 = 16.0;
 /// The least room between two marks; more marks than fit at it share the column evenly.
 const GAP: f32 = 6.0;
 /// The room kept above a message a click scrolls to.
@@ -47,6 +47,8 @@ struct Mark {
     hit: Rect,
     y: f32,
     line: String,
+    growth: f32,
+    last: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Copy)]
@@ -188,7 +190,21 @@ impl Ui {
                         .body
                         .as_ref()
                         .map_or_else(|| row.pastes.first().map_or("", |c| c.first.as_str()), |b| b.raw());
-                    Some((id, row.top, first_line(text)))
+                    let mut preview = text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .take(3)
+                        .map(first_line)
+                        .collect::<Vec<_>>();
+                    if let ItemKind::Prompt { pictures, .. } = &m.items[&id].kind {
+                        match pictures.len() {
+                            0 => {}
+                            1 => preview.push("1 picture".into()),
+                            n => preview.push(format!("{n} pictures")),
+                        }
+                    }
+                    Some((id, row.top, preview.join("\n")))
                 }
                 _ => None,
             })
@@ -210,11 +226,11 @@ impl Ui {
                 self.jump.ink.pop();
             }
             self.jump.ink.push(i);
-            self.jump.marks.push(Mark { id, hit, y, line });
+            self.jump.marks.push(Mark { id, hit, y, line, growth: 0., last: None });
         }
     }
 
-    fn draw_jump_lines(&self, p: &mut Painter, pal: &Palette, strip: Rect) {
+    fn draw_jump_lines(&mut self, p: &mut Painter, pal: &Palette, strip: Rect) {
         let (mx, my) = self.mouse;
         let right = strip.right() - 1.0;
         let px = p.px().max(1.0);
@@ -226,11 +242,17 @@ impl Ui {
                 p.fill(Rect::new(right - LEN + 2.5 * k as f32, r.cy() - thick / 2.0, thick, thick), ink);
             }
         }
-        let hover = self.jump.at(mx, my);
+        let hover = self.jump.at(mx, my).filter(|_| !self.overlay_open());
         for &i in &self.jump.ink {
-            let mark = &self.jump.marks[i];
+            let mark = &mut self.jump.marks[i];
             let hot = hover == Some(i);
-            let len = if hot { HOT_LEN } else { LEN };
+            let target = match hover.map(|h| h.abs_diff(i)) {
+                Some(0) => 1.,
+                Some(1) => 0.38,
+                _ => 0.,
+            };
+            self.motion.jump_growth(&mut mark.growth, target, &mut mark.last);
+            let len = LEN + mark.growth * (HOT_LEN - LEN);
             let ink = if self.jump.current == Some(i) {
                 pal.accent
             } else if hot {
@@ -239,12 +261,32 @@ impl Ui {
                 pal.muted
             };
             let y = (mark.y - thick / 2.0).round();
-            // A longer hover mark can peek out from behind a later mark on the same pixel.
-            if let Some(h) = hover.filter(|&h| h < i && self.jump.marks[h].y.round() == mark.y.round()) {
-                let color = if self.jump.current == Some(h) { pal.accent } else { pal.text };
-                p.fill(Rect::new(right - HOT_LEN, y, HOT_LEN, thick), color);
-            }
             p.fill(Rect::new(right - len, y, len, thick), ink);
+        }
+        if let Some(i) = hover {
+            let mark = &self.jump.marks[i];
+            let len = LEN + mark.growth * (HOT_LEN - LEN);
+            let ink = if self.jump.current == Some(i) { pal.accent } else { pal.text };
+            p.fill(Rect::new(right - len, (mark.y - thick / 2.).round(), len, thick), ink);
+        }
+        if let Some((text, anchor)) = self.jump_tip_at(mx, my) {
+            use mdshared_ui::gfx::Face;
+            let width = text
+                .lines()
+                .map(|l| p.measure(Face::Ui, 12., l))
+                .fold(0., f32::max)
+                .min(300.)
+                .min((self.body.w - 44.).max(0.))
+                + 20.;
+            let height = text.lines().count() as f32 * 18. + 14.;
+            let top = (anchor.cy() - height / 2.).clamp(strip.y, (strip.bottom() - height).max(strip.y));
+            if height <= strip.h && width > 20. {
+                let card = Rect::new(right - HOT_LEN - 10. - width, top, width, height);
+                p.frame(card, 7., pal.bar, pal.line);
+                for (index, line) in text.lines().enumerate() {
+                    p.text(Face::Ui, 12., card.x + 10., top + 16. + 18. * index as f32, line, pal.text, width - 20.);
+                }
+            }
         }
     }
 

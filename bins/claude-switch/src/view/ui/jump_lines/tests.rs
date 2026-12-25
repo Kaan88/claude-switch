@@ -194,7 +194,7 @@ fn one_mark_per_message_sent_at_the_right_edge_and_a_click_scrolls_to_it() {
     assert_eq!(v.ui.jump.current, Some(points.len() - 1));
     // Pointing shows the first line.
     let (x, y) = points[2];
-    assert_eq!(v.ui.jump_tip_at(x, y).map(|(line, _)| line), Some("question 2"));
+    assert_eq!(v.ui.jump_tip_at(x, y).map(|(line, _)| line), Some("question 2\nits second line"));
     // A click: the message stands at the top of the view, and it is the one in view.
     v.click(&mut m, (x, y));
     let top = v.ui.rows.iter().find(|r| r.id == Id::Message(ItemId { offset: 500, block: 0 })).unwrap().top;
